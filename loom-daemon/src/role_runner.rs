@@ -708,6 +708,8 @@ pub fn record_role_tick_at(
         // #9391: a queue-gated tick with nothing to do is healthy (ok) — it
         // keeps the role's liveness fresh without spawning anything.
         RoleTickOutcome::QueueEmpty => (true, Some("queue-empty".to_string())),
+        // #18026: healthy too — the fleet's pass of this queue stands.
+        RoleTickOutcome::QueueUnchanged(skip) => (true, Some(skip.detail().to_string())),
     };
     // #7607: distinguishes a `PoolExhausted` skip from every other not-ok
     // outcome — see `RoleTickRecord::pool_exhausted`'s doc comment. #8444:
@@ -754,8 +756,8 @@ pub fn record_role_tick_at(
     };
     // Issue #6757 AC4: sticky once true, so a failing tick never clears it —
     // see `LastRoleTickState::ever_succeeded`'s doc comment.
-    let ever_succeeded = (ok && *outcome != RoleTickOutcome::QueueEmpty)
-        || prev.as_ref().is_some_and(|p| p.ever_succeeded);
+    let ever_succeeded =
+        (ok && !outcome.queue_skip()) || prev.as_ref().is_some_and(|p| p.ever_succeeded);
     last_tick.insert(
         key,
         LastRoleTickState {
@@ -2940,7 +2942,8 @@ pub fn observe_and_fire_idle(
             let tick_start = Instant::now();
             let joined = tokio::task::spawn_blocking(move || {
                 let mut runner = ScriptRoleInvocationRunner::new(run_root.clone());
-                run_idle_invocation(&mut runner, &run_root, name, &prompt, interval)
+                let arbiter = fleet_pass::fleet_arbiter();
+                fleet_pass::idle_tick(&arbiter, &mut runner, &run_root, name, &prompt, interval)
             })
             .await;
             let elapsed = tick_start.elapsed();
@@ -3374,6 +3377,7 @@ impl Cadence {
             now.as_secs()
         );
         self.interval = now;
+        crate::task_liveness::set_role_interval(self.spec.name, now);
         true
     }
 
@@ -3623,6 +3627,11 @@ fn log_outcome_for_root(role: &str, root: &Path, outcome: &RoleTickOutcome, elap
             "role_runner: {role} tick for {} skipped — its work queue is empty (#9391)",
             root.display()
         ),
+        RoleTickOutcome::QueueUnchanged(skip) => log::debug!(
+            "role_runner: {role} tick for {} skipped — {} (#18026)",
+            root.display(),
+            skip.detail()
+        ),
     }
 }
 
@@ -3757,7 +3766,9 @@ fn classify_root_tick_log(
         }
         RoleTickOutcome::ModelRuntimeMismatch(_) => RootTickLogAction::ModelMismatchEdge,
         RoleTickOutcome::LoadSkipped { .. } => RootTickLogAction::LoadSkipped,
-        RoleTickOutcome::QueueEmpty => RootTickLogAction::QueueEmpty,
+        RoleTickOutcome::QueueEmpty | RoleTickOutcome::QueueUnchanged(_) => {
+            RootTickLogAction::QueueEmpty
+        }
         RoleTickOutcome::Failure(_) | RoleTickOutcome::RuntimeRejected(_) if was_failing => {
             RootTickLogAction::FailureRepeat
         }
@@ -3820,7 +3831,8 @@ fn log_outcome_for_root_deduped(
         RoleTickOutcome::Success | RoleTickOutcome::NoTokenPool => "",
         RoleTickOutcome::PoolExhausted { .. } => "",
         RoleTickOutcome::ModelRuntimeMismatch(_) => "",
-        RoleTickOutcome::LoadSkipped { .. } | RoleTickOutcome::QueueEmpty => "",
+        RoleTickOutcome::LoadSkipped { .. } => "",
+        RoleTickOutcome::QueueEmpty | RoleTickOutcome::QueueUnchanged(_) => "",
     };
     match action {
         RootTickLogAction::Success => {
@@ -3943,8 +3955,12 @@ fn log_outcome_for_root_deduped(
         RootTickLogAction::QueueEmpty => {
             // Never touches the fail/recover state: an empty queue says
             // nothing about whether the role's last real run worked.
+            let why = match outcome {
+                RoleTickOutcome::QueueUnchanged(skip) => skip.detail(),
+                _ => "its work queue is empty",
+            };
             log::debug!(
-                "role_runner: {role} tick for {} skipped — its work queue is empty (#9391)",
+                "role_runner: {role} tick for {} skipped — {why} (#9391, #18026)",
                 root.display()
             );
             return;
@@ -3982,6 +3998,10 @@ pub mod demand;
 // Event-driven auditor/guide triggers (#10816) — see
 // `role_runner/triggers.rs`.
 pub mod triggers;
+
+// One Champion/Guide pass per fleet for an unchanged queue (#18026) — see
+// `role_runner/fleet_pass.rs`.
+pub mod fleet_pass;
 
 // The per-invocation result type (#8056) — see `role_runner/outcome.rs`.
 mod outcome;

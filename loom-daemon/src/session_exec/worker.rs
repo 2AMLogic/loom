@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crate::tokens_pool::private_workspace::job_token::{self, JobDir};
 use crate::tokens_pool::private_workspace::seat_reclaim::{is_step_scratch_dir, STEP_SCRATCH_ENV};
 use crate::tokens_pool::private_workspace::CACHE;
 
@@ -210,6 +211,12 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     let invocation_start = std::time::SystemTime::now();
     let scratch = StepScratch::named(CACHE, std::env::var(STEP_SCRATCH_ENV).ok().as_deref())
         .filter(|scratch| scratch.create());
+    // Where the host puts this job's renewed GitHub tokens (#17933). Dropped,
+    // so removed, on every return from here.
+    let job_tokens = JobDir::create(
+        std::path::Path::new(job_token::BASE),
+        std::env::var(job_token::DIR_ENV).ok().as_deref(),
+    );
     let child = step_command(&args, scratch.as_ref()).spawn();
     let root = match child {
         Ok(child) => {
@@ -239,6 +246,13 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             // invocation created goes first, whole (#17174).
             if let Some(scratch) = &scratch {
                 scratch.remove();
+            }
+            drop(job_tokens);
+            // Not after a cancel: the host gives the acknowledgement below a
+            // few seconds, and deleting a large tree can take longer. The
+            // next step's end bounds it.
+            if !cancelled {
+                bound_seat_target();
             }
             clean_step_scratch(&crate::forge_etag_store::host_tmp_base(), invocation_start);
             std::io::stderr().write_all(&ack(&args.id))?;
@@ -293,6 +307,21 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             })?;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// #18035: bound the seat's shared Cargo target. Only for an exec the host
+/// named a step (it sent a scratch directory) whose session builds there.
+fn bound_seat_target() {
+    let var = |name: &str| std::env::var(name).ok();
+    if var(STEP_SCRATCH_ENV).is_none()
+        || var("CARGO_TARGET_DIR").as_deref() != Some(seat_target::TARGET_DIR)
+    {
+        return;
+    }
+    let target = std::path::Path::new(seat_target::TARGET_DIR);
+    if let Some(line) = seat_target::bound_at_step_end(target, &var).log_line(target) {
+        eprintln!("session-exec: {line}");
     }
 }
 

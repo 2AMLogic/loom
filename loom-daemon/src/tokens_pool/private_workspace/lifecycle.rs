@@ -1522,6 +1522,13 @@ fn warn_if_config_drifted(workspace: &Path, config: &Config) {
 /// exclusive account lease held for the whole call — so it can never race a
 /// running step, and nothing touches the volume or a branch other than the
 /// ones named by an explicit discard scope.
+///
+/// Every clone is asked. One that refuses or fails is reported in the
+/// report's `failed` list, by repository and clone path with its cause, and
+/// never taken for clean or done; the clones that answered are still reported
+/// and acted on (#17868). After a failure, branch actions continue only on
+/// an image that verifies clone identity. A lost exec also requires a fresh
+/// idle check. Worktree removal requires every clone to have answered what it owns.
 pub fn session_recover(
     workspace: &Path,
     name: &str,
@@ -1534,6 +1541,16 @@ pub fn session_recover(
         && (action != RecoverAction::Discard || !branches.is_empty() || issue.is_some())
     {
         bail!("discard accepts a worktree scope or a branch/issue scope, separately");
+    }
+    // The worker refuses a scopeless discard too, once per clone; refused
+    // here first, it stays the usage error it is instead of reading as every
+    // clone having failed (#17868).
+    if action == RecoverAction::Discard
+        && issue.is_none()
+        && branches.is_empty()
+        && worktrees.is_empty()
+    {
+        bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
     }
     let (config, dir) = resolve(workspace, name)?;
     let targets = {
@@ -1552,7 +1569,8 @@ pub fn session_recover(
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
-    if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
+    let id = state["Id"].as_str().context("container id unavailable")?;
+    if state["State"]["Running"] != true || !docker::idle(Some(&state), id)? {
         bail!("private session is not running and idle; refuse recover admission");
     }
     // Resolved per exec (an installation token outlives no job), but checked
@@ -1592,6 +1610,10 @@ pub fn session_recover(
             );
         }
     }
+    let session = docker::RecoverySession {
+        account: &config.account,
+        id,
+    };
     let paths_by_clone = if worktrees.is_empty() {
         vec![Vec::new(); targets.len()]
     } else {
@@ -1599,34 +1621,99 @@ pub fn session_recover(
         // lease. A refusal in a later clone must not follow a removal in an
         // earlier one. The worker revalidates its scope before executing it.
         let mut validations = Vec::new();
+        let mut refused = Vec::new();
         for (target, auth) in &recovery_targets {
-            validations.push(docker::recover_target(
-                &config,
+            match docker::recover_target(
+                &session,
                 target,
                 RecoverAction::ValidateWorktrees,
                 None,
                 &[],
                 worktrees,
                 auth,
-            )?);
+            ) {
+                Ok(outcome) => validations.push(outcome),
+                Err(failure) => refused.push(refused_clone(target, failure.error)),
+            }
+        }
+        // Every clone is still asked, so one run names each that cannot say
+        // what it owns; none of them is taken for owning nothing.
+        if !refused.is_empty() {
+            bail!(
+                "no worktree was removed: {} — rerun once every clone can be read",
+                refused
+                    .iter()
+                    .map(FailedClone::describe)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
         }
         plan_worktree_discard(worktrees, &validations)?
     };
     let mut clones = Vec::new();
-    for ((target, auth), paths) in recovery_targets.into_iter().zip(paths_by_clone) {
+    let mut failed = Vec::new();
+    let mut withheld = Vec::new();
+    let mut withheld_branch_actions = Vec::new();
+    // All execs address the inspected container ID, so one probe suffices.
+    let checked_branch_recovery =
+        std::cell::LazyCell::new(|| docker::supports_checked_branch_recovery(id));
+    let branch_action =
+        worktrees.is_empty() && matches!(action, RecoverAction::Publish | RecoverAction::Discard);
+    let mut withhold_branch_actions = false;
+    let mut remaining = recovery_targets.into_iter().zip(paths_by_clone).peekable();
+    while let Some(((target, auth), mut paths)) = remaining.next() {
+        // The preflight's ownership answers stop holding once any clone fails:
+        // no further removal is issued, and the clones left are only listed.
+        if !failed.is_empty() {
+            withheld.extend(paths.drain(..).map(|path| path.display().to_string()));
+        }
         let action = if !worktrees.is_empty() && paths.is_empty() {
+            RecoverAction::List
+        } else if withhold_branch_actions {
+            withheld_branch_actions.push(target.repository.clone());
             RecoverAction::List
         } else {
             action
         };
-        clones
-            .push(docker::recover_target(&config, target, action, issue, branches, &paths, &auth)?);
+        match docker::recover_target(&session, target, action, issue, branches, &paths, &auth) {
+            Ok(outcome) => {
+                // #18060: a listing, or a recovery that found nothing to
+                // act on, leaves the clone as it was.
+                if !(outcome.published.is_empty()
+                    && outcome.discarded.is_empty()
+                    && outcome.removed_worktrees.is_empty())
+                {
+                    super::dirty_seats::forget(&dir, &target.repository);
+                }
+                clones.push(outcome);
+            }
+            Err(failure) => {
+                if branch_action && !withhold_branch_actions && remaining.peek().is_some() {
+                    // A capability reply proves identity checks, but a lost
+                    // client may have left the previous worker running.
+                    withhold_branch_actions = !*checked_branch_recovery
+                        || (failure.completion_unknown && !recovery_seat_idle(id));
+                }
+                failed.push(refused_clone(target, failure.error));
+            }
+        }
     }
+    let request = match action {
+        RecoverAction::Publish => RecoverRequest::Publish,
+        RecoverAction::Discard if worktrees.is_empty() => RecoverRequest::BranchDiscard,
+        RecoverAction::Discard => RecoverRequest::WorktreeDiscard,
+        RecoverAction::List | RecoverAction::ValidateWorktrees => RecoverRequest::List,
+    };
     let report = RecoverReport {
         account: config.account.clone(),
+        request,
         clones,
+        failed,
+        withheld,
+        withheld_branch_actions,
     };
-    if action != RecoverAction::List
+    if report.failed.is_empty()
+        && action != RecoverAction::List
         && (issue.is_some() || !branches.is_empty() || !worktrees.is_empty())
         && report.clones.iter().all(|clone| {
             clone.published.is_empty()
@@ -1641,6 +1728,27 @@ pub fn session_recover(
         );
     }
     Ok(report)
+}
+
+/// Reinspect the pinned container, including its current exec records. A
+/// missing, replaced or uninspectable seat cannot authorize another mutation.
+fn recovery_seat_idle(id: &str) -> bool {
+    let Ok(Some(state)) = docker::inspect_id(id) else {
+        return false;
+    };
+    state["Id"] == id
+        && reports_running(Some(&state))
+        && docker::idle(Some(&state), id).unwrap_or(false)
+}
+
+/// A clone whose recover exec refused or failed, beside the clone (#17868):
+/// the bare cause, never Git's stderr (#17224), for the caller to name.
+fn refused_clone(target: &Target, error: anyhow::Error) -> FailedClone {
+    FailedClone {
+        repository: target.repository.clone(),
+        path: target.path.clone(),
+        error: format!("{error:#}"),
+    }
 }
 
 pub(super) fn plan_worktree_discard(
@@ -2019,24 +2127,45 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // prepare exec carried: a long preparation must not hand the job a token
     // that is already close to expiry.
     let auth = forge_auth::ExecAuth::resolve(workspace, &target.repository);
+    if let Some(life) = auth.job_start_life(std::time::SystemTime::now()) {
+        eprintln!("private session: {life}");
+    }
     let mut env: Vec<String> = auth.names().iter().map(|name| (*name).to_owned()).collect();
     // Supervised jobs are mutable work too: carry the same forced guard policy
     // and the bound identity the adapter path carries.
     env.extend(bundle::policy_env());
+    env.push(format!("LOOM_PRIVATE_CLONE={}", target.path));
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
     env.push(UV_PROJECT_ENV.into());
+    // #17921: the login the job's pushes carry, when this exec's credential
+    // proves it, as every dispatched step is told.
+    let mut child_env = auth.child_env();
+    if let Some((name, slug)) = forge_auth::writer_login_env(&auth, workspace) {
+        env.push(name.to_owned());
+        child_env.push((name.to_owned(), slug));
+    }
     docker::recheck_control(&config, id, &job.control)?;
-    let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
+    let exec = crate::session_exec::HostArgs {
         owner_pid: None,
         container: config.container.clone(),
         workdir: target.path.clone(),
         env,
-        child_env: auth.child_env(),
+        child_env,
         stderr_file: None,
         codex_stdout_id: None,
         command: args.command,
-    })?;
+    };
+    // The job's token is renewed while it runs, and not after (#17933).
+    let code = super::job_token::supervise(
+        exec,
+        &auth,
+        workspace,
+        &target.repository,
+        &lease.dir,
+        &job,
+        crate::session_exec::run_host,
+    )?;
     let after =
         docker::inspect(&config.container)?.context("session disappeared before lease release")?;
     if after["Id"] != id || !docker::idle(Some(&after), &config.container)? {
@@ -2199,6 +2328,9 @@ fn seat_reclaim_one(
         ),
         state["Config"]["Image"].as_str(),
     );
+    if let Ok(outcome) = &outcome {
+        super::dirty_seats::maintained(&dir, outcome);
+    }
     if outcome.is_ok() && pacing.is_some_and(|m| recorded || m.window.is_some()) {
         let _ = super::seat_reclaim::record_turn(&dir, chrono::Utc::now());
     }

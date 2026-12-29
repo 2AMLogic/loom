@@ -693,6 +693,44 @@ pub(crate) fn lineage_with(
     head_sha: &str,
     base_ref: &str,
 ) -> Lineage {
+    classify_lineage(carveout_enabled, equivalence_enabled, recorded, head_sha, || {
+        clean_merge::assess(
+            Path::new(gh),
+            Some(repo_dir),
+            repo_dir,
+            pr,
+            recorded,
+            head_sha,
+            base_ref,
+        )
+    })
+}
+
+/// Classify a release against the base commit from the live PR, without
+/// resolving the branch through a different forge.
+pub(crate) fn lineage_at_base(
+    dir: &Path,
+    pr: u32,
+    recorded: &str,
+    head: &str,
+    base_sha: &str,
+) -> Lineage {
+    classify_lineage(
+        crate::forge_tree_unchanged::verdict_tree_carveout_enabled(),
+        crate::verdict_equivalence::verdict_equivalence_enabled(),
+        recorded,
+        head,
+        || clean_merge::assess_at_base(dir, Some(pr), recorded, head, base_sha),
+    )
+}
+
+fn classify_lineage(
+    carveout_enabled: bool,
+    equivalence_enabled: bool,
+    recorded: &str,
+    head_sha: &str,
+    assess: impl FnOnce() -> (Evidence, Option<String>),
+) -> Lineage {
     if crate::verdict_gate::same_sha(recorded, head_sha) {
         return Lineage::Same;
     }
@@ -707,15 +745,7 @@ pub(crate) fn lineage_with(
             "the clean-merge equivalence kind is switched off ({VERDICT_EQUIVALENCE_ENABLED_ENV})"
         ));
     }
-    match clean_merge::assess(
-        Path::new(gh),
-        Some(repo_dir),
-        repo_dir,
-        pr,
-        recorded,
-        head_sha,
-        base_ref,
-    ) {
+    match assess() {
         (Evidence::Proven, _) => Lineage::BaseMerge,
         (Evidence::Refuted, _) => Lineage::Other,
         (Evidence::Indeterminate, why) => {

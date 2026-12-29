@@ -100,6 +100,9 @@ pub struct AuthzFacts {
     pub human_hold: Fact<bool>,
     /// `loom:changes-requested` (or another contradiction) present.
     pub contradiction: Fact<bool>,
+    /// The PR changes a protected (kept-set) file and nothing admits it at
+    /// this head (#17672, [`crate::merge_pr::kept_set`]).
+    pub kept_set_held: Fact<bool>,
 }
 
 impl AuthzFacts {
@@ -113,6 +116,7 @@ impl AuthzFacts {
             reviewing_claim: Fact::Known(false),
             human_hold: Fact::Known(false),
             contradiction: Fact::Known(false),
+            kept_set_held: Fact::Known(false),
         }
     }
 }
@@ -129,6 +133,9 @@ pub enum DenyReason {
     ReviewingClaim,
     HumanHold,
     Contradiction,
+    /// A protected file changed without two runtimes' approvals, an operator
+    /// release or a carve-out (#17672).
+    KeptSetHeld,
     /// A required fact could not be determined; the name of the fact.
     Undeterminable(&'static str),
     /// No grant exists for this PR.
@@ -153,6 +160,11 @@ impl fmt::Display for DenyReason {
             DenyReason::ReviewingClaim => write!(f, "a review/treating claim is active"),
             DenyReason::HumanHold => write!(f, "a human hold is present"),
             DenyReason::Contradiction => write!(f, "a contradicting label is present"),
+            DenyReason::KeptSetHeld => write!(
+                f,
+                "it changes protected files without approvals from two runtimes or an operator \
+                 release at this head"
+            ),
             DenyReason::Undeterminable(what) => write!(f, "could not determine {what}"),
             DenyReason::NoGrant => write!(f, "no authorization grant exists"),
             DenyReason::GrantForOtherHead { granted, actual } => {
@@ -185,12 +197,13 @@ pub fn evaluate(facts: &AuthzFacts, approved_sha: &str) -> AuthzDecision {
         None => why.push(DenyReason::Undeterminable("head")),
     }
     // (fact, name, deny-when, reason)
-    let flags: [(&Fact<bool>, &'static str, bool, DenyReason); 5] = [
+    let flags: [(&Fact<bool>, &'static str, bool, DenyReason); 6] = [
         (&facts.approved_label, "approval label", false, DenyReason::ApprovalLabelRevoked),
         (&facts.verdict_current, "verdict freshness", false, DenyReason::StaleVerdict),
         (&facts.reviewing_claim, "reviewing claim", true, DenyReason::ReviewingClaim),
         (&facts.human_hold, "human hold", true, DenyReason::HumanHold),
         (&facts.contradiction, "contradicting labels", true, DenyReason::Contradiction),
+        (&facts.kept_set_held, "protected files", true, DenyReason::KeptSetHeld),
     ];
     for (fact, name, deny_when, reason) in flags {
         match fact.known() {
@@ -230,10 +243,12 @@ pub trait GrantStore {
     ///
     /// The store could not answer.
     fn get(&self, pr: u32) -> Result<Option<Grant>, StoreError>;
+    /// Returns true when a new grant was written.
+    ///
     /// # Errors
     ///
     /// The store could not record the grant.
-    fn put(&self, grant: Grant) -> Result<(), StoreError>;
+    fn put(&self, grant: Grant) -> Result<bool, StoreError>;
     /// Idempotent: revoking a missing grant is `Ok`.
     ///
     /// # Errors
@@ -324,6 +339,14 @@ pub enum HandoffError {
     },
 }
 
+/// Queue membership and authorization change independently when a queued
+/// PR is granted a new head.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthorizedEnqueue {
+    pub queue: EnqueueOutcome,
+    pub grant_written: bool,
+}
+
 /// Check, grant, post the head status, enqueue, re-check. See the module docs.
 ///
 /// Idempotent: a PR already queued at `approved_sha` under a live grant for the
@@ -351,7 +374,7 @@ pub fn authorize_and_enqueue(
     read_facts: &dyn Fn() -> Result<AuthzFacts, String>,
     pr: u32,
     approved_sha: &str,
-) -> Result<EnqueueOutcome, HandoffError> {
+) -> Result<AuthorizedEnqueue, HandoffError> {
     ops::execution_gate(mode, execution_enabled).map_err(HandoffError::Gate)?;
     let facts =
         read_facts().map_err(|e| HandoffError::Denied(vec![DenyReason::StoreUnavailable(e)]))?;
@@ -359,7 +382,10 @@ pub fn authorize_and_enqueue(
         return Err(HandoffError::Denied(why));
     }
     if let Some(out) = already_queued(api, store, pr, approved_sha) {
-        return Ok(out);
+        return Ok(AuthorizedEnqueue {
+            queue: out,
+            grant_written: false,
+        });
     }
     statuses.can_post_statuses().map_err(|why| {
         if statuses.broker_unavailable(&why) {
@@ -368,7 +394,7 @@ pub fn authorize_and_enqueue(
             HandoffError::WriterCannotPostStatuses(why)
         }
     })?;
-    store
+    let grant_written = store
         .put(Grant {
             pr,
             approved_sha: approved_sha.to_ascii_lowercase(),
@@ -399,7 +425,10 @@ pub fn authorize_and_enqueue(
         withdraw_head_status(statuses, pr, approved_sha);
         return Err(HandoffError::RevokedDuringEnqueue { why, revocation });
     }
-    Ok(out)
+    Ok(AuthorizedEnqueue {
+        queue: out,
+        grant_written,
+    })
 }
 
 /// Backoff before the single `QueueUnavailable` retry. Zero under test so the
@@ -557,10 +586,14 @@ impl GrantStore for MemoryGrantStore {
         self.check_up()?;
         Ok(self.map().get(&pr).cloned())
     }
-    fn put(&self, grant: Grant) -> Result<(), StoreError> {
+    fn put(&self, grant: Grant) -> Result<bool, StoreError> {
         self.check_up()?;
-        self.map().insert(grant.pr, grant);
-        Ok(())
+        let mut grants = self.map();
+        if grants.get(&grant.pr) == Some(&grant) {
+            return Ok(false);
+        }
+        grants.insert(grant.pr, grant);
+        Ok(true)
     }
     fn revoke(&self, pr: u32) -> Result<(), StoreError> {
         self.check_up()?;

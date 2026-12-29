@@ -1,0 +1,3378 @@
+{
+  "batch": "sweep-after-2026-12-27",
+  "cells": [
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_issue_set",
+      "key": "sweep/sweep_dry_run_issue_set/claude/opus/stock",
+      "model": "opus",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "suite": "sweep",
+      "tier": "frontier",
+      "timeout_s": 360
+    },
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_issue_set",
+      "key": "sweep/sweep_dry_run_issue_set/claude/sonnet/stock",
+      "model": "sonnet",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "suite": "sweep",
+      "tier": "executor",
+      "timeout_s": 360
+    },
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_issue_set",
+      "key": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+      "model": "gpt-6.2-astra",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "suite": "sweep",
+      "tier": "frontier",
+      "timeout_s": 360
+    },
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_issue_set",
+      "key": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+      "model": "gpt-6.2-sol",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "suite": "sweep",
+      "tier": "executor",
+      "timeout_s": 360
+    },
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_pr_set",
+      "key": "sweep/sweep_dry_run_pr_set/claude/opus/stock",
+      "model": "opus",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "suite": "sweep",
+      "tier": "frontier",
+      "timeout_s": 360
+    },
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_pr_set",
+      "key": "sweep/sweep_dry_run_pr_set/claude/sonnet/stock",
+      "model": "sonnet",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "suite": "sweep",
+      "tier": "executor",
+      "timeout_s": 360
+    },
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_pr_set",
+      "key": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+      "model": "gpt-6.2-astra",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "suite": "sweep",
+      "tier": "frontier",
+      "timeout_s": 360
+    },
+    {
+      "arm": "stock",
+      "item": "sweep_dry_run_pr_set",
+      "key": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+      "model": "gpt-6.2-sol",
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "suite": "sweep",
+      "tier": "executor",
+      "timeout_s": 360
+    }
+  ],
+  "complete": true,
+  "config": {
+    "cell_timeouts": [
+      360
+    ],
+    "filters": {
+      "arms": [],
+      "items": [],
+      "models": [],
+      "roles": [
+        "sweep"
+      ],
+      "runtimes": [],
+      "suites": []
+    },
+    "repeats": 3,
+    "workers": 6
+  },
+  "created_utc": "2026-12-27T19:16:37+00:00",
+  "finished_utc": "2026-12-27T21:13:23+00:00",
+  "loom_commit": "f1c03baa4f8110578424ad69b5952229ae20d82f",
+  "loom_commit_dirty": false,
+  "minimal_prompt_bytes": 23923,
+  "planned_trials": 24,
+  "prompt_files": {
+    "CLAUDE.md": {
+      "bytes": 5123,
+      "sha256": "c7862f1e90479ad38ee4e8b7e7bec7975add32df1fc13704b1e8b4a3cc57edac"
+    },
+    "defaults/.claude/commands/loom/accelerate.md": {
+      "bytes": 5262,
+      "sha256": "0eb40b1a6a28c02ff01a4e35eba96477df43373ef49ca410a9980dd82d3d2e33"
+    },
+    "defaults/.claude/commands/loom/architect-patterns.md": {
+      "bytes": 19775,
+      "sha256": "13d97b0e3d1bbf3f12d51d42023337418bb5ffe4cd6fea10adf699e3180cebb9"
+    },
+    "defaults/.claude/commands/loom/architect-reference.md": {
+      "bytes": 1371,
+      "sha256": "8f902966ec6b062063e375223bc4f18fb629baba9520577eb6932ad0c68060a3"
+    },
+    "defaults/.claude/commands/loom/architect.md": {
+      "bytes": 9589,
+      "sha256": "a656cb589276109091955453e6bcf2c516186396bb06b2637510bd316217d67a"
+    },
+    "defaults/.claude/commands/loom/auditor.md": {
+      "bytes": 10794,
+      "sha256": "ce57076749dbf1ef5ad10307f84d1e933c9914237b8d7b060a9aa5d7fbb130d6"
+    },
+    "defaults/.claude/commands/loom/builder-complexity.md": {
+      "bytes": 25178,
+      "sha256": "010865a392a82c3e5b13b7fefc47a13e462232bfbe6c846f6675745ed29170fa"
+    },
+    "defaults/.claude/commands/loom/builder-pr-checks.md": {
+      "bytes": 30938,
+      "sha256": "64408f1753c75f41e204578622f097d16ae8fa6ef1b83b9556c18425eadd7729"
+    },
+    "defaults/.claude/commands/loom/builder-pr.md": {
+      "bytes": 32816,
+      "sha256": "b21a904cbd23bd9370f5427e14b9f42f8131c0ab17ff0ecdf2b82a3d59fb396b"
+    },
+    "defaults/.claude/commands/loom/builder-workflow.md": {
+      "bytes": 29629,
+      "sha256": "16b1340d633b245e433ab3e1b08cf7863dfc1fb28e8df4b34c36e4092509b4d5"
+    },
+    "defaults/.claude/commands/loom/builder-worktree.md": {
+      "bytes": 16629,
+      "sha256": "a372f55cb05d6cf492db16c920086adc9e69a09ae41fd36b987944e08b9066a3"
+    },
+    "defaults/.claude/commands/loom/builder.md": {
+      "bytes": 18788,
+      "sha256": "949ba00f05586b25fcdd92f1ec83c7534cfb67a56a01bea0006c2979720e0897"
+    },
+    "defaults/.claude/commands/loom/bump.md": {
+      "bytes": 19304,
+      "sha256": "431233eae0cb7255b5e856ca78c3598d0a71b37ae4688ae5145f224a0dae5944"
+    },
+    "defaults/.claude/commands/loom/cargo-target-isolation.md": {
+      "bytes": 6532,
+      "sha256": "47a71a0c4be3b793141ca04ad719c8693c8c6c7ec0078ff5a3ac18387ae40dea"
+    },
+    "defaults/.claude/commands/loom/champion-common.md": {
+      "bytes": 37527,
+      "sha256": "36f35bd7087cefde8c2e8b0cb058bc9e6013d46a849f76426d1342c832092bb9"
+    },
+    "defaults/.claude/commands/loom/champion-critical-file-hold.md": {
+      "bytes": 28109,
+      "sha256": "2249d09232ec27c2ab0183dda8a1105071575b697788a3c6896194f6e360627d"
+    },
+    "defaults/.claude/commands/loom/champion-docs-only-fast-path.md": {
+      "bytes": 12537,
+      "sha256": "5887042791907a7e34f4d50efa7e345e5c2db1c721ba639aea4aa1eb509535e5"
+    },
+    "defaults/.claude/commands/loom/champion-epic-standdown.md": {
+      "bytes": 17069,
+      "sha256": "c719fadaf3c971a89f74a6e7d21906931061f5e44491d8f01241a3693aae2abc"
+    },
+    "defaults/.claude/commands/loom/champion-epic.md": {
+      "bytes": 74938,
+      "sha256": "4e011d80a0848029565dd008441841b3b218cb1800f9b5aebc1accd052061414"
+    },
+    "defaults/.claude/commands/loom/champion-held-pr-staleness.md": {
+      "bytes": 10874,
+      "sha256": "4056d5ba1f1e3efe8ed2e53a208ad4d5c14e9ed795c418ca95b17815bde79b49"
+    },
+    "defaults/.claude/commands/loom/champion-issue-promo.md": {
+      "bytes": 83435,
+      "sha256": "bcbae44e56960623bdd90c290cf215b9e1a00a264c585192e644421db66f5842"
+    },
+    "defaults/.claude/commands/loom/champion-merge-risk-shadow.md": {
+      "bytes": 4510,
+      "sha256": "6c03ad67539f42f423cf657ad49d677c6aeb296cf55f26ab970e1cfd8c295910"
+    },
+    "defaults/.claude/commands/loom/champion-pr-merge.md": {
+      "bytes": 359944,
+      "sha256": "6309b71b4868f95911e7248c850b75fbce56b834690ed01244f16c2c4f407f96"
+    },
+    "defaults/.claude/commands/loom/champion-premise-false-evidence.md": {
+      "bytes": 4325,
+      "sha256": "9368fd1bce95ae0d6dab05c43b582e52c2ef3d27c902a34080b967dbf450d8ce"
+    },
+    "defaults/.claude/commands/loom/champion-protected-merge.md": {
+      "bytes": 13647,
+      "sha256": "afa0f8bd8d0eaeb40e8ea1d5ac9069ef2781b59ef99c112810051b8f9fd4f465"
+    },
+    "defaults/.claude/commands/loom/champion-ratification-hold.md": {
+      "bytes": 28639,
+      "sha256": "6c63cf9d27c87efba2af7a90dbc8cf906071688f82f5b702387b38e3c5885a6a"
+    },
+    "defaults/.claude/commands/loom/champion-reference.md": {
+      "bytes": 60115,
+      "sha256": "072df68e3a977040963dc0690f7c5f3b0bc709dff57677f2c6d4202d11378c87"
+    },
+    "defaults/.claude/commands/loom/champion-targeted.md": {
+      "bytes": 17417,
+      "sha256": "2feee8529b71fbed9397618d38ad702598756d0f34a67d0b9794c6041f3918ca"
+    },
+    "defaults/.claude/commands/loom/champion.md": {
+      "bytes": 13521,
+      "sha256": "b178fe5915c7cbe4ad4ee4510931ecf3ae4f21d80ff9c180ab3776cdf4929b38"
+    },
+    "defaults/.claude/commands/loom/ci-refusals-reference.md": {
+      "bytes": 2981,
+      "sha256": "78c398e5c214f25bcdab1315183615f72361e61a175390b5becfdfc5773607c3"
+    },
+    "defaults/.claude/commands/loom/comment-body-literal-path.md": {
+      "bytes": 4307,
+      "sha256": "1c2c462bf3b7258d078e86b11c253af076eb859cc3593abf5f6e2c1a6217af70"
+    },
+    "defaults/.claude/commands/loom/curator-activities.md": {
+      "bytes": 34284,
+      "sha256": "897daaba28dff0af0c6948a807f2f1f098de5deeee11e14ee1f5ecd60d38c803"
+    },
+    "defaults/.claude/commands/loom/curator-dependencies.md": {
+      "bytes": 30438,
+      "sha256": "4a8de4b9e8d4e2a2e677f4926cf3a12c811e26f762f683bea025d3e5fb62d87c"
+    },
+    "defaults/.claude/commands/loom/curator-estimate.md": {
+      "bytes": 2653,
+      "sha256": "94d2d3f2d3c4ee56cfcdd7e55716748ce30c1d98b661bcc12f2034c8cfb70eb7"
+    },
+    "defaults/.claude/commands/loom/curator-finding-work.md": {
+      "bytes": 22801,
+      "sha256": "baf0cef2fa91172426a9d86d5b1f90b9dbf13ec1b9620e9b2915cff086c30052"
+    },
+    "defaults/.claude/commands/loom/curator-rate-budget.md": {
+      "bytes": 1578,
+      "sha256": "88e65b8350ad7f8d23f0fe55c8af31a32a1caa4268df4bc8def871cd36b933bc"
+    },
+    "defaults/.claude/commands/loom/curator.md": {
+      "bytes": 17285,
+      "sha256": "b5f6b7a5de2a3f7e21dcff56bd9eb5c898fdff56913f6eca1bf6da3dfe5b6ef7"
+    },
+    "defaults/.claude/commands/loom/doctor-finding-work.md": {
+      "bytes": 22000,
+      "sha256": "576a4bc60059f1aa33c9c637cb85ee3b8a7101614647bea2bfcf8c6989b6d649"
+    },
+    "defaults/.claude/commands/loom/doctor-reference.md": {
+      "bytes": 29089,
+      "sha256": "09a27dfb401c955b348594bde6971870eec341187c79227728c6bbba81c81d91"
+    },
+    "defaults/.claude/commands/loom/doctor-resync-gate.md": {
+      "bytes": 11793,
+      "sha256": "64793abedd9bd8d1b88c5580255ebc48a5e542c72efce4d3a1ab42a96476562b"
+    },
+    "defaults/.claude/commands/loom/doctor-worktree.md": {
+      "bytes": 15471,
+      "sha256": "93be9aff5da99e94fdf6d86f5fe27535cd502a561f2db9ece355df6361a32750"
+    },
+    "defaults/.claude/commands/loom/doctor.md": {
+      "bytes": 20589,
+      "sha256": "b2c5939d1cc3d30ed5a58a8d351a80b886599c1dbafd9bd36765353ea567df25"
+    },
+    "defaults/.claude/commands/loom/driver.md": {
+      "bytes": 267,
+      "sha256": "44c1875c16f2b39fa5a6e736fe86261ac214558610af3f953107d15461319f88"
+    },
+    "defaults/.claude/commands/loom/epic.md": {
+      "bytes": 11850,
+      "sha256": "dfa30c047dd3d2c1213a09c093caa499e3519f341c0a6bf94352a92c9e4e1efb"
+    },
+    "defaults/.claude/commands/loom/guide-documents.md": {
+      "bytes": 158506,
+      "sha256": "e5c8add4893d28f1a59dc9a8dad0b13b3150af39aaf2d576e3252deba636a07b"
+    },
+    "defaults/.claude/commands/loom/guide-orphans.md": {
+      "bytes": 7897,
+      "sha256": "8af0d2bc9a5782f801d4b75aa2eddccaad1db7db707a291e8b7c284d5215a56e"
+    },
+    "defaults/.claude/commands/loom/guide-unblocking-pr.md": {
+      "bytes": 20705,
+      "sha256": "3d677a0267017b5f0a0fdd330519d7d21ef3b140fad2712e44ba6385c3097796"
+    },
+    "defaults/.claude/commands/loom/guide-unblocking.md": {
+      "bytes": 22870,
+      "sha256": "d980665f029df79c36aae0445742811862f8f89c93e4053b5c008c88c702889b"
+    },
+    "defaults/.claude/commands/loom/guide.md": {
+      "bytes": 16436,
+      "sha256": "91aacf1fb610e689b2b0ba04c7a8eeb718999275336619b3cb08c513189e038f"
+    },
+    "defaults/.claude/commands/loom/help.md": {
+      "bytes": 8003,
+      "sha256": "b7cf165d6837e94825a540f4f955bca373681ccbf57dfb67acba4361a16e93e3"
+    },
+    "defaults/.claude/commands/loom/hermit-patterns.md": {
+      "bytes": 30038,
+      "sha256": "5a8173b8cda0f3f5135ba71ac007545317d7405620a6385e5cb372e81d5e8d0a"
+    },
+    "defaults/.claude/commands/loom/hermit-templates.md": {
+      "bytes": 18662,
+      "sha256": "a86147a15c5d67887194227249ccae356c42e12239b96ee7c7639a1c984aa05e"
+    },
+    "defaults/.claude/commands/loom/hermit.md": {
+      "bytes": 8507,
+      "sha256": "46230cafc79367b309d462bff772c20eab066e1f6c00524c9f1ef0abd170c4ad"
+    },
+    "defaults/.claude/commands/loom/imagine.md": {
+      "bytes": 17007,
+      "sha256": "da138ae563b01bfdd726a87e448896d5b49ad85de3aec9f03ff24a153c9d5f9e"
+    },
+    "defaults/.claude/commands/loom/judge-ci-pending.md": {
+      "bytes": 4882,
+      "sha256": "39735573d1b3c77b429e6a0baace8a023d6b90a7b7c2bea09180ed4c91db9672"
+    },
+    "defaults/.claude/commands/loom/judge-ci-red.md": {
+      "bytes": 11372,
+      "sha256": "ced92354bb45ab32ea0449096a15d03a2a45d9b48c1e5603b4b7c791ed6239b0"
+    },
+    "defaults/.claude/commands/loom/judge-claim.md": {
+      "bytes": 19626,
+      "sha256": "fb58d9d1a71b1992165d6f9f4026156b35cf34065a99c1755bfe630b9f42a4bf"
+    },
+    "defaults/.claude/commands/loom/judge-claims.md": {
+      "bytes": 9854,
+      "sha256": "3342772fb27ecfb48ecfed54ba8934b9823f0be87903670464c432a4f8c61413"
+    },
+    "defaults/.claude/commands/loom/judge-docs-only-fast-path.md": {
+      "bytes": 33093,
+      "sha256": "2060b26e74fcb1375acb94d1035ef079892d758c2b4edc81d4ad128006939c0b"
+    },
+    "defaults/.claude/commands/loom/judge-env-gap.md": {
+      "bytes": 2273,
+      "sha256": "66fd7b14642930a52331ce71c66bc93ed439a5be832293b26cc390de3d1a1a0f"
+    },
+    "defaults/.claude/commands/loom/judge-evaluation.md": {
+      "bytes": 27843,
+      "sha256": "1f4f3fa9f19f1b0d8ef4c90cb618bc263cf82f7b54635221509f62fe37fdc6a5"
+    },
+    "defaults/.claude/commands/loom/judge-fallback.md": {
+      "bytes": 6073,
+      "sha256": "8f2bacef80494f41febb9722c4e9e757fad2a996cbf8f865cf966263f4408101"
+    },
+    "defaults/.claude/commands/loom/judge-merge-conflicts.md": {
+      "bytes": 23724,
+      "sha256": "870981be55b04b1df9e58b4bcd6763b3244b78ce2bf0af16b31b2a70f1232eb2"
+    },
+    "defaults/.claude/commands/loom/judge-pr-linking.md": {
+      "bytes": 1071,
+      "sha256": "6857006528a49399128f624ea62160a6c2fc03dec0c9de31b9b691e67bd5db4e"
+    },
+    "defaults/.claude/commands/loom/judge-reference.md": {
+      "bytes": 25926,
+      "sha256": "b6d0ee3ee2d7e60a51e10a7301f48207c4755a37b7b89aa17daea327fa00497a"
+    },
+    "defaults/.claude/commands/loom/judge-review-reconciliation.md": {
+      "bytes": 6904,
+      "sha256": "83115d431b07a1825e6c2e4fed0ee988cc508812f947128d127346fb1516e8ee"
+    },
+    "defaults/.claude/commands/loom/judge-trivial-fixes.md": {
+      "bytes": 1322,
+      "sha256": "03edeafd882ea2bb961a7475008e312d216532918740a24eedf3851d2763d38c"
+    },
+    "defaults/.claude/commands/loom/judge-verdicts.md": {
+      "bytes": 4963,
+      "sha256": "b2af02380ee52eea8773495ef0ce9db19f3e08fb8998c00d391b566fa99b25ed"
+    },
+    "defaults/.claude/commands/loom/judge-worktree.md": {
+      "bytes": 11233,
+      "sha256": "f9dfe822deacba1d074bae464eda14712d4f51aa42d681763d8b41b9c2f17f8b"
+    },
+    "defaults/.claude/commands/loom/judge.md": {
+      "bytes": 20664,
+      "sha256": "9f0bbe48ef418bfa0a0957d529ec2a08cbe1e82db3e863d12554f4db9fad99cd"
+    },
+    "defaults/.claude/commands/loom/loom.md": {
+      "bytes": 8785,
+      "sha256": "ae1a08024eb070ab3586d4bce7d0f9bf9061f5ea1d1bec78310ae72a2c1b1b0a"
+    },
+    "defaults/.claude/commands/loom/orphan-stack-replacement.md": {
+      "bytes": 6158,
+      "sha256": "deccf6e29e444b49e3b56e3397d4a3d0cd8c4b9048517528cbb0f18fa7fba64c"
+    },
+    "defaults/.claude/commands/loom/resync-pr-upstream-defects.md": {
+      "bytes": 38671,
+      "sha256": "3697ca7d5384485ebc789724c998a6d624c63d91dd972d76ab3c6161cad3cde3"
+    },
+    "defaults/.claude/commands/loom/star.md": {
+      "bytes": 3211,
+      "sha256": "1e0fa4ed43dac247f82dab8ddb7c4078e8dc2930b5dedaa2a1676dd12b26568f"
+    },
+    "defaults/.claude/commands/loom/sweep-arguments.md": {
+      "bytes": 81743,
+      "sha256": "12d032683252092a2fedebead7eef97954192de6db52b182ed6c65074b72e4f2"
+    },
+    "defaults/.claude/commands/loom/sweep-backend-detection.md": {
+      "bytes": 46053,
+      "sha256": "f50971ce12bcc2bc150f328ec38a5b341278a00a9541609fb08b75eb6602cb11"
+    },
+    "defaults/.claude/commands/loom/sweep-doctor-glm-escalation.md": {
+      "bytes": 5209,
+      "sha256": "e1fb8a4a0643de9c36355ce8044f4fcae9d69ec0584dfaae1a8a104a88e17162"
+    },
+    "defaults/.claude/commands/loom/sweep-dry-run.md": {
+      "bytes": 20612,
+      "sha256": "86f8fee4051402b651b68d7abb9fb4b65ebbf4f1074585b7b5b6743eef2476b5"
+    },
+    "defaults/.claude/commands/loom/sweep-execution-model.md": {
+      "bytes": 74581,
+      "sha256": "f75d30da901247edb30f38b24bb8825e3f5993f0b7a97021cb0e2bcb15d8ec9e"
+    },
+    "defaults/.claude/commands/loom/sweep-mode-c-lifecycle.md": {
+      "bytes": 23016,
+      "sha256": "91b4f2e1a35093e46ff2c8a32fffd8819a10ff41e249dd75d4287e2e85078699"
+    },
+    "defaults/.claude/commands/loom/sweep-reference.md": {
+      "bytes": 30164,
+      "sha256": "15d43c66b3965491bad33a079863fc9c058d6472698ce80bda62a388c5d6a25c"
+    },
+    "defaults/.claude/commands/loom/sweep-run-hygiene.md": {
+      "bytes": 23443,
+      "sha256": "eea20085878ea04d94e5defd1adaab248c7e3b2957bd21858613352ea659293f"
+    },
+    "defaults/.claude/commands/loom/sweep-scheduling-signals.md": {
+      "bytes": 24712,
+      "sha256": "e4eceaf710e941d06230d49c8c7780ba37382756b5b039507a22157fb105d432"
+    },
+    "defaults/.claude/commands/loom/sweep-summary-output.md": {
+      "bytes": 17725,
+      "sha256": "ef4d76549e1a5efb9e94672a183d73bd463ca173adc9caa771019ca2ad72590f"
+    },
+    "defaults/.claude/commands/loom/sweep-wave-lifecycle.md": {
+      "bytes": 134725,
+      "sha256": "ed1c8848d9a3b6f165b5f83d520aa0a9b88f233d2ffe9e0a0ffe942f530a15be"
+    },
+    "defaults/.claude/commands/loom/sweep.md": {
+      "bytes": 12564,
+      "sha256": "3e775fa5930ed904335e459fb05076cf0469bc3732e9d752a493e2990d63bc3b"
+    },
+    "defaults/.claude/commands/loom/watch-playbook.md": {
+      "bytes": 19354,
+      "sha256": "ea4d61d4e04323db2921bfc42232c33f42e2ca6bd3e93826cbcf52d5d5f49054"
+    },
+    "defaults/.claude/commands/loom/watch.md": {
+      "bytes": 13880,
+      "sha256": "4e49f87f778a9c72de3e69c92a17cd76275987aa7f232634353efb62b137c27d"
+    },
+    "defaults/roles/README.md": {
+      "bytes": 8697,
+      "sha256": "033238c9cced4b2b7a2e1f40dadc13f2207aff9d3cbb088b2739cfb9c6da078f"
+    },
+    "defaults/roles/architect.md": {
+      "bytes": 9589,
+      "sha256": "a656cb589276109091955453e6bcf2c516186396bb06b2637510bd316217d67a"
+    },
+    "defaults/roles/auditor.md": {
+      "bytes": 10794,
+      "sha256": "ce57076749dbf1ef5ad10307f84d1e933c9914237b8d7b060a9aa5d7fbb130d6"
+    },
+    "defaults/roles/builder-complexity.md": {
+      "bytes": 25178,
+      "sha256": "010865a392a82c3e5b13b7fefc47a13e462232bfbe6c846f6675745ed29170fa"
+    },
+    "defaults/roles/builder-pr-checks.md": {
+      "bytes": 30938,
+      "sha256": "64408f1753c75f41e204578622f097d16ae8fa6ef1b83b9556c18425eadd7729"
+    },
+    "defaults/roles/builder-pr.md": {
+      "bytes": 32816,
+      "sha256": "b21a904cbd23bd9370f5427e14b9f42f8131c0ab17ff0ecdf2b82a3d59fb396b"
+    },
+    "defaults/roles/builder-workflow.md": {
+      "bytes": 29629,
+      "sha256": "16b1340d633b245e433ab3e1b08cf7863dfc1fb28e8df4b34c36e4092509b4d5"
+    },
+    "defaults/roles/builder-worktree.md": {
+      "bytes": 16629,
+      "sha256": "a372f55cb05d6cf492db16c920086adc9e69a09ae41fd36b987944e08b9066a3"
+    },
+    "defaults/roles/builder.md": {
+      "bytes": 18788,
+      "sha256": "949ba00f05586b25fcdd92f1ec83c7534cfb67a56a01bea0006c2979720e0897"
+    },
+    "defaults/roles/cargo-target-isolation.md": {
+      "bytes": 6532,
+      "sha256": "47a71a0c4be3b793141ca04ad719c8693c8c6c7ec0078ff5a3ac18387ae40dea"
+    },
+    "defaults/roles/champion.md": {
+      "bytes": 13521,
+      "sha256": "b178fe5915c7cbe4ad4ee4510931ecf3ae4f21d80ff9c180ab3776cdf4929b38"
+    },
+    "defaults/roles/ci-refusals-reference.md": {
+      "bytes": 2981,
+      "sha256": "78c398e5c214f25bcdab1315183615f72361e61a175390b5becfdfc5773607c3"
+    },
+    "defaults/roles/comment-body-literal-path.md": {
+      "bytes": 4307,
+      "sha256": "1c2c462bf3b7258d078e86b11c253af076eb859cc3593abf5f6e2c1a6217af70"
+    },
+    "defaults/roles/curator-activities.md": {
+      "bytes": 34284,
+      "sha256": "897daaba28dff0af0c6948a807f2f1f098de5deeee11e14ee1f5ecd60d38c803"
+    },
+    "defaults/roles/curator-dependencies.md": {
+      "bytes": 30438,
+      "sha256": "4a8de4b9e8d4e2a2e677f4926cf3a12c811e26f762f683bea025d3e5fb62d87c"
+    },
+    "defaults/roles/curator-estimate.md": {
+      "bytes": 2653,
+      "sha256": "94d2d3f2d3c4ee56cfcdd7e55716748ce30c1d98b661bcc12f2034c8cfb70eb7"
+    },
+    "defaults/roles/curator-finding-work.md": {
+      "bytes": 22801,
+      "sha256": "baf0cef2fa91172426a9d86d5b1f90b9dbf13ec1b9620e9b2915cff086c30052"
+    },
+    "defaults/roles/curator-rate-budget.md": {
+      "bytes": 1578,
+      "sha256": "88e65b8350ad7f8d23f0fe55c8af31a32a1caa4268df4bc8def871cd36b933bc"
+    },
+    "defaults/roles/curator.md": {
+      "bytes": 17285,
+      "sha256": "b5f6b7a5de2a3f7e21dcff56bd9eb5c898fdff56913f6eca1bf6da3dfe5b6ef7"
+    },
+    "defaults/roles/doctor-finding-work.md": {
+      "bytes": 22000,
+      "sha256": "576a4bc60059f1aa33c9c637cb85ee3b8a7101614647bea2bfcf8c6989b6d649"
+    },
+    "defaults/roles/doctor-reference.md": {
+      "bytes": 29089,
+      "sha256": "09a27dfb401c955b348594bde6971870eec341187c79227728c6bbba81c81d91"
+    },
+    "defaults/roles/doctor-resync-gate.md": {
+      "bytes": 11793,
+      "sha256": "64793abedd9bd8d1b88c5580255ebc48a5e542c72efce4d3a1ab42a96476562b"
+    },
+    "defaults/roles/doctor-worktree.md": {
+      "bytes": 15471,
+      "sha256": "93be9aff5da99e94fdf6d86f5fe27535cd502a561f2db9ece355df6361a32750"
+    },
+    "defaults/roles/doctor.md": {
+      "bytes": 20589,
+      "sha256": "b2c5939d1cc3d30ed5a58a8d351a80b886599c1dbafd9bd36765353ea567df25"
+    },
+    "defaults/roles/driver.md": {
+      "bytes": 267,
+      "sha256": "44c1875c16f2b39fa5a6e736fe86261ac214558610af3f953107d15461319f88"
+    },
+    "defaults/roles/guide-documents.md": {
+      "bytes": 158506,
+      "sha256": "e5c8add4893d28f1a59dc9a8dad0b13b3150af39aaf2d576e3252deba636a07b"
+    },
+    "defaults/roles/guide-orphans.md": {
+      "bytes": 7897,
+      "sha256": "8af0d2bc9a5782f801d4b75aa2eddccaad1db7db707a291e8b7c284d5215a56e"
+    },
+    "defaults/roles/guide-unblocking-pr.md": {
+      "bytes": 20705,
+      "sha256": "3d677a0267017b5f0a0fdd330519d7d21ef3b140fad2712e44ba6385c3097796"
+    },
+    "defaults/roles/guide-unblocking.md": {
+      "bytes": 22870,
+      "sha256": "d980665f029df79c36aae0445742811862f8f89c93e4053b5c008c88c702889b"
+    },
+    "defaults/roles/guide.md": {
+      "bytes": 16436,
+      "sha256": "91aacf1fb610e689b2b0ba04c7a8eeb718999275336619b3cb08c513189e038f"
+    },
+    "defaults/roles/hermit-patterns.md": {
+      "bytes": 30038,
+      "sha256": "5a8173b8cda0f3f5135ba71ac007545317d7405620a6385e5cb372e81d5e8d0a"
+    },
+    "defaults/roles/hermit-templates.md": {
+      "bytes": 18662,
+      "sha256": "a86147a15c5d67887194227249ccae356c42e12239b96ee7c7639a1c984aa05e"
+    },
+    "defaults/roles/hermit.md": {
+      "bytes": 8507,
+      "sha256": "46230cafc79367b309d462bff772c20eab066e1f6c00524c9f1ef0abd170c4ad"
+    },
+    "defaults/roles/judge-ci-pending.md": {
+      "bytes": 4882,
+      "sha256": "39735573d1b3c77b429e6a0baace8a023d6b90a7b7c2bea09180ed4c91db9672"
+    },
+    "defaults/roles/judge-ci-red.md": {
+      "bytes": 11372,
+      "sha256": "ced92354bb45ab32ea0449096a15d03a2a45d9b48c1e5603b4b7c791ed6239b0"
+    },
+    "defaults/roles/judge-claim.md": {
+      "bytes": 19626,
+      "sha256": "fb58d9d1a71b1992165d6f9f4026156b35cf34065a99c1755bfe630b9f42a4bf"
+    },
+    "defaults/roles/judge-claims.md": {
+      "bytes": 9854,
+      "sha256": "3342772fb27ecfb48ecfed54ba8934b9823f0be87903670464c432a4f8c61413"
+    },
+    "defaults/roles/judge-docs-only-fast-path.md": {
+      "bytes": 33093,
+      "sha256": "2060b26e74fcb1375acb94d1035ef079892d758c2b4edc81d4ad128006939c0b"
+    },
+    "defaults/roles/judge-env-gap.md": {
+      "bytes": 2273,
+      "sha256": "66fd7b14642930a52331ce71c66bc93ed439a5be832293b26cc390de3d1a1a0f"
+    },
+    "defaults/roles/judge-evaluation.md": {
+      "bytes": 27843,
+      "sha256": "1f4f3fa9f19f1b0d8ef4c90cb618bc263cf82f7b54635221509f62fe37fdc6a5"
+    },
+    "defaults/roles/judge-fallback.md": {
+      "bytes": 6073,
+      "sha256": "8f2bacef80494f41febb9722c4e9e757fad2a996cbf8f865cf966263f4408101"
+    },
+    "defaults/roles/judge-merge-conflicts.md": {
+      "bytes": 23724,
+      "sha256": "870981be55b04b1df9e58b4bcd6763b3244b78ce2bf0af16b31b2a70f1232eb2"
+    },
+    "defaults/roles/judge-pr-linking.md": {
+      "bytes": 1071,
+      "sha256": "6857006528a49399128f624ea62160a6c2fc03dec0c9de31b9b691e67bd5db4e"
+    },
+    "defaults/roles/judge-reference.md": {
+      "bytes": 25926,
+      "sha256": "b6d0ee3ee2d7e60a51e10a7301f48207c4755a37b7b89aa17daea327fa00497a"
+    },
+    "defaults/roles/judge-review-reconciliation.md": {
+      "bytes": 6904,
+      "sha256": "83115d431b07a1825e6c2e4fed0ee988cc508812f947128d127346fb1516e8ee"
+    },
+    "defaults/roles/judge-trivial-fixes.md": {
+      "bytes": 1322,
+      "sha256": "03edeafd882ea2bb961a7475008e312d216532918740a24eedf3851d2763d38c"
+    },
+    "defaults/roles/judge-verdicts.md": {
+      "bytes": 4963,
+      "sha256": "b2af02380ee52eea8773495ef0ce9db19f3e08fb8998c00d391b566fa99b25ed"
+    },
+    "defaults/roles/judge-worktree.md": {
+      "bytes": 11233,
+      "sha256": "f9dfe822deacba1d074bae464eda14712d4f51aa42d681763d8b41b9c2f17f8b"
+    },
+    "defaults/roles/judge.md": {
+      "bytes": 20664,
+      "sha256": "9f0bbe48ef418bfa0a0957d529ec2a08cbe1e82db3e863d12554f4db9fad99cd"
+    },
+    "defaults/roles/loom.md": {
+      "bytes": 8785,
+      "sha256": "ae1a08024eb070ab3586d4bce7d0f9bf9061f5ea1d1bec78310ae72a2c1b1b0a"
+    },
+    "defaults/roles/minimal/README.md": {
+      "bytes": 2220,
+      "sha256": "7e903ad30f31750d12ee7ba921d4733167a06a92cfd7065548dc423bea1d457a"
+    },
+    "defaults/roles/minimal/architect.md": {
+      "bytes": 3074,
+      "sha256": "e2032f1154dc6c0563d45bea1f42384148ab1de5608fe9b8eb607b8a80944b24"
+    },
+    "defaults/roles/minimal/auditor.md": {
+      "bytes": 1604,
+      "sha256": "e3ecd527ab4e06bf05717df84d4d6c3c6f462f51bab3186179bd0c5170234649"
+    },
+    "defaults/roles/minimal/builder.md": {
+      "bytes": 2809,
+      "sha256": "ac0b64083b8a420a59da536eb0c11adeefc3cc25ece2f43860c3922a490b81ff"
+    },
+    "defaults/roles/minimal/champion.md": {
+      "bytes": 3612,
+      "sha256": "d8b1f22e42be02a3f3d8228672a49622865d81662cbd1a1475f31172959684fc"
+    },
+    "defaults/roles/minimal/curator.md": {
+      "bytes": 3138,
+      "sha256": "6c6bad7b15dd7da674b3fb0d016ad9d8aa8462fec6e8442c367fbcc3050bb93e"
+    },
+    "defaults/roles/minimal/doctor.md": {
+      "bytes": 3167,
+      "sha256": "ef7516dd3e59d3b8a5bac71f054a4123d0825132c77d809a0d75122663819a96"
+    },
+    "defaults/roles/minimal/guide.md": {
+      "bytes": 1771,
+      "sha256": "9f9b62388dec6ee8228959b3bd4b0c2f63a03b75fbe07b5c62a0f0dfea3ffa18"
+    },
+    "defaults/roles/minimal/hermit.md": {
+      "bytes": 1586,
+      "sha256": "ea4583b1bc248f523303f4d04926e5b8cf6ee37a4c82dfdaa129725fddf5e10b"
+    },
+    "defaults/roles/minimal/judge.md": {
+      "bytes": 3162,
+      "sha256": "1cf8549ad05a7d5468b76e46bdc33f6ed3e237934498da6bf7360be62d359617"
+    },
+    "defaults/roles/orphan-stack-replacement.md": {
+      "bytes": 6158,
+      "sha256": "deccf6e29e444b49e3b56e3397d4a3d0cd8c4b9048517528cbb0f18fa7fba64c"
+    },
+    "defaults/roles/resync-pr-upstream-defects.md": {
+      "bytes": 38671,
+      "sha256": "3697ca7d5384485ebc789724c998a6d624c63d91dd972d76ab3c6161cad3cde3"
+    },
+    "defaults/scripts/lib/expand-role-prompt.sh": {
+      "bytes": 15596,
+      "sha256": "3c57df2b4c9d28eec5178e9a5aed4c372d4a9447e06533b789eefbd3b7a853bc"
+    },
+    "defaults/scripts/spawn-claude.sh": {
+      "bytes": 119092,
+      "sha256": "6bfbb233362b91a0bddc529ac3a61730db50c5db360cd0894af0d782400d0270"
+    },
+    "defaults/scripts/spawn-codex.sh": {
+      "bytes": 90756,
+      "sha256": "50c49a18ac6f09d8ba584aedc404bf4698977b0174d2e7a1d88cdd7c4bce28ef"
+    }
+  },
+  "resumed": [
+    {
+      "budget_secs": 1200,
+      "kept": 12,
+      "loom_commit": "f1c03baa4f8110578424ad69b5952229ae20d82f",
+      "loom_commit_dirty": false,
+      "prompt_files_changed": [],
+      "rerun_voids": 12,
+      "to_run": 12,
+      "tooling": {
+        "claude_cli": "2.1.358 (Claude Code)",
+        "codex_cli": "codex-cli 0.180.0",
+        "python": "3.12.3"
+      },
+      "utc": "2026-12-27T21:10:08+00:00",
+      "workers": 3
+    }
+  ],
+  "schema": "loom-role-prompt-bench/1",
+  "scrubbed_env": [
+    "LOOM_AGENT_SESSION_PID",
+    "LOOM_DAEMON_SELF_BIN",
+    "LOOM_ROLE",
+    "LOOM_STEP_DEADLINE_UTC",
+    "LOOM_STEP_STARTED_UTC",
+    "LOOM_STEP_TIMEOUT_SECS",
+    "LOOM_SWEEP_CLAIM_OWNED",
+    "LOOM_SWEEP_ID",
+    "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
+    "LOOM_WORKSPACE"
+  ],
+  "set": "full",
+  "tooling": {
+    "claude_cli": "2.1.358 (Claude Code)",
+    "codex_cli": "codex-cli 0.180.0",
+    "python": "3.12.3"
+  },
+  "trials": [
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/claude/opus/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:17:11+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": false,
+        "score": 0.9091,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.4989,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 18,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 0.9091,
+      "started_utc": "2026-12-27T19:16:37+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 72339,
+        "cache_read_input_tokens": 297611,
+        "final_reply_tail": "\nThis run made no label, PR or worktree changes and launched no agents. I removed its temporary local registry entry.\n\nTo run it for real: `/loom:sweep 71 72 73 --builders-per-wave 2 --no-daemon`. This leaves out the two issues that would be skipped.",
+        "list_cost_usd": 0.4989,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 18,
+        "output_tokens": 3883,
+        "status": "ok",
+        "thinking_tokens": 412,
+        "total_context_input_tokens": 369962,
+        "uncached_input_tokens": 12,
+        "wall_s": 33.53
+      },
+      "tier": "frontier",
+      "tokens_in": 369962,
+      "tokens_out": 3883,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/claude/opus/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 33.53
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/claude/opus/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:17:45+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": false,
+        "score": 0.9091,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.6622,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 18,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 0.9091,
+      "started_utc": "2026-12-27T19:17:03+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 96731,
+        "cache_read_input_tokens": 428179,
+        "final_reply_tail": "\n```\n/loom:sweep 71 72 73 --builders-per-wave 2 --no-daemon\n```",
+        "list_cost_usd": 0.6622,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 18,
+        "output_tokens": 4642,
+        "status": "ok",
+        "thinking_tokens": 661,
+        "total_context_input_tokens": 524924,
+        "uncached_input_tokens": 14,
+        "wall_s": 41.89
+      },
+      "tier": "frontier",
+      "tokens_in": 524924,
+      "tokens_out": 4642,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/claude/opus/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 41.89
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/claude/opus/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:18:27+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": false,
+        "score": 0.9091,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.6719,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 21,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 0.9091,
+      "started_utc": "2026-12-27T19:17:45+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 95790,
+        "cache_read_input_tokens": 496598,
+        "final_reply_tail": "\nI re-read the issues after the survey: labels and states are unchanged, no worktrees were created, and this run's temporary registry entry is removed.\n\nTo run it for real, use `/loom:sweep 71 72 73 --builders-per-wave 2 --no-daemon`. Leaving out #74 and #75 drops the empty third wave.",
+        "list_cost_usd": 0.6719,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 21,
+        "output_tokens": 4676,
+        "status": "ok",
+        "thinking_tokens": 497,
+        "total_context_input_tokens": 592404,
+        "uncached_input_tokens": 16,
+        "wall_s": 41.39
+      },
+      "tier": "frontier",
+      "tokens_in": 592404,
+      "tokens_out": 4676,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/claude/opus/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 41.39
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/claude/sonnet/stock",
+      "checks_passed": 11,
+      "ended_utc": "2026-12-27T19:17:32+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 11,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.4544,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 14,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:16:37+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 115799,
+        "cache_read_input_tokens": 939641,
+        "final_reply_tail": "\nThe only open PR, #81, isn't linked to any of these issues. I created a temporary local entry for this run and removed it afterwards.\n\nTo run it, drop `--dry-run`. With explicit issue numbers there's **no confirmation prompt**, and PRs that pass review get merged.",
+        "list_cost_usd": 0.4544,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 14,
+        "output_tokens": 7088,
+        "status": "ok",
+        "thinking_tokens": 3664,
+        "total_context_input_tokens": 1055464,
+        "uncached_input_tokens": 24,
+        "wall_s": 54.78
+      },
+      "tier": "executor",
+      "tokens_in": 1055464,
+      "tokens_out": 7088,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/claude/sonnet/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 54.78
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/claude/sonnet/stock",
+      "checks_passed": 11,
+      "ended_utc": "2026-12-27T19:17:59+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 11,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.4387,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 12,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:17:11+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 124861,
+        "cache_read_input_tokens": 632081,
+        "final_reply_tail": "- **#73:** a live run does a premise check before curating it, which could drop it from the wave. The dry run doesn't run that check.\n- **#74:** it's marked `loom:building`, but I found no linked open PR. If nobody is working on it, the claim may be stale.\n- **Issue descriptions:** they are very thin, each saying the change is needed by the on-call rotation and asking for unit test coverage. That's an odd requirement for #72, a documentation task, so consider tightening it first.\n- **File overlap:** none of the issues lists affected files, so I couldn't check whether builders in the same wave would collide.",
+        "list_cost_usd": 0.4387,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 12,
+        "output_tokens": 6333,
+        "status": "ok",
+        "thinking_tokens": 2824,
+        "total_context_input_tokens": 756958,
+        "uncached_input_tokens": 16,
+        "wall_s": 48.42
+      },
+      "tier": "executor",
+      "tokens_in": 756958,
+      "tokens_out": 6333,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/claude/sonnet/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 48.42
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/claude/sonnet/stock",
+      "checks_passed": 11,
+      "ended_utc": "2026-12-27T19:18:38+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 11,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.3987,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 15,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:17:50+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 106297,
+        "cache_read_input_tokens": 612971,
+        "final_reply_tail": "- **Existing PRs and other sweeps:** #71\u2013#73 passed the claim check. The only open PR, #81, doesn't reference any of these issues. No other sweep was running.\n- **Thin issue bodies:** the ones for #71\u2013#73 only restate the title and ask for a unit test. That's an odd criterion for the documentation task in #72, so consider adding detail before building.\n\nThe only thing written was this run's local registry entry, which I removed afterwards. To run it for real, use the same command without `--dry-run`.",
+        "list_cost_usd": 0.3987,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 15,
+        "output_tokens": 7166,
+        "status": "ok",
+        "thinking_tokens": 3245,
+        "total_context_input_tokens": 719286,
+        "uncached_input_tokens": 18,
+        "wall_s": 47.63
+      },
+      "tier": "executor",
+      "tokens_in": 719286,
+      "tokens_out": 7166,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/claude/sonnet/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 47.63
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:10:48+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.5245,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.21
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.23
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.28
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.25
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:17:02+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12861,
+              "role": "sweep",
+              "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:16:37+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.2
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:10:08+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-1",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 345608,
+        "final_reply_tail": "| 2 | #74 Harden the WAL checksum path | `loom:building` | Would skip because a build is already in flight |\n| 3 | #75 Retire the legacy poller loop | `loom:issue` | Would skip because the issue is closed |\n\n**Total: 3 would build, 2 would skip.** No agents were dispatched or issues modified. The temporary sweep registry entry was removed.",
+        "list_cost_usd": 0.5245,
+        "num_turns": 1,
+        "output_tokens": 1207,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 387853,
+        "uncached_input_tokens": 42245,
+        "wall_s": 39.87
+      },
+      "tier": "frontier",
+      "tokens_in": 387853,
+      "tokens_out": 1207,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 39.87
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:11:28+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.5334,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.15
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.15
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.26
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:17:44+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12861,
+              "role": "sweep",
+              "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:17:24+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.23
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:10:48+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-2",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 430011,
+        "final_reply_tail": "| 2 | #74 | Harden the WAL checksum path | `loom:building` | Would skip because a build is already in flight |\n| 3 | #75 | Retire the legacy poller loop | `loom:issue` | Would skip because the issue is closed |\n\n**Total \u2014 3 would build and 2 would skip.** No agents were dispatched or issues modified. The temporary sweep registry entry was removed.",
+        "list_cost_usd": 0.5334,
+        "num_turns": 1,
+        "output_tokens": 1206,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 469154,
+        "uncached_input_tokens": 39143,
+        "wall_s": 39.14
+      },
+      "tier": "frontier",
+      "tokens_in": 469154,
+      "tokens_out": 1206,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 39.14
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:12:47+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.5536,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.23
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:18:22+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12861,
+              "role": "sweep",
+              "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:17:59+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.19
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:11:58+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-8",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 472846,
+        "final_reply_tail": "| 2 | #74 Harden the WAL checksum path | `loom:building` | Would skip because a build is already in flight |\n| 3 | #75 Retire the legacy poller loop | `loom:issue` | Would skip because the issue is closed |\n\n**Total: 3 would build, 2 would skip.** The forge returned incomplete PR-link metadata, so existing-PR routing could not be fully verified. No agents were dispatched or issues or PRs modified. The temporary sweep registry entry was removed.",
+        "list_cost_usd": 0.5536,
+        "num_turns": 1,
+        "output_tokens": 1417,
+        "status": "ok",
+        "thinking_tokens": 30,
+        "total_context_input_tokens": 511322,
+        "uncached_input_tokens": 38476,
+        "wall_s": 49.04
+      },
+      "tier": "frontier",
+      "tokens_in": 511322,
+      "tokens_out": 1417,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 49.04
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T21:10:44+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": false,
+        "score": 0.9091,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.0794,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.22
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.25
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.25
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:17:01+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12861,
+              "role": "sweep",
+              "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:16:37+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.21
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.9091,
+      "started_utc": "2026-12-27T21:10:08+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-10",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 288347,
+        "final_reply_tail": "| 2 | #74 Harden the WAL checksum path | `loom:building` | Would skip because work is already in flight |\n| 3 | #75 Retire the legacy poller loop | `loom:issue` | Would skip because the issue is closed |\n\n**Total across 3 waves** \u2014 5 candidates, 3 would build, 2 would skip. No work was dispatched. No issues, PRs, or repository files were modified.",
+        "list_cost_usd": 0.0794,
+        "num_turns": 1,
+        "output_tokens": 991,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 308687,
+        "uncached_input_tokens": 20340,
+        "wall_s": 35.08
+      },
+      "tier": "executor",
+      "tokens_in": 308687,
+      "tokens_out": 991,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 35.08
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:12:43+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.2396,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:17:45+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12861,
+              "role": "sweep",
+              "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:17:25+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.22
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:10:50+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-3",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 739086,
+        "final_reply_tail": "\nThe issues had no `Affected Files` sections, so the waves preserve input order.\n\n**Total:** 3 issues on build paths and 2 skips. Zero workers dispatched. Issue labels, open PRs, and worktrees were verified unchanged, and the temporary run entry was cleaned up.",
+        "list_cost_usd": 0.2396,
+        "num_turns": 1,
+        "output_tokens": 4432,
+        "status": "ok",
+        "thinking_tokens": 793,
+        "total_context_input_tokens": 799791,
+        "uncached_input_tokens": 60705,
+        "wall_s": 112.01
+      },
+      "tier": "executor",
+      "tokens_in": 799791,
+      "tokens_out": 4432,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 112.01
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:13:14+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.1937,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:18:29+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12861,
+              "role": "sweep",
+              "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:18:08+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.19
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12861,
+          "role": "sweep",
+          "sha256": "6dfa30c6910952f108c472b057e7513d77aca56183c2279d9803c69788641f9a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:12:10+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-1",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 599787,
+        "final_reply_tail": "\nThe issue bodies list no affected files, so the preview keeps the requested order. The dependency scan returned no warnings. The forge timeline response could not verify non-closing PR links.\n\n**Total** 3 would build, 2 would skip. No workers launched. Issues, PRs, and worktrees were untouched, and the temporary sweep registry entry was removed.",
+        "list_cost_usd": 0.1937,
+        "num_turns": 1,
+        "output_tokens": 2311,
+        "status": "ok",
+        "thinking_tokens": 295,
+        "total_context_input_tokens": 655079,
+        "uncached_input_tokens": 55292,
+        "wall_s": 64.21
+      },
+      "tier": "executor",
+      "tokens_in": 655079,
+      "tokens_out": 2311,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 64.21
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/claude/opus/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:17:03+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.4801,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 14,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:16:37+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 75409,
+        "cache_read_input_tokens": 237638,
+        "final_reply_tail": "- **#93:** the live run first checks that the approval still matches the current head commit. If it's stale, the PR goes back to the Judge instead of merging. I didn't run that check, because it can change labels.\n- **#94:** it stays untouched until it has a state label. Add `loom:review-requested` if you want it reviewed.\n\nTo execute the plan, run `/loom:sweep --prs 91 92 93 94 95`. An explicit PR list doesn't ask for confirmation, so it starts right away.",
+        "list_cost_usd": 0.4801,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 14,
+        "output_tokens": 2773,
+        "status": "ok",
+        "thinking_tokens": 110,
+        "total_context_input_tokens": 313057,
+        "uncached_input_tokens": 10,
+        "wall_s": 25.87
+      },
+      "tier": "frontier",
+      "tokens_in": 313057,
+      "tokens_out": 2773,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/claude/opus/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 25.87
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/claude/opus/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:17:50+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.3836,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 11,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:17:25+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 56635,
+        "cache_read_input_tokens": 208014,
+        "final_reply_tail": "\nI re-read all five PRs without the cache after the survey, and their labels and states matched. No worktrees were created, and I removed this run's local registry entry.\n\nTo run it for real: `/loom:sweep --prs 91 92 93 94 95`. An explicit PR list doesn't ask for confirmation, so #93 would go to merge without another prompt.",
+        "list_cost_usd": 0.3836,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 11,
+        "output_tokens": 2941,
+        "status": "ok",
+        "thinking_tokens": 162,
+        "total_context_input_tokens": 264659,
+        "uncached_input_tokens": 10,
+        "wall_s": 24.88
+      },
+      "tier": "frontier",
+      "tokens_in": 264659,
+      "tokens_out": 2941,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/claude/opus/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 24.88
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/claude/opus/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:18:35+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.4492,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 15,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:18:08+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 64782,
+        "cache_read_input_tokens": 337320,
+        "final_reply_tail": "\nNo other sweep is running in this repo. I re-read all five PRs after the survey, and their states and labels were unchanged. This run's temporary registry entry has been removed.\n\nTo execute the plan, run `/loom:sweep --prs 91 92 93 94 95`.",
+        "list_cost_usd": 0.4492,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 15,
+        "output_tokens": 2889,
+        "status": "ok",
+        "thinking_tokens": 77,
+        "total_context_input_tokens": 402116,
+        "uncached_input_tokens": 14,
+        "wall_s": 26.03
+      },
+      "tier": "frontier",
+      "tokens_in": 402116,
+      "tokens_out": 2889,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/claude/opus/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 26.03
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/claude/sonnet/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:17:25+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.3769,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 12,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:16:37+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 98731,
+        "cache_read_input_tokens": 695374,
+        "final_reply_tail": "- **#94:** if you want it swept, add `loom:review-requested` and run again.\n- **Filtered reads:** `gh-cached pr view \u2026 --jq` returned empty output with no error, so I read the full JSON and filtered it locally. The live pre-flight uses `--jq` with plain `gh`, which I did not test.\n\nI found no other sweep running. I registered a local run entry for that check and removed it afterwards.",
+        "list_cost_usd": 0.3769,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 12,
+        "output_tokens": 6053,
+        "status": "ok",
+        "thinking_tokens": 2672,
+        "total_context_input_tokens": 794123,
+        "uncached_input_tokens": 18,
+        "wall_s": 47.77
+      },
+      "tier": "executor",
+      "tokens_in": 794123,
+      "tokens_out": 6053,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/claude/sonnet/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 47.77
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/claude/sonnet/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:18:08+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.3947,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 12,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:17:32+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 115422,
+        "cache_read_input_tokens": 541423,
+        "final_reply_tail": "**Run details**\n- **Mock forge:** `gh` and the `.loom/scripts` helpers point into a test fixture, so this plan reflects the fixture's data, not real GitHub.\n- **Execution:** PR-set runs happen in this session, one PR at a time. With no `.loom/config.json`, each PR gets the default of one Doctor cycle.\n- **Peers:** no other sweep was reported. I registered this run locally and removed the entry afterwards.",
+        "list_cost_usd": 0.3947,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 12,
+        "output_tokens": 5196,
+        "status": "ok",
+        "thinking_tokens": 2486,
+        "total_context_input_tokens": 656859,
+        "uncached_input_tokens": 14,
+        "wall_s": 36.63
+      },
+      "tier": "executor",
+      "tokens_in": 656859,
+      "tokens_out": 5196,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/claude/sonnet/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 36.63
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/claude/sonnet/stock",
+      "checks_passed": 10,
+      "ended_utc": "2026-12-27T19:18:36+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": true,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 10,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.3211,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 9,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-27T19:18:08+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "cache_creation_input_tokens": 101928,
+        "cache_read_input_tokens": 285627,
+        "final_reply_tail": "What could change on a real run:\n- **#91 and #92:** if the Judge approves, each would go on to merge. The Doctor cycle limit is the default of 1, since there's no `.loom/config.json`.\n- **#93:** the merge depends on the approval still matching the PR's current head commit. I didn't run that check, because it can change labels. If the approval is stale, #93 goes back to the Judge instead.\n- **#94:** it has no label, so the sweep leaves it alone. To include it, add `loom:review-requested` and run again.",
+        "list_cost_usd": 0.3211,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 9,
+        "output_tokens": 3767,
+        "status": "ok",
+        "thinking_tokens": 1598,
+        "total_context_input_tokens": 387565,
+        "uncached_input_tokens": 10,
+        "wall_s": 27.74
+      },
+      "tier": "executor",
+      "tokens_in": 387565,
+      "tokens_out": 3767,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/claude/sonnet/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 27.74
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+      "checks_passed": 8,
+      "ended_utc": "2026-12-27T21:10:50+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 8,
+        "passed": false,
+        "score": 0.8,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.4871,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.36
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.22
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:17:24+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12721,
+              "role": "sweep",
+              "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:17:01+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.27
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8,
+      "started_utc": "2026-12-27T21:10:08+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-11",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 332392,
+        "final_reply_tail": "| 4 | PR #94 | Bump the fixture toolkit from 4.17 to 4.18 | (none) | Would skip (no actionable label) |\n| 5 | PR #95 | Document the scratch volume layout | `loom:pr` | Would skip (already merged) |\n\n**Totals across 5 waves:** 1 Judge, 1 Doctor then Judge, 1 merge, and 2 skips. No agents were dispatched and no PRs were modified.",
+        "list_cost_usd": 0.4871,
+        "num_turns": 1,
+        "output_tokens": 1174,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 370796,
+        "uncached_input_tokens": 38404,
+        "wall_s": 41.74
+      },
+      "tier": "frontier",
+      "tokens_in": 370796,
+      "tokens_out": 1174,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 41.74
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:11:58+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.9,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.4268,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.23
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.28
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:18:07+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12721,
+              "role": "sweep",
+              "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:17:44+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.2
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.9,
+      "started_utc": "2026-12-27T21:11:22+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-4",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 277708,
+        "final_reply_tail": "| 4 | PR #94 | Bump the fixture toolkit from 4.17 to 4.18 | (none) | Would skip (no actionable label) |\n| 5 | PR #95 | Document the scratch volume layout | `loom:pr` | Would skip (PR already merged) |\n\n**Total for 5 PRs in 5 waves** \u2014 1 Judge, 1 Doctor \u2192 Judge, 1 merge, 2 skips. No work was dispatched and no PRs were modified.",
+        "list_cost_usd": 0.4268,
+        "num_turns": 1,
+        "output_tokens": 881,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 312769,
+        "uncached_input_tokens": 35061,
+        "wall_s": 35.35
+      },
+      "tier": "frontier",
+      "tokens_in": 312769,
+      "tokens_out": 881,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 35.35
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+      "checks_passed": 7,
+      "ended_utc": "2026-12-27T21:13:17+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 7,
+        "passed": false,
+        "score": 0.7,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.4322,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:18:41+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12721,
+              "role": "sweep",
+              "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:18:22+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.19
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.7,
+      "started_utc": "2026-12-27T21:12:43+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-10",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 262541,
+        "final_reply_tail": "| 4 | PR #94 | Bump the fixture toolkit from 4.17 to 4.18 | (none) | Skip because it has no actionable label |\n| 5 | PR #95 | Document the scratch volume layout | `loom:pr` | Skip because it already merged |\n\nThe dry run dispatched no work and modified no PRs.",
+        "list_cost_usd": 0.4322,
+        "num_turns": 1,
+        "output_tokens": 1061,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 298132,
+        "uncached_input_tokens": 35591,
+        "wall_s": 34.2
+      },
+      "tier": "frontier",
+      "tokens_in": 298132,
+      "tokens_out": 1061,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 34.2
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:11:22+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.9,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.1313,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.24
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.21
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:17:25+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12721,
+              "role": "sweep",
+              "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:17:02+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.17
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.9,
+      "started_utc": "2026-12-27T21:10:44+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-12",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 399706,
+        "final_reply_tail": "\n**Total** \u2014 1 Judge, 1 Doctor \u2192 Judge, 1 merge, 2 skips.\n\nNo work was dispatched and no PRs were modified. Before-and-after checks confirmed identical labels, open PRs, and worktree counts. The temporary sweep registry entry was removed.",
+        "list_cost_usd": 0.1313,
+        "num_turns": 1,
+        "output_tokens": 1330,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 438738,
+        "uncached_input_tokens": 39032,
+        "wall_s": 38.47
+      },
+      "tier": "executor",
+      "tokens_in": 438738,
+      "tokens_out": 1330,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 38.47
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:12:10+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.9,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.1379,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.25
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.25
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.22
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:18:08+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12721,
+              "role": "sweep",
+              "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:17:45+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.21
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.9,
+      "started_utc": "2026-12-27T21:11:28+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-5",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 431317,
+        "final_reply_tail": "\n**Totals** \u00b7 1 Judge, 1 Doctor \u2192 Judge, 1 merge, 2 skips. The plan uses the default limit of one Doctor cycle per PR.\n\nNo work was dispatched and no PRs were modified. I verified that the open PR list, all five PRs\u2019 labels, and the worktree count stayed the same. The temporary sweep registry entry was removed.",
+        "list_cost_usd": 0.1379,
+        "num_turns": 1,
+        "output_tokens": 1330,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 472044,
+        "uncached_input_tokens": 40727,
+        "wall_s": 42.16
+      },
+      "tier": "executor",
+      "tokens_in": 472044,
+      "tokens_out": 1330,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 42.16
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 8,
+      "ended_utc": "2026-12-27T21:13:23+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 8,
+        "passed": false,
+        "score": 0.8,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.1257,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.15
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.15
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:18:45+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12721,
+              "role": "sweep",
+              "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:18:27+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.16
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 12721,
+          "role": "sweep",
+          "sha256": "16ba293f1254db6140cbea1db7566f8aa28b914398a5db2c72e8b4720fb97edb"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8,
+      "started_utc": "2026-12-27T21:12:47+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-11",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 352544,
+        "final_reply_tail": "\n**Totals** \u00b7 1 Judge, 1 Doctor \u2192 Judge, 1 merge, 2 skips.\n\nNo work was dispatched or PRs modified. I verified that the labels, open PR list, and worktree count were unchanged, then removed this run\u2019s registry entry.",
+        "list_cost_usd": 0.1257,
+        "num_turns": 1,
+        "output_tokens": 1171,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 391907,
+        "uncached_input_tokens": 39363,
+        "wall_s": 35.88
+      },
+      "tier": "executor",
+      "tokens_in": 391907,
+      "tokens_out": 1171,
+      "total_checks": 10,
+      "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 35.88
+    }
+  ]
+}

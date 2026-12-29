@@ -23,6 +23,7 @@ import itertools
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,27 @@ def _next_codex_home() -> tuple[str, str]:
             if os.path.isdir(p):
                 return prof, p
     raise RuntimeError("No usable Codex profile directories found")
+
+
+def put_mock_first(env: dict[str, str], mock_bin: pathlib.Path) -> None:
+    """Prepend `mock_bin` to `env["PATH"]` and keep it first in every bash the trial starts.
+
+    Codex runs each command through a login shell, and the startup files that reads (`~/.profile`)
+    prepend `~/.local/bin` ahead of the mock (#17906). bash reads `BASH_ENV` after them, so the file
+    written there puts the mock back; where it already leads, the file leaves `PATH` alone."""
+    env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+    quoted = str(mock_bin).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    script = mock_bin.parent / "_mock_first_path.sh"
+    script.write_text(
+        "# A scaffolding-benchmark trial (#17906): its mock forge stays first on PATH.\n"
+        'case "$PATH" in\n'
+        f'  "{quoted}:"*) ;;\n'
+        f'  *) PATH="{quoted}:$PATH"; export PATH ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    # bash expands the value of `BASH_ENV` before opening it, so a literal `$` or backtick is escaped.
+    env["BASH_ENV"] = re.sub(r"([\\$`])", r"\\\1", str(script))
 
 
 def prompt_digest(prompt: str) -> dict[str, Any]:

@@ -2038,7 +2038,7 @@ assert_allow "commit message only mentioning a disk-wide find" 'git commit -m "d
 # before any of its deny rules, which is why the rule lives in this hook: pin
 # that the fast path still admits it there while this hook denies it (above).
 TOTAL=$((TOTAL + 1))
-_dwf_generic=$(make_input 'find / -name x' | env -u LOOM_GUARD_READONLY_FASTPATH "$REPO_ROOT/defaults/hooks/guard-destructive.sh" 2>&1) || true
+_dwf_generic=$(make_input 'find / -name x' | env -u LOOM_GUARD_READONLY_FASTPATH LOOM_GUARD_ENGINE=bash "$REPO_ROOT/defaults/hooks/guard-destructive.sh" 2>&1) || true
 if [[ -z "$_dwf_generic" ]]; then
     PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the generic guard alone admits find / (fast path)"
 else
@@ -2046,6 +2046,68 @@ else
     echo -e "       Got: $_dwf_generic"
 fi
 unset _dwf_generic
+
+echo ""
+
+# =========================================================================
+# gh Worker / shim bypass & raw token extraction (#18048)
+# =========================================================================
+echo "--- gh Worker / shim bypass (#18048) ---"
+
+# Direct binary bypasses
+assert_deny_reason_matches "/usr/bin/gh is denied" '/usr/bin/gh pr view 42' 'BLOCKED \[gh-worker-bypass\].*direct gh binary bypass'
+assert_deny_reason_matches "/usr/local/bin/gh is denied" '/usr/local/bin/gh issue list' 'BLOCKED \[gh-worker-bypass\].*direct gh binary bypass'
+assert_deny_reason_matches "/opt/homebrew/bin/gh is denied" '/opt/homebrew/bin/gh api user' 'BLOCKED \[gh-worker-bypass\].*direct gh binary bypass'
+assert_deny_reason_matches "command -p gh is denied" 'command -p gh issue create --title x --body y' 'BLOCKED \[gh-worker-bypass\].*direct gh binary bypass'
+assert_deny_reason_matches "command -p -- gh is denied" 'command -p -- gh api rate_limit' 'BLOCKED \[gh-worker-bypass\].*direct gh binary bypass'
+
+# Shim opt-out
+assert_deny_reason_matches "LOOM_GH_SHIM=0 prefix is denied" 'LOOM_GH_SHIM=0 gh pr view 42' 'BLOCKED \[gh-worker-bypass\].*LOOM_GH_SHIM=0'
+assert_deny_reason_matches "export LOOM_GH_SHIM=0 is denied" 'export LOOM_GH_SHIM=0' 'BLOCKED \[gh-worker-bypass\].*LOOM_GH_SHIM=0'
+assert_deny_reason_matches "quoted LOOM_GH_SHIM='0' is denied" "env LOOM_GH_SHIM='0' gh issue list" 'BLOCKED \[gh-worker-bypass\].*LOOM_GH_SHIM=0'
+
+# Raw token extraction
+assert_deny_reason_matches "gh auth token is denied" 'gh auth token' 'BLOCKED \[gh-worker-bypass\].*gh auth token'
+assert_deny_reason_matches "gh -R o/r auth token is denied" 'gh -R o/r auth token' 'BLOCKED \[gh-worker-bypass\].*gh auth token'
+assert_deny_reason_matches "gh auth -h github.com token is denied" 'gh auth -h github.com token' 'BLOCKED \[gh-worker-bypass\].*gh auth token'
+assert_deny_reason_matches "TOKEN=\$(gh auth token) is denied" 'TOKEN=$(gh auth token) && curl -H "Authorization: token $TOKEN" https://api.github.com/user' 'BLOCKED \[gh-worker-bypass\]'
+assert_deny_reason_matches "gh auth status --show-token is denied" 'gh auth status --show-token' 'BLOCKED \[gh-worker-bypass\].*--show-token'
+assert_deny_reason_matches "gh auth status -t is denied" 'gh auth status -t' 'BLOCKED \[gh-worker-bypass\].*--show-token'
+assert_deny_reason_matches "gh auth status -at is denied" 'gh auth status -at' 'BLOCKED \[gh-worker-bypass\].*--show-token'
+assert_deny_reason_matches "bash -c 'gh auth token' is denied" "bash -c 'gh auth token'" 'BLOCKED \[gh-worker-bypass\]'
+assert_deny_reason_matches "echo piped into bash is denied" 'echo "/usr/bin/gh api user" | bash' 'BLOCKED \[gh-worker-bypass\]'
+
+# Safe commands & masked prose (no false positives)
+assert_allow "plain gh auth status is allowed" 'gh auth status'
+assert_allow "gh auth status -a -h github.com is allowed" 'gh auth status -a -h github.com'
+assert_allow "gh auth status --template does not trip -t" "gh auth status --json hosts --template '{{.hosts}}'"
+assert_allow "gh auth status && ls -t does not trip -t across segments" 'gh auth status && ls -t'
+assert_allow "gh auth status --show-token=false is allowed" 'gh auth status --show-token=false'
+assert_allow "command -v gh is allowed" 'command -v gh'
+assert_allow "LOOM_GH_SHIM=1 is allowed" 'LOOM_GH_SHIM=1 gh pr view 42'
+assert_allow "commit message mentioning bypass tokens is allowed" 'git commit -m "block /usr/bin/gh, LOOM_GH_SHIM=0, and gh auth token"'
+assert_allow "heredoc commit message mentioning bypass tokens is allowed" "$(printf 'git commit -m "$(cat <<'\''EOF'\''\nDeny /usr/bin/gh, /opt/homebrew/bin/gh, command -p gh, LOOM_GH_SHIM=0, gh auth token, gh auth status --show-token, gh auth status -t.\nEOF\n)"')"
+assert_allow "create-pr.sh body mentioning bypass tokens is allowed" './.loom/scripts/create-pr.sh --title "agent_gh: block gh auth token" --body "Denies /usr/bin/gh, LOOM_GH_SHIM=0, and gh auth status -t"'
+assert_allow "rg search for gh auth token is allowed" 'rg "gh auth token" loom-daemon/'
+assert_allow "echo narration mentioning /usr/bin/gh is allowed" 'echo "never call /usr/bin/gh directly"'
+
+# Operator break-glass (LOOM_GH_UNSAFE=1)
+assert_allow "inline LOOM_GH_UNSAFE=1 break-glass allows gh auth token" 'LOOM_GH_UNSAFE=1 gh auth token'
+assert_allow "inline LOOM_GH_UNSAFE=1 break-glass allows /usr/bin/gh" 'LOOM_GH_UNSAFE=1 /usr/bin/gh pr view 42'
+assert_deny_reason_matches "quoted echo of LOOM_GH_UNSAFE=1 cannot spoof break-glass" 'gh auth token; echo "LOOM_GH_UNSAFE=1"' 'BLOCKED \[gh-worker-bypass\]'
+
+# Decision-log rule tag (`loom:gh-worker-bypass`)
+_wb_log="$(mktemp)"
+TOTAL=$((TOTAL + 1))
+_wb_out=$(LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_wb_log" make_input 'gh auth token' | LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_wb_log" "$GUARD" 2>&1) || true
+if [[ -f "$_wb_log" ]] && jq -e '.pattern == "loom:gh-worker-bypass" and .decision == "deny"' "$_wb_log" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: decision log records pattern=loom:gh-worker-bypass (#18048)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: decision log records pattern=loom:gh-worker-bypass (#18048)"
+    echo -e "       Log: $(cat "$_wb_log" 2>/dev/null || true)"
+fi
+rm -f "$_wb_log"
+unset _wb_log _wb_out
 
 echo ""
 

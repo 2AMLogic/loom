@@ -39,7 +39,13 @@ pub(super) fn workspace_of(start: &Path) -> PathBuf {
         .unwrap_or_else(|| start.to_path_buf())
 }
 
-fn mint_as(ws: &Path, identity: &Identity, repo: &str, force: bool) -> GithubAppOutcome {
+fn mint_as(
+    ws: &Path,
+    identity: &Identity,
+    repo: &str,
+    access: &str,
+    force: bool,
+) -> GithubAppOutcome {
     let Some(script_path) = crate::credential_preflight::resolve_github_app_script(ws) else {
         return GithubAppOutcome::Error("github-app-token.sh not found in this workspace".into());
     };
@@ -50,6 +56,8 @@ fn mint_as(ws: &Path, identity: &Identity, repo: &str, force: bool) -> GithubApp
     };
     if force {
         minter.mint_forced(repo)
+    } else if access == "write" {
+        minter.mint_writer(repo)
     } else {
         minter.mint(repo)
     }
@@ -120,19 +128,21 @@ fn token_report(repo: &str, access: &str, force: bool) -> Option<Value> {
     let mut fallback_reason = None;
     if access == "read" {
         match forge_identity::reader_for(&roster, repo) {
-            Some(reader) => match minted_json(mint_as(&ws, reader, repo, force), reader, "read") {
-                Ok(v) => return Some(v),
-                Err(reason) => {
-                    fallback_reason =
-                        Some(format!("reader {} could not mint: {reason}", reader.app_id))
+            Some(reader) => {
+                match minted_json(mint_as(&ws, reader, repo, "read", force), reader, "read") {
+                    Ok(v) => return Some(v),
+                    Err(reason) => {
+                        fallback_reason =
+                            Some(format!("reader {} could not mint: {reason}", reader.app_id))
+                    }
                 }
-            },
+            }
             None => fallback_reason = Some("no reader configured".to_string()),
         }
     }
     let owner = repo.split_once('/').map_or(repo, |(o, _)| o);
     let writer = forge_identity::writer_for_owner(&roster, owner)?;
-    match minted_json(mint_as(&ws, writer, repo, force), writer, "write") {
+    match minted_json(mint_as(&ws, writer, repo, "write", force), writer, "write") {
         Ok(mut v) => {
             if let Some(r) = fallback_reason {
                 v["fallback_reason"] = json!(r);
@@ -182,6 +192,9 @@ pub(crate) fn identities(as_json: bool) -> Result<()> {
     let tokens = published(&ws, &roster);
     let fleet = forge_identity::FleetLogins::of(&roster).names();
     let warnings = forge_identity::config_warnings_for(&ws);
+    let self_login = crate::comment_trust::TrustPolicy::for_root(&ws)
+        .self_login()
+        .map(str::to_owned);
     if as_json {
         let tokens: Vec<Value> = tokens
             .iter()
@@ -189,7 +202,7 @@ pub(crate) fn identities(as_json: bool) -> Result<()> {
             .collect();
         println!(
             "{}",
-            json!({"roster": roster, "fleetLogins": fleet, "readerTokens": tokens, "warnings": warnings})
+            json!({"roster": roster, "selfLogin": self_login, "fleetLogins": fleet, "readerTokens": tokens, "warnings": warnings})
         );
         return Ok(());
     }
@@ -202,6 +215,9 @@ pub(crate) fn identities(as_json: bool) -> Result<()> {
             .as_ref()
             .map_or_else(|| "<none: ambient gh auth>".into(), show)
     );
+    if crate::tokens_pool::private_workspace::in_seat() {
+        println!("self:    {}", self_login.as_deref().unwrap_or("<unknown>"));
+    }
     if roster.readers.is_empty() {
         println!("readers: <none: reads use the writer>");
     }
@@ -375,7 +391,7 @@ pub(crate) fn may_write(repo: Option<String>) -> Result<()> {
         repo.as_deref(),
         &crate::write_scope::default_gh(),
         &ws,
-        &|identity, nwo| mint_as(&ws, identity, nwo, false),
+        &|identity, nwo| mint_as(&ws, identity, nwo, "write", false),
     );
     match verdict {
         crate::write_scope::Verdict::Allow(nwo) => {
@@ -394,28 +410,10 @@ pub(crate) fn may_write(repo: Option<String>) -> Result<()> {
 /// verdict token, then the one-time notice body when the issue is held. Exits 1
 /// when the issue could not be read, so a caller cannot take silence for trust.
 pub(crate) fn promotion_author(number: u64, repo: Option<&str>) -> Result<()> {
-    use crate::promotion_author::{classify, notice_body};
+    use crate::promotion_author::notice_body;
     let root = workspace();
     let repo = repo.unwrap_or("{owner}/{repo}");
-    let issue =
-        crate::comment_trust::records::fetch_issue_object(repo, &number.to_string(), &root, false);
-    let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut gate = classify(&policy, issue.as_ref());
-    if matches!(gate, crate::promotion_author::Gate::Untrusted(_)) {
-        // #13578: a human maintainer's earlier `loom:issue` is a durable
-        // adoption. Any read failure keeps the verdict above (fail closed). A
-        // withdrawal of the label, or an edit of the body by a non-trusted
-        // editor since the adoption, ends it. The reads below need the real
-        // `owner/name`: GraphQL does not expand the `gh` placeholder.
-        let adopted = issue
-            .as_ref()
-            .and_then(|i| real_repo(repo, i))
-            .and_then(|real| adopter(&policy, &real, number, &root));
-        if let Some(who) = adopted {
-            eprintln!("promotion-author: adopted by {who} (maintainer `labeled loom:issue`)");
-            gate = crate::promotion_author::Gate::Trusted;
-        }
-    }
+    let (gate, issue, policy) = evaluate_author_gate(&root, repo, number);
     println!("{}", gate.token());
     let text = |key: &str| {
         issue
@@ -437,6 +435,43 @@ pub(crate) fn promotion_author(number: u64, repo: Option<&str>) -> Result<()> {
         std::process::exit(1)
     }
     Ok(())
+}
+
+/// The verdict of `forge promotion-author` for issue `number`, for the daemon's
+/// own automatic promotions (#18044).
+pub(crate) fn promotion_author_gate(
+    root: &Path,
+    repo: &str,
+    number: u64,
+) -> crate::promotion_author::Gate {
+    evaluate_author_gate(root, repo, number).0
+}
+
+fn evaluate_author_gate(
+    root: &Path,
+    repo: &str,
+    number: u64,
+) -> (crate::promotion_author::Gate, Option<Value>, crate::comment_trust::TrustPolicy) {
+    let issue =
+        crate::comment_trust::records::fetch_issue_object(repo, &number.to_string(), root, false);
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    let mut gate = crate::promotion_author::classify(&policy, issue.as_ref());
+    if matches!(gate, crate::promotion_author::Gate::Untrusted(_)) {
+        // #13578: a human maintainer's earlier `loom:issue` is a durable
+        // adoption. Any read failure keeps the verdict above (fail closed). A
+        // withdrawal of the label, or an edit of the body by a non-trusted
+        // editor since the adoption, ends it. The reads below need the real
+        // `owner/name`: GraphQL does not expand the `gh` placeholder.
+        let adopted = issue
+            .as_ref()
+            .and_then(|i| real_repo(repo, i))
+            .and_then(|real| adopter(&policy, &real, number, root));
+        if let Some(who) = adopted {
+            eprintln!("promotion-author: adopted by {who} (maintainer `labeled loom:issue`)");
+            gate = crate::promotion_author::Gate::Trusted;
+        }
+    }
+    (gate, issue, policy)
 }
 
 /// The real `owner/name` the issue was read from: `repo` itself when it is

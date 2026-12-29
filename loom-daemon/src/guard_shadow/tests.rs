@@ -550,6 +550,7 @@ fn evaluate_reads_the_command_through_the_crate() {
     let hook = HookCall {
         command: "git status".into(),
         cwd: Some("/".into()),
+        session_id: None,
     };
     let (v, _) = evaluate(&hook, &none, &NoRepo);
     assert_eq!(v.decision, Decision::Allow);
@@ -557,10 +558,137 @@ fn evaluate_reads_the_command_through_the_crate() {
     let hook = HookCall {
         command: format!("rm -rf {}", "/"),
         cwd: Some("/".into()),
+        session_id: None,
     };
     let (v, _) = evaluate(&hook, &none, &NoRepo);
     assert_eq!(v.decision, Decision::Deny, "{v:?}");
     assert_eq!(v.rule, Some("catastrophic:rm-root"));
+}
+
+/// #17242: these three stay denied whatever the crate ships or the config says,
+/// also when the crate cannot parse the whole command.
+#[test]
+fn irreversible_aws_deletes_are_denied_and_other_log_rules_are_not() {
+    // Assembled so this file never holds a phrase a guard scans for.
+    let bucket = format!("aws s3 {} s3://b", "rb");
+    let objects = format!("aws s3 {} s3://b --recursive", "rm");
+    let stack = format!("aws cloudformation {} --stack-name x", "delete-stack");
+    let weaken = |k: &str| {
+        k.starts_with("LOOM_GUARD_MODE_CATASTROPHIC")
+            .then(|| "log".into())
+    };
+    let decide = |command: String| {
+        let hook = HookCall {
+            command,
+            cwd: Some("/".into()),
+            session_id: None,
+        };
+        evaluate(&hook, &weaken, &NoRepo).0
+    };
+    for (command, rule) in [
+        (bucket.clone(), "catastrophic:aws-s3-rb"),
+        (format!("{bucket}\necho $(( 1 + )) | ("), "catastrophic:aws-s3-rb"),
+        (objects, "catastrophic:aws-s3-rm-recursive"),
+        (stack, "catastrophic:cfn-delete-stack"),
+    ] {
+        let v = decide(command);
+        assert_eq!((v.decision, v.rule, v.would), (Decision::Deny, Some(rule), None), "{v:?}");
+        assert!(v.reason.as_deref().unwrap_or_default().contains(rule), "{v:?}");
+    }
+    let v = decide(format!("docker system {} -af", "prune"));
+    assert_eq!((v.decision, v.would), (Decision::Allow, Some(Decision::Deny)), "{v:?}");
+}
+
+/// A primary checkout, a worktree of it at `/ext/issue-1`, and nothing else.
+struct Checkout(String);
+impl RepoProbe for Checkout {
+    fn repo_of(&self, path: &str) -> Option<loom_guard::RepoInfo> {
+        let top = [self.0.as_str(), "/ext/issue-1"]
+            .into_iter()
+            .find(|top| Path::new(path).starts_with(top))?;
+        Some(loom_guard::RepoInfo {
+            toplevel: top.into(),
+            primary: self.0.clone(),
+            is_primary: top == self.0,
+            managed_worktrees: false,
+            branch: Some("main".into()),
+            default_branch: None,
+        })
+    }
+    fn enterable(&self, _: &str) -> bool {
+        true
+    }
+}
+
+/// #17242: an `rm` outside the repo is denied when its target is spelled out,
+/// and what the bash guard admits is not.
+#[test]
+fn rm_outside_the_repo_is_denied_only_for_a_target_it_can_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().to_str().unwrap().to_owned();
+    std::fs::create_dir(dir.path().join(".loom")).unwrap();
+    let name = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    let write = |file: &str, json: &str| {
+        let file = dir.path().join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, json).unwrap();
+    };
+    write(".loom/config.json", r#"{"worktree": {"root": "/wts"}}"#);
+    let weaken = |k: &str| k.starts_with("LOOM_GUARD_MODE_RM").then(|| "log".into());
+    let decide = |cwd: &str, args: &str| {
+        // Assembled so this file never holds a phrase a guard scans for.
+        let hook = HookCall {
+            command: args.replace("RM", concat!("r", "m -rf")),
+            cwd: Some(cwd.into()),
+            session_id: None,
+        };
+        evaluate(&hook, &weaken, &Checkout(repo.clone())).0
+    };
+    const TOP: Option<&str> = Some("rm-protected-path");
+    const OUT: Option<&str> = Some("rm-scope-outside-repo");
+    for (cwd, args, rule) in [
+        (repo.as_str(), "RM /etc", TOP),
+        (&repo, "RM /Users/x/other", OUT),
+        (&repo, "RM /usr/local", OUT),
+        (&repo, "RM build /opt/x", OUT),
+        (&repo, "RM /opt/x/*", OUT),
+        (&repo, "d=/opt/x; RM $d", OUT),
+        (&repo, "cd /opt/x && RM y", OUT),
+        (&repo, "ssh h ls; RM /opt/x", OUT),
+        (&repo, "RM /opt/x\necho $(( 1 + )) | (", OUT),
+        ("/ext/issue-1", "RM ../other", OUT),
+        // A session in no checkout.
+        ("/nowhere", "RM /Users/x/other", OUT),
+        ("/nowhere", "RM /etc", TOP),
+    ] {
+        let v = decide(cwd, args);
+        assert_eq!((v.decision, v.rule, v.would), (Decision::Deny, rule, None), "{args}: {v:?}");
+    }
+    let sibling = format!("RM /wts/{name}/issue-2");
+    for (cwd, args) in [
+        (repo.as_str(), "RM build"),
+        (&repo, "RM .loom/worktrees/issue-1"),
+        (&repo, "RM /tmp/x /var/folders/a/b"),
+        (&repo, "RM $UNSET"),
+        (&repo, "RM $UNSET/x"),
+        (&repo, "RM /opt/$UNSET/x"),
+        (&repo, "RM $(cat list)"),
+        (&repo, "ssh h 'RM /home/u/x'"),
+        (&repo, "RM /data/claude-501/s/scratchpad/x"),
+        (&repo, sibling.as_str()),
+        ("/ext/issue-1", "RM build /ext/issue-1/target"),
+        ("/nowhere", "RM /tmp/x"),
+        ("/nowhere", "RM $UNSET/x"),
+        (&repo, "echo 'RM /etc'"),
+    ] {
+        let v = decide(cwd, args);
+        assert_eq!(v.decision, Decision::Allow, "{args}: {v:?}");
+    }
+    // `guards.rmScope` still opts out, from either config file, but not of
+    // the top-level directories.
+    write(".loom-project/project.json", r#"{"guards": {"rmScope": "off"}}"#);
+    assert_eq!(decide(&repo, "RM /opt/x").decision, Decision::Allow);
+    assert_eq!(decide(&repo, "RM /etc").rule, TOP);
 }
 
 #[test]
@@ -573,14 +701,18 @@ fn deadline_is_clamped_so_no_value_removes_the_hang_protection() {
 
 #[test]
 fn a_malformed_env_deadline_means_the_default_not_a_usage_error() {
-    assert_eq!(requested_deadline(None, None), DEFAULT_DEADLINE_MS);
-    assert_eq!(requested_deadline(None, Some("200")), 200);
-    assert_eq!(requested_deadline(None, Some(" 200 ")), 200);
+    assert_eq!(requested_deadline(None, None, DEFAULT_DEADLINE_MS), DEFAULT_DEADLINE_MS);
+    assert_eq!(requested_deadline(None, Some("200"), DEFAULT_DEADLINE_MS), 200);
+    assert_eq!(requested_deadline(None, Some(" 200 "), DEFAULT_DEADLINE_MS), 200);
     for junk in ["", "fast", "-5", "1.5", "50ms", "99999999999999999999999"] {
-        assert_eq!(requested_deadline(None, Some(junk)), DEFAULT_DEADLINE_MS, "{junk:?}");
+        assert_eq!(
+            requested_deadline(None, Some(junk), DEFAULT_DEADLINE_MS),
+            DEFAULT_DEADLINE_MS,
+            "{junk:?}"
+        );
     }
     // The flag wins over the env var.
-    assert_eq!(requested_deadline(Some(20), Some("400")), 20);
+    assert_eq!(requested_deadline(Some(20), Some("400"), DEFAULT_DEADLINE_MS), 20);
     // And clap never sees the env var, so a junk value cannot fail the parse.
     let cli = GuardCli::try_parse_from(["loom-daemon guard", "bash", "--shadow"]).unwrap();
     let GuardCommand::Bash(args) = cli.command;

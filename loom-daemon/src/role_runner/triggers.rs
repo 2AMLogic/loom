@@ -491,8 +491,9 @@ pub fn decision_log_line(role: &str, root: &Path, decision: &TriggerDecision) ->
 /// probe observes the input, [`should_launch`] decides, and the decision is
 /// logged: a skip returns [`RoleTickOutcome::QueueEmpty`] without calling
 /// `run`; a launch calls it and, only if it ends
-/// [`RoleTickOutcome::Success`], records the observed fingerprint and resets
-/// the quiet clock (a failed run advances nothing, so the next tick retries).
+/// [`RoleTickOutcome::Success`] (or another host's pass stands for it,
+/// #18026), records the observed fingerprint and resets the quiet clock (a
+/// failed run advances nothing, so the next tick retries).
 pub fn run_with_trigger_gate(
     config: EventTriggerConfig,
     probe: &TriggerProbe,
@@ -525,8 +526,34 @@ pub fn run_with_trigger_gate(
         return RoleTickOutcome::QueueEmpty;
     }
     log::info!("{line}");
-    let outcome = run();
-    if outcome.is_success() {
+    record_outcome(ledger, root, role, fingerprint, run())
+}
+
+/// [`run_with_trigger_gate`] without the decision, for a pass the fleet
+/// decides (#18026): the ledger still advances, so the local gate is current
+/// when the captain stops answering.
+pub fn run_and_record(
+    probe: &TriggerProbe,
+    ledger: &TriggerLedger,
+    root: &Path,
+    role: &'static str,
+    run: impl FnOnce() -> RoleTickOutcome,
+) -> RoleTickOutcome {
+    let fingerprint = match probe(root, role) {
+        Observation::Fingerprint(f) => Some(f),
+        Observation::Unobserved(_) => None,
+    };
+    record_outcome(ledger, root, role, fingerprint, run())
+}
+
+fn record_outcome(
+    ledger: &TriggerLedger,
+    root: &Path,
+    role: &'static str,
+    fingerprint: Option<String>,
+    outcome: RoleTickOutcome,
+) -> RoleTickOutcome {
+    if outcome.is_success() || outcome.done_by_fleet() {
         ledger.record_success(root, role, fingerprint, Instant::now());
     }
     outcome

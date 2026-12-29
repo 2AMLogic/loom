@@ -109,8 +109,12 @@ pub fn is_outage(
     if let Some(s) = http_status_in(stderr) {
         return s >= 500 && ((520..=530).contains(&s) || is_gateway_body(stdout));
     }
-    let e = stderr.to_ascii_lowercase();
-    TRANSPORT_MARKERS.iter().any(|m| e.contains(m))
+    is_transport_error(&stderr.to_ascii_lowercase())
+}
+
+/// Positive transport evidence in a lowercased CLI diagnostic.
+pub(crate) fn is_transport_error(stderr_lower: &str) -> bool {
+    TRANSPORT_MARKERS.iter().any(|m| stderr_lower.contains(m))
 }
 
 /// The gateway's opaque 5xx body: `{"error": <code>, "request_id": …}` and
@@ -149,7 +153,9 @@ impl Fault {
 }
 
 /// Classify a failed gateway attempt from its output. A timeout has none;
-/// callers treat it as [`Fault::Rerun`].
+/// callers treat it as [`Fault::Rerun`], unless the tick deadline imposed it
+/// ([`crate::gh_invocation::GhCompletion::DeadlineCut`], #18027): that one
+/// is kept from [`escalate`] altogether.
 #[must_use]
 pub fn fault(
     response: Option<&crate::forge_listing::HttpResponse>,

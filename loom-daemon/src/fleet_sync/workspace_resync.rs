@@ -9,16 +9,21 @@
 //!
 //! | State | Meaning | This pass |
 //! |---|---|---|
-//! | W0 | the default branch's installed files equal this daemon's payload | nothing |
-//! | W1 | compatible, files differ | try the claim |
+//! | W0 | nothing is owed: the installed files equal this daemon's payload and the recorded floor covers it | nothing |
+//! | W1 | compatible, and a write is owed: the files differ, or only `requires_daemon` is below the payload's | try the claim |
 //! | W3 | too old for this daemon or the floor, files differ | as W1, first |
 //! | W4 | the files need a newer daemon, or record a version that cannot be ordered | report only |
 //! | repo-ahead | installed by a newer daemon, and still compatible with this one | report only |
 //!
-//! An empty payload diff is W0 whatever the version stamp says: a resync that
-//! changes no file writes nothing, so a stamp that is old or lacks
-//! `requires_daemon` over matching files is never rewritten and must not be
-//! waited for.
+//! An empty payload diff is W0 whatever the version stamp says: a resync
+//! that changes no file never rewrites `loom_version`, so a stamp that is
+//! old over matching files must not be waited for. The one field it does
+//! write over matching files is `requires_daemon` (#17974): files that equal
+//! the payload need exactly the payload's floor, and a recorded one below it
+//! let a daemon between the two clear the dispatch gate. That repair is a
+//! `W1` metadata-only commit ([`crate::init::payload`]), after which the
+//! workspace is W0 for good; it is never a hold on this host, whose files
+//! they already are.
 //!
 //! W3 and W4 hold new dispatch into the workspace, and W4 makes this host a
 //! roll candidate ([`crate::workspace_hold`], #10719). A W3 repo that is
@@ -90,12 +95,17 @@
 //! # A repo cannot be resynced in a loop
 //!
 //! Whatever the cause, a repo gets at most one daemon resync commit per
-//! running version. The record is the default branch itself: resync commits
-//! carry `Loom-Resync-Version`. A workspace that is stale again at a version
+//! running version, of each kind: one that writes files, and one that only
+//! raises `requires_daemon` (#17974). The record is the default branch
+//! itself: resync commits carry `Loom-Resync-Version`, and a floor-only one
+//! `Loom-Resync-Floor` as well. A workspace that is stale again at a version
 //! it was already resynced to is refused and alerted once as `resync-loop`
-//! (see `w2::bound`). There is no wait between two resyncs to different
-//! versions (#10987): a host never installs a version older than the one a
-//! repo has, so each version can land at most once.
+//! (see `w2::bound`). The floor repair loops on either kind (a tool that
+//! keeps rewriting the stamp gets one commit, not one per tick), while a
+//! file resync is still allowed after a floor-only commit at that version.
+//! There is no wait between two resyncs to different versions (#10987): a
+//! host never installs a version older than the one a repo has, so each
+//! version can land at most once.
 //!
 //! # When it runs
 //!
@@ -129,7 +139,7 @@ use super::Mode;
 use crate::fleet_store::resync_claim::ClaimForge;
 use crate::forge_merge_queue::gh_lifecycle::Landed;
 use crate::init::payload::linked_roots::LinkedInstall;
-use crate::init::payload::{gate_metadata, materialize_with, Payload, ResyncRefusal};
+use crate::init::payload::{gate_metadata, materialize_with, Payload, ResyncRefusal, PENDING_KEY};
 use crate::install_compat::{Compat, DaemonCompat, InstallMeta, Version, SUPPORTS_INSTALLED};
 
 use heads::{Asked, HeadAsk, Heads};
@@ -171,9 +181,11 @@ pub const UNREACHABLE_IN_A_ROW: u32 = 3;
 /// A workspace's state this pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WState {
-    /// Current.
+    /// Current: nothing is owed.
     W0,
-    /// Stale: compatible, but the installed files differ.
+    /// Stale: compatible, and a write is owed. The installed files differ,
+    /// or only `requires_daemon` is below the payload's (#17974), in which
+    /// case [`WorkspaceReport::floor`] is set.
     W1,
     /// Resyncing. Lives only inside a pass, so a snapshot never shows it.
     W2,
@@ -242,6 +254,27 @@ pub struct WorkspaceReport {
     /// snapshot.
     #[serde(skip)]
     pub refusal: Option<ResyncRefusal>,
+    /// The `requires_daemon` a `W1` workspace's resync would raise, when
+    /// that is all it owes (#17974): its files equal the payload. `None` for
+    /// every other state. Not part of the snapshot.
+    #[serde(skip)]
+    pub floor: Option<Version>,
+}
+
+impl WorkspaceReport {
+    /// Keep dispatch's view of the stamp tied to the same read as the gate.
+    fn gate(&mut self, raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncRefusal> {
+        let meta = InstallMeta::parse(raw).unwrap_or_default();
+        self.installed = meta.loom_version;
+        self.requires_daemon = meta.requires_daemon;
+        gate_metadata(raw, daemon)
+    }
+
+    fn refuse(&mut self, refusal: ResyncRefusal) {
+        (self.state, self.reason) = refused(&refusal);
+        self.refusal = Some(refusal);
+        self.floor = None;
+    }
 }
 
 /// A failure that needs a person: published on [`ALERT_TOPIC`].
@@ -432,6 +465,9 @@ struct Candidate {
     nwo: String,
     branch: String,
     commit: String,
+    /// Set when the resync would only raise `requires_daemon` to this
+    /// (#17974): the loop bound and the commit differ for it.
+    floor: Option<Version>,
 }
 
 /// Why a pass left a stale workspace not resynced (#14848): every such
@@ -601,12 +637,14 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
             classify(env, root, nwo, head, gate, memory, &mut scan)
         };
         backing_off[index] = in_backoff;
+        let floor = report.floor;
         if let Some((nwo, branch, commit)) = found {
             candidates.push(Candidate {
                 index,
                 nwo,
                 branch,
                 commit,
+                floor,
             });
         }
         if let Some(slot) = reports.get_mut(index) {
@@ -787,6 +825,7 @@ fn report_for(root: &Path) -> WorkspaceReport {
         reason: None,
         hold: None,
         refusal: None,
+        floor: None,
     }
 }
 
@@ -915,8 +954,19 @@ fn classify(
     // A resync that was killed leaves its worktree behind. One pass runs at a
     // time and one daemon per host, so none is in use now.
     git::clean_stale_worktrees(root);
-    if let Some(b) = memory.backoff.get(root) {
+    if let Some(b) = memory.backoff.get(root).cloned() {
         if b.next_attempt > (env.clock)() {
+            // The open resync pull request may have merged since. The checkout
+            // step keeps the clone's own ref current, so that ref shows it
+            // without asking the remote; otherwise the Critical alert would
+            // stand for the rest of the backoff, up to 6h after the merge.
+            if b.pr_open {
+                let mut seen = report.clone();
+                let read = classify_head(env, root, gate, memory, scan, Asked::No, &mut seen);
+                if read.is_ok() && !memory.backoff.contains_key(root) {
+                    return (seen, None, false);
+                }
+            }
             // The whole finding the failure interrupted, not only its state:
             // the hold's demand and detail come from these (#10719).
             report.state = b.state;
@@ -1074,12 +1124,35 @@ fn classify_head(
     if evaluate(env, root, &branch, &commit, gate, report)? {
         memory.settle(root, &branch, &commit, &version, report);
     }
-    if report.state == WState::W0 {
-        // A repo that reached W0 has nothing left to back off from.
+    // Nothing is owed, so there is nothing left to back off from. That
+    // includes a repo a newer host resynced past this daemon: counting it as
+    // still failing kept its "stranded" alert open after the merge (#18014).
+    if report.state == WState::W0
+        || (memory.backoff.contains_key(root) && newer_install_complete(env, root, &commit)?)
+    {
         memory.backoff.remove(root);
     }
     let stale = matches!(report.state, WState::W1 | WState::W3);
     Ok(stale.then_some((branch, commit)))
+}
+
+/// Whether `commit` holds a finished install of a release newer than this
+/// daemon: whatever it reports then ([`WState::RepoAhead`] or [`WState::W4`]),
+/// this host's own resync is no longer owed. `loom_version` is stamped last,
+/// so a resync still marked pending has not finished.
+fn newer_install_complete(env: &Env<'_>, root: &Path, commit: &str) -> Result<bool> {
+    let Some(raw) = git::metadata_at(root, commit)? else {
+        return Ok(false);
+    };
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    Ok(meta.get(PENDING_KEY).is_none_or(serde_json::Value::is_null)
+        && meta
+            .get("loom_version")
+            .and_then(serde_json::Value::as_str)
+            .and_then(Version::parse)
+            .is_some_and(|installed| installed > env.running))
 }
 
 /// Read `commit`'s install metadata, gate it and diff the payload against it,
@@ -1097,11 +1170,7 @@ fn evaluate(
         report.reason = Some("Loom is not installed on the default branch".to_string());
         return Ok(true);
     };
-    if let Ok(meta) = InstallMeta::parse(&raw) {
-        report.installed = meta.loom_version;
-        report.requires_daemon = meta.requires_daemon;
-    }
-    let gated = gate_metadata(&raw, &daemon(env));
+    let gated = report.gate(&raw, &daemon(env));
     // A linked consumer (#16389, #16392). The pure gate read its marker; its
     // links are `commit`'s, which only this caller can see.
     let gated = match gated {
@@ -1116,8 +1185,7 @@ fn evaluate(
             return Err(anyhow!("install metadata on origin/{branch} is unreadable: {e}"));
         }
         Err(refusal) => {
-            (report.state, report.reason) = refused(&refusal);
-            report.refusal = Some(refusal);
+            report.refuse(refusal);
             return Ok(true);
         }
     };
@@ -1126,21 +1194,81 @@ fn evaluate(
         // reason is the host's, already said once on the pass.
         return Ok(false);
     }
-    if diff_is_stale(env, root, commit)? {
-        report.state = if compat == Compat::InstalledTooOld {
-            WState::W3
-        } else {
-            WState::W1
-        };
-    } else {
-        report.state = WState::W0;
-        if compat != Compat::Compatible {
-            // The stamp is old or incomplete, the files are not. No resync
-            // will ever rewrite it, so this is current, not owed.
-            report.reason = Some("files match the payload; the stamp is left as is".to_string());
+    match owed(env, root, commit)? {
+        None => {
+            report.state = WState::W0;
+            if compat != Compat::Compatible {
+                // The version stamp is old or incomplete, the files are not,
+                // and the floor covers the payload. No resync will ever
+                // rewrite `loom_version`, so this is current, not owed.
+                report.reason =
+                    Some("files match the payload; the stamp is left as is".to_string());
+            }
+        }
+        Some(Owed::Payload) => {
+            report.state = if compat == Compat::InstalledTooOld {
+                WState::W3
+            } else {
+                WState::W1
+            };
+        }
+        Some(Owed::Floor(to)) => {
+            // Metadata only (#17974): W1, never W3, whatever the stamp says
+            // about the version, because the files are this payload's and
+            // this daemon runs them. The hold is for daemons below `to`.
+            report.state = WState::W1;
+            report.floor = Some(to);
+            let from = report.requires_daemon.as_deref().unwrap_or("unrecorded");
+            report.reason = Some(format!(
+                "files match the payload; requires_daemon {from} is below the payload's {to}"
+            ));
         }
     }
     Ok(true)
+}
+
+/// What a resync owes a default branch whose gate passed. Ordered by what
+/// the pass does about it: a payload resync, or only the floor (#17974).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    /// A file differs from the payload, or an earlier resync never reached
+    /// its stamp.
+    Payload,
+    /// The files equal the payload and the recorded `requires_daemon` does
+    /// not cover it. The resync raises that one field.
+    Floor(Version),
+}
+
+/// Does this daemon's payload leave a default branch something to write? The
+/// caller caches the answer per commit.
+///
+/// A file difference the repo's ignore rules exclude is none, as before. A
+/// floor below the payload's is one over an otherwise clean diff: the
+/// dispatch hold reads the recorded floor, so a daemon between the two was
+/// let into files it cannot run (#17974).
+fn owed(env: &Env<'_>, root: &Path, commit: &str) -> Result<Option<Owed>> {
+    let payload = env.payload.get()?;
+    let tree = tempfile::Builder::new()
+        .prefix("loom-resync-tree-")
+        .tempdir()?;
+    git::export_surfaces(root, commit, tree.path())?;
+    let diff = materialize_with(payload, tree.path())?;
+    crate::init::payload::surfaces::log_skipped_once(root, &diff.skipped_surfaces);
+    if diff.stamp_pending() {
+        return Ok(Some(Owed::Payload));
+    }
+    let paths: Vec<String> = diff
+        .added
+        .iter()
+        .chain(&diff.changed)
+        .chain(&diff.removed)
+        .cloned()
+        .collect();
+    let ignored = git::ignored(root, root, &paths);
+    if paths.iter().any(|p| !ignored.contains(p)) {
+        return Ok(Some(Owed::Payload));
+    }
+    Ok(diff.floor_pending().map(Owed::Floor))
 }
 
 fn daemon(env: &Env<'_>) -> DaemonCompat {
@@ -1206,29 +1334,6 @@ fn refused(refusal: &ResyncRefusal) -> (WState, Option<String>) {
         ResyncRefusal::Linked { .. } => (WState::Skipped, Some(refusal.to_string())),
         other => (WState::Unknown, Some(other.to_string())),
     }
-}
-
-/// Does this daemon's payload differ from `commit`'s installed files in a way
-/// a resync could close? The caller caches the answer per commit.
-fn diff_is_stale(env: &Env<'_>, root: &Path, commit: &str) -> Result<bool> {
-    let payload = env.payload.get()?;
-    let tree = tempfile::Builder::new()
-        .prefix("loom-resync-tree-")
-        .tempdir()?;
-    git::export_surfaces(root, commit, tree.path())?;
-    let diff = materialize_with(payload, tree.path())?;
-    crate::init::payload::surfaces::log_skipped_once(root, &diff.skipped_surfaces);
-    Ok(diff.stamp_pending() || {
-        let paths: Vec<String> = diff
-            .added
-            .iter()
-            .chain(&diff.changed)
-            .chain(&diff.removed)
-            .cloned()
-            .collect();
-        let ignored = git::ignored(root, root, &paths);
-        paths.iter().any(|p| !ignored.contains(p))
-    })
 }
 
 #[cfg(test)]

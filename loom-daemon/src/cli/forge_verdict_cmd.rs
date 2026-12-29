@@ -590,7 +590,7 @@ fn comment_count(row: &Value) -> Option<usize> {
 
 /// The PR's trusted comments on the configured forge. Validate the full
 /// listing, including IDs from untrusted authors, before using it as proof.
-fn read_trusted_comments<'a>(
+pub(crate) fn read_trusted_comments<'a>(
     repo: &str,
     pr: u64,
     root: &Path,
@@ -1243,6 +1243,9 @@ struct GhHandback<'a> {
 
 pub(crate) mod held_review;
 
+#[cfg(test)]
+mod contained_handback_tests;
+
 impl GhHandback<'_> {
     fn label_applied(&mut self, label: &str, added: bool) {
         let Some(labels) = &mut self.observed_labels else {
@@ -1528,7 +1531,53 @@ pub(crate) fn doctor_handback(
     let root = super::forge_identity_cmd::workspace();
     install_termination_release();
     arm_deadline_watchdog(deadline_secs);
-    let lock = lock_path(pr, &repo);
+    let outcome = handback_under_lock(
+        &Handback {
+            pr,
+            expected_head,
+            deadline_secs,
+            recover_held,
+            watch_pid,
+            cycle_grant_id,
+        },
+        &repo,
+        &root,
+    );
+    ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (line, code) = outcome.render();
+    println!("{line}");
+    std::process::exit(code)
+}
+
+/// One hand-back invocation, as [`doctor_handback`] parsed it.
+struct Handback<'a> {
+    pr: u64,
+    expected_head: &'a str,
+    deadline_secs: Option<u64>,
+    recover_held: bool,
+    watch_pid: Option<u32>,
+    cycle_grant_id: Option<u64>,
+}
+
+/// The hand-back under the per-PR verdict lock, as an outcome the caller
+/// prints and exits with ([`doctor_handback`]). Split off so a test can run
+/// the real lock, grant and label path in a child process and read the answer
+/// (#17921).
+fn handback_under_lock(
+    handback: &Handback<'_>,
+    repo: &str,
+    root: &Path,
+) -> crate::doctor_handback::Outcome {
+    use crate::doctor_handback as hb;
+    let Handback {
+        pr,
+        expected_head,
+        deadline_secs,
+        recover_held,
+        watch_pid,
+        cycle_grant_id,
+    } = *handback;
+    let lock = lock_path(pr, repo);
     let env_wait = std::env::var("LOOM_VERDICT_LOCK_WAIT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -1537,10 +1586,10 @@ pub(crate) fn doctor_handback(
     // only end in the watchdog's exit, which names less than this refusal does.
     let wait = std::time::Duration::from_secs(deadline_secs.unwrap_or(300))
         .min(std::time::Duration::from_secs(env_wait));
-    let outcome = match acquire_lock(&lock, wait) {
+    match acquire_lock(&lock, wait) {
         Ok(()) => {
             publish_held_lock(&lock);
-            let mut forge = GhHandback::new(repo, pr, &root);
+            let mut forge = GhHandback::new(repo.to_owned(), pr, root);
             forge.watch_pid = watch_pid;
             forge.cycle_grant_id = cycle_grant_id;
             let outcome = if recover_held {
@@ -1561,17 +1610,15 @@ pub(crate) fn doctor_handback(
         }
         Err(LockError::Held(holder_age)) => hb::lock_held_outcome(pr, holder_age, wait),
         Err(LockError::Unavailable(err)) => hb::lock_unavailable_outcome(pr, &lock, &err),
-    };
-    ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (line, code) = outcome.render();
-    println!("{line}");
-    std::process::exit(code)
+    }
 }
 
 /// The lock directory for one PR (`owner/name` flattened, so it is one path
-/// component).
+/// component). Its root is [`crate::doctor_handback::VERDICT_LOCK_DIR_ENV`],
+/// else `$HOME/.loom/locks/post-verdict`.
 fn lock_path(pr: u64, repo: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("LOOM_VERDICT_LOCK_DIR").map_or_else(
+    use crate::doctor_handback::VERDICT_LOCK_DIR_ENV;
+    let base = std::env::var_os(VERDICT_LOCK_DIR_ENV).map_or_else(
         || {
             Path::new(&std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into()))
                 .join(".loom/locks/post-verdict")
@@ -1658,9 +1705,10 @@ pub(crate) fn verdict_lock(action: &str, pr: u64, repo: &str) -> Result<()> {
                 Err(LockError::Unavailable(err)) => {
                     eprintln!(
                         "forge verdict-lock: cannot create the lock directory {}: {err}; no other \
-                         verdict holds it, so waiting would not help (set LOOM_VERDICT_LOCK_DIR \
-                         to a writable directory)",
-                        dir.display()
+                         verdict holds it, so waiting would not help (set {} to a writable \
+                         directory)",
+                        dir.display(),
+                        crate::doctor_handback::VERDICT_LOCK_DIR_ENV
                     );
                     std::process::exit(1)
                 }

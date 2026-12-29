@@ -19,6 +19,9 @@
 //! | [`KEY_MARKS_PATH`] | [`KeyMarksRequest`] | [`KeyMarksResponse`] |
 //! | [`KEY_MARKS_READ_PATH`] | [`KeyMarksReadRequest`] | [`KeyMarksReadResponse`] |
 //! | [`WRITE_PERMIT_PATH`] | [`WritePermitRequest`] | [`WritePermitResponse`] |
+//! | [`ROLE_PASS_PATH`] | [`RolePassRequest`] | [`RolePassResponse`] |
+//! | [`ROLE_PASS_DONE_PATH`] | [`RolePassDoneRequest`] | [`AckResponse`] |
+//! | [`HELD_PATH`] | [`HeldRequest`] | [`HeldResponse`] |
 //!
 //! A `claim` refusal is an **answer** (HTTP 200, `granted: false`), never a
 //! failure. Non-200 statuses carry an [`ErrorResponse`]: `400` malformed,
@@ -97,8 +100,17 @@ pub const KEY_MARKS_READ_PATH: &str = "/v1/key-marks-read";
 /// `POST` path of a content-creating write's permit request (#17578).
 pub const WRITE_PERMIT_PATH: &str = "/v1/write-permit";
 
+/// `POST` path a host asks before a fleet-wide role pass (#18026).
+pub const ROLE_PASS_PATH: &str = "/v1/role-pass";
+
+/// `POST` path a host reports that pass's end on (#18026).
+pub const ROLE_PASS_DONE_PATH: &str = "/v1/role-pass-done";
+
+/// `POST` path of a read of the captain's record for one item (#18047).
+pub const HELD_PATH: &str = "/v1/held";
+
 /// Every path.
-pub const PATHS: [&str; 12] = [
+pub const PATHS: [&str; 15] = [
     HEARTBEAT_PATH,
     CLAIM_PATH,
     REFUSE_PATH,
@@ -111,7 +123,78 @@ pub const PATHS: [&str; 12] = [
     KEY_MARKS_PATH,
     KEY_MARKS_READ_PATH,
     WRITE_PERMIT_PATH,
+    ROLE_PASS_PATH,
+    ROLE_PASS_DONE_PATH,
+    HELD_PATH,
 ];
+
+/// A reader's question to the captain (#18047): who does its record hold
+/// for `(repo, item)`? The first reader of the assignment table in place of
+/// a lease comment. It changes nothing: no row is granted, renewed or
+/// ended, and it is not gated on the start-up grace window, since a reader
+/// must get an answer — [`HeldResponse::grace`] says the answer may be
+/// incomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRequest {
+    pub host_id: String,
+    pub repo: String,
+    pub item: u64,
+}
+
+/// The state of the row the captain holds for an item ([`HeldResponse`]):
+/// the table's own row states, by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeldState {
+    /// Granted to a host, not yet seen in its live set.
+    Granted,
+    /// In its host's live set, renewed by its heartbeats.
+    Live,
+    /// Someone outside fleet mode won the forge order; held for the forge
+    /// lease TTL, for no host.
+    Held,
+    /// Released by its host for a relaunch once its refused key is free.
+    Relaunch,
+}
+
+/// What the captain's record says about `(repo, item)` (#18047). `held` is
+/// true whenever a row stands, whatever its state: for a reader deciding
+/// whether somebody works the item, every row says yes. The fields name the
+/// row when there is one; `grace` is true while the captain is still
+/// rebuilding its table after a start, so a `held` of `false` may only
+/// mean "not heard yet".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldResponse {
+    pub server_epoch: String,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<HeldState>,
+    #[serde(default)]
+    pub grace: bool,
+}
+
+impl HeldResponse {
+    /// The answer for no row, under `epoch`, with the grace flag `grace`.
+    #[must_use]
+    pub fn free(epoch: impl Into<String>, grace: bool) -> Self {
+        Self {
+            server_epoch: epoch.into(),
+            held: false,
+            host: None,
+            step: None,
+            assignment_id: None,
+            state: None,
+            grace,
+        }
+    }
+}
 
 /// The `refuse` reason that holds the item for the forge lease TTL: someone
 /// outside fleet mode won the forge order. Every other reason drops the row.
@@ -346,6 +429,13 @@ pub struct ClaimRequest {
     /// which several kinds share (#16722).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// This worker's daemon version (`MAJOR.MINOR.PATCH`, #17966): a
+    /// no-progress hold a worker caused ends for a daemon newer than the one
+    /// whose release armed it. Absent from an older worker, and sent as
+    /// nothing the captain can order (a dev build, say); the claim is then
+    /// decided by time alone. An older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 /// Why a claim was refused.
@@ -435,6 +525,9 @@ pub struct ClaimResponse {
     /// and from an older captain; an older worker ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_kind: Option<String>,
+    /// The daemon that released a worker-caused hold, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_daemon_version: Option<String>,
     /// Count of earlier grants of this `(repo, item, step)`, set on a grant
     /// that follows one (#12875). Absent on a first grant and for older
     /// captains; older workers ignore it.
@@ -472,6 +565,7 @@ impl ClaimResponse {
             held_by: None,
             retry_after_s: None,
             hold_kind: None,
+            hold_daemon_version: None,
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
@@ -498,6 +592,16 @@ impl ClaimResponse {
     #[must_use]
     pub fn with_hold_kind(mut self, kind: Option<String>) -> Self {
         self.hold_kind = kind;
+        self
+    }
+
+    /// This refusal, naming the daemon version that armed its worker hold.
+    #[must_use]
+    pub fn with_hold_daemon_version(
+        mut self,
+        version: Option<crate::install_compat::Version>,
+    ) -> Self {
+        self.hold_daemon_version = version.map(|v| v.to_string());
         self
     }
 
@@ -530,6 +634,7 @@ impl ClaimResponse {
             held_by,
             retry_after_s: Some(retry_after_s),
             hold_kind: None,
+            hold_daemon_version: None,
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
@@ -579,6 +684,20 @@ pub struct ReleaseRequest {
     /// other release and on a rate limit with no key mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_in_s: Option<u64>,
+    /// The bounded gate a Champion `requeued` / `skipped` stop named beside
+    /// its outcome word (#17966; `step_verdict::champion::stop_reason`), which
+    /// the outcome word alone does not carry: the captain reads that a
+    /// `noop` release stopped on the worker (`facts_unread`,
+    /// `pin_missing`, ...) rather than on the PR. Absent on every other
+    /// release and from an older worker; an older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// The releasing worker's daemon version
+    /// ([`ClaimRequest::daemon_version`], #17966): stored on a worker-caused
+    /// hold, so a claim from a newer daemon ends it. Absent from an older
+    /// worker; an older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 /// Why a park ended (#14047). The captain's fast-fail streak and park order
@@ -690,6 +809,48 @@ pub struct WritePermitResponse {
 pub struct FilingUnlockRequest {
     pub host_id: String,
     pub holder: String,
+}
+
+/// `POST /v1/role-pass`: "may I make `role`'s pass of this queue?" (#18026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePassRequest {
+    pub host_id: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub role: String,
+    /// An opaque digest of the queue's rows; equal means unchanged.
+    pub fingerprint: String,
+}
+
+/// The answer: `{granted: true}`, or `{granted: false, reason, held_by,
+/// retry_after_s}`. A refusal is an answer (HTTP 200).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePassResponse {
+    pub server_epoch: String,
+    pub granted: bool,
+    /// [`ROLE_PASS_UNCHANGED`] or [`ROLE_PASS_IN_FLIGHT`], on a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The host that made, or is making, the pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+}
+
+/// The refusal: a successful pass already saw this queue.
+pub const ROLE_PASS_UNCHANGED: &str = "unchanged";
+/// The refusal: another host is making a pass of this queue.
+pub const ROLE_PASS_IN_FLIGHT: &str = "in_flight";
+
+/// `POST /v1/role-pass-done`: a granted pass ended; `ok` when it succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePassDoneRequest {
+    pub host_id: String,
+    pub repo: String,
+    pub role: String,
+    pub fingerprint: String,
+    pub ok: bool,
 }
 
 /// `POST /v1/tokens-refresh`: "run your token-pool probe now" (#13943, part
@@ -891,6 +1052,12 @@ pub struct NextRequest {
     /// answers empty to a worker that cannot start one without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defer_lease: Option<bool>,
+    /// This worker's daemon version, as [`ClaimRequest::daemon_version`]
+    /// (#17966): an offer is granted as a claim would be, so a hold a worker
+    /// caused ends for a newer daemon here too. Absent from an older worker
+    /// and ignored by an older captain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 /// One item the captain offers a host. A candidate, never a reason to skip
@@ -1657,5 +1824,77 @@ mod tests {
             serde_json::from_value(json!({"server_epoch": "e1"})).unwrap();
         assert!(read.observations.is_empty());
         assert!(PATHS.contains(&KEY_MARKS_PATH) && PATHS.contains(&KEY_MARKS_READ_PATH));
+    }
+
+    /// #18047: a held read's answer names its row only when one stands; a
+    /// free answer is two fields, and every missing field of either reads
+    /// as absent, so a later captain can add one without breaking a reader.
+    #[test]
+    fn a_held_answer_names_its_row_only_when_one_stands() {
+        assert!(PATHS.contains(&HELD_PATH));
+        let row = HeldResponse {
+            server_epoch: "e1".into(),
+            held: true,
+            host: Some("worker-a".into()),
+            step: Some("champion_merge".into()),
+            assignment_id: Some("a-1".into()),
+            state: Some(HeldState::Live),
+            grace: false,
+        };
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "server_epoch": "e1",
+                "held": true,
+                "host": "worker-a",
+                "step": "champion_merge",
+                "assignment_id": "a-1",
+                "state": "live",
+                "grace": false
+            })
+        );
+        assert_eq!(serde_json::from_value::<HeldResponse>(wire).unwrap(), row);
+        // A held row names no host: the field is left out, not nulled.
+        let held = HeldResponse {
+            host: None,
+            state: Some(HeldState::Held),
+            ..row.clone()
+        };
+        assert!(!serde_json::to_string(&held).unwrap().contains("\"host\""));
+        for (state, name) in [
+            (HeldState::Granted, "granted"),
+            (HeldState::Live, "live"),
+            (HeldState::Held, "held"),
+            (HeldState::Relaunch, "relaunch"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(name));
+            assert_eq!(serde_json::from_value::<HeldState>(json!(name)).unwrap(), state);
+        }
+        // Free: no row fields at all, and the row states stay lowercase.
+        let free = HeldResponse::free("e1", false);
+        assert_eq!(
+            serde_json::to_value(&free).unwrap(),
+            json!({"server_epoch": "e1", "held": false, "grace": false})
+        );
+        let read: HeldResponse = serde_json::from_value(json!({"server_epoch": "e1"})).unwrap();
+        assert_eq!(read, HeldResponse::free("e1", false));
+        // A field a later build adds is ignored.
+        let later: HeldResponse = serde_json::from_value(json!({
+            "server_epoch": "e1", "held": true, "step": "judge", "state": "live",
+            "grace": true, "expires_in_s": 900
+        }))
+        .unwrap();
+        assert_eq!(later.host, None);
+        assert_eq!(later.state, Some(HeldState::Live));
+        let req = HeldRequest {
+            host_id: "worker-a".into(),
+            repo: "acme/w".into(),
+            item: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({"host_id": "worker-a", "repo": "acme/w", "item": 7})
+        );
     }
 }

@@ -2063,7 +2063,7 @@ mod champion {
 
     fn close_with(
         line: Option<&StepOutcomeLine>,
-        champion: Option<&SectionOutcome>,
+        champion: Option<&StepOutcome>,
     ) -> TraceAttributes {
         let end = StepEnd::Exited(Some(0));
         let role = StepRole::ChampionMerge;
@@ -2075,10 +2075,10 @@ mod champion {
         .1
     }
 
-    fn section(class: OutcomeClass, reason: &str, gate: Option<&str>) -> SectionOutcome {
-        SectionOutcome {
-            outcome: StepOutcome::new(class, reason),
-            gate: gate.map(str::to_string),
+    fn section(class: OutcomeClass, reason: &str, gate: Option<&str>) -> StepOutcome {
+        StepOutcome {
+            champion_gate: gate.map(str::to_string),
+            ..StepOutcome::new(class, reason)
         }
     }
 
@@ -2345,4 +2345,38 @@ fn an_escalated_steps_close_says_what_pinned_it() {
         );
         assert!(!close(None).contains_key(key), "{key} on an ordinary close");
     }
+}
+
+/// #18035: what the step-end pass removed is on the step's `loom.sweep`
+/// close, past the export allowlist: the run target dir and the step scratch.
+#[test]
+fn a_steps_close_carries_the_bytes_its_end_reclaimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Nested, so the scratch root beside the checkout is in the tempdir too.
+    let root = tmp.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    // A host temp base the checkout is not inside, so it can have scratch.
+    let host_tmp = root.with_file_name("host-tmp");
+    std::fs::create_dir(&host_tmp).unwrap();
+    crate::forge_etag_store::set_test_tmpdir(Some(host_tmp));
+    let (mut reg, _) = fixture_registry(&root);
+    traced(&root);
+    let pid = dead_pid();
+    let id = insert_step(&mut reg, 18_035, StepRole::Judge, pid);
+    let journal = open_sweep_span(&root, &id, pid);
+
+    let target = crate::run_target_dir::planned_for(&root, "judge", "x");
+    crate::run_target_dir::provision(&target, pid).unwrap();
+    std::fs::write(target.join("lib.rlib"), [0; 4096]).unwrap();
+    let scratch = crate::step_scratch::provision(&root, pid, 1).unwrap();
+    std::fs::write(scratch.join("body.md"), [0; 100]).unwrap();
+
+    reg.on_sweep_process_end(&id, pid, None);
+    reg.end_step(&id, 18_035, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
+
+    crate::forge_etag_store::set_test_tmpdir(None);
+    let spans = drained(&journal);
+    let bytes = |key: &str| spans[0].attributes[key].parse::<u64>().unwrap();
+    assert!(bytes("loom.step.reclaimed.run_target_bytes") >= 4096);
+    assert!(bytes("loom.step.reclaimed.scratch_bytes") >= 100);
 }

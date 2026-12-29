@@ -794,6 +794,53 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
     create_replacing(config, image, None)
 }
 
+/// The `NAME=value` environment a seat container is created with: where the
+/// session's caches and Loom state live inside the seat, each on the seat's
+/// own cache volume because the rootfs is read-only. Pure, so what a session
+/// may rely on is testable without an engine.
+///
+/// `LOOM_VERDICT_LOCK_DIR` (#17921): the root of the per-PR verdict locks
+/// `forge verdict-lock` and `forge doctor-handback` take. Its default is
+/// `$HOME/.loom/locks/post-verdict`, and a seat's `$HOME` is the read-only
+/// image home: a contained Doctor's hand-back failed on that lock after its
+/// push and left the PR held. On the cache volume the lock domain is the
+/// seat — one account lease admits one job at a time, and every process of
+/// that job, a Judge's `post-verdict.sh` and a Doctor's hand-back alike,
+/// resolves the same path. A lock a killed process leaves behind is reaped by
+/// the writers' own stale timeout, as it is on a host.
+pub(super) fn session_env(repository: &str) -> Vec<String> {
+    vec![
+        format!("CODEX_HOME={PROFILE}"),
+        "XDG_CACHE_HOME=/workspace/cache/xdg".into(),
+        "CARGO_HOME=/workspace/cache/cargo".into(),
+        "CARGO_TARGET_DIR=/workspace/cache/target".into(),
+        "npm_config_cache=/workspace/cache/npm".into(),
+        // `.loom/lease-renew/.lock` has been observed untracked in seat clones
+        // (#14160); the writer is not traced (#14226). It is not this
+        // container's `$HOME`, which is `/home/loom` here. Point the store at
+        // the cache volume so Loom's own lock stays out of the work tree.
+        "LOOM_LEASE_RENEW_STATE_DIR=/workspace/cache/lease-renew".into(),
+        // The seat's 512 MB `/tmp` tmpfs filled with caches and large Python
+        // environments that live across multi-day container lifetimes (#14929):
+        // uv's cache alone was 395 MB after two days, and an EDA Python repo's
+        // `UV_PROJECT_ENVIRONMENT` (`/tmp/loom-uv-venv`) reaches ~332 MiB (65%
+        // of `/tmp`, forcing cross-filesystem copies instead of hardlinks and
+        // leaving <180 MiB before PreToolUse `mktemp` fails with ENOSPC /
+        // `masker-failed`). Pin every long-lived cache, the shared per-seat uv
+        // venv (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on
+        // the same volume as `/workspace/cache/uv`), and Loom state dirs to the
+        // persistent cache volume.
+        "UV_CACHE_DIR=/workspace/cache/uv".into(),
+        UV_PROJECT_ENV.into(),
+        "GH_CACHE_DIR=/workspace/cache/gh".into(),
+        "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing".into(),
+        "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats".into(),
+        "LOOM_WRITE_SCOPE_CACHE_DIR=/workspace/cache/write-scope".into(),
+        format!("{}={CACHE}/verdict-locks", crate::doctor_handback::VERDICT_LOCK_DIR_ENV),
+        format!("LOOM_PRIVATE_REPOSITORY={repository}"),
+    ]
+}
+
 pub(crate) const REPLACES_LABEL: &str = "loom.roll-replaces";
 
 pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&str>) -> Result<()> {
@@ -895,35 +942,7 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
     for mount in control_mounts(config) {
         args.extend(["--mount".to_owned(), mount]);
     }
-    for value in [
-        format!("CODEX_HOME={PROFILE}"),
-        "XDG_CACHE_HOME=/workspace/cache/xdg".into(),
-        "CARGO_HOME=/workspace/cache/cargo".into(),
-        "CARGO_TARGET_DIR=/workspace/cache/target".into(),
-        "npm_config_cache=/workspace/cache/npm".into(),
-        // `.loom/lease-renew/.lock` has been observed untracked in seat clones
-        // (#14160); the writer is not traced (#14226). It is not this
-        // container's `$HOME`, which is `/home/loom` here. Point the store at
-        // the cache volume so Loom's own lock stays out of the work tree.
-        "LOOM_LEASE_RENEW_STATE_DIR=/workspace/cache/lease-renew".into(),
-        // The seat's 512 MB `/tmp` tmpfs filled with caches and large Python
-        // environments that live across multi-day container lifetimes (#14929):
-        // uv's cache alone was 395 MB after two days, and an EDA Python repo's
-        // `UV_PROJECT_ENVIRONMENT` (`/tmp/loom-uv-venv`) reaches ~332 MiB (65%
-        // of `/tmp`, forcing cross-filesystem copies instead of hardlinks and
-        // leaving <180 MiB before PreToolUse `mktemp` fails with ENOSPC /
-        // `masker-failed`). Pin every long-lived cache, the shared per-seat uv
-        // venv (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on
-        // the same volume as `/workspace/cache/uv`), and Loom state dirs to the
-        // persistent cache volume.
-        "UV_CACHE_DIR=/workspace/cache/uv".into(),
-        UV_PROJECT_ENV.into(),
-        "GH_CACHE_DIR=/workspace/cache/gh".into(),
-        "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing".into(),
-        "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats".into(),
-        "LOOM_WRITE_SCOPE_CACHE_DIR=/workspace/cache/write-scope".into(),
-        format!("LOOM_PRIVATE_REPOSITORY={}", config.repository),
-    ] {
+    for value in session_env(&config.repository) {
         args.extend(["--env".into(), value]);
     }
     if let Some(path) = &config.gh_config {
@@ -1146,20 +1165,35 @@ pub(super) fn supports_dispatched_standing_auth(id: &str) -> bool {
     capability(id, "dispatched_standing_auth")
 }
 
+/// The worker verifies a clone's registered origin and publish destination
+/// before acting on its branches.
+pub(super) fn supports_checked_branch_recovery(id: &str) -> bool {
+    capability(id, "checked_branch_recovery")
+}
+
+/// Whether the running container's `loom-daemon` answers that it cannot renew
+/// a job's token (#17933). No answer is not that: the exec may just have
+/// failed, and the host tries again.
+pub(super) fn lacks_job_token_renewal(id: &str) -> bool {
+    capabilities(id).is_some_and(|report| report["job_token_renewal"] != true)
+}
+
 fn capability(id: &str, name: &str) -> bool {
-    let Ok(output) = command(&[
+    capabilities(id)
+        .and_then(|report| report[name].as_bool())
+        .unwrap_or(false)
+}
+
+fn capabilities(id: &str) -> Option<Value> {
+    let output = command(&[
         "exec",
         id,
         "loom-daemon",
         "private-workspace",
         "capabilities",
-    ]) else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&output)
-        .ok()
-        .and_then(|report| report[name].as_bool())
-        .unwrap_or(false)
+    ])
+    .ok()?;
+    serde_json::from_str(&output).ok()
 }
 
 /// Verify the session's versioned control boundary and return the identity to
@@ -1260,18 +1294,30 @@ pub(super) fn prepare_target(
     prepare_with(config, target, id, branch, &auth, relay.as_ref())
 }
 
+/// The account and inspected container shared by every exec in one recovery.
+pub(super) struct RecoverySession<'a> {
+    pub(super) account: &'a str,
+    pub(super) id: &'a str,
+}
+
+pub(super) struct RecoveryFailure {
+    pub(super) error: anyhow::Error,
+    /// A failed Docker client can leave the worker running in the container.
+    pub(super) completion_unknown: bool,
+}
+
 /// Drive one clone's `private-workspace recover` verb under the job's auth
 /// context (#14030): the exec carries the same repository-scoped credential
 /// env as preparation, so a publish pushes only through that clone's helper.
 pub(super) fn recover_target(
-    config: &Config,
+    session: &RecoverySession<'_>,
     target: &Target,
     action: RecoverAction,
     issue: Option<u64>,
     branches: &[String],
     worktrees: &[PathBuf],
     auth: &forge_auth::ExecAuth,
-) -> Result<RecoverOutcome> {
+) -> Result<RecoverOutcome, RecoveryFailure> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", target.repository);
     let issue_flag = issue.map(|n| n.to_string());
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
@@ -1279,12 +1325,12 @@ pub(super) fn recover_target(
         args.extend(["--env", name]);
     }
     args.extend([
-        &config.container,
+        session.id,
         "loom-daemon",
         "private-workspace",
         "recover",
         "--account",
-        &config.account,
+        session.account,
         "--repository",
         &target.repository,
         "--base",
@@ -1311,17 +1357,51 @@ pub(super) fn recover_target(
     }
     let output = command_env(&args, &auth.child_env(), EXEC_TIMEOUT).context(
         "private workspace endpoint failed; use a current session image supporting private-workspace protocol",
-    )?;
-    let result: Value = serde_json::from_str(&output)
+    ).map_err(|error| RecoveryFailure { error, completion_unknown: true })?;
+    recovery_reply(&output, action).map_err(|error| RecoveryFailure {
+        error,
+        completion_unknown: false,
+    })
+}
+
+fn recovery_reply(output: &str, action: RecoverAction) -> Result<RecoverOutcome> {
+    let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
     }
+    let checked = result["recover_checks"].as_u64() >= Some(RECOVER_CHECKS);
+    // The worker's own refusal, verbatim: the caller names the clone beside
+    // it (#17868). A fixed, non-secret cause, never Git's stderr (#17224).
+    // An older image's diagnostic can quote what it rejected: withhold it.
     if let Some(error) = result["error"].as_str() {
-        bail!("private clone recovery refused: {error}");
+        if !checked {
+            bail!(
+                "private workspace recover refused; the session image is too old for its \
+                 diagnostic to be shown, so update it"
+            );
+        }
+        bail!("{error}");
     }
-    serde_json::from_value(result["outcome"].clone())
-        .context("private workspace recover returned an invalid report")
+    // An older image also answers "owns nothing" for a clone it could not
+    // inspect, which would hand a removal to another clone.
+    if !checked && action == RecoverAction::ValidateWorktrees {
+        bail!(
+            "the session image is too old to confirm which worktrees this clone owns, so \
+             update it"
+        );
+    }
+    // Serde's own message quotes the value it rejected: drop it, so nothing
+    // the container sent reaches the report (#17224).
+    let outcome: RecoverOutcome = serde_json::from_value(result["outcome"].clone())
+        .map_err(|_| anyhow::anyhow!("private workspace recover returned an invalid report"))?;
+    if !checked && !outcome.cloned {
+        bail!(
+            "the session image cannot distinguish an absent clone from a damaged one. \
+             Update the image and run the listing again"
+        );
+    }
+    Ok(outcome)
 }
 
 /// The clone-eviction flags the host drives the in-container

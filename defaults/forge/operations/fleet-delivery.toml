@@ -394,12 +394,15 @@ exclusion_reason = "A quota optimisation, not a requirement: one listing per cre
 preflight = "warn-and-disable"
 unknowns = [
   "the listing is defined for an App installation token only; a provider with no equivalent of 'every repository this credential reaches, in one read' has nothing to serve it from",
-  "an unavailable or partial listing must read as PRIVATE and as no write grant, never as the last known answer",
+  "an unavailable or partial listing must read as PRIVATE, never as the last known answer; only the write-scope probe may keep answering listed repos, after a transient failure, from a listing verified within ten minutes (#18042)",
 ]
 notes = "Per credential, conditional per page (If-None-Match), revalidated at most hourly. A refused reader App is withdrawn for its own bucket and never trips the host-wide breaker; the writer's refusal does."
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_repo_facts/installation.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/forge_repo_facts/installation/failure.rs"
 
 [[operation]]
 id = "repo.create-and-clone"

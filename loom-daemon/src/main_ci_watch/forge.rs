@@ -393,6 +393,7 @@ fn merge_outcome(outcome: merge_exec::Outcome) -> MergeOutcome {
         // permit, so it is a hold for a later tick, never a failed attempt.
         merge_exec::Outcome::HeldRequiredCheck { warning }
         | merge_exec::Outcome::StrictBaseUpdated { warning }
+        | merge_exec::Outcome::ComparisonChanged { warning }
         | merge_exec::Outcome::WriteDeferred { warning } => {
             MergeOutcome::Held(String::from_utf8_lossy(&warning).trim().to_string())
         }

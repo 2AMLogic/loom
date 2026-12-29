@@ -98,6 +98,7 @@ fn a_grant_carries_its_assignment_and_a_refusal_its_reason() {
             held_by: None,
             retry_after_s: Some(30),
             hold_kind: None,
+            hold_daemon_version: None,
         };
         assert_eq!(
             claim(dir.path(), 7, StepRole::Judge, None, false),
@@ -133,6 +134,7 @@ fn a_cooldown_refusal_keeps_retry_after_and_tolerates_its_absence() {
                 held_by: None,
                 retry_after_s: Some(30),
                 hold_kind: None,
+                hold_daemon_version: None,
             }
         )
     );
@@ -164,6 +166,28 @@ fn a_refusal_names_the_step_that_armed_its_hold() {
     ] {
         let refusal = refusal(wire);
         assert_eq!((refusal.hold_kind, refusal.retry_after_s), (step, Some(30)), "{wire:?}");
+    }
+}
+
+#[test]
+fn a_refusal_parses_a_worker_hold_version_from_the_captain() {
+    use crate::install_compat::Version;
+
+    for (version, expected) in [
+        (Some("0.20.99"), Version::parse("0.20.99")),
+        (Some("0.20-dev"), None),
+        (None, None),
+    ] {
+        let mut wire = json!({"server_epoch": "e1", "granted": false, "reason": "cooldown"});
+        if let Some(version) = version {
+            wire["hold_daemon_version"] = json!(version);
+        }
+        let Some(Decision::Refused(RefusalReason::Cooldown, refusal)) =
+            decide(&serde_json::from_value(wire).unwrap())
+        else {
+            panic!("a cooldown refusal");
+        };
+        assert_eq!(refusal.hold_daemon_version, expected);
     }
 }
 
@@ -445,6 +469,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
                 held_by: None,
                 retry_after_s: Some(15),
                 hold_kind: None,
+                hold_daemon_version: None,
             }
         )
     );
@@ -467,6 +492,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
                 held_by: None,
                 retry_after_s: Some(45),
                 hold_kind: None,
+                hold_daemon_version: None,
             }
         )
     );
@@ -1252,6 +1278,55 @@ fn a_claims_inputs_ride_its_no_progress_release_only() {
     }
 }
 
+/// #17966: a claim and a work request name this daemon's version, and a
+/// Champion stop's gate rides its release beside the outcome word, which on
+/// its own says only `noop`: the captain reads a `skipped reason=facts_unread`
+/// merge as the worker's doing, holds it for the first rung only and ends
+/// that hold for a newer daemon. The release sends no inputs at that gate,
+/// so nothing else changes on the wire.
+#[test]
+#[serial]
+fn a_release_carries_its_gate_and_every_request_its_daemon_version() {
+    use crate::fleet_dispatch::worker::DAEMON_VERSION;
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = TestServer::start(|path, _| match path {
+        proto::CLAIM_PATH => (
+            200,
+            json!({"server_epoch":"e1","granted":true,"assignment_id":"a-1","ttl_s":1200}),
+        ),
+        proto::NEXT_PATH => (200, json!({"server_epoch":"e1","assignments":[]})),
+        _ => (200, json!({"server_epoch":"e1"})),
+    });
+    enable(dir.path(), &server.url(), true);
+    let Ask::Granted(grant) = claim(dir.path(), 9, StepRole::ChampionMerge, None, false) else {
+        panic!("granted");
+    };
+    assert_eq!(
+        server.requests_to(proto::CLAIM_PATH)[0]["daemon_version"],
+        json!(DAEMON_VERSION)
+    );
+    assert_eq!(
+        request_next(dir.path(), 2, &["champion".to_string()]),
+        NextOutcome::Answered {
+            candidates: vec![],
+            epoch_changed: false,
+            queue_age_s: None
+        }
+    );
+    assert_eq!(server.requests_to(proto::NEXT_PATH)[0]["daemon_version"], json!(DAEMON_VERSION));
+
+    note_spawned(dir.path(), "step-champion_merge-9-1", grant);
+    release_with_gate("step-champion_merge-9-1", "noop", Some("skipped"), Some("facts_unread"));
+    let released = server.wait_for(proto::RELEASE_PATH, 1);
+    let r = &released[0];
+    assert_eq!(r["outcome"], json!("noop"), "the outcome word, as before");
+    assert_eq!(r["gate"], json!("facts_unread"));
+    assert_eq!(r["daemon_version"], json!(DAEMON_VERSION));
+    assert!(r.get("kind").is_none(), "time-only: no inputs at that gate");
+    assert!(r.get("fingerprint").is_none());
+}
+
 #[test]
 #[serial]
 fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
@@ -1825,4 +1900,103 @@ fn a_deferring_claim_carries_the_captains_deferral_on_its_grant() {
     };
     let offered = candidates_for_test(&server.url(), &resp).remove(0);
     assert!(offered.grant.lease_deferred());
+}
+
+/// #18047: a reader's `held` read carries the captain's answer back — a
+/// row with its host, step and state, an outright free, or a captain still
+/// rebuilding — and asks nothing else. It feeds no hysteresis: three reads
+/// that fail leave the mode alone.
+#[test]
+#[serial]
+fn a_held_read_carries_the_captains_answer_and_nothing_else() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let row = json!({"server_epoch":"e1","held":true,"host":"worker-a","step":"judge",
+                     "assignment_id":"a-1","state":"granted","grace":false});
+    let server = TestServer::start(move |_, _| (200, row.clone()));
+    enable(dir.path(), &server.url(), true);
+    assert_eq!(
+        held(dir.path(), 7),
+        Some(Held::Row {
+            host: Some("worker-a".to_string()),
+            step: "judge".to_string(),
+            state: HeldState::Granted,
+        })
+    );
+    let sent = &server.requests_to(proto::HELD_PATH)[0];
+    assert_eq!(
+        (sent["item"].as_u64(), sent["repo"].as_str()),
+        (Some(7), Some(repo_of(dir.path()).as_str()))
+    );
+    assert_eq!(sent["host_id"], crate::host_identity::host_identity());
+    assert_eq!(server.requests().len(), 1, "a read asks nothing else");
+
+    // A held row for no host (someone outside fleet mode won the forge).
+    let server = TestServer::start(|_, _| {
+        (
+            200,
+            json!({"server_epoch":"e1","held":true,"step":"builder","assignment_id":"a-2",
+                   "state":"held","grace":false}),
+        )
+    });
+    enable(dir.path(), &server.url(), true);
+    assert_eq!(
+        held(dir.path(), 8),
+        Some(Held::Row {
+            host: None,
+            step: "builder".to_string(),
+            state: HeldState::Held,
+        })
+    );
+    assert!(!held(dir.path(), 8).unwrap().is_free());
+
+    // An outright free, and a captain still rebuilding: two answers.
+    let free =
+        TestServer::start(|_, _| (200, json!({"server_epoch":"e1","held":false,"grace":false})));
+    enable(dir.path(), &free.url(), true);
+    assert_eq!(held(dir.path(), 9), Some(Held::Free));
+    assert!(held(dir.path(), 9).unwrap().is_free());
+    let rebuilding =
+        TestServer::start(|_, _| (200, json!({"server_epoch":"e2","held":false,"grace":true})));
+    enable(dir.path(), &rebuilding.url(), true);
+    assert_eq!(held(dir.path(), 9), Some(Held::Rebuilding));
+    assert!(!held(dir.path(), 9).unwrap().is_free());
+
+    // Not in fleet mode: no call at all.
+    let asked = free.requests_to(proto::HELD_PATH).len();
+    enable(dir.path(), &free.url(), false);
+    assert_eq!(held(dir.path(), 9), None);
+    assert_eq!(free.requests_to(proto::HELD_PATH).len(), asked);
+}
+
+/// #18047: a captain that cannot say — unreachable, from before the read
+/// (`404`), or answering a held row with no step or state — is unknown,
+/// never an item nobody holds. The read feeds no hysteresis: failures leave
+/// the mode alone, and in fallback nothing is asked.
+#[test]
+#[serial]
+fn a_held_read_the_captain_cannot_answer_is_unknown() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let dead = TestServer::dead_url();
+    enable(dir.path(), &dead, true);
+    assert_eq!(held(dir.path(), 7), None);
+    let older = TestServer::start(|_, _| (404, json!({"server_epoch":"e0","error":"not found"})));
+    enable(dir.path(), &older.url(), true);
+    assert_eq!(held(dir.path(), 7), None);
+    let partial = TestServer::start(|_, _| (200, json!({"server_epoch":"e1","held":true})));
+    enable(dir.path(), &partial.url(), true);
+    assert_eq!(held(dir.path(), 7), None);
+    // Three unknowns, one of them a dead captain: not one counts as a failure.
+    assert_eq!(mode(), Mode::Normal);
+
+    // In fallback the heartbeat probes the captain; a reader asks nothing.
+    let five = TestServer::start(|_, _| (503, json!({})));
+    enable(dir.path(), &five.url(), true);
+    for _ in 0..3 {
+        assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
+    }
+    assert_eq!(mode(), Mode::Fallback);
+    assert_eq!(held(dir.path(), 7), None);
+    assert_eq!(five.requests_to(proto::HELD_PATH).len(), 0);
 }

@@ -17,8 +17,65 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #17897**: champion(auto): state merge-risk and gate the merge on recency (#17869)
+- **PR #17903**: ci: widen the Repo Skills guard fetch retry budget (#17902)
+- **PR #17901**: seat-reclaim: reap a branch checkout at an earlier commit of its merged PR
+- **PR #17895**: refactor: move the champion epic-guard maintainer notes out of the shipped prompts (#17871)
+- **PR #17899**: test(lease-ensure): let go of a held publish script on the refusal, not a timer
+- **PR #17898**: bench: add sweep dry-run cells to the role-prompt benchmark
+- **PR #17866**: docs: drop the central 2am/ratification check from ratification-lane.md (#17862)
+- **PR #17864**: fix: attribute scope memory peaks to the claimed issue step
+- **Issue #17869** (closed): champion: state the merge-risk and recency merge criteria in the short contract or a script check
+- **Issue #17902** (closed): ci flake: 'Fetch pinned Repo Skills guard' fails Shell Test Suites (hermetic) on a transient raw.githubusercontent.com 503
+- **Issue #17893** (closed): Seat reclaim never removes a worktree left at an earlier commit of a merged PR, so seat disks fill
+- **Issue #17871** (closed): champion: move champion-epic-guard-invariants.md out of the role prompts into docs/
+- **Issue #17894** (closed): test flake: cli::lease_ensure::tests::a_publish_script_a_sibling_is_still_writing_is_waited_for fails on Rust Unit Tests (1/4)
+- **Issue #17870** (closed): bench: add a sweep cell to the role-prompt benchmark
+- **Issue #17862** (closed): ratification-lane.md: drop the central 2am/ratification check, removed from 2am in 2am#10320
+- **Issue #17836** (closed): OpenCode Builder steps often stop at the model's output cap (202 in 24 h)
+- **Issue #17817** (closed): ci-daily: a branch dispatch opens and closes the main-branch tracking issues
+- **Issue #16276** (closed): [title redacted]
+
 ### 2026-12-25
 
+- **PR #17706**: fix(seat-reclaim): keep checkouts Git resolves to another directory
+- **PR #17861**: observability: one telemetry record per fleet-sync pass (loom.fleet.sync)
+- **PR #17859**: fix: keep a finished ratification review when GitHub reads are shed, and post it later
+- **PR #17853**: fix: a stage step draws roleDraw attempt 1, not the role tick's attempt (#17838)
+- **PR #17852**: fix: deny unbounded disk-wide find commands (#17847)
+- **PR #17856**: fix: write one pending merge-authorization status per group head (#17850)
+- **PR #17846**: ci: cap the total size of the prompts and skills
+- **PR #17845**: fix: keep a Judge step's outcome line as its final reply
+- **PR #17849**: fix: keep the candidate generator's broken-pipe errors off stderr (#17844)
+- **PR #17839**: docs: decide no-go on roleDraw escalation by outcome reason (#14235)
+- **PR #17843**: Raise OpenCode's 32000 output cap to 65536 for zai-coding-plan launches
+- **PR #17840**: docs: inventory who still reads each long role prompt
+- **PR #17835**: guide: publish WORK_LOG/WORK_PLAN about once a day, in one PR
+- **Issue #17693** (closed): Seat pass can delete edits in a clone whose core.worktree points elsewhere
+- **Issue #17854** (closed): observability: one telemetry record per fleet-sync pass, so a failed fleet-store read is queryable even without a forge call
+- **Issue #17855** (closed): Ratification lane: keep a finished review when GitHub reads are shed, and post it later
+- **Issue #17838** (closed): A stage step draws the role tick's roleDraw attempt, though the docs say it always draws attempt 1
+- **Issue #17847** (closed): Agent sessions run disk-wide find commands that walk until the tool timeout
+- **Issue #17850** (closed): merge-queue: unchanged-state pending re-posts spend the github-write daily statuses cap
+- **Issue #17715** (closed): Add a CI total size budget for prompts and skills
+- **Issue #17823** (closed): [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
+- **Issue #17844** (closed): test flake: test-locate-daemon-bin.sh HOME-unset repo-local tier assertions fail with 'echo: write error: Broken pipe'
+- **Issue #14235** (closed): Design: let a roleDraw attempt table escalate on named outcome reasons, once #14233 has data
+- **Issue #17714** (closed): Retire the long role prompts, or record why each one stays
+- **Issue #17573** (closed): Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch
+- **Issue #16738** (closed): observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity
+- **Issue #16591** (closed): Attribute and fix sustained anonymous memory growth in the Linux daemon
+- **Issue #15254** (closed): Live-verify the fleet curation broker route on a real curation/notification event
+- **Issue #14947** (closed): Live baseline: record one real off-tick seat-reclaim walk (per-seat elapsed and outcome)
+- **Issue #14841** (closed): Judge steps on Claude often run about 8 minutes and end with no outcome line; the ledger then classes them from a post-state probe that fails
+- **Issue #13521** (closed): Builder: reduce OpenCode steps that exit cleanly without an outcome line
+- **Issue #17687** (closed): Ratification lane: 65% of sessions end verdict_invalid and post nothing (from #16859)
+- **Issue #17577** (closed): Route role agents' plain-gh reads off the writer credential
+- **Issue #17466** (closed): Champion runner ships aged-holds instructions with a daemon that lacks the command
+- **Issue #16592** (closed): Export current daemon process RSS in bytes for each host
+- **Issue #14560** (closed): Work-finder completion gaps leave the Fleet queue stale
 - **Issue #17321** (closed): guard-destructive-generic.sh: a write INSIDE a same-command function body is judged against the pre-cd cwd (f() { cd ~; echo hi > f; }; f allows) (worktree confinement)
 - **Issue #17170** (closed): guard-destructive-generic.sh: the write scan reads an arithmetic shift '<< word' as a heredoc opener, so a later line equal to the operand hides the write after it (worktree confinement)
 - **PR #17830**: fix(tokens_pool): release a benched account when its weekly usage was reset
@@ -4318,73 +4375,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **Issue #10802** (closed): General cleanup: reap agent process residue (dev servers, orphaned children) after any agent exit
 - **Issue #11708** (closed): Review merged flow changes (09-29 → 10-13) with evidence; revert or simplify per change
 - **PR #13262**: build(deps): Bump @hono/node-server from 2.0.12 to 2.1.5 in /mcp-loom
-
-### 2026-10-28
-
-- **PR #13260**: test: share assert_grep/assert_no_grep via tests/lib/assert.sh
-- **Issue #13258** (closed): Move duplicated assert_grep/assert_no_grep from 30 test suites into lib/assert.sh
-- **PR #13257**: fix: honor LOOM_LEASE_TTL_MINUTES in lease ensure reuse check
-- **Issue #13255** (closed): lease ensure reuse check hardcodes 15m TTL instead of honoring LOOM_LEASE_TTL_MINUTES
-- **PR #13253**: fix: reuse orchestrator's live lease in lease ensure and name released renewers
-- **Issue #13252** (closed): In-session sweep lease friction: worktree.sh double-publishes, lease release stops the sweep's renewer, backgrounded renewers die
-- **PR #13250**: docs: correct auto-unpin counter wording to match actual reset points
-- **PR #13249**: fix: bound lease and builder-outcome comment growth per issue
-- **PR #13247**: feat: pass <!-- loom:tracker --> issues silently in the step classifier
-- **Issue #13246** (closed): Auto-unpin failure counter is never reset on a successful spawn (not strictly consecutive)
-- **Issue #13245** (closed): Bound lease/outcome comment volume per issue (GitHub 2,500-comment cap)
-- **Issue #13244** (closed): Work finder draws gap-to-T1 tracker issues as work: lease-comment loops (one tracker hit GitHub's 2,500-comment cap)
-- **PR #13242**: fix(tokens): count attributed exhaustion marks toward auto-unpin
-- **PR #13241**: refactor(mcp-loom): make get_heartbeat daemon-only
-- **Issue #13195** (closed): Dead auto-unpin: failure_counts::record_failure has no production caller
-- **Issue #13198** (closed): Remove retired desktop console-log fallback from get_heartbeat
-- **PR #13224**: docs: stop in-session sweep gates misreading the sweep's own activity
-- **PR #13220**: feat(champion): narrow resync waiver to non-gate files, close superseded resyncs
-- **PR #13213**: refactor: remove forked installer sync-labels.sh in favour of installed copy
-- **Issue #13222** (closed): In-session /loom:sweep: verdict and claim gates misfire because all agents share the operator's GitHub account
-- **Issue #13148** (closed): Remove scripts/install/sync-labels.sh: installer can call the installed defaults copy instead of a 427-line fork
-- **Issue #12945** (closed): Champion: let a resync PR that is byte-identical to a released tag skip the kept-set hold; close superseded resyncs
-- **PR #13223**: chore(harness): track latest CLIs — codex 0.164.0→0.165.0 opencode 1.19.4→1.19.5
-- **PR #13236**: chore: remove stale quickstart labels.yml copies
-- **Issue #13234** (closed): Remove stale quickstart labels.yml copies (3 files, drifted from canonical)
-- **PR #12522**: fix: shed reads on failed roster load, withdraw evidence-free 404s briefly
-- **Issue #12511** (closed): Readers: a failed roster load still routes reads to the writer; evidence-free 404 withdrawal is an hour (follow-up to #12412)
-- **PR #13233**: feat: split fleet.autoApply into per-write flags
-- **Issue #13228** (closed): fleet.autoApply: gate everything beyond roster registration behind its own flag
-- **Issue #9508** (closed): forge polling: ADR-0021 amendment step 3 — cross-host dedup (one host polls a repo, the others reuse the answer)
-
-### 2026-10-27
-
-- **PR #13231**: refactor: consolidate /proc/meminfo parsers in loom-daemon
-- **Issue #13230** (closed): Consolidate four /proc/meminfo parsers in loom-daemon into one
-- **PR #13227**: feat: sample daemon-root checkout lag and dirt as checkout.freshness
-- **PR #13225**: feat: derive issue-phase claim state from lease records
-- **Issue #12186** (closed): Issue-phase claim_state from the lease: delete label-age inference (slice of #11118)
-- **Issue #8570** (closed): Guard: refuse a build/scratch dir assignment that resolves onto a tmpfs mount (upstream PR to rjwalters/repo, split from #8512)
-- **PR #12780**: refactor: stop planning automatic merge-order holds between independent PRs
-- **Issue #13021** (closed): Rollout and latency evidence for captain work requests (split from #12817)
-- **Issue #12775** (closed): Simplify merge ordering: retire automatic soft holds while preserving explicit dependencies
-- **Issue #10472** (closed): [Parent #10470] Follow-up A: Provider-side authority map, independent approval/promotion boundary, Latest-promotion protection
-- **Issue #12344** (closed): Flow-change evidence review (#11708 slice B): verdict/merge gates and merge sequencing
-- **Issue #11706** (closed): Hold: flow-changing requests pending operator ruling (2026-10-13)
-- **PR #13218**: fix: chunk pick.decision at the 16 KB ingest cap instead of exporting a summary
-- **Issue #12973** (closed): Daemon role-run records (6–116 KB) leave SigNoz: archive to S3, keep a bounded summary log
-- **PR #13215**: refactor: remove never-populated QualityMetrics fields
-- **Issue #13163** (closed): Remove never-populated QualityMetrics fields (pr_approved, rework_count, human_rating): always None
-- **Issue #12975** (closed): pick.decision payload archive: S3 sink keyed by tick_id (depends on #12974)
-- **Issue #13026** (closed): Champion: make per-repo merge concurrency a runtime tunable, and take hold re-reads out of the merge lane
-- **Issue #11113** (closed): Umbrella: guard hooks parse shell commands ad hoc — false denies and fail-open gaps (17 bugs)
-
-### 2026-10-26
-
-- **PR #13207**: build(deps): Bump the cargo-minor-patch group across 1 directory with 4 updates
-- **PR #13206**: build(deps-dev): Bump the npm-minor-patch group across 1 directory with 2 updates
-- **PR #13201**: fix: keep Champion pin and facts files out of .git
-- **Issue #13200** (closed): Champion pin/facts still refused after #13181: Repo Skills' guard-destructive.sh blocks .git writes; move them to a temp dir
-- **PR #13202**: test: reuse common hermetic_git/git in four worktree differential tests
-- **Issue #13085** (closed): Consolidate 20 copy-pasted git() test helpers into loom-daemon/tests/common
-- **PR #13151**: test: fold per-file git/hermetic helpers into common::git
-- **PR #13197**: feat: dispatch isolated EE and market ratification review sessions
-- **Issue #13189** (closed): Ratification lane: two isolated key-review sessions with pinned instructions
 
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
 

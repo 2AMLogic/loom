@@ -1296,7 +1296,7 @@ fn the_step_tick_runs_the_intake_reconcile_for_every_root() {
     );
 
     // The overlap gate's view of a workspace (#9781): each item's surface, and
-    // the surface the in-flight and `loom:building` items occupy.
+    // the surface the live claims occupy; the label alone does not (#17938).
     let surface = |paths: &[&str]| {
         Some(
             paths
@@ -1348,11 +1348,8 @@ fn the_step_tick_runs_the_intake_reconcile_for_every_root() {
     );
     assert_eq!(
         surfaces.occupied,
-        ["b.rs", "c.rs", "shared.rs"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<BTreeSet<_>>(),
-        "a `loom:building` item and a live claim occupy"
+        BTreeSet::from(["c.rs".to_string()]),
+        "a live claim occupies; a `loom:building` label alone does not"
     );
     assert_eq!(surfaces_of(&[], &claims), Surfaces::default());
 }

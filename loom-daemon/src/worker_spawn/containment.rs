@@ -299,6 +299,9 @@ const HOST_ONLY_ENV: &[&str] = &[
     "LOOM_NATIVE_TOOLS_DIR",
     "LOOM_NATIVE_GUARD_DIR",
     "LOOM_DAEMON_LOG",
+    // #18035: host paths for the host's step scratch.
+    "LOOM_STEP_SCRATCH_DIR",
+    "LOOM_HOST_TMPDIR",
     "LOOM_SPAWN_CONTAINERIZED",
     "LOOM_WORKSPACE",
 ];

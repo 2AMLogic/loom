@@ -43,22 +43,27 @@ fn run(mut c: Command, stdin: Option<&str>) -> Output {
 /// Run both binaries with the same args/stdin/cwd and assert identical stdout
 /// and exit code; returns the tools output.
 fn parity(args: &[&str], stdin: Option<&str>, cwd: &Path, home: &Path) -> Output {
-    let t = run(
-        {
-            let mut c = base(TOOLS, home, cwd);
-            c.args(args);
-            c
-        },
-        stdin,
-    );
-    let d = run(
-        {
-            let mut c = base(DAEMON, home, cwd);
-            c.args(args);
-            c
-        },
-        stdin,
-    );
+    parity_env(args, &[], stdin, cwd, home)
+}
+
+/// [`parity`] with the same extra environment variables set on both binaries.
+fn parity_env(
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin: Option<&str>,
+    cwd: &Path,
+    home: &Path,
+) -> Output {
+    let go = |bin: &str| {
+        let mut c = base(bin, home, cwd);
+        c.args(args);
+        for (key, value) in env {
+            c.env(key, value);
+        }
+        run(c, stdin)
+    };
+    let t = go(TOOLS);
+    let d = go(DAEMON);
     assert_eq!(t.status.code(), d.status.code(), "exit code differs for {args:?}");
     assert_eq!(
         String::from_utf8_lossy(&t.stdout),
@@ -4160,6 +4165,9 @@ fn forge_reaching_reads_fail_identically_without_a_credential() {
 
 #[test]
 fn config_inspection_matches_loom_daemon() {
+    use loom_daemon::session_scratch::ROOT_ENV;
+    use loom_daemon::worktree_reaper::WORKTREE_REAPER_DISK_WARN_ENV;
+
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
 
@@ -4177,7 +4185,53 @@ fn config_inspection_matches_loom_daemon() {
 
     // `guards`: the status report (a diagnostic, always exit 0) and the
     // remote-exec classifier agree byte for byte.
-    parity(&["guards", "status", "--json"], None, cwd, cwd);
+    //
+    // The report quotes the scratch volume's free GB, which each process
+    // probes live, and that reading decides the `SCRATCH-ROOT-LOW-DISK`
+    // warning (#17911): two processes a moment apart read different numbers.
+    // The scratch root is pinned for both binaries instead, so nothing live
+    // reaches the compared bytes.
+    let status = |env: &[(&str, &str)]| {
+        let out = parity_env(&["guards", "status", "--json"], env, None, cwd, cwd);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let warns = |report: &serde_json::Value, headline: &str| {
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["headline"] == headline)
+    };
+
+    // A refused root is never probed: the reading is unknown and the warning
+    // is `SCRATCH-ROOT-REJECTED`, never the low-disk one.
+    let report = status(&[(ROOT_ENV, "relative/scratch")]);
+    assert_eq!(
+        (&report["scratch"]["root"], &report["scratch"]["free_gb"]),
+        (&serde_json::Value::Null, &serde_json::Value::Null)
+    );
+    assert!(warns(&report, "SCRATCH-ROOT-REJECTED"));
+    assert!(!warns(&report, "SCRATCH-ROOT-LOW-DISK"));
+
+    // On Linux procfs reports zero space free without allocating any, so the
+    // reading is a fixed `0` below the pinned floor: the low-disk warning and
+    // its figure are compared byte for byte.
+    if cfg!(target_os = "linux") {
+        let volume = tempfile::tempdir().unwrap();
+        let root = volume.path().join("proc");
+        std::os::unix::fs::symlink("/proc", &root).unwrap();
+        assert_eq!(loom_daemon::disk_headroom::path_free_gb(&root), Some(0));
+        let report = status(&[
+            (ROOT_ENV, root.to_str().unwrap()),
+            (WORKTREE_REAPER_DISK_WARN_ENV, "1"),
+        ]);
+        assert_eq!(report["scratch"]["root"], serde_json::json!(root));
+        assert_eq!(report["scratch"]["free_gb"], 0);
+        assert_eq!(report["scratch"]["warn_free_gb"], 1);
+        assert!(warns(&report, "SCRATCH-ROOT-LOW-DISK"));
+        assert!(!warns(&report, "SCRATCH-ROOT-REJECTED"));
+    }
     parity(
         &[
             "guards",

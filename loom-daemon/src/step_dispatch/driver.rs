@@ -111,8 +111,9 @@ pub fn shape_pool(
 }
 
 /// The same-tick file-overlap gate's view of a listed workspace (#9781,
-/// #17750): every item's `## Affected Files` paths, and the surface the
-/// repo's in-flight and `loom:building` items occupy. Pure.
+/// #17750): every item's `## Affected Files` paths, and the surface this
+/// host's live claims in the repo occupy. The `loom:building` label alone
+/// does not occupy: an issue keeps it while its PR is open (#17938). Pure.
 pub fn surfaces_of(inputs: &[DrawInput], claims: &DrawClaims) -> Surfaces {
     let mut surfaces = Surfaces::default();
     for input in inputs {
@@ -123,12 +124,7 @@ pub fn surfaces_of(inputs: &[DrawInput], claims: &DrawClaims) -> Surfaces {
             continue;
         };
         surfaces.surfaces.insert(number, surface.clone());
-        let occupying = claims.items.contains(&number)
-            || input
-                .labels
-                .iter()
-                .any(|l| l == crate::work_finder::BUILDING_LABEL);
-        if occupying {
+        if claims.items.contains(&number) {
             surfaces.occupied.extend(surface.iter().cloned());
         }
     }
@@ -472,22 +468,20 @@ impl SpawnContext {
             Ok(_) => SpawnResult::Spawned,
             Err(e) => {
                 let reason = refusal_reason(&e);
-                if let Some(secs) = e
+                if let Some((refusal, secs)) = e
                     .downcast_ref::<StepRefusal>()
                     .filter(|r| {
                         r.reason == super::tick::REFUSAL_CAPTAIN_COOLDOWN
                             || r.reason == super::tick::REFUSAL_SKIPPED_UNCHANGED
                     })
-                    .and_then(|r| r.hold_secs)
+                    .and_then(|r| r.hold_secs.map(|secs| (r, secs)))
                 {
                     lock(registry).arm_captain_hold(
                         request.item,
                         request.role,
                         secs,
                         request.inputs.as_ref(),
-                        e.downcast_ref::<StepRefusal>()
-                            .and_then(|r| r.captain.as_ref())
-                            .and_then(|captain| captain.hold_kind),
+                        refusal.captain.as_deref(),
                     );
                 }
                 // #13746: a confirmed writer rate limit arms its route hold,
@@ -1245,6 +1239,14 @@ impl StepDriver {
             self.note_champion_gate(&repo, gates, |pr, gate| {
                 log::info!("work_finder: {repo}: #{pr} {gate}");
             });
+        }
+        report.dirty_seats_skipped = crate::tokens_pool::private_workspace::take_dirty_seat_skips();
+        if report.dirty_seats_skipped > 0 {
+            log::info!(
+                "work_finder: step tick: {} seat(s) skipped as remembered dirty since the last \
+                 tick (#18060)",
+                report.dirty_seats_skipped
+            );
         }
         report.gather = Some(gather);
         report.discovery = Some(snapshot.stats());
