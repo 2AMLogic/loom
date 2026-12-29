@@ -545,6 +545,33 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `reaper.removal` span (`kind = "target"`, path `<checkout>/target`) and is
   counted with scratch. Other target names, `target/<triple>/`, and the shared
   `/workspace/cache/target` are left alone.
+- **Step scratch under `work/`, `pytest` trees, and the `uv` cache** (#17445).
+  After the volume inventory succeeds, the scratch sweep also removes idle
+  `<role>-<n>.<rand>` directories directly under `work/` (matching a known Loom
+  role and a 6- or 8-character alphanumeric scratch suffix containing a letter)
+  when every descendant is past `maxAgeHours` and the directory neither
+  overlaps a registered checkout nor carries Git metadata. Idle
+  `pytest-of-<user>/` trees under `cache/`, `work/` and `/tmp` (up to depth 3,
+  with pytest's numbered-run layout and outside every registered checkout) are
+  removed whole (`kind = "pytest"`), standalone fixture `.git` directories
+  included; a `.git` serving an external checkout, a bare repository, a
+  gitfile, or an unreadable repository keeps the tree, and bytes freed on `/tmp`
+  are reported in `tmp_pytest_bytes` so tmpfs cleanup alone never signals
+  seat-volume disk relief. When `uv` resolves on `PATH` and `cache/uv` is a
+  real non-checkout directory carrying a valid `CACHEDIR.TAG`, unlocked `.lock`,
+  and only `uv`'s own root files and known versioned bucket families, the pass
+  runs `uv cache prune --offline --cache-dir <cache/uv>` under a bounded
+  timeout (`uv_cache_bytes`); missing `uv`, missing `cache/uv`, lock
+  contention, or a failed prune is a quiet no-op.
+- **Unrecorded checkouts** (#17848). A checkout a session left under `work/`
+  with no identity record, or under a name that cannot have one, is left in
+  place with every worktree it registers, and the rest of the seat is still
+  reclaimed. It is reported with the kept checkouts as `clone identity record
+  missing; left in place, and no clone is removed whole`. It may borrow a
+  recorded clone's object store, so while one exists the pass removes no clone
+  whole and sweeps no abandoned removal. Working trees are still evicted: `.git`
+  stays. One that Git cannot list completely, that Git resolves to another
+  directory, or whose path is not UTF-8, still stops the pass.
 - **Whole idle clone removal** (#16145). An additional clone whose tree an
   earlier pass evicted (`.git/info/loom-tree-evicted` still present) and whose
   last preparation is older still — at least
@@ -575,10 +602,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   link looked up on the way, including a linked `objects`, `pack` or
   `info` and linked loose objects. A bare directory with a `commondir`
   file is read through the common directory it names, preserving any links
-  needed to reach the file. Step scratch and a generated Cargo folder
-  holding such a path are kept as well. Scratch cleanup enumerates only a
-  real `cache/` directory, and no step scratch goes while a bare repository
-  cannot be read. A clone holding any of those is kept as `object store borrowed
+  needed to reach the file. Step scratch, a `pytest-of-<user>` tree and a
+  generated Cargo folder holding such a path are kept as well, and one such
+  path under `cache/uv` skips the `uv` prune. Scratch cleanup enumerates only
+  a real `cache/` directory. A clone holding any of those is kept as `object store borrowed
   by a bare repository (<work/name>) (<work/slug>)`; the sweep of an
   abandoned removal leaves a `work/.removing-<slug>` holding one in place
   too. A linked worktree is kept when either its checkout or its Git

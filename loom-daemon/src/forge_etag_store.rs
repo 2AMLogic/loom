@@ -505,9 +505,13 @@ fn run_fetch_with(
         .execute()
     {
         Ok(GhCompletion::Captured(Completion::Exited(out))) => out,
-        // #12074: the tick deadline passed; nothing was sent.
         Ok(GhCompletion::Shed { until, .. }) => return Err(anyhow::Error::new(ReadShed { until })),
-        Ok(GhCompletion::DeadlineReached) => return Err(anyhow::Error::new(TickDeadlineReached)),
+        // #12074: the tick deadline passed; nothing was sent. #18027: or it
+        // cut the read off, which is no `FetchTimedOut`: that one counts
+        // against the gateway and is rerun on the readers.
+        Ok(GhCompletion::DeadlineReached | GhCompletion::DeadlineCut { .. }) => {
+            return Err(anyhow::Error::new(TickDeadlineReached))
+        }
         Ok(_) => {
             return Err(anyhow::Error::new(FetchTimedOut {
                 url: url.to_string(),

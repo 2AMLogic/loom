@@ -48,7 +48,7 @@ use file_ops::{clean_managed_dir, copy_dir_with_report, verify_copied_files, Tem
 use post_init::{find_overbroad_loom_patterns, generate_manifest, write_install_metadata};
 use repo_owned::{migrate_repo_owned_to_project, OwnershipBoundary};
 use retired::cleanup_retired_files;
-use scaffolding::setup_repository_scaffolding;
+use scaffolding::{install_agent_skills, setup_repository_scaffolding};
 
 // Re-export public types and functions
 pub use git::is_loom_source_repo;
@@ -313,6 +313,9 @@ pub fn initialize_workspace_with_mode(
     // stub lands would leave a fresh install's `.gitignore` without them
     // until the next update.
     setup_repository_scaffolding(workspace, &defaults, force, &mut report)?;
+    // Only copy installs materialize agent skills. Linked installs deliver
+    // them through the channel's skills link.
+    install_agent_skills(&defaults, workspace, &mut report)?;
     update_gitignore(workspace)?;
 
     // Post-condition for the `defaults/.loom/` walk above (#9123). Run AFTER

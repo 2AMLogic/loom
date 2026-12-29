@@ -18,7 +18,10 @@
 //! is in force, every [`AccessIntent::Read`](super::AccessIntent::Read) the
 //! `gh` facade runs:
 //!
-//! - is bounded by the time left: its own timeout is clamped to it;
+//! - is bounded by the time left: its own timeout is clamped to it, and a
+//!   read killed at a clamped timeout completes as
+//!   [`GhCompletion::DeadlineCut`](super::GhCompletion::DeadlineCut), which
+//!   counts against nobody (#18027);
 //! - once the deadline has passed, is not sent at all: it completes as
 //!   [`GhCompletion::Shed`](super::GhCompletion::Shed), "no answer", which
 //!   every caller already treats as a failed read (a listing falls back to its

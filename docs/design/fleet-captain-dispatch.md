@@ -118,6 +118,7 @@ What the captain is **not**: an owner of work, a forge writer, or a second lease
 |---|---|---|
 | `POST /v1/heartbeat` | 1 | The host's live set, free slots and runnable roles. The server rebuilds its table from these. |
 | `POST /v1/write-permit` | #17578 | A content-creating write that stays direct asks for its permit, through the one gate a claim's lease comment passes. |
+| `POST /v1/role-pass`, `/v1/role-pass-done` | #18026 | One Champion or Guide pass per fleet for an unchanged queue: the captain keeps, per repo and role, the fingerprint of the last successful pass (standing for 6 h) and the passes in flight (35 min), in memory. A worker with no answer runs the pass. |
 | `POST /v1/claim` | 1 | "May I claim this item I drew?" Grant or refuse. |
 | `POST /v1/refuse` | 1 | The worker's pre-check or forge claim refused a granted item. |
 | `POST /v1/release` | 1 | The step ended. |

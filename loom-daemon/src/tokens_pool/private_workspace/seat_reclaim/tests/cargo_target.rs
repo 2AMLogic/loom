@@ -707,6 +707,8 @@ fn free_directly(clone: &Path, entry: repository::WorktreeEntry) -> String {
         }],
         bare_registrations: BTreeSet::new(),
         borrowed: Default::default(),
+        unattributed: Vec::new(),
+        has_unresolved_locked_checkout: false,
     };
     let rule = IdleRule {
         max_age_secs: 86_400,
@@ -824,4 +826,89 @@ fn scratch_and_cargo_cleanup_keep_what_a_bare_repository_needs() {
     assert!(in_scratch.is_dir() && in_target.is_dir(), "{outcome:?}");
     assert!(!path.join("target/debug/deps").exists(), "{outcome:?}");
     assert_eq!(raw_git(&bare, &["cat-file", "-t", "HEAD"]), "commit");
+}
+
+/// AC 1 & AC 4 (#17445): preserved detached-HEAD `pr-<N>` worktrees under
+/// `<clone>/.loom/worktrees/<slug>/*/target` (both in the primary `repo` and in
+/// an additional `work/<slug>` clone) have their content-verified Cargo build
+/// folders reaped with `kind == "target"`, while the detached worktree, its
+/// checkout, its parent clone, and both tracked and untracked user files stay.
+#[test]
+fn preserved_detached_pr_worktrees_lose_idle_cargo_targets_and_keep_checkouts_and_user_files() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    ignore(&volume, ".loom/worktrees/\ntarget/\n");
+    let slug = "acme-widget-01234567";
+    let (extra_clone, extra_record, _) = volume.additional_clone(slug);
+    std::fs::write(extra_clone.join(".git/info/exclude"), ".loom/worktrees/\ntarget/\n").unwrap();
+    set_mtime(&extra_record, Utc::now() - Duration::days(40));
+
+    let mut preserved_files = Vec::new();
+    for (clone, wt_rel) in [
+        (volume.repo(), ".loom/worktrees/repo/pr-9"),
+        (extra_clone.clone(), &format!(".loom/worktrees/{slug}/pr-42")),
+    ] {
+        let wt = clone.join(wt_rel);
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        raw_git(&clone, &["worktree", "add", "--detach", wt.to_str().unwrap()]);
+        build(&wt.join("target"));
+        let binary = put(&wt.join("target/debug/app-bin"), WORK);
+        let target_note = put(&wt.join("target/review-notes.md"), WORK);
+        let user_note = put(&wt.join("handback.md"), WORK);
+        let tracked = wt.join("fixture");
+        preserved_files.extend([wt.clone(), binary, target_note, user_note, tracked]);
+    }
+
+    let first = pass(&volume, true);
+    assert_eq!(targets_freed(&first), 2, "{first:?}");
+    assert_eq!(first.worktrees_removed, 0, "detached pr-<N> worktrees stay: {first:?}");
+    assert_eq!(first.trees_removed + first.clones_removed, 0, "clone with worktree stays");
+    assert!(
+        first
+            .preserved
+            .iter()
+            .filter(|r| r.as_str() == "detached HEAD (unnamed work)")
+            .count()
+            == 2,
+        "{first:?}"
+    );
+    let mut paths: Vec<_> = first
+        .removed
+        .iter()
+        .map(|item| {
+            assert_eq!(item.kind, "target");
+            item.path.as_str()
+        })
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "repo/.loom/worktrees/repo/pr-9/target",
+            "work/acme-widget-01234567/.loom/worktrees/acme-widget-01234567/pr-42/target",
+        ]
+    );
+
+    // A second pass still preserves both worktrees and every user file.
+    let second = pass(&volume, true);
+    assert_eq!(targets_freed(&second), 0);
+    assert_eq!(second.worktrees_removed, 0);
+    for kept in &preserved_files {
+        assert!(kept.exists(), "{} must survive across passes", kept.display());
+    }
+    for (clone, wt_rel) in [
+        (volume.repo(), ".loom/worktrees/repo/pr-9"),
+        (extra_clone, &format!(".loom/worktrees/{slug}/pr-42")),
+    ] {
+        for profile in ["debug", "release"] {
+            for folder in [".fingerprint", "build", "deps", "incremental"] {
+                assert!(!clone
+                    .join(wt_rel)
+                    .join("target")
+                    .join(profile)
+                    .join(folder)
+                    .exists());
+            }
+        }
+    }
 }

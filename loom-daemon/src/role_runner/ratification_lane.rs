@@ -3209,6 +3209,8 @@ impl TickOutcome {
 
 /// Log the tick and emit its span (when spans are exported on this host).
 fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
+    #[cfg(test)]
+    super::fleet_pass::tests::note_ratification(root);
     log::info!(
         "ratification_lane: tick root={} source={source} reason={} selected={} skipped={} ran={} posted={} unreadable={} withheld={} superseded={} capped={} deferred={} settled={} read={}",
         root.display(),

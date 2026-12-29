@@ -149,7 +149,9 @@ impl Fault {
 }
 
 /// Classify a failed gateway attempt from its output. A timeout has none;
-/// callers treat it as [`Fault::Rerun`].
+/// callers treat it as [`Fault::Rerun`], unless the tick deadline imposed it
+/// ([`crate::gh_invocation::GhCompletion::DeadlineCut`], #18027): that one
+/// is kept from [`escalate`] altogether.
 #[must_use]
 pub fn fault(
     response: Option<&crate::forge_listing::HttpResponse>,
