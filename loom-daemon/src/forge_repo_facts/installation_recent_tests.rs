@@ -102,11 +102,11 @@ fn a_refusal_makes_the_listing_unavailable_at_once() {
     }
 }
 
-/// The same when the refusal meets the refetch after a re-mint: the kept
-/// listing is not stood in, and the credential is not taken for a user token.
+/// A local login prompt and an HTTP refusal both leave the kept listing
+/// unavailable when the credential is checked again after a re-mint.
 #[test]
-fn a_refused_refetch_after_a_forget_has_no_stand_in() {
-    for mode in ["unauthorized", "forbidden", "suspended"] {
+fn an_unauthenticated_or_refused_refetch_after_a_forget_has_no_stand_in() {
+    for mode in ["logged_out", "unauthorized", "forbidden", "suspended"] {
         let env = Env::new(&[]);
         let (fake, cred) = verified(&env);
         forget(&cred);

@@ -400,6 +400,9 @@ notes = "Per credential, conditional per page (If-None-Match), revalidated at mo
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_repo_facts/installation.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/forge_repo_facts/installation/failure.rs"
 
 [[operation]]
 id = "repo.create-and-clone"

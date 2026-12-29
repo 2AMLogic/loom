@@ -16,7 +16,8 @@ use crate::forge_repo_facts::test_support::Env;
 /// — only page 2 fails / `limited` — a primary rate limit whose reset is the
 /// `reset` file / `limited_bare` — the same with no rate-limit headers /
 /// `forbidden` — a `403` that is neither / `unauthorized` — a `401` /
-/// `suspended` — a suspended installation / `offline` — no HTTP response /
+/// `suspended` — a suspended installation / `logged_out` — CLI login prompt /
+/// `offline` — no HTTP response /
 /// `failpage3` — only page 3 fails / `hangpage3` — page 3 never answers /
 /// `hangpage3once` — only its first read hangs / `raced` — another process
 /// publishes the `winner` file as `store` while this read fails), `page1` /
@@ -48,6 +49,7 @@ case "$*" in
       unauthorized) echo "gh: Bad credentials (HTTP 401)" >&2; printf 'HTTP/2.0 401 Unauthorized\r\n\r\n{{"message":"Bad credentials"}}'; exit 1 ;;
       suspended) echo "gh: This installation has been suspended (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\n\r\n{{"message":"This installation has been suspended"}}'; exit 1 ;;
       offline) echo "error connecting to api.github.com" >&2; exit 1 ;;
+      logged_out) echo "To get started with GitHub CLI, please run: gh auth login" >&2; exit 1 ;;
       raced) cp "$D/winner" "$(cat "$D/store")"; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;;
       failpage3) case "$*" in *"page=3"*) echo "gh: Server Error (HTTP 502)" >&2; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;; esac ;;
       hangpage3) case "$*" in *"page=3"*) exec sleep 30 ;; esac ;;
