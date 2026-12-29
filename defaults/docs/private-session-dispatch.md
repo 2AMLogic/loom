@@ -544,7 +544,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   reason in the reclaim pass's preserved list. Each freed target is one
   `reaper.removal` span (`kind = "target"`, path `<checkout>/target`) and is
   counted with scratch. Other target names, `target/<triple>/`, and the shared
-  `/workspace/cache/target` are left alone.
+  `/workspace/cache/target` are left alone. The shared target is bounded at
+  each step's end instead (#18035): see "Per-step scratch and step-end
+  removal" in [`daemon-reference.md`](daemon-reference.md).
 - **Step scratch under `work/`, `pytest` trees, and the `uv` cache** (#17445).
   After the volume inventory succeeds, the scratch sweep also removes idle
   `<role>-<n>.<rand>` directories directly under `work/` (matching a known Loom

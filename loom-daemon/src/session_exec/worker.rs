@@ -248,6 +248,12 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
                 scratch.remove();
             }
             drop(job_tokens);
+            // Not after a cancel: the host gives the acknowledgement below a
+            // few seconds, and deleting a large tree can take longer. The
+            // next step's end bounds it.
+            if !cancelled {
+                bound_seat_target();
+            }
             clean_step_scratch(&crate::forge_etag_store::host_tmp_base(), invocation_start);
             std::io::stderr().write_all(&ack(&args.id))?;
             return Ok(if cancelled {
@@ -301,6 +307,21 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             })?;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// #18035: bound the seat's shared Cargo target. Only for an exec the host
+/// named a step (it sent a scratch directory) whose session builds there.
+fn bound_seat_target() {
+    let var = |name: &str| std::env::var(name).ok();
+    if var(STEP_SCRATCH_ENV).is_none()
+        || var("CARGO_TARGET_DIR").as_deref() != Some(seat_target::TARGET_DIR)
+    {
+        return;
+    }
+    let target = std::path::Path::new(seat_target::TARGET_DIR);
+    if let Some(line) = seat_target::bound_at_step_end(target, &var).log_line(target) {
+        eprintln!("session-exec: {line}");
     }
 }
 

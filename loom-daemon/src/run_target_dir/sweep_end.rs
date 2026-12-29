@@ -1,4 +1,5 @@
-//! Remove a daemon sweep's run dir when the sweep ends (issue #11031).
+//! Remove a daemon sweep's run dir when the sweep ends (issue #11031), and
+//! its step scratch ([`crate::step_scratch`], issue #18035).
 //!
 //! A role-runner tick removes its own dir at run end ([`super::RunDirGuard`]).
 //! A daemon sweep had nothing equivalent: `worker_spawn` derives the dir
@@ -35,8 +36,19 @@
 //! The removal runs on a detached thread, never under the registry lock: a
 //! 26 GB tree takes seconds to unlink, and the group may need a moment to
 //! drain after a cancel's SIGKILL.
+//!
+//! # Bytes on the step span
+//!
+//! The thread reports how much the dirs that passed every gate hold, once it
+//! has measured them and before it unlinks them. A step's end takes that
+//! report ([`take_step_bytes`]) for its `loom.sweep` close, waiting at most
+//! [`SPAN_WAIT`]; a report that is not ready leaves the close without the
+//! attributes, never with a zero.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Removal;
@@ -86,21 +98,95 @@ pub struct SweepEndProbes<'a> {
     pub remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
 }
 
-/// Run every gate on one dir of an ended sweep and remove it when all pass.
-pub fn reclaim_with(dir: &Path, pgid: Option<u32>, probes: &SweepEndProbes<'_>) -> Removal {
+/// Every gate on one dir of an ended sweep: why it is kept, or `None` when it
+/// may be removed.
+fn kept_because(dir: &Path, pgid: Option<u32>, probes: &SweepEndProbes<'_>) -> Option<String> {
     if let Some(pgid) = pgid.filter(|&g| (probes.group_alive)(g)) {
-        return Removal::Kept(format!("process group {pgid} still has a live member"));
+        return Some(format!("process group {pgid} still has a live member"));
     }
     if let Some(pid) = super::owner::running_owner_with(dir, probes.owner_alive, probes.identity) {
-        return Removal::Kept(format!("owner pid {pid} is still running"));
+        return Some(format!("owner pid {pid} is still running"));
     }
     match (probes.open_handles)(dir) {
-        Some(false) => match (probes.remove)(dir) {
-            Ok(()) => Removal::Removed,
-            Err(e) => Removal::Failed(e.to_string()),
-        },
-        Some(true) => Removal::Kept("a process holds something open under it".to_string()),
-        None => Removal::Kept("the open-handle probe could not run".to_string()),
+        Some(false) => None,
+        Some(true) => Some("a process holds something open under it".to_string()),
+        None => Some("the open-handle probe could not run".to_string()),
+    }
+}
+
+fn remove_with(dir: &Path, probes: &SweepEndProbes<'_>) -> Removal {
+    match (probes.remove)(dir) {
+        Ok(()) => Removal::Removed,
+        Err(e) => Removal::Failed(e.to_string()),
+    }
+}
+
+/// Run every gate on one dir of an ended sweep and remove it when all pass.
+pub fn reclaim_with(dir: &Path, pgid: Option<u32>, probes: &SweepEndProbes<'_>) -> Removal {
+    match kept_because(dir, pgid, probes) {
+        Some(why) => Removal::Kept(why),
+        None => remove_with(dir, probes),
+    }
+}
+
+/// Which of a step's outputs a dir is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirKind {
+    /// A run's `CARGO_TARGET_DIR` under `.loom/targets`.
+    RunTarget,
+    /// A step's scratch dir ([`crate::step_scratch`]).
+    Scratch,
+}
+
+impl DirKind {
+    const fn category(self) -> &'static str {
+        match self {
+            Self::RunTarget => "sweep_end_run_dir",
+            Self::Scratch => "sweep_end_step_scratch",
+        }
+    }
+}
+
+/// What a sweep-end pass is removing, per kind. A kind with no dir to remove
+/// is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reclaimed {
+    pub run_target_bytes: Option<u64>,
+    pub scratch_bytes: Option<u64>,
+}
+
+/// Measure every dir that passes the gates, report the totals, then remove
+/// them, in the order given.
+pub fn reclaim_all(
+    label: &str,
+    dirs: &[(DirKind, PathBuf)],
+    pgid: Option<u32>,
+    probes: &SweepEndProbes<'_>,
+    report: &Sender<Reclaimed>,
+) {
+    let mut planned = Reclaimed::default();
+    let mut removable = Vec::new();
+    for (kind, dir) in dirs {
+        let size = crate::fs_util::tree_size_bytes(dir);
+        if let Some(why) = kept_because(dir, pgid, probes) {
+            log_outcome(label, *kind, dir, size, &Removal::Kept(why));
+            continue;
+        }
+        let total = match kind {
+            DirKind::RunTarget => &mut planned.run_target_bytes,
+            DirKind::Scratch => &mut planned.scratch_bytes,
+        };
+        *total = Some(total.unwrap_or(0) + size);
+        removable.push((*kind, dir, size));
+    }
+    // Nobody waits for a sweep that is not a step.
+    let _ = report.send(planned);
+    for (kind, dir, size) in removable {
+        let outcome = remove_with(dir, probes);
+        if kind == DirKind::Scratch && outcome == Removal::Removed {
+            crate::step_scratch::unlink(dir);
+        }
+        log_outcome(label, kind, dir, size, &outcome);
     }
 }
 
@@ -119,21 +205,41 @@ fn wait_for_group(pgid: Option<u32>, grace: Duration) -> bool {
     }
 }
 
-/// Remove the run dir(s) of the sweep `sweep_id` that just ended, on a
-/// detached thread. Returns `None` (and spawns nothing) when the sweep left no
-/// run dir, which is every sweep in a repo that is not a Cargo workspace or
-/// that sets its own `CARGO_TARGET_DIR`.
-pub fn reclaim_at_sweep_end(
-    repo_root: &Path,
-    sweep_id: &str,
-    pid: u32,
+/// A started sweep-end pass.
+#[derive(Debug)]
+pub struct SweepReclaim {
+    handle: std::thread::JoinHandle<()>,
+    report: Receiver<Reclaimed>,
+}
+
+impl SweepReclaim {
+    /// Wait for the removals to finish.
+    ///
+    /// # Errors
+    ///
+    /// When the reclaim thread panicked.
+    pub fn join(self) -> std::thread::Result<()> {
+        self.handle.join()
+    }
+
+    /// What the pass is removing, waiting at most `wait`.
+    #[must_use]
+    pub fn reclaimed_within(&self, wait: Duration) -> Option<Reclaimed> {
+        self.report.recv_timeout(wait).ok()
+    }
+}
+
+/// Remove `dirs` on a detached thread. `None` (and no thread) with no dirs.
+fn spawn_reclaim(
+    label: &str,
+    dirs: Vec<(DirKind, PathBuf)>,
     pgid: Option<u32>,
-) -> Option<std::thread::JoinHandle<()>> {
-    let dirs = dirs_owned_by(repo_root, pid);
+) -> Option<SweepReclaim> {
     if dirs.is_empty() {
         return None;
     }
-    let owned_id = sweep_id.to_string();
+    let owned_label = label.to_string();
+    let (sender, report) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("run-dir-sweep-end".to_string())
         .spawn(move || {
@@ -145,29 +251,116 @@ pub fn reclaim_at_sweep_end(
                 open_handles: &crate::target_orphan_reclaim::production_open_handles,
                 remove: &super::owner::remove_marker_last,
             };
-            for dir in dirs {
-                let size = crate::fs_util::tree_size_bytes(&dir);
-                log_outcome(&owned_id, &dir, size, &reclaim_with(&dir, pgid, &probes));
-            }
+            reclaim_all(&owned_label, &dirs, pgid, &probes, &sender);
         });
     match spawned {
-        Ok(handle) => Some(handle),
+        Ok(handle) => Some(SweepReclaim { handle, report }),
         Err(e) => {
             log::warn!(
-                "run_target_dir: could not start the sweep-end reclaim for {sweep_id}: {e}; the \
-                 orphan sweep will collect its run dir"
+                "run_target_dir: could not start the sweep-end reclaim for {label}: {e}; the \
+                 orphan sweep will collect its dirs"
             );
             None
         }
     }
 }
 
-fn log_outcome(sweep_id: &str, dir: &Path, size: u64, outcome: &Removal) {
+/// The step scratch of the sweep whose leader was `pid`, unless the workspace
+/// keeps step output ([`crate::step_scratch::REMOVAL_KEY`]).
+fn scratch_owned_by(repo_root: &Path, pid: u32) -> Vec<(DirKind, PathBuf)> {
+    let dirs = crate::step_scratch::dirs_owned_by(repo_root, pid);
+    if dirs.is_empty() || !crate::step_scratch::removal_enabled(repo_root) {
+        return Vec::new();
+    }
+    dirs.into_iter()
+        .map(|dir| (DirKind::Scratch, dir))
+        .collect()
+}
+
+/// Remove the step scratch and run dir(s) of the sweep `sweep_id` that just
+/// ended, on a detached thread. Returns `None` (and spawns nothing) when the
+/// sweep left neither. Scratch goes first: it is small, and its removal then
+/// does not wait for a large target tree.
+pub fn reclaim_at_sweep_end(
+    repo_root: &Path,
+    sweep_id: &str,
+    pid: u32,
+    pgid: Option<u32>,
+) -> Option<SweepReclaim> {
+    let mut dirs = scratch_owned_by(repo_root, pid);
+    dirs.extend(
+        dirs_owned_by(repo_root, pid)
+            .into_iter()
+            .map(|dir| (DirKind::RunTarget, dir)),
+    );
+    spawn_reclaim(sweep_id, dirs, pgid)
+}
+
+/// [`reclaim_at_sweep_end`] for the scratch alone: a role tick, whose run dir
+/// [`super::RunDirGuard`] already removes. Runs when the guard drops.
+#[derive(Debug)]
+pub struct ScratchAtEnd {
+    repo_root: PathBuf,
+    label: String,
+    pid: u32,
+}
+
+impl ScratchAtEnd {
+    /// For the child `pid`, which leads its own process group.
+    #[must_use]
+    pub fn new(repo_root: &Path, label: &str, pid: u32) -> Self {
+        Self {
+            repo_root: repo_root.to_path_buf(),
+            label: label.to_string(),
+            pid,
+        }
+    }
+}
+
+impl Drop for ScratchAtEnd {
+    fn drop(&mut self) {
+        let dirs = scratch_owned_by(&self.repo_root, self.pid);
+        let _ = spawn_reclaim(&self.label, dirs, Some(self.pid));
+    }
+}
+
+/// How long a step's close waits for the report of what is being reclaimed.
+/// Its group has drained by then, so this covers the measuring walk. The close
+/// runs under the registry lock, so the wait is short and bounded.
+pub const SPAN_WAIT: Duration = Duration::from_secs(2);
+
+type Pending = Mutex<HashMap<(PathBuf, String), SweepReclaim>>;
+
+fn pending() -> &'static Pending {
+    static PENDING: OnceLock<Pending> = OnceLock::new();
+    PENDING.get_or_init(Pending::default)
+}
+
+/// Hold a step's pass until its close asks for the bytes.
+pub fn keep_for_step(repo_root: &Path, sweep_id: &str, reclaim: SweepReclaim) {
+    if let Ok(mut map) = pending().lock() {
+        map.insert((repo_root.to_path_buf(), sweep_id.to_string()), reclaim);
+    }
+}
+
+/// What the step-end pass of `sweep_id` is removing. `None` when there was no
+/// pass, or its report did not arrive within [`SPAN_WAIT`].
+#[must_use]
+pub fn take_step_bytes(repo_root: &Path, sweep_id: &str) -> Option<Reclaimed> {
+    let reclaim = pending()
+        .lock()
+        .ok()?
+        .remove(&(repo_root.to_path_buf(), sweep_id.to_string()))?;
+    reclaim.reclaimed_within(SPAN_WAIT)
+}
+
+fn log_outcome(sweep_id: &str, kind: DirKind, dir: &Path, size: u64, outcome: &Removal) {
     let human = crate::tmpfs_reclaim::human_size(size);
     match outcome {
         Removal::Removed => log::info!(
-            "run_target_dir: category=sweep_end_run_dir removed {} ({human}, {size} bytes) at \
-             the end of sweep {sweep_id}",
+            "run_target_dir: category={} removed {} ({human}, {size} bytes) at the end of sweep \
+             {sweep_id}",
+            kind.category(),
             dir.display()
         ),
         Removal::Absent => {}

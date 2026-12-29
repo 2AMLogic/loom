@@ -10616,6 +10616,68 @@ Each pass logs
 | `LOOM_TARGET_ORPHAN_RECLAIM_MIN_INTERVAL_SECS` / `….minIntervalSecs` (per repo, full pass) | 1800 |
 | `LOOM_TARGET_ORPHAN_RECLAIM_DEAD_OWNER_GRACE_MINUTES` / `….deadOwnerGraceMinutes` (never longer than the max age) | 10 |
 
+#### Per-step scratch and step-end removal (#18035)
+
+A host-native run gets its own `TMPDIR` beside the checkout, on the workspace
+volume:
+
+```text
+<repo parent>/.loom-step-tmp/<repo name>/<pid>-<secs>/    owner marker
+<repo parent>/.loom-step-tmp/<repo name>/<pid>-<secs>/t   where the files are
+/tmp/loom-st/<16 hex>                                     TMPDIR, a link to t
+```
+
+`TMPDIR` is the short link because yosys's `abc` pass deadlocks under a longer
+one (#13935, below). It replaces the short pin a guarded native launch sets. A
+path under it resolves through a symlink, as on macOS: a program that compares
+canonical paths sees the long form.
+
+A `TMPDIR` the launcher already has is replaced, unlike an operator's
+`CARGO_TARGET_DIR`: systems set it unasked (macOS does for every user), so a set
+value does not show that anybody chose it.
+
+`worker_spawn` logs `# LOOM_STEP_TMPDIR <link>`. It logs `unset: <why>`, and the
+run keeps the `TMPDIR` it would have had, when the checkout has no `.loom`
+directory, sits directly in a world-writable directory or anywhere inside the
+host's temp base (`TMPDIR`, else `/tmp`), or when the root or
+`/tmp/loom-st` is not a directory of this user's (the root also has to be on the
+checkout's volume). A containerized re-entry and a replay keep the `TMPDIR` they
+have.
+
+The directory goes when the step ends, by success, failure, timeout or cancel,
+under the run dir's gates: the process group has drained, the owner is gone and
+no process holds anything open under it. A role tick does the same when it
+returns. The orphan reclaim above collects what was kept, or what ended with no
+daemon running: a real directory of this user's, carrying the owner marker,
+under a root that is not a symlink. It also removes a link in `/tmp/loom-st`
+that no longer names anything.
+
+What is shared across steps does not move under it. `LOOM_HOST_TMPDIR` carries
+the host's base, which the forge caches and sinks and the `LOOM_DAEMON_LOG`
+default keep using; the shared `sccache` server pins its own.
+`LOOM_STEP_SCRATCH_DIR` names the step's `TMPDIR`. Being under `/tmp`, the
+link's paths stay removable under the destructive-command guard.
+
+The step's `loom.sweep` close records what the step-end pass removed, as
+`loom.step.reclaimed.run_target_bytes` and `.scratch_bytes`. Both are absent
+when nothing was removed or the measurement took more than 2 s.
+
+**Private seats** build every step into `/workspace/cache/target`. At step end,
+after the step's processes are reaped, it is removed when the session uses
+`sccache` with a remote backend or a `SCCACHE_DIR` under `/workspace/cache`.
+Otherwise it is kept until it exceeds the cap, then removed. A cancelled step
+leaves it for the next step's end. This needs the seat image to carry this
+release.
+
+| Knob | Default |
+|---|---|
+| `LOOM_STEP_END_REMOVAL` / `stepScratch.removeAtStepEnd` (workspace or fleet config) | on |
+| `stepScratch.seatTargetMaxGib` | 16 |
+
+With removal off, step scratch waits the orphan reclaim's max age and the seat
+target is left alone. The run target dir's own removal (#8370, #11031) is not
+affected.
+
 #### Eager (out-of-cycle) reclaim from the dispatch loop (#7512)
 
 **The gap this closes.** Every reclaim pass above runs on the **worktree
