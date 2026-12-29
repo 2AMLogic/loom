@@ -420,7 +420,7 @@ fi
 # The bundle's guard-destructive.sh must be the dispatcher for the Rust
 # command guard, with no bash engine beside it: the bash engine decides
 # without asking the daemon, so no pinned policy reaches it (#17242).
-if docker exec "$CONTAINER_NAME" bash -lc "! -e $CONTROL_ROOT/hooks/guard-destructive-generic.sh && grep -q 'guard bash' $CONTROL_ROOT/hooks/guard-destructive.sh && ! grep -q 'skills/repo' $CONTROL_ROOT/hooks/guard-destructive.sh"; then
+if docker exec "$CONTAINER_NAME" bash -lc "test ! -e $CONTROL_ROOT/hooks/guard-destructive-generic.sh && grep -q 'guard bash' $CONTROL_ROOT/hooks/guard-destructive.sh && ! grep -q 'skills/repo' $CONTROL_ROOT/hooks/guard-destructive.sh"; then
     pass "bundled guard-destructive.sh is the Rust guard's dispatcher, with no bash engine beside it"
 else
     fail "bundled guard-destructive.sh is not the Rust guard's dispatcher, or the bash engine is still staged"

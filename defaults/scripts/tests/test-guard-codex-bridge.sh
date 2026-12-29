@@ -431,9 +431,12 @@ echo "=== --replay-protected: the sealed daemon decides, no guard file (#17242) 
 # it denies, allow what it allows, and fail closed when it does not decide —
 # never fall back to a guard file. The sealed role policy the mode turns on
 # reads the bundle's roles directory beside the hooks, as the replay bundle
-# carries it.
+# carries it. A replay names its role; without one that policy denies every
+# call by itself, and the deny cases below would pass without the Rust guard.
 mkdir -p "$TMPROOT/.loom/roles"
 cp "$SRC_HOOKS/../roles/"*.json "$TMPROOT/.loom/roles/"
+PRIOR_ROLE="${LOOM_ROLE-}"
+export LOOM_ROLE=builder
 
 run_replay_bridge() { # <event> -> "<exit>|<stdout>"
     local event="$1" out exit_code=0
@@ -442,8 +445,13 @@ run_replay_bridge() { # <event> -> "<exit>|<stdout>"
     printf '%s|%s' "$exit_code" "$out"
 }
 
-assert_bridge "replay: a catastrophic command is denied" deny \
-    "$(run_replay_bridge "$(codex_event shell '{"command":["bash","-lc","rm -rf /"]}' "$WT")")"
+out="$(run_replay_bridge "$(codex_event shell '{"command":["bash","-lc","rm -rf /"]}' "$WT")")"
+assert_bridge "replay: a catastrophic command is denied" deny "$out"
+if [[ "$out" == *"catastrophic:rm-root"* ]]; then
+    pass "replay: that deny is the Rust guard's"
+else
+    fail "replay: that deny is not the Rust guard's (got: $out)"
+fi
 assert_bridge "replay: a benign command is allowed" allow \
     "$(run_replay_bridge "$(codex_event shell '{"command":["bash","-lc","git status --short"]}' "$WT")")"
 # A guard file that would allow everything beside the bridge changes nothing.
@@ -473,6 +481,7 @@ assert_bridge "replay: no packaged daemon at all -> no decision on stdout (the l
 check_rc_ge_1() { if [[ "$1" -ge 1 ]]; then pass "replay: no packaged daemon at all -> the bridge exits nonzero ($1)"; else fail "replay: no packaged daemon -> exit $1"; fi; }
 check_rc_ge_1 "$rc"
 rm -f "$OLD_DAEMON"
+if [[ -n "$PRIOR_ROLE" ]]; then export LOOM_ROLE="$PRIOR_ROLE"; else unset LOOM_ROLE; fi
 
 echo
 echo "=== alternate Codex execution payload shapes ==="
