@@ -61,13 +61,22 @@ own admission.
 | Outcome | `merge-pr.sh` | Written on the PR |
 |---|---|---|
 | Held: the evidence is not there, or the forge truncated the file list | exit `10`, `LOOM-KEPT-SET-HELD pr=N` | The hold, once per head |
+| Held, but a hold write failed | exit `5`, `LOOM-KEPT-SET-UNRECORDED pr=N` | Whatever landed; the next attempt finishes it |
 | Unreadable: a read failed | exit `5`, `LOOM-KEPT-SET-UNREADABLE pr=N` | Nothing |
 | The head moved | exit `3` | Nothing |
 | The daemon has no `kept-set` verb | exit `1`, with the roll command | Nothing |
 
 The daemon emits the bare first line `LOOM-KEPT-SET-HELD` or
 `LOOM-KEPT-SET-UNREADABLE`, followed by the explanation. The shell adds
-`pr=N` when reporting either result.
+`pr=N` when reporting either result. A hold the daemon could not record also
+starts `LOOM-KEPT-SET-HELD` and exits `10`; the shell recognises it by "The hold
+could not be recorded on the PR:" and reports `UNRECORDED`, so Champion
+re-queues. One case is missed on daemons without that line for it: a truncated
+file list together with a permission widening still exits `10`.
+
+After a merge, the shell records the decision, and ends the hold, only if a
+fresh read shows the decided head merged. Otherwise it reports that nothing was
+recorded.
 
 The hold is the ordinary Champion hold: `loom:blocked` beside `loom:pr`, a
 reason-only park record, and a notice with a `champion:protected-merge` marker.

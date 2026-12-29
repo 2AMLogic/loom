@@ -656,7 +656,12 @@ fn a_hold_is_put_only_on_an_approved_pr_free_of_other_holds() {
 fn a_failed_label_write_is_reported_and_retried_without_a_second_notice() {
     let f = Fake::guard();
     f.label_fails.set(true);
-    let Outcome::Held { recorded, .. } = f.run() else {
+    let first = f.run();
+    // merge-pr.sh tells an unrecorded hold from a recorded one by this text.
+    assert!(first
+        .refusal(7)
+        .contains("The hold could not be recorded on the PR:"));
+    let Outcome::Held { recorded, .. } = first else {
         panic!("held")
     };
     assert_eq!(recorded, Err("HTTP 403".into()));

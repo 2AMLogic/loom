@@ -228,7 +228,9 @@
 #       update a BEHIND head once before this hold so CI runs on the new head
 #       (#17231). The shell fallback leaves the branch update to its owner.
 #       Also: evidence the protected-file gate needs could not be read
-#       (#17672, `LOOM-KEPT-SET-UNREADABLE`); nothing written.
+#       (#17672, `LOOM-KEPT-SET-UNREADABLE`); nothing written. Or that gate
+#       refused but could not record its hold (`LOOM-KEPT-SET-UNRECORDED`);
+#       the next attempt finishes the writes.
 #   7 = held by a sequencing order (#11330): the PR carries loom:pr +
 #       loom:sequenced and no other blocker. Prints `LOOM-SEQUENCED-HOLD
 #       pr=<N> after=<M>`; the predecessor landing clears it (#9378). Re-queue
@@ -1078,8 +1080,11 @@ _check_kept_set() {
     _KEPT_SET_DECISION="$rest"
     return 0
   fi
+  # Exit 10 also covers a refusal whose hold write failed. Nothing then dispatches the second Judge, so
+  # re-queue (5) for a later attempt to finish it. The text is how every release since 0.20.202 says so.
+  [[ "$rc:$first" != "10:LOOM-KEPT-SET-HELD" || "$rest" != *"The hold could not be recorded on the PR:"* ]] || { rc=5; first="LOOM-KEPT-SET-UNRECORDED"; }
   case "$rc:$first" in
-    10:LOOM-KEPT-SET-HELD | 5:LOOM-KEPT-SET-UNREADABLE | "3:LOOM-KEPT-SET-HEAD-MOVED "*) ;;
+    5:LOOM-KEPT-SET-UNRECORDED | 10:LOOM-KEPT-SET-HELD | 5:LOOM-KEPT-SET-UNREADABLE | "3:LOOM-KEPT-SET-HEAD-MOVED "*) ;;
     *)
       rc=1
       rest="Merge blocked: PR #$PR_NUMBER's protected-file gate (#17672) could not run: '${LOOM_DAEMON_BIN:-loom-daemon} merge-pr kept-set' gave no verdict. A gate that cannot run refuses the merge. The verb first ships in 0.20.202. $(_mp_daemon_roll_hint merge-pr "$(command -v "${LOOM_DAEMON_BIN:-loom-daemon}" 2>/dev/null || true)")" ;;
@@ -1093,10 +1098,14 @@ _check_kept_set() {
 }
 # After the confirmed merge, on either route: say on the PR why it merged. A
 # merge that already happened never fails on this; a decision that was not
-# recorded is reported.
+# recorded is reported. "merged" alone does not say which head: a refused
+# request recovers on it even when another actor merged a later head.
 _record_merge_decision() {
-  local rc=0
+  local rc=0 live
   [[ -n "$_KEPT_SET_DECISION" ]] || { warning "PR #$PR_NUMBER's merge decision was NOT recorded: the protected-file gate returned no text for it."; return 0; }
+  live="$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER" "$GH" 2>/dev/null)" &&
+    jq -e --arg sha "$MERGE_PRECONDITION_SHA" '.merged == true and .head.sha == $sha' <<<"$live" >/dev/null 2>&1 ||
+    { warning "PR #$PR_NUMBER's merge decision was NOT recorded: the merged head could not be confirmed as $MERGE_PRECONDITION_SHA, the one the protected-file gate decided on."; return 0; }
   forge_gh_comment_rl_safe "$REPO_NWO" "$PR_NUMBER" "$_KEPT_SET_DECISION" 1 || rc=$?
   [[ "$rc" -eq 0 ]] || { warning "PR #$PR_NUMBER's merge decision was NOT recorded on the PR (exit $rc). It was: $_KEPT_SET_DECISION"; return 0; }
   [[ "$_KEPT_SET_SETTLES" != "true" ]] || forge_gh_remove_label_rl_safe "$REPO_NWO" "$PR_NUMBER" "loom:blocked" || warning "Could not remove loom:blocked from merged PR #$PR_NUMBER."

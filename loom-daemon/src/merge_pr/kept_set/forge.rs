@@ -370,17 +370,21 @@ impl Outcome {
         match self {
             Outcome::Admitted { .. } => String::new(),
             Outcome::Held { held, recorded } => {
+                // merge-pr.sh matches this text to re-queue an unrecorded hold.
+                let hold = match recorded {
+                    Ok(()) => String::new(),
+                    Err(why) => format!(" The hold could not be recorded on the PR: {why}."),
+                };
                 if held.files.is_empty() && held.wait == super::Wait::Operator {
-                    return format!("Merge held: PR #{pr} is not merged because {}.", held.why);
+                    return format!(
+                        "Merge held: PR #{pr} is not merged because {}.{hold}",
+                        held.why
+                    );
                 }
                 let files = if held.files.is_empty() {
                     "its file list was truncated by the forge".to_string()
                 } else {
                     format!("it changes protected files ({})", super::listed(&held.files))
-                };
-                let hold = match recorded {
-                    Ok(()) => String::new(),
-                    Err(why) => format!(" The hold could not be recorded on the PR: {why}."),
                 };
                 format!(
                     "Merge held: PR #{pr} is not merged because {files} and {}.{hold} An operator \

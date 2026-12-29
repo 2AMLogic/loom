@@ -114,7 +114,8 @@ make_stub() {
             bare)      echo "echo 'LOOM-KEPT-SET-OK settles=false base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ref=main'" ;;
             held)      echo "printf 'LOOM-KEPT-SET-HELD\nMerge held: PR #7 changes protected files.\n'; exit 10" ;;
             unreadable) echo "printf 'LOOM-KEPT-SET-UNREADABLE\nHTTP 502\n'; exit 5" ;;
-            moved)     echo "printf 'LOOM-KEPT-SET-HEAD-MOVED cafef00d\nhead moved\n'; exit 3" ;;
+            unrecorded) echo "printf 'LOOM-KEPT-SET-HELD\nMerge held: PR #7. The hold could not be recorded on the PR: HTTP 403.\n'; exit 10" ;;
+        moved)     echo "printf 'LOOM-KEPT-SET-HEAD-MOVED cafef00d\nhead moved\n'; exit 3" ;;
             old)       echo "echo \"error: unrecognized subcommand 'kept-set'\" >&2; exit 2" ;;
             incomplete) echo "echo 'LOOM-KEPT-SET-OK settles=false'" ;;
             own_error) echo "echo LOOM-KEPT-SET-OWN-HOLD; exit 1" ;;
@@ -145,6 +146,10 @@ assert_not_merged() { if [[ -e "$WORK/merged" ]]; then fail "$1 -> never merged"
 assert_merged()     { if [[ -e "$WORK/merged" ]]; then ok "$1 -> merged"; else fail "$1 -> merged" "$LAST_OUT"; fi; }
 written() { cat "$WORK/$1" 2>/dev/null || true; }
 
+# The merged PR as the post-merge read sees it.
+GH=gh
+forge_get_pr_nocache() { echo '{"merged":true,"head":{"sha":"deadbeef"}}'; }
+
 echo "Testing the verdicts..."
 LOOM_DAEMON_BIN="$(make_stub ok)" run_gate
 assert_eq 0 "$LAST_RC" "admitted -> passes"
@@ -164,7 +169,7 @@ assert_merged "admitted with no decision text"
 assert_eq "" "$(written comments)" "the sentinel is never posted as the decision"
 assert_contains "$LAST_OUT" "merge decision was NOT recorded" "a missing decision text is reported"
 
-for case in held:10 unreadable:5 moved:3 old:1 silent:1 held_rc0:1 incomplete:1; do
+for case in held:10 unrecorded:5 unreadable:5 moved:3 old:1 silent:1 held_rc0:1 incomplete:1; do
     mode="${case%:*}"
     LOOM_DAEMON_BIN="$(make_stub "$mode")" run_gate
     assert_eq "${case#*:}" "$LAST_RC" "$mode -> exit ${case#*:}"
@@ -173,6 +178,7 @@ for case in held:10 unreadable:5 moved:3 old:1 silent:1 held_rc0:1 incomplete:1;
     case "$mode" in
         held)       assert_contains "$LAST_OUT" "LOOM-KEPT-SET-HELD pr=7" "the held sentinel names the PR"
                     assert_contains "$LAST_OUT" "changes protected files" "the refusal says why" ;;
+        unrecorded) assert_contains "$LAST_OUT" "LOOM-KEPT-SET-UNRECORDED pr=7" "an unrecorded hold is not reported as held" ;;
         unreadable) assert_contains "$LAST_OUT" "LOOM-KEPT-SET-UNREADABLE pr=7" "the unreadable sentinel names the PR" ;;
         moved)      assert_contains "$LAST_OUT" "stale=deadbeef now=cafef00d" "both heads are named" ;;
         *)          assert_contains "$LAST_OUT" "first ships in 0.20.202. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
@@ -184,7 +190,7 @@ assert_not_merged "no daemon"
 
 # Use the admission from the stub and then change one side of its base pair.
 forge_get_pr_nocache() { jq -n --arg ref "$ref" --arg sha "$sha" '{base: {$ref, $sha}}'; }
-GH=gh; LOOM_DAEMON_BIN="$(make_stub ok)" _check_kept_set
+LOOM_DAEMON_BIN="$(make_stub ok)" _check_kept_set
 for comparison in same retarget advance; do
     ref=main; sha=$_KEPT_SET_BASE_SHA; rc=0
     case "$comparison" in retarget) ref=other ;; advance) sha=bbbbbbb ;; esac
@@ -194,6 +200,49 @@ for comparison in same retarget advance; do
 done
 grep -A1 '^for MERGE_ATTEMPT ' "$MERGE_PR_SRC" | grep -q '^  _check_merge_comparison$' ||
     fail "every shell merge attempt must check the protected-file comparison"
+
+# Each route treats "merged" after a failed request as success. Run the script's
+# own merge section, both routes, and see what it records for each merged head.
+echo "Testing a merge recovered after a failed request..."
+SECTION="$WORK/section.sh"
+{
+    awk '$0 == "_execute_merge_and_verify() {" { on=1 } on { print } on && /^}$/ { exit }' "$MERGE_PR_SRC"
+    awk '$0 == "MERGED_AT=\"\"" { on=1 } on { print } on && $0 == "_record_merge_decision || true" { ok=1; exit } END { if (!ok) exit 99 }' "$MERGE_PR_SRC"
+} > "$SECTION" || { echo "FATAL: could not extract the merge section" >&2; exit 2; }
+cat > "$WORK/exec-daemon" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    "merge-pr --help") [[ "$ROUTE" != exec ]] || echo "  merge-exec  merge" ;;
+    "merge-pr merge-exec "*) printf 'WARNING\tMerge reported error but PR is merged (race condition)\nLOOM-MERGE-EXEC DONE\n' ;;
+    *) exit 2 ;;
+esac
+STUB
+chmod +x "$WORK/exec-daemon"
+recover() { # <exec|shell> <merged head, empty for an unreadable PR>
+    rm -f "$WORK/comments" "$WORK/unlabeled"
+    (
+        export ROUTE="$1"; head="$2"; LOOM_DAEMON_BIN="$WORK/exec-daemon"
+        PR_BRANCH=b; REPO_MERGE_METHOD=squash; _LOOM_FORGE_HELPERS_LIB_DIR="$WORK"
+        _KEPT_SET_DECISION=decision; _KEPT_SET_SETTLES=true; _KEPT_SET_BASE_SHA=aaaa; _KEPT_SET_BASE_REF=main
+        success() { :; }
+        forge_merge_pr() { echo "HTTP 409"; return 1; }
+        forge_get_pr_nocache() {
+            [[ -n "$head" ]] || { echo '{"merged":true,"base":{"sha":"aaaa","ref":"main"}}'; return 0; }
+            jq -n --arg head "$head" '{merged: true, head: {sha: $head}, base: {sha: "aaaa", ref: "main"}}'
+        }
+        # shellcheck disable=SC1090
+        source "$SECTION"
+    ) 2>&1
+}
+for route in exec shell; do
+    out="$(recover "$route" deadbeef)"
+    assert_eq "decision loom:blocked" "$(written comments) $(written unlabeled)" "$route route, decided head merged -> recorded, hold ended"
+    for other in cafef00d ""; do
+        out="$(recover "$route" "$other")"
+        assert_eq "" "$(written comments)$(written unlabeled)" "$route route, merged head '${other:-unknown}' -> no record, hold kept"
+        assert_contains "$out" "merge decision was NOT recorded" "$route route, merged head '${other:-unknown}' -> reported"
+    done
+done
 
 echo "Testing --dry-run and --release-hold..."
 DRY_RUN=true
