@@ -385,7 +385,8 @@ pub(crate) enum ScriptPortCommand {
     /// Shared command-lexer verdicts for the guard hooks (#12236): `gh-pr-merge`
     /// exits 0 when a command line would execute it, 1 when not (a heredoc body
     /// or quoted argument is data). Any other exit means unanswered; the hook
-    /// fails closed.
+    /// fails closed. `gh-pr-merge-target` (#17950) and `disk-wide-find`
+    /// (#17847) print the deny reason on exit 0.
     #[command(subcommand)]
     CommandAnalysis(super::command_analysis::CommandAnalysisCommand),
 

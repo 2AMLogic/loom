@@ -310,6 +310,111 @@ pub(crate) fn is_managed(checkout: &Path, checkout_origin: Option<&str>, repo: &
         })
 }
 
+/// Where a `gh pr merge` a command line would execute is aimed, as far as
+/// this installation can say without a forge call (#17950).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MergeTarget {
+    /// The `owner/repo`, which this installation manages ([`is_managed`]),
+    /// and how the merge was aimed at it.
+    Managed { nwo: String, via: String },
+    /// The `owner/repo`, which it does not.
+    Unmanaged { nwo: String, via: String },
+    /// Could not be worked out: a non-literal `cd` or `--repo`, a directory
+    /// with no readable remote, or a merge whose directory could not be
+    /// followed.
+    Unknown,
+}
+
+/// The [`MergeTarget`] of every `gh pr merge` in `command`, in source order;
+/// empty when it executes none and the analysis finished. `cwd` is the
+/// directory the command starts in.
+///
+/// The repository is what `gh` would resolve there ([`target::gh_target`]) or
+/// what `--repo` names, and whether it is managed is [`is_managed`]: the rule
+/// `merge-pr.sh` is held to. However the merge was aimed, it is managed if it
+/// is from either the merge's checkout or the session's. No permission is
+/// probed; only the message is chosen here, the merge is denied either way.
+pub(crate) fn merge_targets(command: &str, cwd: &Path) -> Vec<MergeTarget> {
+    use crate::role_tool_policy::command_match::MergeAim;
+    let home = std::env::var("HOME").ok();
+    let gh_repo = std::env::var("GH_REPO").ok();
+    let session = Checkout::at(cwd);
+    crate::role_tool_policy::command_match::merge_aims(command, home.as_deref(), cwd)
+        .into_iter()
+        .map(|aim| match aim {
+            MergeAim::Repo(text, dir) => {
+                let Some(nwo) = target::nwo_from_repo_arg(&text) else {
+                    return MergeTarget::Unknown;
+                };
+                let via = format!("--repo {text}");
+                // `merge-pr.sh` may be run where the merge would have run or
+                // from the session: either checkout managing it is a route.
+                let execution = dir.and_then(|d| d.canonicalize().ok());
+                let execution = execution.map(|d| Checkout::at(&d));
+                if session.manages(&nwo) || execution.as_ref().is_some_and(|c| c.manages(&nwo)) {
+                    MergeTarget::Managed { nwo, via }
+                } else if execution.is_some() {
+                    MergeTarget::Unmanaged { nwo, via }
+                } else {
+                    // Where it runs is unresolved: that checkout may manage it.
+                    MergeTarget::Unknown
+                }
+            }
+            MergeAim::Dir(path) => {
+                // The physical directory is the one `git` and `gh` see.
+                let Ok(real) = path.canonicalize() else {
+                    return MergeTarget::Unknown;
+                };
+                let remotes = target::read_remotes(&real);
+                let Some(origin) = remotes.iter().find(|remote| remote.name == "origin") else {
+                    return MergeTarget::Unknown;
+                };
+                // The local resolver approximates gh's host using origin.
+                // With multiple hosts, that could discard the actual target.
+                if remotes.iter().any(|remote| remote.host != origin.host) {
+                    return MergeTarget::Unknown;
+                }
+                let Some(t) = target::gh_target(&remotes, gh_repo.as_deref()) else {
+                    return MergeTarget::Unknown;
+                };
+                // A wrapper can drop an inherited `GH_REPO` (`env -i`,
+                // `sudo`, `unset`): name a target only if it changes nothing.
+                if !target::gh_target(&remotes, None)
+                    .is_some_and(|own| own.nwo.eq_ignore_ascii_case(&t.nwo))
+                {
+                    return MergeTarget::Unknown;
+                }
+                let via = format!("from {} via {}", path.display(), t.via);
+                let nwo = t.nwo;
+                if session.manages(&nwo) || Checkout::at(&real).manages(&nwo) {
+                    MergeTarget::Managed { nwo, via }
+                } else {
+                    MergeTarget::Unmanaged { nwo, via }
+                }
+            }
+            MergeAim::Unknown => MergeTarget::Unknown,
+        })
+        .collect()
+}
+
+/// A checkout as [`is_managed`] is asked about it.
+struct Checkout {
+    root: PathBuf,
+    origin: Option<String>,
+}
+
+impl Checkout {
+    fn at(dir: &Path) -> Self {
+        let root = checkout_root(dir);
+        let origin = target::origin_nwo(&target::read_remotes(&root));
+        Self { root, origin }
+    }
+
+    fn manages(&self, nwo: &str) -> bool {
+        is_managed(&self.root, self.origin.as_deref(), nwo)
+    }
+}
+
 /// The Loom checkout containing `dir` (a linked worktree resolves to its main
 /// checkout, which carries the same remotes), or `dir` itself.
 fn checkout_root(dir: &Path) -> PathBuf {

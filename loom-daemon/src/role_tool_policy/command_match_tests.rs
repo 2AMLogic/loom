@@ -58,6 +58,8 @@ fn remote_shell_through_wrappers_compounds_and_substitutions() {
         "env FOO=1 ssh host",
         "env -i ssh host",
         "env -S 'ssh host'",
+        "env -u NAME ssh host",
+        "env --unset NAME ssh host",
         "FOO=bar ssh host",
         "nohup ssh host &",
         "timeout 5 ssh host",
@@ -1193,7 +1195,7 @@ fn budget_exhausting_command(first_item: &str) -> String {
 fn gh_pr_merge_hits(command: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     reset_generated_text_budget();
-    analyze_str(command, None, 0, &mut hits);
+    analyze_str(command, None, &Dir::Unknown, 0, &mut hits);
     hits.retain(|h| h.capability == GH_PR_MERGE);
     hits
 }

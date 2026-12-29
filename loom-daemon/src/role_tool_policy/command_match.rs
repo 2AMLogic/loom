@@ -78,6 +78,8 @@ pub const CLOUD_CLI_PROGRAMS: [&str; 10] = [
     "aws", "gcloud", "az", "doctl", "flyctl", "fly", "wrangler", "heroku", "kubectl", "eksctl",
 ];
 
+use std::path::Path;
+
 #[cfg(test)]
 use paths::glob_match;
 use paths::is_credential_path;
@@ -90,6 +92,13 @@ pub use find::{disk_wide_find, MAX_BOUNDED_DEPTH};
 
 #[path = "command_match_find.rs"]
 mod find;
+
+pub use merge::MergeAim;
+
+#[path = "command_match_merge.rs"]
+mod merge;
+
+use merge::Dir;
 
 /// Shells whose `-c` argument (or here-string) is itself a command line.
 const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"];
@@ -144,7 +153,7 @@ impl Hit {
 pub fn command_hits(command: &str, home: Option<&str>) -> Vec<Hit> {
     reset_generated_text_budget();
     let mut hits = Vec::new();
-    analyze_str(command, home, 0, &mut hits);
+    analyze_str(command, home, &Dir::Unknown, 0, &mut hits);
     hits.retain(|h| h.capability != GH_PR_MERGE && h.capability != find::DISK_WIDE_FIND);
     hits
 }
@@ -178,8 +187,33 @@ pub enum GhPrMergeCheck {
 pub fn check_gh_pr_merge(command: &str) -> GhPrMergeCheck {
     reset_generated_text_budget();
     let mut hits = Vec::new();
-    analyze_str(command, None, 0, &mut hits);
+    analyze_str(command, None, &Dir::Unknown, 0, &mut hits);
     classify_gh_pr_merge_hits(&hits)
+}
+
+/// Where each `gh pr merge` the command line would execute is aimed
+/// (#17950), in source order; empty when it executes none and the analysis
+/// finished (an unfinished one adds a [`MergeAim::Unknown`]). `cwd` is the
+/// directory the command starts in and `home` the user's home directory, for
+/// the `cd`s the aim is followed through. See [`merge`].
+#[must_use]
+pub fn merge_aims(command: &str, home: Option<&str>, cwd: &Path) -> Vec<MergeAim> {
+    reset_generated_text_budget();
+    let mut hits = Vec::new();
+    analyze_str(command, home, &Dir::Known(cwd.to_path_buf()), 0, &mut hits);
+    // `GH_REPO=x/y gh pr merge 1` (also `export`, `env`, `unset`) retargets
+    // every merge with no `--repo`, wherever it runs. The walk does not follow
+    // variables, so such a merge's aim is unknown rather than its directory's.
+    // The substring test is deliberately coarse (it also fires inside a quoted
+    // string or a comment): it can only err toward unknown, never over-name.
+    let gh_repo_assigned = command.contains("GH_REPO");
+    hits.iter()
+        .filter_map(merge::parse)
+        .map(|aim| match aim {
+            MergeAim::Dir(_) if gh_repo_assigned => MergeAim::Unknown,
+            _ => aim,
+        })
+        .collect()
 }
 
 /// Classify the analyzed hits of one command line for the merge-redirect
@@ -190,19 +224,16 @@ pub fn check_gh_pr_merge(command: &str) -> GhPrMergeCheck {
 /// analyze. Any other `gh-pr-merge` evidence denies as a merge too (#16039):
 /// the capability means a merge could not be ruled out, so an evidence this
 /// function does not know fails closed instead of falling through to
-/// [`GhPrMergeCheck::Clean`].
+/// [`GhPrMergeCheck::Clean`]. A merge's evidence also carries where it is
+/// aimed ([`merge::aim`]), which is why this reads the one non-merge
+/// evidence by name rather than the merge ones.
 #[must_use]
 fn classify_gh_pr_merge_hits(hits: &[Hit]) -> GhPrMergeCheck {
-    let found = |evidence: &str| {
-        hits.iter()
-            .any(|h| h.capability == GH_PR_MERGE && h.evidence == evidence)
-    };
-    if found(GH_PR_MERGE) {
+    let merge = |h: &Hit| h.capability == GH_PR_MERGE && h.evidence != ANALYSIS_BUDGET_EXHAUSTED;
+    if hits.iter().any(merge) {
         GhPrMergeCheck::MergeDetected
-    } else if found(ANALYSIS_BUDGET_EXHAUSTED) {
-        GhPrMergeCheck::BudgetExhausted
     } else if hits.iter().any(|h| h.capability == GH_PR_MERGE) {
-        GhPrMergeCheck::MergeDetected
+        GhPrMergeCheck::BudgetExhausted
     } else {
         GhPrMergeCheck::Clean
     }
@@ -243,6 +274,19 @@ struct Word {
     /// Bodies of the `$(…)` / backtick substitutions inside this word. The
     /// word's `text` omits them; their OUTPUT is what the shell splices in.
     subs: Vec<String>,
+    /// The word contains expansion syntax outside of literal quoting.
+    may_expand: bool,
+}
+
+/// How one simple command is joined to the one before it (#17950).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// Nothing (`;`, a newline, a paren) or first: it runs when reached.
+    Seq,
+    /// `&&`: it runs only if the chain so far succeeded.
+    And,
+    /// `||`: it runs only if the chain so far failed.
+    Or,
 }
 
 struct Lexed {
@@ -256,6 +300,16 @@ struct Lexed {
     heredocs: Vec<(usize, String)>,
     /// Bodies of heredocs that never reach their delimiter line.
     unterminated: Vec<String>,
+    /// Subshell delimiters and background operators, in source order with
+    /// the index of the segment that follows each one.
+    scopes: Vec<(usize, char)>,
+    /// An arithmetic command was omitted from the simple command list.
+    arithmetic_command: bool,
+    /// A redirection was split as if it ended a simple command.
+    split_redirect: bool,
+    /// Parallel to `segments`: how the segment is joined to the one before
+    /// it (#17950), so whether it runs depends on that one's status.
+    links: Vec<Link>,
 }
 
 /// Split a command line into simple commands (word lists).
@@ -269,16 +323,23 @@ fn lex(input: &str) -> Lexed {
         piped: Vec::new(),
         heredocs: Vec::new(),
         unterminated: Vec::new(),
+        scopes: Vec::new(),
+        arithmetic_command: false,
+        split_redirect: false,
+        links: Vec::new(),
     };
     let mut seg: Vec<Word> = Vec::new();
     let mut cur = String::new();
     let mut cur_subs: Vec<String> = Vec::new();
+    let mut cur_may_expand = false;
     let mut in_word = false;
     let mut pending = WordKind::Plain;
     // `(delimiter, strip_tabs, quoted)` of each heredoc opened on this line.
     let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
     // The next segment's stdin is the one just ended (`|`, `|&`).
     let mut pipe_pending = false;
+    // How the next segment is joined to the one just ended.
+    let mut link_pending = Link::Seq;
     // Index into `out.segments` of the first segment on the current line: a
     // heredoc body belongs to some command on its line, so all of them count.
     let mut line_start = 0;
@@ -291,6 +352,7 @@ fn lex(input: &str) -> Lexed {
                     text: std::mem::take(&mut cur),
                     kind: pending,
                     subs: std::mem::take(&mut cur_subs),
+                    may_expand: std::mem::take(&mut cur_may_expand),
                 });
                 pending = WordKind::Plain;
                 in_word = false;
@@ -304,6 +366,8 @@ fn lex(input: &str) -> Lexed {
             if !seg.is_empty() {
                 out.segments.push(std::mem::take(&mut seg));
                 out.piped.push(std::mem::take(&mut pipe_pending));
+                out.links.push(link_pending);
+                link_pending = Link::Seq;
             }
         };
     }
@@ -361,6 +425,7 @@ fn lex(input: &str) -> Lexed {
                         '$' if c.get(i + 1) == Some(&'{') => {
                             let end = take_brace(&c, i + 2, &mut out.nested);
                             cur.extend(&c[i..end]);
+                            cur_may_expand = true;
                             i = end;
                             continue;
                         }
@@ -370,7 +435,10 @@ fn lex(input: &str) -> Lexed {
                             i = end;
                             continue;
                         }
-                        other => cur.push(other),
+                        other => {
+                            cur_may_expand |= other == '$';
+                            cur.push(other);
+                        }
                     }
                     i += 1;
                 }
@@ -386,6 +454,7 @@ fn lex(input: &str) -> Lexed {
             '$' if next == Some('{') => {
                 let end = take_brace(&c, i + 2, &mut out.nested);
                 cur.extend(&c[i..end]);
+                cur_may_expand = true;
                 in_word = true;
                 i = end;
                 continue;
@@ -463,6 +532,7 @@ fn lex(input: &str) -> Lexed {
                 // that does not close as `))` is nested subshells and lexes normally.
                 let (body, end) = take_balanced(&c, i + 2);
                 if c.get(end) == Some(&')') {
+                    out.arithmetic_command = true;
                     out.nested.push(body);
                     i = end + 1;
                     continue;
@@ -472,6 +542,7 @@ fn lex(input: &str) -> Lexed {
             '|' if next == Some('|') => {
                 // `||` is an or-list, not a pipe.
                 end_segment!();
+                link_pending = Link::Or;
                 i += 2;
                 continue;
             }
@@ -483,7 +554,23 @@ fn lex(input: &str) -> Lexed {
                 }
             }
             '\n' | ';' | '&' | '(' | ')' => {
+                // `2>&1` duplicates a descriptor: the `&` is not an operator.
+                let duplication = pending == WordKind::Redirect && !in_word;
+                if ch == '&' && (duplication || next == Some('>')) {
+                    // These redirects can split a simple command here.
+                    out.split_redirect = true;
+                }
                 end_segment!();
+                // A lone `&` backgrounds an AND/OR list; `&&` and `&>`
+                // redirections do not.
+                let background = ch == '&' && !matches!(next, Some('&' | '>')) && !duplication;
+                if matches!(ch, '(' | ')') || background {
+                    out.scopes.push((out.segments.len(), ch));
+                }
+                if ch == '&' && next == Some('&') {
+                    link_pending = Link::And;
+                    i += 1;
+                }
                 if ch == '\n' {
                     line_start = out.segments.len();
                 }
@@ -522,6 +609,7 @@ fn lex(input: &str) -> Lexed {
                 continue;
             }
             other => {
+                cur_may_expand |= matches!(other, '$' | '{' | '}' | '*' | '?' | '[' | ']' | '~');
                 cur.push(other);
                 in_word = true;
             }
@@ -959,12 +1047,59 @@ fn take_backtick(c: &[char], start: usize) -> (String, usize) {
 // Analysis
 // ---------------------------------------------------------------------------
 
-fn analyze_str(command: &str, home: Option<&str>, depth: usize, hits: &mut Vec<Hit>) {
+/// `dir` is the directory the command starts in (#17950): the session's `cwd`
+/// at the top, what a wrapper's child inherits one level down, and unknown
+/// for a `$( )` body, a heredoc or text assembled at run time, which the
+/// lexer hands over with no position. It is followed through the segment's
+/// literal `cd`s, saved and restored across `( )`, and left alone by anything
+/// in a pipeline (each stage runs in a subshell).
+fn analyze_str(command: &str, home: Option<&str>, dir: &Dir, depth: usize, hits: &mut Vec<Hit>) {
     if depth > MAX_DEPTH {
         return;
     }
+    let first_hit = hits.len();
     let lexed = lex(command);
-    for seg in &lexed.segments {
+    // Under `if`/`while`/`for`/…, or in a function body, a `cd` may be
+    // skipped, so none is followed.
+    let control_flow = lexed
+        .segments
+        .iter()
+        .flatten()
+        .any(|w| merge::CONTROL_FLOW.contains(&w.text.as_str()))
+        // `name() { …; }`: an empty paren pair is a function definition.
+        || lexed
+            .scopes
+            .iter()
+            .filter(|(_, ch)| *ch == '(')
+            .any(|(at, _)| lexed.scopes.contains(&(*at, ')')));
+    // Backgrounding needs a reliable list start to restore the parent's cwd.
+    let uncertain_background = control_flow
+        || (lexed.scopes.iter().any(|&(_, ch)| ch == '&')
+            && (lexed.arithmetic_command
+                || lexed.split_redirect
+                || lexed.scopes.iter().any(|&(_, ch)| ch == '(')
+                || lexed.segments.iter().any(|seg| {
+                    seg.first()
+                        .is_some_and(|word| matches!(word.text.as_str(), "{" | "}"))
+                })));
+    let mut walk = merge::Walk::new(dir.clone(), control_flow);
+    let mut outer = Vec::new();
+    let mut scopes = lexed.scopes.iter().peekable();
+    for (i, seg) in lexed.segments.iter().enumerate() {
+        while let Some(&(_, ch)) = scopes.next_if(|&&(at, _)| at == i) {
+            match ch {
+                '(' => outer.push(walk.clone()),
+                ')' => {
+                    if let Some(parent) = outer.pop() {
+                        walk = parent;
+                    }
+                }
+                '&' => walk.end_background_list(uncertain_background),
+                _ => unreachable!(),
+            }
+        }
+        let link = lexed.links[i];
+        let before = walk.before(link, lexed.piped[i]);
         let pattern_word = search_pattern_word(seg);
         for (idx, w) in seg.iter().enumerate() {
             // `GIT_SSH_COMMAND=…` (prefix, `env`, `export`) makes the next
@@ -991,21 +1126,29 @@ fn analyze_str(command: &str, home: Option<&str>, depth: usize, hits: &mut Vec<H
             // command line. Analyzing it for any command over-denies only
             // a here-string that itself mentions a capability.
             if seg_runs_shell(seg) {
-                analyze_str(&w.text, home, depth + 1, hits);
+                analyze_str(&w.text, home, &before, depth + 1, hits);
             }
         }
-        // `argv_text` prefixes `$()` to a substituted word that would read as
-        // `/` or home. Every rule sees that sentinel, not only the `find` one.
-        let argv: Vec<String> = seg
+        let words: Vec<&Word> = seg.iter().filter(|w| w.kind == WordKind::Plain).collect();
+        let argv: Vec<String> = words.iter().map(|w| find::argv_text(w, home)).collect();
+        // Only merge advice reads this metadata. Other rules still see the
+        // same words even when the shell may expand them.
+        let dynamic: Vec<bool> = words
             .iter()
-            .filter(|w| w.kind == WordKind::Plain)
-            .map(|w| find::argv_text(w, home))
+            .map(|w| w.may_expand || !w.subs.is_empty())
             .collect();
-        analyze_argv(&argv, home, depth, hits);
+        analyze_argv(&argv, &dynamic, home, &before, depth, hits);
+        // A pipeline stage's cd changes nothing outside that stage.
+        let next = if !lexed.piped[i] && lexed.piped.get(i + 1) != Some(&true) {
+            merge::after(&words, &before, home)
+        } else {
+            before.clone()
+        };
+        walk.changed_to(link, &before, next);
     }
     for body in &lexed.nested {
         let before = hits.len();
-        analyze_str(body, home, depth + 1, hits);
+        analyze_str(body, home, &Dir::Unknown, depth + 1, hits);
         if find::is_prose_heredoc(&lexed, body) {
             let found = hits.split_off(before);
             hits.extend(
@@ -1021,6 +1164,11 @@ fn analyze_str(command: &str, home: Option<&str>, depth: usize, hits: &mut Vec<H
         merge_only(body, depth + 1, hits);
     }
     consume_generated_text(&lexed, depth, hits);
+    if lexed.split_redirect {
+        // A split can hide later arguments or make the directory walk
+        // unreliable. Keep the merge hits and use the ordinary denial.
+        hits[first_hit..].iter_mut().for_each(merge::forget_aim);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,10 +1211,12 @@ fn spend_generated_text_budget() -> bool {
     })
 }
 
-/// Analyze `text` as a script, keeping only a `gh pr merge` finding.
+/// Analyze `text` as a script, keeping only a `gh pr merge` finding. The
+/// text was assembled, so where it runs is not known: any merge in it has an
+/// unknown aim.
 fn merge_only(text: &str, depth: usize, hits: &mut Vec<Hit>) {
     let mut scratch = Vec::new();
-    analyze_str(text, None, depth, &mut scratch);
+    analyze_str(text, None, &Dir::Unknown, depth, &mut scratch);
     hits.extend(scratch.into_iter().filter(|h| h.capability == GH_PR_MERGE));
 }
 
@@ -1539,7 +1689,14 @@ fn cluster_takes_next_word(w: &str, with_value: &[&str]) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Vec<Hit>) {
+fn analyze_argv(
+    argv: &[String],
+    dynamic: &[bool],
+    home: Option<&str>,
+    dir: &Dir,
+    depth: usize,
+    hits: &mut Vec<Hit>,
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -1555,9 +1712,11 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
     let Some(word) = argv.get(i) else { return };
     let prog = basename(word);
     let rest = &argv[i + 1..];
-    let recurse = |from: usize, hits: &mut Vec<Hit>| {
+    // A wrapper's child starts where the wrapper did, unless the wrapper
+    // says otherwise (`dir`).
+    let recurse = |from: usize, dir: &Dir, hits: &mut Vec<Hit>| {
         if from < rest.len() {
-            analyze_argv(&rest[from..], home, depth + 1, hits);
+            analyze_argv(&rest[from..], &dynamic[i + 1 + from..], home, dir, depth + 1, hits);
         }
     };
 
@@ -1590,7 +1749,13 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                 "--auth-type",
             ],
         );
-        recurse(j, hits);
+        // `sudo -D`/`-i`/`-R` run the command in another directory (#17950).
+        let moves = rest[..j.min(rest.len())].iter().any(|w| {
+            w.starts_with("--ch")
+                || w.starts_with("--login")
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains(['D', 'i', 'R']))
+        });
+        recurse(j, if moves { &Dir::Unknown } else { dir }, hits);
         return;
     }
     match prog {
@@ -1602,30 +1767,49 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
             {
                 return;
             }
-            recurse(skip_options(rest, &[]), hits);
+            recurse(skip_options(rest, &[]), dir, hits);
         }
         "env" => {
             let mut j = 0;
+            // `-C <dir>` runs the command elsewhere (#17950): where is then
+            // not this segment's directory.
+            let mut elsewhere: Option<Dir> = None;
             while j < rest.len() {
                 let w = rest[j].as_str();
-                if w == "-S" || w == "--split-string" {
-                    analyze_str(&rest[j + 1..].join(" "), home, depth + 1, hits);
-                    return;
-                }
-                if let Some(s) = w
+                // The first value-taking flag of a short cluster (`-iC/x`).
+                let short = w
+                    .strip_prefix('-')
+                    .filter(|c| !c.starts_with('-'))
+                    .and_then(|c| {
+                        c.find(['u', 'C', 'S'])
+                            .map(|at| (&c[at..=at], &c[at + 1..]))
+                    });
+                let split = w
                     .strip_prefix("--split-string=")
-                    .or_else(|| w.strip_prefix("-S").filter(|s| !s.is_empty()))
-                {
+                    .or_else(|| short.filter(|(f, _)| *f == "S").map(|(_, tail)| tail))
+                    .or_else(|| (w == "--split-string").then_some(""));
+                if let Some(s) = split {
                     let mut line = s.to_string();
                     for more in &rest[j + 1..] {
                         line.push(' ');
                         line.push_str(more);
                     }
-                    analyze_str(&line, home, depth + 1, hits);
+                    let at = elsewhere.as_ref().unwrap_or(dir);
+                    analyze_str(line.trim_start(), home, at, depth + 1, hits);
                     return;
                 }
-                if matches!(w, "-u" | "--unset" | "-C" | "--chdir") {
+                if let Some((flag, tail)) = short {
+                    if flag == "C" {
+                        elsewhere = Some(Dir::Unknown);
+                    }
+                    // A detached value is the next word, not the command.
+                    j += if tail.is_empty() { 2 } else { 1 };
+                } else if w == "--unset" {
                     j += 2;
+                } else if w.starts_with("--ch") {
+                    // `--chdir`, also abbreviated.
+                    elsewhere = Some(Dir::Unknown);
+                    j += if w.contains('=') { 1 } else { 2 };
                 } else if w == "--" {
                     j += 1;
                     break;
@@ -1635,7 +1819,7 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                     break;
                 }
             }
-            recurse(j, hits);
+            recurse(j, elsewhere.as_ref().unwrap_or(dir), hits);
         }
         "nice" | "ionice" | "stdbuf" | "chrt" | "taskset" => {
             // Each wrapper has its own option grammar: `-c` takes a value for
@@ -1676,12 +1860,12 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
             } else {
                 j
             };
-            recurse(j, hits);
+            recurse(j, dir, hits);
         }
         "timeout" => {
             // Options, then the DURATION operand, then the command.
             let j = skip_options(rest, &["-s", "-k", "--signal", "--kill-after"]);
-            recurse(j + 1, hits);
+            recurse(j + 1, dir, hits);
         }
         "xargs" => {
             let j = skip_options(
@@ -1703,18 +1887,23 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                     "--process-slot-var",
                 ],
             );
-            recurse(j, hits);
+            // `xargs` appends operands nothing here can see, and one may be a
+            // PR URL that selects another repository (#17950).
+            let mut fed = Vec::new();
+            recurse(j, dir, &mut fed);
+            fed.iter_mut().for_each(merge::forget_aim);
+            hits.extend(fed);
         }
         "unbuffer" => {
             // `-p` (pipeline mode) and `-a` are plain flags here, not sudo's value-taking ones.
             let j = skip_options(rest, &[]);
-            recurse(j, hits);
+            recurse(j, dir, hits);
         }
         "watch" => {
             // `-d`/`--differences` takes an optional `=value` only, never the next word.
             let j = skip_options(rest, &["-n", "--interval"]);
             if j < rest.len() {
-                analyze_str(&rest[j..].join(" "), home, depth + 1, hits);
+                analyze_str(&rest[j..].join(" "), home, dir, depth + 1, hits);
             }
         }
         "flock" => {
@@ -1723,13 +1912,13 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
             match rest.get(j + 1).map(String::as_str) {
                 Some("-c" | "--command") => {
                     if let Some(s) = rest.get(j + 2) {
-                        analyze_str(s, home, depth + 1, hits);
+                        analyze_str(s, home, dir, depth + 1, hits);
                     }
                 }
-                _ => recurse(j + 1, hits),
+                _ => recurse(j + 1, dir, hits),
             }
         }
-        "eval" => analyze_str(&rest.join(" "), home, depth + 1, hits),
+        "eval" => analyze_str(&rest.join(" "), home, dir, depth + 1, hits),
         "find" => {
             if let Some(start) = find::unbounded_start(rest, home) {
                 hits.push(Hit::new(find::DISK_WIDE_FIND, start));
@@ -1741,7 +1930,21 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                         .iter()
                         .position(|w| w == ";" || w == "+")
                         .map_or(rest.len(), |p| k + 1 + p);
-                    analyze_argv(&rest[k + 1..end], home, depth + 1, hits);
+                    // `-execdir`/`-okdir` run the command in a matched file's
+                    // directory (#17950), not this one.
+                    let at = if rest[k].ends_with("dir") {
+                        &Dir::Unknown
+                    } else {
+                        dir
+                    };
+                    analyze_argv(
+                        &rest[k + 1..end],
+                        &dynamic[i + 1 + k + 1..i + 1 + end],
+                        home,
+                        at,
+                        depth + 1,
+                        hits,
+                    );
                     k = end;
                 }
                 k += 1;
@@ -1752,15 +1955,21 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                 hits.push(Hit::new("forge-secrets", evidence));
             }
             if let Some((k, _)) = gh_operand(rest, &["pr"]) {
-                if gh_operand(&rest[k + 1..], &["merge"]).is_some() {
-                    hits.push(Hit::new(GH_PR_MERGE, GH_PR_MERGE));
+                if let Some((j, _)) = gh_operand(&rest[k + 1..], &["merge"]) {
+                    let subcommands = [k, k + 1 + j];
+                    hits.push(Hit::new(
+                        GH_PR_MERGE,
+                        merge::aim(rest, &dynamic[i + 1..], subcommands, dir),
+                    ));
                 }
             }
         }
         // Multi-call binaries: the first operand is the applet.
-        "busybox" | "toybox" => recurse(skip_options(rest, &[]), hits),
-        // `su -c '<cmd>'`, `su - u -c …`, `script -qc '<cmd>' log`.
+        "busybox" | "toybox" => recurse(skip_options(rest, &[]), dir, hits),
+        // `su -c '<cmd>'`, `su - u -c …`, `script -qc '<cmd>' log`. `su` may
+        // start the other user in their home directory (#17950).
         "su" | "runuser" | "script" => {
+            let at = if prog == "su" { &Dir::Unknown } else { dir };
             for (j, w) in rest.iter().enumerate() {
                 let body = if let Some(v) = w.strip_prefix("--command=") {
                     Some(v)
@@ -1773,22 +1982,23 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                     None
                 };
                 if let Some(body) = body {
-                    analyze_str(body, home, depth + 1, hits);
+                    analyze_str(body, home, at, depth + 1, hits);
                 }
             }
             // `runuser -u <user> -- <cmd> …` runs its operands directly.
             if prog == "runuser" {
                 if let Some(p) = rest.iter().position(|w| w == "--") {
-                    recurse(p + 1, hits);
+                    recurse(p + 1, dir, hits);
                 }
             }
         }
         // A tmux/screen operand is a shell command (`tmux new 'ssh h'`,
         // `screen ssh h`, `tmux send-keys 'ssh h' Enter`): analyze each one.
-        // Over-denies only a session literally named after a capability.
+        // Over-denies only a session literally named after a capability. The
+        // session's directory is its own (#17950).
         "tmux" | "screen" => {
             for w in rest {
-                analyze_str(w, home, depth + 1, hits);
+                analyze_str(w, home, &Dir::Unknown, depth + 1, hits);
             }
         }
         // rsync runs ssh itself for `-e`/`--rsh` and for a `host:path` operand.
@@ -1808,7 +2018,7 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                 hits.push(Hit::new("remote-shell", "rsync"));
             }
         }
-        "git" => git_hits(rest, home, depth, hits),
+        "git" => git_hits(rest, home, dir, depth, hits),
         p if SHELLS.contains(&p) => {
             // `bash -c '<cmd>'`, `sh -ec '<cmd>'`, `bash -o pipefail -c …`.
             let mut j = 0;
@@ -1820,7 +2030,7 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
                 }
                 if w.starts_with('-') && !w.starts_with("--") && w[1..].contains('c') {
                     if let Some(s) = rest.get(j + 1) {
-                        analyze_str(s, home, depth + 1, hits);
+                        analyze_str(s, home, dir, depth + 1, hits);
                     }
                     return;
                 }
@@ -1841,7 +2051,7 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
 /// core.sshCommand …`) is a remote shell outright; a `!`-alias body and an
 /// `ext::` remote are command lines of their own. Plain `git fetch` over SSH
 /// is forge transport and stays allowed.
-fn git_hits(rest: &[String], home: Option<&str>, depth: usize, hits: &mut Vec<Hit>) {
+fn git_hits(rest: &[String], home: Option<&str>, dir: &Dir, depth: usize, hits: &mut Vec<Hit>) {
     for w in rest {
         if w.to_ascii_lowercase().contains("core.sshcommand") {
             hits.push(Hit::new("remote-shell", "git core.sshCommand"));
@@ -1852,7 +2062,7 @@ fn git_hits(rest: &[String], home: Option<&str>, depth: usize, hits: &mut Vec<Hi
             .or_else(|| w.strip_prefix('!'))
             .or_else(|| w.strip_prefix("ext::"));
         if let Some(body) = body {
-            analyze_str(body, home, depth + 1, hits);
+            analyze_str(body, home, dir, depth + 1, hits);
         }
     }
 }

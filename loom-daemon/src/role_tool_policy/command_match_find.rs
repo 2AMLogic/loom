@@ -25,7 +25,7 @@ pub const MAX_BOUNDED_DEPTH: u32 = 6;
 pub fn disk_wide_find(command: &str, home: Option<&str>) -> Option<String> {
     reset_generated_text_budget();
     let mut hits = Vec::new();
-    analyze_str(command, home, 0, &mut hits);
+    analyze_str(command, home, &super::Dir::Unknown, 0, &mut hits);
     hits.into_iter()
         .find(|h| h.capability == DISK_WIDE_FIND)
         .map(|h| h.evidence)

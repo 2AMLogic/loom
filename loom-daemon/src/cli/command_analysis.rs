@@ -14,6 +14,7 @@
 //!
 //! ```text
 //! loom-daemon command-analysis gh-pr-merge --command "$COMMAND"
+//! loom-daemon command-analysis gh-pr-merge-target --command "$COMMAND" --cwd "$CWD"
 //! loom-daemon command-analysis disk-wide-find --command "$COMMAND"
 //! ```
 //!
@@ -24,15 +25,25 @@
 //! deeply nested to analyze, not for a merge. Any other exit (no binary, a
 //! daemon predating the verb) is "unanswered" and the caller must fail closed.
 //!
+//! `gh-pr-merge-target` (#17950) is asked once a merge was found: exit 0,
+//! printing the deny reason, when every merge is aimed at a repository this
+//! installation does not manage; exit 1 when one is aimed at a managed
+//! repository, or when any aim could not be worked out, so the hook keeps
+//! its usual redirect. The merge is denied either way; this only chooses the
+//! message, and an unanswered call is the usual redirect too.
+//!
 //! `disk-wide-find` (#17847) fails the other way round: it guards against a
 //! slow command, not a dangerous one, so the hook denies only on exit 0 with
 //! the printed reason and allows on every other answer.
+
+use std::path::PathBuf;
 
 use anyhow::Result;
 
 use crate::role_tool_policy::command_match::{
     check_gh_pr_merge, disk_wide_find, GhPrMergeCheck, ANALYSIS_BUDGET_EXHAUSTED, MAX_BOUNDED_DEPTH,
 };
+use crate::write_scope::MergeTarget;
 
 /// Exit code for "this command does not execute the queried program".
 pub(crate) const EX_NO: i32 = 1;
@@ -43,6 +54,11 @@ pub(crate) enum CommandAnalysisCommand {
     /// analysis ran out of budget, which then prints
     /// `analysis-budget-exhausted`), 1 when not.
     GhPrMerge(CommandArgs),
+    /// Exit 0, printing the deny reason, when every `gh pr merge` the command
+    /// line would execute is aimed at a repository this installation does not
+    /// manage; 1 otherwise (no merge, a managed target, or an aim that could
+    /// not be worked out).
+    GhPrMergeTarget(MergeTargetArgs),
     /// Exit 0, printing the deny reason, when the command line would run an
     /// unbounded `find` from `/` or the home directory; 1 when not.
     DiskWideFind(CommandArgs),
@@ -53,6 +69,16 @@ pub(crate) struct CommandArgs {
     /// The Bash command line to analyze.
     #[arg(long, value_name = "CMD")]
     pub command: String,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct MergeTargetArgs {
+    /// The Bash command line to analyze.
+    #[arg(long, value_name = "CMD")]
+    pub command: String,
+    /// The directory the command starts in (default: this process's).
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
 }
 
 impl CommandAnalysisCommand {
@@ -66,6 +92,20 @@ impl CommandAnalysisCommand {
                     0
                 }
             },
+            Self::GhPrMergeTarget(args) => {
+                let cwd = args
+                    .cwd
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let targets = crate::write_scope::merge_targets(&args.command, &cwd);
+                match unmanaged_reason(&targets) {
+                    Some(reason) => {
+                        println!("{reason}");
+                        0
+                    }
+                    None => EX_NO,
+                }
+            }
             Self::DiskWideFind(args) => {
                 let home = std::env::var("HOME").ok();
                 match disk_wide_find(&args.command, home.as_deref()) {
@@ -79,6 +119,38 @@ impl CommandAnalysisCommand {
         };
         std::process::exit(code);
     }
+}
+
+/// The `loom:gh-pr-merge-unmanaged` deny message (#17950): `Some` only when
+/// `targets` has at least one merge and every one of them is aimed at a
+/// repository this installation does not manage.
+fn unmanaged_reason(targets: &[MergeTarget]) -> Option<String> {
+    if targets.is_empty() {
+        return None;
+    }
+    let mut named: Vec<String> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let MergeTarget::Unmanaged { nwo, via } = target else {
+            return None;
+        };
+        // One merge seen twice by the lexer names its target once.
+        let name = format!("{nwo} ({via})");
+        if !named.contains(&name) {
+            named.push(name);
+        }
+    }
+    let (list, is) = if let [one] = named.as_slice() {
+        (one.clone(), "which is not a repository")
+    } else {
+        (named.join(", "), "none of them a repository")
+    };
+    Some(format!(
+        "BLOCKED [gh-pr-merge-unmanaged]: this pull-request merge is aimed at {list}, {is} this \
+         installation manages (not the origin of a registered workspace or of this Loom \
+         checkout). Loom's merge script is no route to it either: it merges only the \
+         repository of the checkout it runs in, and only one this installation manages. To \
+         merge there, ask the operator, or use a session started in that repository."
+    ))
 }
 
 /// The `loom:disk-wide-find` deny message.

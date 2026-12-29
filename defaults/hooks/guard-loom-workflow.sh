@@ -7,7 +7,9 @@
 # This hook carries the Loom-workflow-specific guards that were extracted from
 # guard-destructive.sh (issue #3604), plus later Loom-specific additions:
 #
-#   1. LOOM: Prefer merge-pr.sh over 'gh pr merge'
+#   1. LOOM: Prefer merge-pr.sh over 'gh pr merge' — and, for a merge aimed
+#      at a repository this installation does not manage, deny with that
+#      instead of a redirect the script would refuse (#17950)
 #   2. LOOM: Block 'pip install -e' inside worktrees (issue #2495, #4079)
 #   3. LOOM: Ask before real-registry-mutating `loom-daemon workspace
 #      add|remove|set-weight` (issue #4326)
@@ -1816,6 +1818,22 @@ if [[ "$GPM_RC" -eq 0 ]] || { [[ "$GPM_RC" -ne 1 ]] && echo "$GH_PR_MERGE_SCAN_T
     # actually happened and how to get the command under the budget.
     if [[ "$GPM_RC" -eq 0 && "$GPM_OUT" == "analysis-budget-exhausted" ]]; then
         deny "BLOCKED [gh-pr-merge-redirect]: the command exceeded the command-analysis budget: it is too large or too deeply nested or substituted to analyze safely, so it is denied unchecked rather than risk an unverified 'gh pr merge'. Split it into smaller steps or run a script file instead of piping or assembling a large script inline." "loom:gh-pr-merge-redirect"
+    fi
+    # #17950: a merge aimed at a repository this installation does not manage
+    # has no Loom route at all -- merge-pr.sh refuses it under the same write
+    # scope (#9548) -- so the redirect below would send the agent to a tool
+    # that always says no. Ask the daemon where the merge is aimed; when every
+    # merge in the command is aimed at an unmanaged repository (by a literal
+    # `cd`, or by `--repo`/`-R`) it prints the denial, naming the target. Any
+    # other answer is exit 1 and the usual redirect: a managed target, one
+    # that could not be worked out (no daemon or an older one, a `cd` or
+    # --repo the shell builds, a directory with no readable origin), or a
+    # command whose merges are not all so aimed. The merge is denied either
+    # way.
+    # requires-daemon: command-analysis optional   #17950 — `gh-pr-merge-target`; a daemon without it exits 2, which keeps today's redirect.
+    GPM_TARGET_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" command-analysis gh-pr-merge-target --command "$COMMAND" --cwd "${CWD:-$PWD}" 2>/dev/null) || true
+    if [[ "$GPM_TARGET_OUT" == "BLOCKED [gh-pr-merge-unmanaged]"* ]]; then
+        deny "$GPM_TARGET_OUT" "loom:gh-pr-merge-unmanaged"
     fi
     # Resolve the merge-pr.sh path for the current repo context. Prefer an
     # in-repo installed copy (./.loom/scripts/merge-pr.sh); fall back to the
