@@ -71,7 +71,7 @@ work finder. It dispatches individual lifecycle steps from the forge queue.
                               │
 ┌─────────────────────────────────────────────────────────────────┐
 │        Tier 2: loom-daemon + GitHub Actions cron                │
-│  loom-daemon dispatches individual lifecycle steps             │
+│  loom-daemon dispatches individual lifecycle steps              │
 │  .github/workflows/loom-*.yml runs support roles on cron        │
 └─────────────────────────────────────────────────────────────────┘
                               │
@@ -337,14 +337,16 @@ Sweep is self-contained — there is no separate daemon to start. Checkpoints un
 
 ### Multi-Issue Mode (loom-daemon, Tier 2)
 
-For autonomous operation, enable `autonomous.workFinder.enabled`. The work
-finder dispatches individual lifecycle steps for eligible issues and PRs. Enable
+For autonomous operation, set `autonomous.workFinder.enabled` to `true` before
+starting the daemon. If it is already running, restart it to apply the change.
+The work finder dispatches individual lifecycle steps for eligible issues and PRs. Enable
 `autonomous.roleRunner.enabled` to run periodic support roles through the daemon.
 The work finder and role runner share the host limit set by
 `autonomous.workFinder.maxConcurrent`. The
 [GitHub Actions cron workflows](.github/workflows/) also provide opt-in periodic
-support roles. See the [daemon reference](.loom/docs/daemon-reference.md) for
-configuration and capacity settings.
+support roles. The epic supervisor is a separate opt-in for managing
+`loom:epic` issues. See the [daemon reference](.loom/docs/daemon-reference.md)
+for configuration and capacity settings.
 
 For an operator-directed detached sweep, use the daemon's MCP tools:
 
