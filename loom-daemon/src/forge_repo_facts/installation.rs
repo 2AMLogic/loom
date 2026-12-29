@@ -33,8 +33,8 @@
 //! more than [`SNAPSHOT_TTL_MAX_SECS`]). Past that it is revalidated; when
 //! that fails [`lookup`] answers [`Answer::Unavailable`] — a stale snapshot
 //! is never served to it (the one bounded exception is the write-scope
-//! probe's [`lookup_or_recent`], below). A snapshot stamped later than now (a clock step, a damaged file)
-//! is no snapshot at all. Visibility maps `Unavailable` and a repo absent
+//! probe's [`lookup_or_recent`], below). A snapshot stamped later than now (a
+//! clock step, a damaged file) is no snapshot at all. Visibility maps `Unavailable` and a repo absent
 //! from a fresh snapshot ([`Answer::Listed`]`(None)`) to PRIVATE, so this
 //! layer can never serve a stale "public".
 //!
@@ -318,7 +318,8 @@ fn snapshot_path(key: &str) -> Option<PathBuf> {
 }
 
 /// The newest snapshot for `key`: memory, unless the disk holds one verified
-/// later (another process on this host revalidated it). One stamped later
+/// later (another process on this host revalidated it), or the same one since
+/// refused to another process (#18042). One stamped later
 /// than `now` is dropped from both — it reads as no snapshot, so the caller
 /// refetches unconditionally rather than trusting it or its validators.
 fn load(key: &str, now: i64) -> Option<Snapshot> {
@@ -333,7 +334,12 @@ fn load(key: &str, now: i64) -> Option<Snapshot> {
         .and_then(|p| store::read_private_json(&p))
         .filter(sane);
     let newest = match (mem, disk) {
-        (Some(m), Some(d)) if d.verified_at > m.verified_at => Some(d),
+        (Some(m), Some(d))
+            if d.verified_at > m.verified_at
+                || (d.verified_at == m.verified_at && d.refused && !m.refused) =>
+        {
+            Some(d)
+        }
         (Some(m), _) => Some(m),
         (None, d) => d,
     };

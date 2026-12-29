@@ -181,6 +181,26 @@ fn a_timed_out_page_is_retried_once() {
     assert_eq!(page3_reads(&fake), 4, "{:?}", fake.calls());
 }
 
+/// A refusal another process recorded on the shared store is not overwritten
+/// by this process's older copy of the same listing.
+#[test]
+fn a_refusal_recorded_by_another_process_is_honoured() {
+    // A short TTL, so this process reads again rather than serving memory.
+    let env = Env::new(&[("LOOM_INSTALLATION_SNAPSHOT_TTL_SECS", "30")]);
+    let store_dir = env.tmp.path().join("store");
+    crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
+    let (fake, cred) = verified(&env);
+    let path = snapshot_path(&cred.key()).unwrap();
+    let mut refused: Snapshot =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    refused.refused = true;
+    std::fs::write(&path, serde_json::to_string(&refused).unwrap()).unwrap();
+    fake.set("mode", "fail");
+    let got = lookup_or_recent(&fake.gh, &cred, "acme/r1");
+    crate::forge_etag_store::set_test_daemon_store_dir(None);
+    assert_eq!(got, NOTHING);
+}
+
 /// A read that fails after another process succeeded must not write its older
 /// snapshot, or a backoff, over that success.
 #[test]
