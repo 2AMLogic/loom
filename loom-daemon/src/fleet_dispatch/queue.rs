@@ -64,6 +64,17 @@ pub struct Entry {
     pub updated_at: String,
 }
 
+/// How long a worker that could not place an item is not offered it again.
+const DECLINE_FOR: Duration = Duration::from_secs(900);
+
+/// The refusals that say the refusing worker could not place the item.
+pub const PLACEMENT_REFUSALS: &[&str] = &[
+    crate::capability::CAPABILITY_MISSING_REASON,
+    "not_eligible",
+    "runtime_rejected",
+    "admission_refused",
+];
+
 /// The entries `snapshot` classifies into a step, in item order. Pure.
 ///
 /// `trust` says whose issue counts as Champion's merge-risk hold digest
@@ -97,7 +108,10 @@ pub fn classify_repo(snapshot: &RepoSnapshot, trust: &TrustPolicy) -> Vec<Entry>
             github_issue_urls: true,
             ..RepoInput::default()
         },
-        HostInput::default(),
+        HostInput {
+            placed_by_worker: true,
+            ..HostInput::default()
+        },
     );
     let updated: BTreeMap<u32, &str> = snapshot
         .rows
@@ -157,6 +171,11 @@ pub struct Queue {
     trust: TrustPolicy,
     repos: BTreeMap<String, Vec<Entry>>,
     tombstones: BTreeMap<(String, u32), String>,
+    /// Items whose placement differs by worker (#17963): one worker's
+    /// refusal says nothing about another's.
+    per_worker: BTreeSet<(String, u32)>,
+    /// `(repo, item, host)` refusals of such items, and when each lapses.
+    declined: BTreeMap<(String, u32, String), Mono>,
     /// When a full worklist read last answered (`200` or `304`).
     last_full: Option<Mono>,
 }
@@ -170,6 +189,8 @@ impl Queue {
             trust: TrustPolicy::default(),
             repos: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            per_worker: BTreeSet::new(),
+            declined: BTreeMap::new(),
             last_full: None,
         }
     }
@@ -240,6 +261,23 @@ impl Queue {
     fn apply(&mut self, snapshot: &RepoSnapshot) {
         let repo = snapshot.slug.to_ascii_lowercase();
         let open: BTreeSet<u32> = snapshot.rows.iter().map(|r| r.number).collect();
+        self.per_worker.retain(|(r, _)| *r != repo);
+        for row in &snapshot.rows {
+            let author = crate::comment_trust::Author::new(
+                row.author.as_deref(),
+                row.author_association.as_deref(),
+            );
+            // Marked, unread, or declared (if at all) in a thread only the
+            // worker reads.
+            let by_worker = !self.trust.trusts(&author)
+                || row
+                    .body
+                    .as_deref()
+                    .is_none_or(|b| !crate::capability::extract_capability_markers(b).is_empty());
+            if !row.is_pull_request && by_worker {
+                self.per_worker.insert((repo.clone(), row.number));
+            }
+        }
         let mut entries = Vec::new();
         for entry in classify_repo(snapshot, &self.trust) {
             let key = (repo.clone(), entry.item);
@@ -272,6 +310,28 @@ impl Queue {
         let gone = entries.remove(at);
         self.tombstones.insert((repo, item), gone.updated_at);
         true
+    }
+
+    /// `host` could not place `(repo, item)`. For an item whose placement
+    /// differs by worker, keep it queued, withhold it from `host` for
+    /// [`DECLINE_FOR`] and answer `true`.
+    pub fn decline(&mut self, now: Mono, host: &str, repo: &str, item: u32) -> bool {
+        let repo = repo.to_ascii_lowercase();
+        if !self.per_worker.contains(&(repo.clone(), item)) {
+            return false;
+        }
+        self.declined.retain(|_, until| until.0 > now.0);
+        self.declined
+            .insert((repo, item, host.to_string()), now.plus(DECLINE_FOR));
+        true
+    }
+
+    /// Whether `entry` is withheld from `host`.
+    #[must_use]
+    pub fn is_declined(&self, now: Mono, host: &str, entry: &Entry) -> bool {
+        self.declined
+            .get(&(entry.repo.clone(), entry.item, host.to_string()))
+            .is_some_and(|until| until.0 > now.0)
     }
 
     /// Every entry, by repo then classification order.

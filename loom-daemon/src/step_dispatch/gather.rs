@@ -398,6 +398,9 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
     }
 }
 
+/// Comment pages one gather may spend on externally opened ready issues.
+const EXTERNAL_THREAD_READS: usize = 20;
+
 /// What each issue body declares it needs (#17963), for authors `policy`
 /// trusts (#9548); an untrusted body declares nothing, as on the sweep path.
 #[must_use]
@@ -414,11 +417,28 @@ pub fn trusted_declarations(
             policy.trusts(&author)
         })
         .filter_map(|r| {
-            let body = r.body.as_deref()?;
-            Some((r.number, step_item::declared_capability_set(body)))
+            // An omitted body is not an empty one: it defers the item.
+            let declaration = match r.body.as_deref() {
+                Some(body) => step_item::declared_capability_set(body),
+                None => unread_declaration(),
+            };
+            Some((r.number, declaration))
         })
         .collect()
 }
+
+/// The declaration of an item whose body or thread was not read: an unknown
+/// value, which nothing holds, so the item is deferred before any claim.
+#[must_use]
+pub fn unread_declaration() -> crate::capability::CapabilityDeclaration {
+    crate::capability::CapabilityDeclaration {
+        unknown: [UNREAD_DECLARATION.to_string()].into(),
+        ..Default::default()
+    }
+}
+
+/// [`unread_declaration`]'s value.
+pub const UNREAD_DECLARATION: &str = "unread";
 
 /// The classifier's inputs from the open issue rows, the PRs and the facts.
 /// Pure.
@@ -1694,6 +1714,30 @@ pub fn list(
     let (_, lift_reads) = crate::work_finder::landed_prefilter::lift_in(registry, &ready);
     let (landed, landed_reads) =
         crate::work_finder::landed_prefilter::landed_in_counted(registry, &ready, &linked_by_pr);
+    // #17963: a trusted worker cannot vouch for a body somebody else opened,
+    // so on those issues the declaration is read from trusted comments.
+    let mut declarations = trusted_declarations(&rows, &policy);
+    let budget = std::cell::Cell::new(EXTERNAL_THREAD_READS);
+    for r in rows.iter().filter(|r| {
+        !r.is_pull_request
+            && has(&r.labels, ISSUE)
+            && r.comments != Some(0)
+            && !policy.trusts(&crate::comment_trust::Author::new(
+                r.author.as_deref(),
+                r.author_association.as_deref(),
+            ))
+    }) {
+        let declaration = match threads.comments(r, &budget) {
+            Ok(comments) => {
+                let trusted = policy.filter(comments);
+                step_item::declared_capability_set(&crate::capability::comment_declarations(
+                    &crate::comment_trust::records::bodies(&trusted),
+                ))
+            }
+            Err(_) => unread_declaration(),
+        };
+        declarations.insert(r.number, declaration);
+    }
     let facts = IssueFacts {
         landed: landed.into_iter().collect(),
         red_fix: rows
@@ -1709,7 +1753,7 @@ pub fn list(
             .map(|r| r.number)
             .collect(),
         digests: crate::stale_blocked::digest::trusted_digests(&rows, &policy),
-        declarations: trusted_declarations(&rows, &policy),
+        declarations,
     };
     let fixes = rows
         .iter()
@@ -1735,6 +1779,7 @@ pub fn list(
             main_red,
         },
         HostInput {
+            placed_by_worker: false,
             held_capabilities: capabilities.host.clone(),
             held_in_seats: capabilities.seats.clone(),
             extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(

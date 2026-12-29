@@ -7059,3 +7059,17 @@ fn rows_carry_the_recheck_window_the_surface_and_the_sub_issue_count() {
     assert_eq!(draw[1].surface, None, "no section");
     assert_eq!(draw[2].recheck_until, None, "an unknown unit declares nothing");
 }
+
+/// #17963: a body the forge sent as `null` is empty; one it omitted is unread
+/// and defers the item.
+#[test]
+fn an_omitted_body_is_unread_and_a_null_body_is_empty() {
+    let rows: Vec<crate::forge_listing::RestIssue> = serde_json::from_str(
+        r#"[{"number":1,"body":null,"author_association":"OWNER","user":{"login":"o"}},
+            {"number":2,"author_association":"OWNER","user":{"login":"o"}}]"#,
+    )
+    .unwrap();
+    let read = trusted_declarations(&rows, &crate::comment_trust::TrustPolicy::default());
+    assert!(read[&1].is_empty());
+    assert_eq!(read[&2], unread_declaration());
+}

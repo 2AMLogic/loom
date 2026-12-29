@@ -1168,7 +1168,8 @@ impl<I: Identity> Server<I> {
             let queue = self.queue();
             let mut by_repo: Vec<std::collections::VecDeque<_>> = Vec::new();
             let mut repos: Vec<&str> = Vec::new();
-            for entry in queue.entries() {
+            let now = self.clock.now();
+            for entry in queue.entries().filter(|e| !queue.is_declined(now, host, e)) {
                 match repos.iter().position(|r| *r == entry.repo) {
                     Some(i) => by_repo[i].push_back(entry.clone()),
                     None => {
@@ -1359,7 +1360,12 @@ impl<I: Identity> Server<I> {
                 // until its next forge revision (§10.3). A busy local seat
                 // only gives back the assignment so another worker may try.
                 if let Ok(item) = u32::try_from(*item) {
-                    self.queue().tombstone(repo, item);
+                    let now = self.clock.now();
+                    let mut queue = self.queue();
+                    let placement = super::queue::PLACEMENT_REFUSALS.contains(&req.reason.as_str());
+                    if !(placement && queue.decline(now, host, repo, item)) {
+                        queue.tombstone(repo, item);
+                    }
                 }
             }
         }

@@ -49,6 +49,9 @@
 //!   approve". There is deliberately **no live-execution variant** (#6893 AC4);
 //!   adding one is a separate, explicit opt-in and a deliberate edit to
 //!   [`MechanicalRouting`].
+//! - **Declared by a trusted author.** The issue body when its opener is
+//!   trusted; on an outsider's issue, marker lines of trusted comments
+//!   ([`comment_declarations`]).
 //! - **Held per execution environment, not per runtime** (#17963). The host's
 //!   own environment holds [`held_capabilities`]; a launch placed in a seat
 //!   container holds [`seat_capabilities`] and nothing by default, whatever
@@ -309,6 +312,21 @@ pub fn extract_capability_markers(body: &str) -> CapabilityDeclaration {
         }
     }
     decl
+}
+
+/// The declaration lines of trusted comment `bodies`: only a marker that
+/// opens its own line counts, so a comment quoting one in prose declares
+/// nothing. How a trusted worker declares on an externally opened issue,
+/// whose body is not believed (#17963).
+#[must_use]
+pub fn comment_declarations(bodies: &[String]) -> String {
+    bodies
+        .iter()
+        .flat_map(|b| b.lines())
+        .map(str::trim)
+        .filter(|l| l.starts_with(COMMENT_OPEN) && !markers_in_line(l).is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Every `<!-- loom:capability=<value> -->` value on a single line, in

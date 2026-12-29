@@ -1,5 +1,6 @@
 //! Slow private workspace admission runs without holding the registry mutex.
 use super::*;
+use crate::gh_invocation::AccessIntent;
 use crate::tokens_pool::private_workspace::{containment::Preparer, dispatch::Selection, JobKind};
 
 pub(crate) struct PreparedLaunch {
@@ -142,13 +143,50 @@ impl SweepRegistry {
     /// A trusted empty body declares no requirements. An unreadable body
     /// defers dispatch before it can claim anything (#17963).
     fn declared_capabilities(&self, issue: u32) -> Result<Vec<String>> {
-        let Some(body) = self.issue_body_via_rest(issue) else {
+        let root = &self.config.workspace_root;
+        let declaration = if crate::gitea_read::on_gitea(root) {
+            crate::gitea_builder::declaration_text(root, issue).ok()
+        } else {
+            self.github_declaration_text(issue)
+        };
+        let Some(text) = declaration else {
             anyhow::bail!(
                 "dispatch deferred (#17963): the body of issue #{issue} could not be read, so its \
                  declared capabilities are unknown"
             );
         };
-        Ok(crate::capability::required_for_launch(&body))
+        Ok(crate::capability::required_for_launch(&text))
+    }
+
+    /// The text that declares `issue`'s capabilities on GitHub: its body when
+    /// the opener is trusted, else the trusted comments' marker lines.
+    fn github_declaration_text(&self, issue: u32) -> Option<String> {
+        use crate::comment_trust::records;
+        let (owner, repo) = self.resolve_owner_repo()?;
+        let gh = self.resolved_gh();
+        let cmd = self
+            .gh_inv("guard.issue_declaration", AccessIntent::Read, &gh)
+            .arg("api")
+            .arg(format!("repos/{owner}/{repo}/issues/{issue}"))
+            .arg("--jq")
+            .arg(format!("{{body: (.body // \"\"), {}}}", records::AUTHOR_JQ));
+        let output = self.run_counted(cmd).ok()??;
+        if !output.status.success() {
+            return None;
+        }
+        let row: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let body = row.get("body")?.as_str()?;
+        let policy = crate::comment_trust::TrustPolicy::for_root(&self.config.workspace_root);
+        if policy.trusts_json(&row) {
+            return Some(body.to_owned());
+        }
+        let comments = records::fetch_trusted_comments(
+            &format!("{owner}/{repo}"),
+            &issue.to_string(),
+            &self.config.workspace_root,
+            false,
+        )?;
+        Some(crate::capability::comment_declarations(&records::bodies(&comments)))
     }
 
     /// Refuse a lock-held recovery of an issue whose declared capabilities are
@@ -314,6 +352,26 @@ mod tests {
         assert!(error.to_string().contains("contained admission lost"), "{error}");
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn an_outsiders_issue_is_declared_by_a_trusted_comment() {
+        let _repo = crate::env_test_support::EnvGuard::set("LOOM_REPO", "o/r");
+        let outsider = MARKED
+            .replace("OWNER", "NONE")
+            .replace("\"o\"", "\"drive-by\"");
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, _) = fake_gh(dir.path(), Some(&outsider));
+        std::fs::write(
+            dir.path().join("comments"),
+            r#"[{"body":"<!-- loom:capability=tailnet-access -->","author_association":"OWNER","user":{"login":"o","type":"User"}},{"body":"<!-- loom:capability=forge-admin-token -->","author_association":"NONE","user":{"login":"drive-by","type":"User"}}]"#,
+        )
+        .unwrap();
+        let mut config = SweepRegistryConfig::new(dir.path().into());
+        config.gh_bin = Some(gh);
+        let read = SweepRegistry::new(config).declared_capabilities(7).unwrap();
+        assert_eq!(read, vec!["tailnet-access".to_string()]);
+    }
+
     const MARKED: &str = r#"{"body":"<!-- loom:capability=host-sudo -->","author_association":"OWNER","user":{"login":"o","type":"User"}}"#;
 
     /// A `gh` that logs each call and answers the issue read with `reply`, or
@@ -328,8 +386,10 @@ mod tests {
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *issues/7*) {answer};; esac\n",
-                log.display()
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *issues/7/comments*) cat '{}' 2>/dev/null \
+                 || echo '[]';; *issues/7*) {answer};; esac\n",
+                log.display(),
+                dir.join("comments").display()
             ),
         )
         .unwrap();

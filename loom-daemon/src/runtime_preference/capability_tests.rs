@@ -324,3 +324,31 @@ fn a_capability_skip_renders_its_kind_and_detail() {
         "capability_missing(cloud-profile:x not held by codex (seat))"
     );
 }
+
+/// #17963: the `spawn-generic.sh` adapters reserve no seat, so they hold what
+/// their launch environment does; an unknown transport holds only what both do.
+#[test]
+#[serial_test::serial]
+fn adapter_transport_decides_the_placement() {
+    use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
+    let _env = crate::env_test_support::EnvGuard::clear(&["LOOM_SPAWN_CONTAINERIZED"]);
+    let dir = tempfile::tempdir().unwrap();
+    let preparer =
+        Preparer::new(dir.path(), JobKind::Sweep, None, "o".into(), Box::new(|_, _| None));
+    let admitted = |runtime: &str, adapter: &str| ResolvedRuntime {
+        role: "builder".into(),
+        runtime: runtime.into(),
+        source: crate::runtime_admission::RuntimeSource::DefaultConfig,
+        adapter: dir.path().join(adapter),
+        role_manifest: dir.path().join("role.json"),
+        runtime_manifest: dir.path().join("runtime.json"),
+        suggested_worker_type: None,
+        preference: None,
+        execution: None,
+    };
+    assert_eq!(preparer.environment(&admitted("agy", "spawn-agy.sh")), LaunchEnvironment::Host);
+    assert_eq!(
+        preparer.environment(&admitted("other", "spawn-other.sh")),
+        LaunchEnvironment::Unresolved
+    );
+}

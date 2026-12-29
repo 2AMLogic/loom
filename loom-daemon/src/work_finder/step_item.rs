@@ -504,6 +504,10 @@ pub struct HostInput {
     /// the table byte-identical.
     #[serde(default)]
     pub extra_skip_labels: Vec<String>,
+    /// The caller places no launch (the fleet captain, #17963): a ready item's
+    /// declaration is left to the worker that takes it.
+    #[serde(default)]
+    pub placed_by_worker: bool,
 }
 
 // ============================================================================
@@ -1375,7 +1379,15 @@ fn decide_issue(issue: &IssueInput, labels: &[String], host: &HostInput) -> (Ite
         // ordinary Builder run may land, not a park. Some environment on this
         // host must hold every declared capability for the step to be drawn;
         // the spawn then picks the runtime whose environment does.
-        if !issue.capabilities.is_empty() || !issue.unknown_capabilities.is_empty() {
+        // A caller that places nothing omits only a value no host can hold.
+        let placed_elsewhere = host.placed_by_worker
+            && issue
+                .unknown_capabilities
+                .iter()
+                .all(|c| c == crate::step_dispatch::gather::UNREAD_DECLARATION);
+        if !placed_elsewhere
+            && (!issue.capabilities.is_empty() || !issue.unknown_capabilities.is_empty())
+        {
             // One environment must hold the whole set.
             let holds_all = |held: &std::collections::BTreeSet<String>| {
                 issue.capabilities.iter().all(|c| held.contains(c))
