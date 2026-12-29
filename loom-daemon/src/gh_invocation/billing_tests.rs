@@ -104,6 +104,7 @@ fn stderr_markers_give_the_status_when_no_headers_were_asked_for() {
     assert_eq!(stderr_status_of("(HTTP 4044)"), None);
     assert_eq!(stderr_status_of("HTTP 999: nope"), None);
     assert_eq!(stderr_status_of("x\n  gh: Bad credentials (HTTP 401)"), Some(401));
+    assert_eq!(stderr_status_of("gh: HTTP 403: Forbidden"), Some(403));
 }
 
 fn stderr_status_of(s: &str) -> Option<u16> {

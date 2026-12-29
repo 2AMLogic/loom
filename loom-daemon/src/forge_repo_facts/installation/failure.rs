@@ -64,7 +64,7 @@ pub(super) enum Cause {
     /// Cut or never sent at the work-finder tick's deadline (or shed): says
     /// nothing about the forge, so it sets no backoff.
     Deadline,
-    /// A 5xx, or no HTTP response at all.
+    /// A 5xx or an identified transport failure.
     Transient,
     /// The forge refused the credential (401, 403, 404; a suspended
     /// installation): the listing held is no longer usable.
@@ -79,41 +79,62 @@ impl Cause {
         matches!(self, Self::TimedOut | Self::Deadline | Self::Transient)
     }
 
-    /// The cause of an HTTP refusal (`response` = `None`: nothing came back).
-    pub(super) fn of(response: Option<&HttpResponse>, stderr: &str) -> Self {
+    /// Classify the response or fall back to explicit evidence from the CLI.
+    pub(super) fn of(
+        response: Option<&HttpResponse>,
+        stderr: &str,
+        exit_code: Option<i32>,
+    ) -> Self {
         match response {
-            None => Self::of_stderr(stderr),
+            None => Self::of_stderr(stderr, exit_code),
             Some(r) => match r.status {
                 500..=599 => Self::Transient,
-                401 => Self::Refused,
-                403 | 404 if !super::is_rate_limited(r, stderr) => Self::Refused,
+                401 | 404 => Self::Refused,
+                403 if !super::is_rate_limited(r, stderr) => Self::Refused,
                 _ => Self::Other,
             },
         }
     }
 
-    /// With no parsed response `gh`'s stderr may still carry the forge's
-    /// refusal: only what names none is a connection error.
-    fn of_stderr(stderr: &str) -> Self {
+    /// Absence of HTTP output is also common for a local CLI error. Require
+    /// positive evidence of a server or transport failure to reuse a listing.
+    fn of_stderr(stderr: &str, exit_code: Option<i32>) -> Self {
+        let status = crate::gh_invocation::accounting::stderr_status(stderr);
+        // The CLI reserves exit code 4 for missing authentication.
+        if exit_code == Some(4) || matches!(status, Some(401 | 404)) {
+            return Self::Refused;
+        }
         if crate::rate_limit_breaker::indicates_rate_limit(stderr)
             || crate::rate_limit_breaker::evidence::is_secondary_limit(stderr)
         {
             return Self::Other;
         }
         let lower = stderr.to_ascii_lowercase();
-        match crate::gh_invocation::accounting::stderr_status(stderr) {
+        match status {
             Some(500..=599) => Self::Transient,
-            Some(401 | 403 | 404) => Self::Refused,
+            Some(403) => Self::Refused,
             Some(_) => Self::Other,
-            None if ["bad credentials", "suspended", "not accessible by"]
-                .iter()
-                .any(|s| lower.contains(s)) =>
+            None if [
+                "bad credentials",
+                "suspended",
+                "not accessible by",
+                "gh auth login",
+                "not logged in",
+                "authentication required",
+                "failed to read configuration",
+            ]
+            .iter()
+            .any(|s| lower.contains(s)) =>
             {
                 Self::Refused
             }
-            // `gh` with no credential at all never reaches the forge.
-            None if lower.contains("gh auth login") => Self::Other,
-            None => Self::Transient,
+            None if exit_code == Some(1)
+                && (lower.starts_with("error connecting to ")
+                    || crate::forge_gateway::outage::is_transport_error(&lower)) =>
+            {
+                Self::Transient
+            }
+            None => Self::Other,
         }
     }
 }
@@ -123,6 +144,7 @@ impl Cause {
 pub(super) struct ReadFailure {
     pub(super) cause: Cause,
     pub(super) why: String,
+    pub(super) installation_confirmed: bool,
 }
 
 impl ReadFailure {
@@ -130,7 +152,13 @@ impl ReadFailure {
         Self {
             cause,
             why: why.into(),
+            installation_confirmed: false,
         }
+    }
+
+    pub(super) fn after_first_page(mut self) -> Self {
+        self.installation_confirmed = true;
+        self
     }
 }
 

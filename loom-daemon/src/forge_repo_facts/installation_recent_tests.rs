@@ -211,7 +211,7 @@ fn a_refusal_recorded_by_another_process_is_honoured() {
 /// snapshot, or a backoff, over that success.
 #[test]
 fn a_failing_read_does_not_overwrite_a_concurrent_success() {
-    let env = Env::new(&[]);
+    let env = Env::new(&[("LOOM_INSTALLATION_SNAPSHOT_TTL_SECS", "30")]);
     let store_dir = env.tmp.path().join("store");
     crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
     let (fake, cred) = verified(&env);
@@ -222,7 +222,6 @@ fn a_failing_read_does_not_overwrite_a_concurrent_success() {
     let winner = serde_json::to_string(&winner).unwrap();
     fake.set("winner", &winner);
     fake.set("store", &path.to_string_lossy());
-    forget(&cred);
     fake.set("mode", "raced");
     let got = lookup_or_recent(&fake.gh, &cred, "acme/r1");
     let stored = std::fs::read_to_string(&path).unwrap();
@@ -253,12 +252,42 @@ fn a_refusal_or_rate_limit_said_only_on_stderr_has_no_stand_in() {
     for (stderr, want) in [
         ("gh: Bad credentials (HTTP 401)", Cause::Refused),
         ("gh: Resource not accessible by integration (HTTP 403)", Cause::Refused),
+        ("gh: HTTP 403: Forbidden", Cause::Refused),
         ("gh: API rate limit exceeded for installation ID 1 (HTTP 403)", Cause::Other),
-        ("To get started with GitHub CLI, please run: gh auth login", Cause::Other),
+        ("To get started with GitHub CLI, please run: gh auth login", Cause::Refused),
+        ("failed to read configuration: permission denied", Cause::Refused),
         ("gh: Server Error (HTTP 502)", Cause::Transient),
         ("error connecting to api.github.com", Cause::Transient),
+        (
+            "Get \"https://api.github.com\": dial tcp: lookup api.github.com: no such host",
+            Cause::Transient,
+        ),
+        ("", Cause::Other),
     ] {
-        assert_eq!(Cause::of(None, stderr), want, "{stderr}");
+        assert_eq!(Cause::of(None, stderr, Some(1)), want, "{stderr}");
+    }
+}
+
+#[test]
+fn only_transport_failures_allow_fallback_when_gh_has_no_http_output() {
+    for (stderr, exit_code, want) in [
+        ("gh: HTTP 403: Forbidden", "1", NOTHING),
+        (
+            "gh: To use GitHub CLI in a GitHub Actions workflow, set GH_TOKEN.",
+            "4",
+            NOTHING,
+        ),
+        ("failed to read configuration: permission denied", "1", NOTHING),
+        ("error connecting to api.github.com", "1", old(1)),
+    ] {
+        let env = Env::new(&[]);
+        let (fake, cred) = verified(&env);
+        forget(&cred);
+        fake.set("mode", "stderr");
+        fake.set("stderr", stderr);
+        fake.set("exit-code", exit_code);
+        assert_eq!(lookup_or_recent(&fake.gh, &cred, "acme/r1"), want, "{stderr}");
+        assert_eq!(lookup_or_recent(&fake.gh, &cred, "acme/r1"), want, "during backoff");
     }
 }
 
@@ -287,6 +316,51 @@ fn overlapping_callers_read_the_listing_once() {
     });
     crate::forge_etag_store::set_test_daemon_store_dir(None);
     assert_eq!(page3_reads(&fake), 2, "warm-up, then one: {:?}", fake.calls());
+}
+
+/// Hold the old response across an invalidation in a different caller. Even
+/// with no remaining time to wait for the old read, the next lookup must
+/// query the new binding.
+#[test]
+fn a_refresh_cannot_publish_after_a_remint() {
+    for warm in [false, true] {
+        let env = Env::new(&[]);
+        let store_dir = env.tmp.path().join("store");
+        crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
+        let fake = Listing::new(env.tmp.path());
+        let cred = writer(&env);
+        fake.set("page1", &page(1, &[(1, "acme/r1", false)]));
+        if warm {
+            assert_eq!(lookup(&fake.gh, &cred, "acme/r1"), listed("acme/r1", 1, false));
+        }
+        let legacy = snapshot_path(&cred.key()).unwrap();
+        fake.set("mode", "pausepage1");
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                state::set_test_enabled(true);
+                state::set_test_env(Some(&[]));
+                crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
+                lookup_current(&fake.gh, &cred, "acme/r2")
+            });
+            let wait_until = Instant::now() + Duration::from_secs(10);
+            while !fake.dir.join("paused").exists() && Instant::now() < wait_until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = fake.dir.join("paused").exists();
+            fake.set("page1", &page(2, &[(1, "acme/r1", false), (2, "acme/r2", true)]));
+            {
+                let _tick = read_deadline::enter(Instant::now());
+                forget(&cred);
+            }
+            fake.set("mode", "ok");
+            fake.set("release", "");
+            assert!(started, "the original refresh never read page one");
+            assert_eq!(old.join().unwrap(), Answer::Unavailable, "warm = {warm}");
+        });
+        assert!(!legacy.exists(), "the old refresh must not publish a fresh record");
+        assert_eq!(lookup(&fake.gh, &cred, "acme/r2"), listed("acme/r2", 2, true));
+        crate::forge_etag_store::set_test_daemon_store_dir(None);
+    }
 }
 
 /// A refusal or `forget` reaches a process whose memory is still fresh at the

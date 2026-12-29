@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use super::shared::publication_lock;
 use super::{enabled, label, load, lookup_with_freshness, state, Answer, Credential, Snapshot};
 
 /// How old a verified listing may be and still stand in for one that a
@@ -41,11 +42,19 @@ pub(crate) fn lookup_or_recent(gh: &Path, cred: &Credential, owner_repo: &str) -
     }
     let key = cred.key();
     let now = state::now();
-    // `load` drops a future stamp, so the age is never negative.
-    let Some(snap) = load(&key, now).filter(Snapshot::verified_installation) else {
+    // `load` drops future-stamped listings, so the age is never negative.
+    let snapshot = {
+        let _publication = publication_lock(&key);
+        load(&key, now)
+    };
+    let Some(snap) = snapshot.filter(Snapshot::known_installation) else {
         return scoped(answer, false, false);
     };
-    if !may_stand_in || snap.refused || now - snap.verified_at >= SNAPSHOT_RECENT_MAX_SECS {
+    if !may_stand_in
+        || !snap.verified_installation()
+        || snap.refused
+        || now - snap.verified_at >= SNAPSHOT_RECENT_MAX_SECS
+    {
         return scoped(answer, false, true);
     }
     let Some(entry) = snap.find(owner_repo) else {

@@ -1,5 +1,6 @@
 //! The snapshot as the processes of this user on this host share it: the
-//! files, and the lock that lets one caller read the forge at a time (#18042).
+//! files, the lock that lets one caller read the forge at a time, and the
+//! separate lock for publishing or invalidating a snapshot (#18042).
 //!
 //! `instsnap-<sha>.json` holds only what may be served as fresh, because a
 //! binary from before #18042 (still running, or rolled back to) judges it by
@@ -8,6 +9,7 @@
 
 use std::fs::{File, TryLockError};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::forge_etag_store as store;
@@ -34,22 +36,23 @@ pub(super) fn invalidated(key: &str) -> bool {
     held_path(key).is_some_and(|p| p.exists())
 }
 
-/// The exclusive right to read and publish `key`'s listing, until dropped.
-/// `Ok(None)`: there is no store to share (or no lock to be had), so go
-/// ahead. `Err`: another caller still held it at the tick deadline.
-pub(super) fn lock(key: &str) -> Result<Option<File>, ()> {
-    let Some(path) = snapshot_path(key).map(|p| p.with_extension("lock")) else {
-        return Ok(None);
-    };
+fn open_lock(key: &str, extension: &str) -> Option<File> {
+    let path = snapshot_path(key)?.with_extension(extension);
     if !path.parent().is_some_and(|d| store::private_dir(d, true)) {
-        return Ok(None);
+        return None;
     }
-    let Ok(file) = File::options()
+    File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
-    else {
+        .ok()
+}
+
+/// Reserve the forge read for one caller across processes. A caller that
+/// cannot wait for the current read returns without starting a second one.
+pub(super) fn lock(key: &str) -> Result<Option<File>, ()> {
+    let Some(file) = open_lock(key, "lock") else {
         return Ok(None);
     };
     let started = Instant::now();
@@ -67,6 +70,33 @@ pub(super) fn lock(key: &str) -> Result<Option<File>, ()> {
     }
 }
 
+/// Owns the snapshot-store lock for the duration of a local transaction.
+pub(super) struct PublicationLock {
+    _file: Option<File>,
+    _local: Option<MutexGuard<'static, ()>>,
+}
+
+/// Serialize snapshot changes independently of the forge read so a re-mint
+/// can finish while another process is waiting on HTTP.
+pub(super) fn publication_lock(key: &str) -> PublicationLock {
+    if let Some(file) = open_lock(key, "publish.lock").filter(|file| file.lock().is_ok()) {
+        return PublicationLock {
+            _file: Some(file),
+            _local: None,
+        };
+    }
+    // With no shared lock, still order the in-process check and update.
+    static LOCAL: Mutex<()> = Mutex::new(());
+    PublicationLock {
+        _file: None,
+        _local: Some(
+            LOCAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+    }
+}
+
 /// What a later record of the same listing adds: a refusal, a `forget`, or a
 /// later backoff.
 fn mark(s: &Snapshot) -> (bool, bool, Option<i64>) {
@@ -77,24 +107,33 @@ fn mark(s: &Snapshot) -> (bool, bool, Option<i64>) {
 /// recorded against it.
 fn newer(a: Option<Snapshot>, b: Option<Snapshot>) -> Option<Snapshot> {
     match (a, b) {
-        (Some(a), Some(b)) if (b.verified_at, mark(&b)) > (a.verified_at, mark(&a)) => Some(b),
+        (Some(a), Some(b))
+            if (b.generation, b.verified_at, mark(&b))
+                >= (a.generation, a.verified_at, mark(&a)) =>
+        {
+            Some(b)
+        }
         (a, b) => a.or(b),
     }
 }
 
-/// The newest snapshot for `key`, from memory and both files. One stamped
-/// later than `now` is dropped — it reads as no snapshot, so the caller
-/// refetches unconditionally rather than trusting it or its validators.
+/// The newest snapshot for `key`, from memory and both files. A future
+/// timestamp invalidates the listing and validators but leaves the generation
+/// intact to fence an in-flight read. Call with the publication lock held.
 pub(super) fn load(key: &str, now: i64) -> Option<Snapshot> {
-    let sane = |s: &Snapshot| !s.stamped_ahead_of(now);
-    let mem = state::with(|s| {
-        if s.snapshots.get(key).is_some_and(|m| !sane(m)) {
-            s.snapshots.remove(key);
+    let sane = |snap: Snapshot| {
+        if snap.stamped_ahead_of(now) {
+            Snapshot {
+                generation: snap.generation,
+                ..Snapshot::unverified()
+            }
+        } else {
+            snap
         }
-        s.snapshots.get(key).cloned()
-    });
+    };
+    let mem = state::with(|s| s.snapshots.get(key).cloned()).map(sane);
     let read = |path: Option<PathBuf>| -> Option<Snapshot> {
-        path.and_then(|p| store::read_private_json(&p)).filter(sane)
+        path.and_then(|p| store::read_private_json(&p)).map(sane)
     };
     let disk = newer(read(snapshot_path(key)), read(held_path(key)));
     let newest = newer(mem, disk);
@@ -104,6 +143,7 @@ pub(super) fn load(key: &str, now: i64) -> Option<Snapshot> {
     newest
 }
 
+/// Publish the outcome with the publication lock held.
 pub(super) fn save(key: &str, snap: &Snapshot) {
     state::with(|s| s.snapshots.insert(key.to_string(), snap.clone()));
     let (Some(main), Some(held)) = (snapshot_path(key), held_path(key)) else {
@@ -116,12 +156,4 @@ pub(super) fn save(key: &str, snap: &Snapshot) {
     };
     store::write_private_json(&keep, snap);
     let _ = std::fs::remove_file(drop);
-}
-
-/// Drop `key`'s snapshot from memory and both files.
-pub(super) fn remove(key: &str) {
-    state::with(|s| s.snapshots.remove(key));
-    for path in [snapshot_path(key), held_path(key)].into_iter().flatten() {
-        let _ = std::fs::remove_file(path);
-    }
 }

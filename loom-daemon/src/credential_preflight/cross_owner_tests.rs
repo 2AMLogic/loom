@@ -243,6 +243,25 @@ fn slow_page_after_restart_body() {
     assert_eq!(fake.listing_calls(), 6, "one failed reread, then backoff: {:?}", fake.calls());
 }
 
+#[test]
+fn a_partial_first_listing_skips_per_repo_probes_for_the_installation() {
+    let env = Env::new(&[]);
+    let fake = Listing::new(env.tmp.path());
+    for n in 1..=3 {
+        fake.set(&format!("page{n}"), &page(201, &[(n, &format!("acme/r{n}"), true)]));
+    }
+    fake.set("mode", "failpage3");
+    let probe = probe::GhProbe::new(fake.gh.clone(), Some(env.tmp.path().join("writer")));
+    for n in 1..=3 {
+        assert_eq!(
+            probe.permission(&format!("acme/r{n}")),
+            Permission::Unknown("installation snapshot unavailable".into())
+        );
+    }
+    assert_eq!(fake.listing_calls(), 3);
+    assert_eq!(fake.calls().len(), 3, "the installation read is the only probe");
+}
+
 /// A per-owner mint that keeps failing is retried on the next good tick and
 /// then with doubling gaps capped at [`MAX_RETRY_TICKS`]; an owner already
 /// registered is not re-minted.
