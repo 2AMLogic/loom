@@ -275,7 +275,7 @@ re-evaluates it from scratch and posts an equivalent rejection.
 Recovery pattern and from Judge's `loom:reviewing` claim/stale-check convention):
 
 ```bash
-# Idempotency: an already-rejected, unchanged body goes straight to Step 4's bound.
+# Idempotency: this marker says an unchanged body was already rejected; the outcome table decides what next.
 # $BODY_HASH = sha256(title + body), first 16 hex chars — NOT the issue's
 # aggregate updatedAt, which Champion's own comment would bump (see #4966).
 VERDICT_MARKER="<!-- champion:proposal-verdict:body-$BODY_HASH -->"
@@ -289,7 +289,7 @@ gh issue edit <number> --add-label "loom:evaluating"
 | Finding | Decision | Action |
 |---------|----------|--------|
 | A prior comment carries a `<!-- champion:dep-defer:<fp> -->` marker and `classify-dependency-block.sh --check-defer` still returns `DEFER` | **Dependency-Defer Fast Path — run FIRST** | Block on the open blockers (`park-record apply`, verdict `blocked`; #11860). Nothing else in this table runs; `REEVALUATE` falls through. |
-| A prior Champion verdict comment carries `VERDICT_MARKER` for the issue's **current** title+body hash | **Unrevised since last review** | No re-evaluation and no silent skip (#11860): straight to Step 4's bound on the verdict on file. A title/body edit changes the hash; comments and label churn do not. |
+| A prior Champion verdict comment carries `VERDICT_MARKER` for the issue's **current** title+body hash | **Unrevised since last review** | The idempotency outcome in `champion-issue-promo.md` → "Issue Promotion Batch Processing" picks the next step (no silent skip, #11860): **Step 4's bound** (`UNREVISED=yes`), no action (`ALREADY_ROUTED=yes`), or a **fresh evaluation** (`OPERATOR_RULED=yes`: an operator released this body). A title/body edit changes the hash; comments and label churn do not. |
 | `loom:evaluating` present, claim younger than `LOOM_STALE_EVALUATING_MINUTES` | **Concurrent evaluation in progress** | Skip; do not stomp the claim |
 | `loom:evaluating` present, claim older than `LOOM_STALE_EVALUATING_MINUTES` | **Stale claim** (a prior pass likely died mid-evaluation) | Reclaim (add the label again), then evaluate normally |
 | At Step 4's bound and **every** recurring finding is tagged `premise-false` (a cited path/line-range/repo-state claim re-verified false against `origin/main`, on the **resolved** path and with **positive** evidence) | **Close, no human decision is needed (#7657)** | **Close, do not escalate**: comment with `<!-- champion:premise-false-closed:<main-sha> -->` naming the re-run checks, then `gh issue close --reason "not planned"`. No `loom:operator`. An inconclusive re-run (#8593) or a mixed finding set is not closed: the last row applies |
@@ -297,11 +297,11 @@ gh issue edit <number> --add-label "loom:evaluating"
 | Same, but every recorded blocker has since **closed** | **Stale verdict (#5664)** | `--check-defer` returns `REEVALUATE`; re-run the 8 criteria instead of escalating on a finding that no longer holds |
 | Dependency-only finding at the bound, blocker still open | **Park, never escalate (#5664, #11861)** | `park-record apply --blocked-by <open blockers>` adds `loom:blocked` and one record per blocker (#11860); once they close and it is lifted (nothing lifts it automatically since #11301), the next pass re-evaluates. Pass 0's un-escalation of old `loom:operator` escalations is retired: `labels migrate --holds` moved them |
 | Blocker still **open**, but the issue declares a `## Startable Subset` (work stated to be independent of that blocker) | **Sub-issue granularity carve-out (#5664)** | Criterion 2 does not fail on this dependency: promote (Step 3) scoped to the declared subset, directing the Builder to `Part of #<issue>`; the remainder waits for a later pass |
-| Below the bound, or `OPERATOR_RULED=yes` | **Revise** (a sole open dependency is **block**) | Post the "NEEDS REVISION" comment with `VERDICT_MARKER` and the revise marker; in one edit drop `loom:curated` and `loom:evaluating`, add `loom:triage` (#11860) |
+| A fresh evaluation fails and either Step 4's bound is not reached or `OPERATOR_RULED=yes` | **Revise** (a sole open dependency is **block**) | Post the "NEEDS REVISION" comment with `VERDICT_MARKER` and the revise marker; in one edit drop `loom:curated` and `loom:evaluating`, add `loom:triage` (#11860) |
 | At the bound, and no row above blocks, closes or re-evaluates it | **Step 4 decides the disposition** (#10753) | Follow its table: a final Curator round, then for factual findings a disposition round, and a ranked decision only where that table says so. Never a bare `loom:operator` hold |
 
-**The bound and what follows it** are owned by `champion-issue-promo.md` → "Step 4:
-Reject". Two prior rejections reach the bound; they do not by themselves escalate.
+**The bound, its threshold and what follows it** are owned by `champion-issue-promo.md` →
+"Step 4: Reject". Reaching the bound does not by itself escalate.
 
 **Anchor discipline (#4966)**: neither half of this mechanism may key off the issue's
 aggregate `updatedAt` — Champion's own verdict comment bumps it, so a marker stamped
