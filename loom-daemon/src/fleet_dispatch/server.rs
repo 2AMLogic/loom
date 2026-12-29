@@ -50,6 +50,12 @@
 //! through `/v1/write-permit`. `next` offers such steps the same way while
 //! the gate stands. Every other claim — a Builder's, whose label flip is
 //! idempotent and whose lease comment is its only mutex — is gated as before.
+//!
+//! A reader may ask the record directly (#18047): `POST /v1/held` answers
+//! who the table holds for one item, and whether the captain is still in its
+//! grace window. It is the first step of the operator's option (a) — the
+//! readers of lease comments move to the captain's record before a switch
+//! stops the comments in fleet mode — and on its own it changes no claim.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -75,20 +81,20 @@ use super::key_marks::Exchange;
 use super::proto::{
     defers_lease, AckResponse, Assignment, BurstState, ClaimRequest, ClaimResponse, ErrorResponse,
     FilingLockRequest, FilingLockResponse, FilingUnlockRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest,
-    KeyMarksResponse, NextRequest, NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest,
-    ReleaseRequest, RolePassDoneRequest, RolePassRequest, RolePassResponse, TokensRefreshRequest,
-    TokensRefreshResponse, WritePermitRequest, WritePermitResponse, CLAIM_PATH, FILING_LOCK_PATH,
-    FILING_UNLOCK_PATH, HEARTBEAT_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN,
-    NEXT_PATH, PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, ROLE_PASS_DONE_PATH,
-    ROLE_PASS_IN_FLIGHT, ROLE_PASS_PATH, ROLE_PASS_UNCHANGED, TOKENS_REFRESH_PATH,
-    WRITE_PERMIT_PATH,
+    HeartbeatResponse, HeldRequest, HeldResponse, HeldState, KeyMarksReadRequest,
+    KeyMarksReadResponse, KeyMarksRequest, KeyMarksResponse, NextRequest, NextResponse,
+    ParkEndedRequest, RefusalReason, RefuseRequest, ReleaseRequest, RolePassDoneRequest,
+    RolePassRequest, RolePassResponse, TokensRefreshRequest, TokensRefreshResponse,
+    WritePermitRequest, WritePermitResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH,
+    HEARTBEAT_PATH, HELD_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH,
+    PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, ROLE_PASS_DONE_PATH, ROLE_PASS_IN_FLIGHT,
+    ROLE_PASS_PATH, ROLE_PASS_UNCHANGED, TOKENS_REFRESH_PATH, WRITE_PERMIT_PATH,
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
 use super::role_pass::{BeginDecision, PassLedger, MAX_FIELD_LEN};
 use super::roster::{Roster, RosterSource};
 use super::table::{
-    ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, RowState, Table,
+    ClaimDecision, ExpiredAssignment, Held, Inputs, Mono, Policy, RefuseOutcome, RowState, Table,
 };
 use super::telemetry::{self, Call, Counters, HoldFacts};
 use super::write_budget::{self, check_writer, Class, Decision, Pacing};
@@ -952,6 +958,7 @@ impl<I: Identity> Server<I> {
             KEY_MARKS_READ_PATH => self.key_marks_read(host, body),
             ROLE_PASS_PATH => self.role_pass(host, body, &mut call),
             ROLE_PASS_DONE_PATH => self.role_pass_done(host, body, &mut call),
+            HELD_PATH => self.held(host, body, &mut call),
             _ => Err(self.error(404, "not found")),
         };
         let reply = reply.unwrap_or_else(|e| e);
@@ -1583,6 +1590,44 @@ impl<I: Identity> Server<I> {
         }))
     }
 
+    /// `POST /v1/held` (#18047): a reader asks who the captain's record
+    /// holds for `(repo, item)`. A read: nothing is granted, renewed or
+    /// ended, and it is not gated on the start-up grace window — a reader
+    /// must get an answer, and the answer's `grace` says the table may
+    /// still be rebuilding, so a `held` of `false` may only mean "not heard
+    /// yet". The first reader of the assignment table in place of a lease
+    /// comment, in the order the operator set for #18047.
+    fn held(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: HeldRequest = self.parse(host, body)?;
+        if req.repo.trim().is_empty() || req.repo.len() > MAX_FIELD_LEN {
+            return Err(self.error(400, "repo must name one repository"));
+        }
+        let Held { row, grace } = self.with_table(|t, now, _| t.held(now, &req.repo, req.item));
+        call.reason = Some(if row.is_some() { "held" } else { "free" }.to_string());
+        let answer = match row {
+            Some(row) => {
+                call.item = Some((req.repo.clone(), req.item, row.step.clone()));
+                call.held_by.clone_from(&row.host);
+                HeldResponse {
+                    server_epoch: self.epoch.clone(),
+                    held: true,
+                    host: row.host.clone(),
+                    step: Some(row.step.clone()),
+                    assignment_id: Some(row.assignment_id.clone()),
+                    state: Some(match row.state {
+                        RowState::Granted => HeldState::Granted,
+                        RowState::Live => HeldState::Live,
+                        RowState::Held => HeldState::Held,
+                        RowState::Relaunch { .. } => HeldState::Relaunch,
+                    }),
+                    grace,
+                }
+            }
+            None => HeldResponse::free(self.epoch.clone(), grace),
+        };
+        Ok(self.ok(&answer))
+    }
+
     /// `POST /v1/write-permit` (#17578): a content-creating write that stays
     /// direct asks for its permit, through the one gate a claim's lease
     /// comment passes — the hold, then the writer identity's budget. A
@@ -1896,7 +1941,8 @@ host_body!(
     KeyMarksReadRequest,
     WritePermitRequest,
     RolePassRequest,
-    RolePassDoneRequest
+    RolePassDoneRequest,
+    HeldRequest
 );
 
 /// A parsed request head.
