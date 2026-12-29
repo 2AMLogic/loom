@@ -19,6 +19,9 @@ use std::time::SystemTime;
 use crate::merge_pr::post_merge_bookkeeping as bookkeeping;
 use crate::merge_pr::post_merge_cleanup as cleanup;
 
+#[path = "merge_observation_ac_route_tests.rs"]
+mod ac_route_tests;
+
 const MERGED_AT: &str = "2026-11-21T10:00:00Z";
 const AFTER_MERGE: &str = "2026-11-21T11:30:00Z";
 const BEFORE_MERGE: &str = "2026-11-20T08:00:00Z";
@@ -77,6 +80,12 @@ struct FakeForge {
     /// How many `close_issue` calls the captain's write budget defers
     /// (#17578): each sends nothing — no close, no comment.
     defer_closes: RefCell<usize>,
+    /// The issue author does not clear the promotion gate.
+    untrusted_author: bool,
+    /// Events the fake's own writes add to a seeded timeline.
+    writes: RefCell<u32>,
+    /// Comments on every issue that no trust rule attributes.
+    outsider_comments: Vec<String>,
 }
 
 impl FakeForge {
@@ -122,6 +131,26 @@ impl FakeForge {
                 "actor": {"login": "someone"},
             }])
             .to_string(),
+        );
+    }
+    /// Append `event` to a seeded timeline; an unseeded one stays unreadable.
+    fn push_event(&self, n: &str, event: serde_json::Value) {
+        if let Some(raw) = self.timeline.borrow_mut().get_mut(n) {
+            let mut rows: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap();
+            rows.push(event);
+            *raw = serde_json::Value::Array(rows).to_string();
+        }
+    }
+    /// A label event the fake's own write leaves, a minute after the last.
+    fn wrote_label(&self, n: &str, event: &str, label: &str) {
+        let at = {
+            let mut writes = self.writes.borrow_mut();
+            *writes += 1;
+            format!("2026-11-21T11:{:02}:00Z", *writes)
+        };
+        self.push_event(
+            n,
+            serde_json::json!({"event": event, "label": {"name": label}, "created_at": at}),
         );
     }
     fn reopened_at(&self, n: &str, at: &str) {
@@ -176,6 +205,7 @@ fn fake_helper(f: &FakeForge, func: &str, args: &[&str]) -> bool {
             if let Some(i) = issues.get_mut(args[1]) {
                 i.labels.retain(|l| l != args[2]);
             }
+            f.wrote_label(args[1], "unlabeled", args[2]);
         }
         "forge_gh_comment_rl_safe" => {
             if let Some(i) = issues.get_mut(args[1]) {
@@ -222,7 +252,9 @@ impl Forge for FakeForge {
         self.close_targets.borrow().clone()
     }
     fn issue_comments(&self, _repo: &str, issue: &str) -> Vec<String> {
-        self.issue(issue).comments
+        let mut all = self.issue(issue).comments;
+        all.extend(self.outsider_comments.clone());
+        all
     }
     fn label_events(&self, _repo: &str, issue: &str) -> Option<String> {
         self.timeline.borrow().get(issue).cloned()
@@ -236,8 +268,11 @@ impl Forge for FakeForge {
             .cloned()
             .unwrap_or_default()
     }
-    fn trusted_evidence(&self, _repo: &str, _number: u64, _with_body: bool) -> Vec<String> {
-        Vec::new()
+    fn trusted_evidence(&self, _repo: &str, number: u64, _with_body: bool) -> Vec<String> {
+        self.issue(&number.to_string()).comments
+    }
+    fn author_trusted(&self, _repo: &str, _issue: &str) -> bool {
+        !self.untrusted_author
     }
     fn classify_ac(&self, _body: &str, _evidence: &str, head: &str) -> Option<(i32, String)> {
         *self.classify_calls.borrow_mut() += 1;
@@ -264,6 +299,7 @@ impl Forge for FakeForge {
         if let Some(i) = self.issues.borrow_mut().get_mut(issue) {
             if !i.labels.iter().any(|l| l == label) {
                 i.labels.push(label.to_string());
+                self.wrote_label(issue, "labeled", label);
             }
         }
         true
@@ -994,7 +1030,7 @@ fn a_classifier_that_cannot_run_leaves_the_issue_as_found_and_retries() {
         // reads as a hold.
         let mut out = Vec::new();
         let rec = rec_for(9, chrono::Duration::zero(), &[]);
-        assert!(!close_check(&f, &rec, "3\n", true, &mut out));
+        assert!(!close_check(&f, &store, &rec, "3\n", true, &mut out));
         assert!(
             out.iter().any(|(level, text)| level == "WARNING"
                 && text.contains("classifier could not run")
