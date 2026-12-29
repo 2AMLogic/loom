@@ -429,8 +429,29 @@ fn child_env(
 }
 
 #[cfg(test)]
+pub(crate) use tests::private_exec_env;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `--env` entries a private-clone exec carries for a launch that
+    /// gave `input` (#18045's tests drive the real builder with it).
+    pub(crate) fn private_exec_env(input: &[String]) -> Vec<String> {
+        let config = github_config("https://github.com/acme/widgets");
+        let job = lease::Job {
+            owner: "sweep-7".into(),
+            kind: JobKind::Sweep,
+            issue: Some(7),
+            branch: None,
+            container_id: "a".repeat(64),
+            base_revision: String::new(),
+            host_pid: 1,
+            control: "b".repeat(64),
+            repository: String::new(),
+        };
+        child_env(input, &config, &job, &config.primary(), &no_auth()).unwrap()
+    }
 
     fn no_auth() -> forge_auth::ExecAuth {
         forge_auth::ExecAuth::resolve_with(

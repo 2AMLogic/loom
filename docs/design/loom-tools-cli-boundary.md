@@ -1673,3 +1673,23 @@ Because `forge_call_stats.rs` is a host-wide hourly sink with no trace or
 attempt identity, counting bypasses at `agent_gh` (inside the attempt's own
 process tree with `LOOM_TRACEPARENT` + `LOOM_TRACE_CONTEXT_FILE`) attributes
 each bypass to the exact attempt that ran it.
+
+### 18.3 Session containers (#18045)
+
+A session container that cannot reach the host's journal (a private-clone seat,
+or any container that does not bind the workspace at its own path) is given a
+copy under `/tmp/loom-trace-journal/`, and `LOOM_TRACE_CONTEXT_FILE` names it.
+`LOOM_TRACEPARENT` crosses unchanged. The relay is
+`session_exec::journal_relay::trace`, beside the pick journal's (#17083):
+
+- **Seed.** Before the exec the copy gets the ancestor chain from the caller's
+  span to its open `loom.role_attempt` (ids, names, start times; no attribute),
+  so the in-container writers need no change.
+- **Absorb.** After the exec the host folds the copy's `loom.output.*` values
+  into its current attempt and appends the spans the container completed, under
+  the host journal's lock and size cap.
+
+A container that binds the workspace read-write writes the host's journal
+directly. A failed relay is named on stderr and changes no exit code. A span
+left open inside the container is not relayed, and a transport killed with
+SIGKILL drains nothing.
