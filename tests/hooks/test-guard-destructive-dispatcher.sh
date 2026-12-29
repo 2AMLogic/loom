@@ -126,6 +126,11 @@ echo "Case 2: a repo without Repo Skills decides the same"
 REPO="$(make_repo)"
 stub_daemon "$REPO" 'exit 10'
 check "allow without Repo Skills" "" "$(run_dispatcher "$REPO" "ls -la")"
+stub_daemon "$REPO" 'exit 0'
+check_undecided "without Repo Skills, an older binary or its deadline" "$(run_dispatcher "$REPO" "$DANGER")"
+stub_daemon "$REPO" 'kill -KILL $$'
+check_undecided "without Repo Skills, a crash" "$(run_dispatcher "$REPO" "$DANGER")"
+check_undecided "without Repo Skills, a missing binary" "$(run_with_daemon "$REPO" "$REPO/absent" "$DANGER")"
 rm -rf "$REPO"
 
 echo "Case 3: a daemon that does not decide is a deny, never an allow (#17242)"
