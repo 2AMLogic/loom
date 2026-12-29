@@ -310,15 +310,19 @@ discover_epic_children() {
   a=$(printf '%s' "$a_raw" | jq --arg m "$marker" --arg t "^\\[Epic #$num\\] Phase [0-9]+\\b" \
     '[.[] | select((.body | contains($m)) or ((.title // "") | test($t))) | {number, state}]')
 
-  # (b) native sub-issues. A 404 (→ `[]`) on a forge without the API is a
-  # legitimate "no evidence", never "no children"; any OTHER failure (rate
-  # limit, 5xx, network) is a failed read, not an empty list (#10935).
-  local b berr
+  # (b) native sub-issues. A first-page HTTP 404 contributes no evidence.
+  # A later 404 leaves a partial array on stdout. Any partial or unreadable
+  # response makes discovery incomplete (#10935).
+  local b='[]' pages berr
   berr=$(mktemp)
-  b=$(gh api "repos/$repo/issues/$num/sub_issues" --paginate \
-    --jq '[.[] | {number, state: (.state | ascii_upcase)}]' 2>"$berr" | jq -s 'add // []')
-  if [ -s "$berr" ] && ! grep -q 'HTTP 404' "$berr"; then
-    b='[]'; EPIC_CHILD_DISCOVERY_COMPLETE=no
+  if pages=$(gh api "repos/$repo/issues/$num/sub_issues" --paginate 2>"$berr"); then
+    b=$(jq -ces 'select(length > 0 and all(.[]; type == "array")) | add
+      | map({number, state: (.state | ascii_upcase)})
+      | select(all(.[]; (.number | type == "number" and . > 0 and floor == .)
+                        and (.state == "OPEN" or .state == "CLOSED")))' <<<"$pages") \
+      || { b='[]'; EPIC_CHILD_DISCOVERY_COMPLETE=no; }
+  elif ! grep -q '(HTTP 404)$' "$berr" || [[ "$pages" =~ ^[[:space:]]*\[ ]]; then
+    EPIC_CHILD_DISCOVERY_COMPLETE=no
   fi
   rm -f "$berr"
 
@@ -430,12 +434,13 @@ else
   OPEN_COUNT="$EPIC_CHILD_STRONG_OPEN"
   CLOSED_COUNT="$EPIC_CHILD_STRONG_CLOSED"
 
-  if [ "$OPEN_COUNT" -gt 0 ] || [ "$EPIC_CHILD_CONTAINMENT_COMPLETE" != "yes" ]; then
-    EPIC_BLOCK_STATE="blocked-in-progress"        # open child, or a partial read may have missed one (#10935) — keep blocking
-  elif [ "$CLOSED_COUNT" -eq 0 ]; then
-    EPIC_BLOCK_STATE="blocked-not-started"        # no children found by ANY containment source — keep blocking, no change here
-  else
-    EPIC_BLOCK_STATE="epic-complete-unpromoted"   # OPEN_COUNT==0 AND CLOSED_COUNT>0: the trap state (#5211)
+  EPIC_BLOCK_STATE="blocked-in-progress"   # open child, incomplete read or unusable count (#10935)
+  if [[ "$EPIC_CHILD_CONTAINMENT_COMPLETE" == yes && "$OPEN_COUNT" == 0 ]]; then
+    if [[ "$CLOSED_COUNT" == 0 ]]; then
+      EPIC_BLOCK_STATE="blocked-not-started"
+    elif [[ "$CLOSED_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+      EPIC_BLOCK_STATE="epic-complete-unpromoted"
+    fi
   fi
 fi
 ```

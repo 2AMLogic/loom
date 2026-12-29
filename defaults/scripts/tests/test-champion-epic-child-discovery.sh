@@ -39,7 +39,8 @@ awk '/^discover_epic_children\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$COMMON" > 
 [[ -s "$TMP/fn.sh" ]] || { echo "FAIL: discover_epic_children not found in $COMMON"; exit 1; }
 
 # Stub gh. Scenario knobs (env): FAIL_LIST=1 (issue list fails), FAIL_VIEW=<n>
-# (view of that issue fails), BIG_TASKLIST=1 (epic body has 120 task refs),
+# (view of that issue fails), NATIVE_REPLY (sub-issues scenario, default 404),
+# BIG_TASKLIST=1 (epic body has 120 task refs),
 # BIG_PAGE=1 (full 500-row loom:epic-phase page), PHASE_FIXTURE=<json file>
 # (`loom:epic-phase` rows [{number,state,body,title,labels}], served the way gh
 # serves a real list: --label keeps only rows carrying that label, --json
@@ -60,7 +61,20 @@ jqexpr=""; prev=""
 for a in "$@"; do [[ "$prev" == "--jq" ]] && jqexpr="$a"; prev="$a"; done
 emit() { if [[ -n "$jqexpr" ]]; then printf '%s' "$1" | jq -rc "$jqexpr"; else printf '%s' "$1"; fi; }
 case "$1 $2" in
-  "api repos/o/r/issues/23/sub_issues") echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api repos/o/r/issues/23/sub_issues")
+    case "${NATIVE_REPLY:-not-found}" in
+      not-found|partial-404)
+        if [[ "${NATIVE_REPLY:-}" == partial-404 ]]; then emit '[{"number":61,"state":"closed"}]'; fi
+        # gh prints the error body on stdout even with --jq.
+        echo '{"message":"Not Found","status":"404"}'
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1 ;;
+      timeout) exit 124 ;;
+      pages)
+        emit '[{"number":61,"state":"closed"}]'
+        emit '[{"number":62,"state":"open"}]' ;;
+      invalid-state) emit '[{"number":62,"state":"unknown"}]' ;;
+    esac ;;
   "issue close")
     [[ -n "${GH_WRITE_LOG:-}" ]] && echo "gh issue close $3" >> "$GH_WRITE_LOG"
     exit 0 ;;
@@ -138,12 +152,15 @@ eq "task-list #24 + park-record #50 counted closed" "$closed" "2"
 eq "discovery complete" "$complete" "yes"
 [[ "$srcs" == *parent-marker* ]] && pass "parent-marker listed as source" || fail "parent-marker not in sources ($srcs)"
 [[ "$out" != *99* ]] && pass "table-cell #99 not promoted" || fail "table-cell ref promoted"
+eq "both native pages contribute countable children" "$(run EMPTY_CONTAINMENT=1 NATIVE_REPLY=pages)" "1 1 yes sub-issues"
 
 echo "Test 2: failed reads are not 'no children'"
 read -r _ _ complete _ <<<"$(run FAIL_LIST=1)"
 eq "failed issue-list read marks discovery incomplete" "$complete" "no"
 read -r _ closed complete _ <<<"$(run FAIL_VIEW=24)"
 eq "failed per-ref read marks discovery incomplete" "$complete" "no"
+read -r _ _ complete _ <<<"$(run NATIVE_REPLY=timeout)"
+eq "silent native failure marks discovery incomplete for Step 0" "$complete" "no"
 
 echo "Test 2b: Step 2 never releases a dependent on a partial read (#10935)"
 # Run the real classification block: blocker o/r#23 is an open epic.
@@ -158,14 +175,26 @@ STUB
 chmod +x "$TMP/gh-epic"
 classify() { # classify <env assignments...> -> prints EPIC_BLOCK_STATE
     env PATH="$TMP:$PATH" GH_READ="$TMP/gh-epic" "$@" bash -c '
-        source "$1"; BLOCKER_REPO=o/r; BLOCKER_NUM=23; source "$2"; echo "$EPIC_BLOCK_STATE"
+        source "${DISCOVERY_FIXTURE:-$1}"; BLOCKER_REPO=o/r; BLOCKER_NUM=23; source "$2"; echo "$EPIC_BLOCK_STATE"
     ' _ "$TMP/fn.sh" "$TMP/step2.sh" 2>/dev/null
 }
 printf '%s' '[{"number":60,"state":"CLOSED","body":"<!-- loom:epic:23:phase:1 -->","title":"t","labels":["loom:epic-phase"]}]' \
     > "$TMP/one-closed-phase.json"
-eq "complete read, open child: keeps blocking" "$(classify X=1)" "blocked-in-progress"
-eq "complete read, only closed children: releases" \
+eq "native 404 with a JSON body, open child from another source: keeps blocking" "$(classify)" "blocked-in-progress"
+eq "native 404 with a JSON body, only closed children: releases" \
     "$(classify EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "epic-complete-unpromoted"
+eq "native 404, no children anywhere: undecomposed" "$(classify EMPTY_CONTAINMENT=1)" "blocked-not-started"
+# A closed phase alone would release the dependent. A later native page can still have an open child.
+for reply in pages timeout partial-404 invalid-state; do
+    eq "native response $reply, one closed phase: keeps blocking" \
+        "$(classify NATIVE_REPLY="$reply" EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "blocked-in-progress"
+done
+# Exercise the decision itself if discovery cannot produce a count.
+echo 'discover_epic_children() { EPIC_CHILD_CONTAINMENT_COMPLETE=yes; }' > "$TMP/counts.sh"
+eq "missing open count, one closed: keeps blocking" \
+    "$(classify DISCOVERY_FIXTURE="$TMP/counts.sh" EPIC_CHILD_STRONG_OPEN= EPIC_CHILD_STRONG_CLOSED=1)" "blocked-in-progress"
+eq "zero open, unreadable closed count: keeps blocking" \
+    "$(classify DISCOVERY_FIXTURE="$TMP/counts.sh" EPIC_CHILD_STRONG_OPEN=0 EPIC_CHILD_STRONG_CLOSED=unreadable)" "blocked-in-progress"
 # The failed list reads hide open child #103, leaving open=0 closed=2.
 eq "failed list reads, only closed children seen: keeps blocking" \
     "$(classify FAIL_LIST=1)" "blocked-in-progress"
