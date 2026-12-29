@@ -74,8 +74,8 @@ without the setting behaves exactly as before** — same posts, same gate.
     "market": {"repo": "…", "path": "…", "commit": "…"},
     "reviewApps": {
       "counts": "either",
-      "ee":     {"endpoint": "https://ratify-ee.example.internal/v1/review",     "accountId": 123456789, "headersFile": "/etc/loom/ratify-ee.headers", "headersOrigin": "https://ratify-ee.example.internal"},
-      "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 123456790, "headersFile": "/etc/loom/ratify-market.headers", "headersOrigin": "https://ratify-market.example.internal"}
+      "ee":     {"endpoint": "https://ratify-ee.example.internal/v1/review",     "accountId": 123456789, "headersFile": "/etc/loom/ratify-ee.headers"},
+      "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 123456790, "headersFile": "/etc/loom/ratify-market.headers"}
     }
   }
 }
@@ -84,17 +84,15 @@ without the setting behaves exactly as before** — same posts, same gate.
 | Key | Meaning |
 |-----|---------|
 | `counts` | which forms count at the gate: `comments` (the default: a trusted comment marker only), `either` (a comment marker **or** a qualifying review from the key's App), or `reviews` (only a qualifying review from the key's App; a comment marker marks nothing) |
-| `ee`, `market` | each `{endpoint, accountId, headersFile?, headersOrigin?}`: where the lane sends that key's finished review, and the App that submits it. Omit a key to leave it on comment markers (allowed under `comments` and `either`) |
+| `ee`, `market` | each `{endpoint, accountId, headersFile?}`: where the lane sends that key's finished review, and the App that submits it. Omit a key to leave it on comment markers (allowed under `comments` and `either`) |
 | `accountId` | the **account id of the App's bot** — `user.id` on a review it submitted, the id of `ratify-ee[bot]`, not the App's own numeric id. A review is matched to its key by this id and nothing else: never by its login, and never by a name in the text |
-| `headersFile` | optional owner-only file (`chmod 600`) of `Name: value` lines carrying the endpoint's own credential (`Authorization: Bearer …`, an API-key header). It must live outside every repository and worktree ([`credential-storage.md`](credential-storage.md)) and the endpoint must be `https` (or loopback) for the headers to be sent at all |
-| `headersOrigin` | required with `headersFile`: the origin (`https://host[:port]`) that credential is for. It must equal the origin of `endpoint`. Config tiers merge field by field, so a tier that moves only the endpoint turns the block off instead of sending the old credential there |
+| `headersFile` | optional owner-only file (`chmod 600`) of `Name: value` lines carrying the endpoint's own credential (`Authorization: Bearer …`, an API-key header). It must live outside every repository and worktree ([`credential-storage.md`](credential-storage.md)) and the endpoint must be `https` (or loopback) for the headers to be sent at all. The file must also carry `X-Loom-Credential-Origin: https://host[:port]`, the one origin it may be sent to. Config tiers merge field by field, so a tier can set the endpoint while inheriting this file: without a matching line the post fails and nothing is sent |
 
 A block that cannot work turns the lane off, as a half-configured one does:
 an App under `counts: "comments"` (a review that posts as an App could never
 complete its key), `counts: "reviews"` without an App for **both** keys
 (nothing could ever clear a key), an unknown `counts`, one `accountId` for both
-keys, an App without an `endpoint` or a positive `accountId`, or a `headersFile`
-without a matching `headersOrigin`. The reason is logged once
+keys, or an App without an `endpoint` or a positive `accountId`. The reason is logged once
 (`reviewApps refused`). An invalid policy keeps the hold in place. Champion,
 the step gather, and `ratification-lane status` read `ratificationLane.reviewApps`
 even on a host where the posting lane is disabled.

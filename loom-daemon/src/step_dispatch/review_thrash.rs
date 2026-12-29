@@ -32,7 +32,7 @@ use std::path::Path;
 
 use crate::champion_hold::review_thrash::{Reviewer, Thrash};
 use crate::forge_listing::RestIssue;
-use crate::work_finder::step_item::PullMarkers;
+use crate::work_finder::step_item::{PullMarkers, TrustedComments};
 
 /// The held PRs among `rows` whose cap record is due: their markers this
 /// tick carry a streak no record stands for. Pure.
@@ -150,6 +150,7 @@ pub fn tick(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         unrecorded(slug, due, &mut recorded)
     };
+    let due = confirmed(slug, root, due);
     if due.is_empty() {
         return 0;
     }
@@ -191,6 +192,44 @@ pub fn tick(
         emit(slug, *pr, thrash);
     }
     posted.len()
+}
+
+/// `due` as it may be recorded. A cap record is durable, and where App reviews
+/// count, the markers behind it can hold a review page saved on an earlier
+/// tick, so each streak is derived again from a thread and review history
+/// read whole now. An unread one is left for a later tick.
+fn confirmed(slug: &str, root: &Path, due: Vec<(u32, Thrash)>) -> Vec<(u32, Thrash)> {
+    use crate::role_runner::ratification_lane::{AppReviews, Form, GhPrSource};
+    let apps = match crate::role_runner::ratification_policy::from_tiers(root) {
+        Ok(apps) if apps.form == Form::Comments => return due,
+        Ok(apps) => apps,
+        Err(e) => {
+            log::warn!("review_thrash: {slug}: review policy unread, no cap record: {e:#}");
+            return Vec::new();
+        }
+    };
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    let heads = crate::hyperparams::review_thrash_heads(root);
+    let source = GhPrSource::new(root, slug, &policy);
+    due.into_iter()
+        .filter(|(pr, thrash)| {
+            let Some(comments) = crate::comment_trust::records::fetch_trusted_comments(
+                slug,
+                &pr.to_string(),
+                root,
+                true,
+            ) else {
+                return false;
+            };
+            let Ok(reviews) = AppReviews::read(&apps, &source, u64::from(*pr)) else {
+                return false;
+            };
+            let thread = TrustedComments::filtered(&policy, comments)
+                .with_app_reviews(reviews, &format!("{slug}#{pr}"));
+            let fresh = PullMarkers::from_trusted_bounded(&thread, slug, *pr, heads);
+            fresh.thrash_record_due.as_ref() == Some(thrash)
+        })
+        .collect()
 }
 
 /// One `review_thrash.park` span (the streak: its length and each reviewer's

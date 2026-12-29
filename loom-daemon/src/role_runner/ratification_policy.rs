@@ -152,21 +152,4 @@ mod tests {
             {"counts": "either", "ee": app, "market": app}}});
         assert!(ReviewApps::from_effective(&block).is_err());
     }
-
-    #[test]
-    fn a_credential_is_bound_to_the_endpoints_origin() {
-        let read = |origin: Option<&str>| {
-            let mut ee = json!({"endpoint": "https://moved.example.internal/r", "accountId": 1,
-                "headersFile": "/etc/loom/ee.headers"});
-            if let Some(origin) = origin {
-                ee["headersOrigin"] = origin.into();
-            }
-            ReviewApps::from_effective(
-                &json!({"ratificationLane": {"reviewApps": {"counts": "either", "ee": ee}}}),
-            )
-        };
-        assert!(read(None).is_err());
-        assert!(read(Some("https://first.example.internal")).is_err());
-        assert!(read(Some("https://moved.example.internal")).is_ok());
-    }
 }

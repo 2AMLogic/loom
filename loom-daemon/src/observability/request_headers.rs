@@ -288,6 +288,13 @@ impl RequestHeaders {
         self.entries.iter().map(|(name, _)| name.as_str())
     }
 
+    /// The value of header `name` (lower-case), for a caller that reads a
+    /// non-secret line of the file.
+    pub(crate) fn value(&self, name: &str) -> Option<&str> {
+        let found = self.entries.iter().find(|(n, _)| n == name);
+        found.and_then(|(_, v)| v.to_str().ok())
+    }
+
     /// Whether the file supplies `Authorization`, replacing the default
     /// Bearer header.
     #[must_use]

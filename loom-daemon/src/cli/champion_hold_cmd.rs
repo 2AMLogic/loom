@@ -165,22 +165,25 @@ fn trusted_comments(repo: &str, pr: u64, root: &Path, policy: &TrustPolicy) -> O
 }
 
 impl TargetArgs {
-    /// Name the repository the reads will reach when the environment, not
-    /// `--repo`, picks it (`LOOM_REPO`, else `GH_REPO`), so that its policy
-    /// and trust are the ones applied (#17858). Exits 3 when the value names
+    /// Name the repository the reads will reach when `--repo` does not: the
+    /// environment's (`LOOM_REPO`, else `GH_REPO`), else the one `gh` picks
+    /// from the checkout's remotes (a fork's upstream, a `set-default` pin).
+    /// The evidence is then read from that name, and its policy and trust are
+    /// the ones applied (#17858). Exits 3 when the environment's value names
     /// no GitHub repository.
-    fn bind_repo(&mut self, verb: &str) {
+    fn bind_repo(&mut self, verb: &str, root: &Path) {
         if self.repo.is_some() {
             return;
         }
         // An empty `LOOM_REPO` still wins: the facade exports it, and `gh`
         // then resolves from the checkout.
-        let Some(value) = std::env::var_os("LOOM_REPO").or_else(|| std::env::var_os("GH_REPO"))
-        else {
-            return;
-        };
-        let value = value.to_string_lossy();
+        let value = std::env::var_os("LOOM_REPO").or_else(|| std::env::var_os("GH_REPO"));
+        let value = value
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if value.trim().is_empty() {
+            use crate::write_scope::target::{gh_target, read_remotes};
+            self.repo = gh_target(&read_remotes(root), None).map(|t| t.nwo);
             return;
         }
         self.repo = Some(
@@ -194,7 +197,8 @@ impl TargetArgs {
     }
 
     /// The checkout whose review policy and trust decide this PR's keys
-    /// (#17858): the invoking one, or with `--repo` one of that repository.
+    /// (#17858): the invoking one when it is the bound repository's, else
+    /// another of that repository.
     /// Exits 3 when the host has none.
     fn policy_root(&self, verb: &str, root: &Path) -> std::path::PathBuf {
         match &self.repo {
@@ -229,7 +233,8 @@ impl TargetArgs {
 
     /// The PR's trusted comment bodies, oldest first. `None` when unreadable.
     fn trusted_bodies(&self, root: &Path) -> Option<Vec<String>> {
-        let comments = trusted_comments(self.repo(), self.pr, root, &TrustPolicy::for_root(root))?;
+        let policy = TrustPolicy::for_root(&self.policy_root("trusted-comments", root));
+        let comments = trusted_comments(self.repo(), self.pr, root, &policy)?;
         Some(
             comments
                 .iter()
@@ -308,12 +313,12 @@ impl ChampionHoldCommand {
     }
 
     /// [`TargetArgs::bind_repo`] on the verb's target, once, before any read.
-    fn bind_target(&mut self) {
+    fn bind_target(&mut self, root: &Path) {
         match self {
-            Self::CappedRecovery(t) => t.bind_repo("capped-recovery"),
-            Self::CappedRouting(t) => t.bind_repo("capped-routing"),
-            Self::Classify(t) => t.bind_repo("classify"),
-            Self::Ratification(t) => t.bind_repo("ratification"),
+            Self::CappedRecovery(t) => t.bind_repo("capped-recovery", root),
+            Self::CappedRouting(t) => t.bind_repo("capped-routing", root),
+            Self::Classify(t) => t.bind_repo("classify", root),
+            Self::Ratification(t) => t.bind_repo("ratification", root),
             _ => {}
         }
     }
@@ -331,7 +336,7 @@ impl ChampionHoldCommand {
         }
         crate::forge_cmd::decline_gitea(Some(&root));
         let mut command = self;
-        command.bind_target();
+        command.bind_target(&root);
         match command {
             ChampionHoldCommand::CappedRecovery(t) => {
                 let (_, head, _, cycle) = t.grant_reading("capped-recovery", &root);
@@ -466,8 +471,9 @@ fn recency_line(t: &TargetArgs, root: &Path) -> String {
     let listing = listing.ok_output().unwrap_or_else(|| fail("commits"));
     // A REST listing, so an empty one prints `[]`: no output is a failed read.
     let commits = parse_listing(&listing.stdout).unwrap_or_else(|| fail("commits"));
-    let records = trusted_comments(repo, t.pr, root, &TrustPolicy::for_root(root))
-        .unwrap_or_else(|| fail("trusted comments"));
+    let policy = TrustPolicy::for_root(&t.policy_root("recency", root));
+    let records =
+        trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     match recency::evaluate(&pull, &commits, &records, chrono::Utc::now()) {
         Ok(verdict) => verdict.line(t.pr),
         Err(what) => fail(what),

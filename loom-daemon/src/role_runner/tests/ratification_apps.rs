@@ -37,8 +37,7 @@ fn doc(counts: Option<&str>) -> serde_json::Value {
             "market": {
                 "endpoint": "https://ratify-market.example.internal/v1/review",
                 "accountId": MKT_APP,
-                "headersFile": "/etc/loom/ratify-market.headers",
-                "headersOrigin": "https://ratify-market.example.internal"
+                "headersFile": "/etc/loom/ratify-market.headers"
             }
         });
     }

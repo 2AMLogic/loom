@@ -1645,7 +1645,8 @@ pub fn list(
             let review_apps = review_apps.as_ref().ok()?;
             let source =
                 crate::role_runner::ratification_lane::GhPrSource::new(root, &slug, &policy)
-                    .with_page_budget(budget);
+                    .with_page_budget(budget)
+                    .with_revision(row.updated_at.clone());
             let app = crate::role_runner::ratification_lane::AppReviews::read(
                 review_apps,
                 &source,

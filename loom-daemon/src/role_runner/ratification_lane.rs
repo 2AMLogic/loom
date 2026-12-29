@@ -355,20 +355,6 @@ impl ReviewApps {
                 }
                 Some(_) => return Err(bad("`headersFile` must be a path".into())),
             };
-            // Config tiers merge field by field, so a tier that moves only the
-            // endpoint would keep another origin's credential: the block
-            // says which origin the file is for.
-            if headers_file.is_some() {
-                let origin = |url: &str| reqwest::Url::parse(url).ok().map(|u| u.origin());
-                let bound = field("headersOrigin").and_then(origin);
-                if bound.is_none() || bound != origin(&endpoint) {
-                    return Err(bad(
-                        "`headersOrigin` must name the origin of `endpoint`: the credential in \
-                         `headersFile` is sent nowhere else"
-                            .into(),
-                    ));
-                }
-            }
             Ok(Some(App {
                 endpoint,
                 account_id,
@@ -4609,6 +4595,7 @@ pub struct GhPrSource<'a> {
     read_class: ReadClass,
     /// The reads left to the caller's tick: each listing page spends one.
     page_budget: Option<&'a std::cell::Cell<usize>>,
+    revision: Option<String>,
     /// `(pr, path)` -> why the head content could not be read, this pass.
     failures: std::cell::RefCell<std::collections::HashMap<(u64, String), String>>,
 }
@@ -4628,6 +4615,7 @@ impl<'a> GhPrSource<'a> {
             policy,
             read_class: ReadClass::Gate,
             page_budget: None,
+            revision: None,
             failures: std::cell::RefCell::default(),
         }
     }
@@ -4646,6 +4634,14 @@ impl<'a> GhPrSource<'a> {
     #[must_use]
     pub fn with_page_budget(mut self, budget: &'a std::cell::Cell<usize>) -> Self {
         self.page_budget = Some(budget);
+        self
+    }
+
+    /// The same source for a PR whose listing row is at `revision`: a
+    /// budgeted walk begun at another revision starts over.
+    #[must_use]
+    pub fn with_revision(mut self, revision: Option<String>) -> Self {
+        self.revision = revision;
         self
     }
 
@@ -4711,7 +4707,9 @@ impl<'a> GhPrSource<'a> {
             .page_budget
             .and_then(|_| partial_walks().remove(&key))
             .filter(|walk| walk.started.elapsed() < PARTIAL_WALK_TTL)
+            .filter(|walk| walk.revision == self.revision)
             .unwrap_or_else(|| PartialWalk {
+                revision: self.revision.clone(),
                 started: std::time::Instant::now(),
                 pages: 0,
                 rows: Vec::new(),
@@ -4736,6 +4734,13 @@ impl<'a> GhPrSource<'a> {
             let inv = gh_call::read_within("ratification.pr_reviews", &gh, self.root, left)
                 .read_class(self.read_class)
                 .args(["api", "--include", &url]);
+            // One debit, one request: a reader's refusal is retried by a
+            // later unit of the budget, not inside this one.
+            let inv = if self.page_budget.is_some() {
+                inv.single_attempt()
+            } else {
+                inv
+            };
             let response = included_response(inv.run())?;
             let batch: Vec<Value> = serde_json::from_str(&response.body)
                 .map_err(|_| "listing did not parse".to_string())?;
@@ -4759,13 +4764,15 @@ impl<'a> GhPrSource<'a> {
 
 /// The pages of one review history read so far.
 struct PartialWalk {
+    revision: Option<String>,
     started: std::time::Instant,
     pages: usize,
     rows: Vec<Value>,
 }
 
 /// How old a resumed walk's first page may be. A dismissal changes a row
-/// already read, so an older walk starts over.
+/// already read, so an older walk (or one from another PR revision) starts
+/// over, and a durable decision re-reads the history whole.
 const PARTIAL_WALK_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Unfinished budgeted walks, by workspace and listing.
@@ -7056,6 +7063,37 @@ esac"#,
             "api --include repos/o/r/pulls/7/reviews?per_page=100&page=1\n\
              api --include repos/o/r/pulls/7/reviews?per_page=100&page=2\n"
         );
+    }
+
+    /// #17858: a row saved on an earlier tick can be dismissed before the
+    /// walk ends, so a PR whose listing row moved is walked again from page 1.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_page_dismissal_between_budgeted_reads_restarts_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("reviews-1.json");
+        let mut rows: Vec<_> = (1..=100).map(review).collect();
+        std::fs::write(&page, serde_json::to_string(&rows).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("reviews-2.json"),
+            serde_json::to_string(&vec![review(101)]).unwrap(),
+        )
+        .unwrap();
+        measured_reads(dir.path(), |source| {
+            let policy = lane_policy();
+            let tick = |budget: usize, revision: &str| {
+                let budget = std::cell::Cell::new(budget);
+                GhPrSource::new(source.root, "o/r", &policy)
+                    .with_page_budget(&budget)
+                    .with_revision(Some(revision.to_string()))
+                    .pr_reviews(7)
+            };
+            tick(1, "before").unwrap_err();
+            rows[0]["state"] = "DISMISSED".into();
+            std::fs::write(&page, serde_json::to_string(&rows).unwrap()).unwrap();
+            let history = tick(2, "after").expect("finished");
+            assert_eq!(history[0]["state"], "DISMISSED");
+        });
     }
 
     /// #17244: the forge's `Link` header ends the walk, and a short page that

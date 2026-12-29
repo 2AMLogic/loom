@@ -732,7 +732,19 @@ pub(crate) fn verdict_proof(
         }
     };
     let repo = repo.as_str();
-    let root = super::forge_identity_cmd::workspace();
+    let mut root = super::forge_identity_cmd::workspace();
+    // #17858: the proof weighs App reviews under the policy and trust of the
+    // repository that supplied the PR, never the invoking checkout's.
+    if protected_second_review {
+        root = crate::role_runner::ratification_policy::target_workspace(&root, repo)
+            .unwrap_or_else(|why| {
+                println!(
+                    "{} UNREAD pr={pr} the review policy could not be read: {why:#}",
+                    gate::independent::PROOF_SENTINEL
+                );
+                std::process::exit(1)
+            });
+    }
     // Gitea exposes the early labels on its issue row. Keep that snapshot so
     // a later count check can reuse it; other paths only fetch it on demand.
     let issue = std::cell::LazyCell::new(|| read_proof_issue(repo, pr, &root));

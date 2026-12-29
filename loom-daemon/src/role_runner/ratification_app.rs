@@ -283,10 +283,22 @@ fn load_headers(
             )));
         }
     }
-    RequestHeaders::load(path)
-        .map(Some)
-        .map_err(|e| refuse(e.to_string()))
+    let headers = RequestHeaders::load(path).map_err(|e| refuse(e.to_string()))?;
+    // Config tiers merge field by field, so a tier can name an endpoint while
+    // inheriting this file: only the file says where it may be sent.
+    let origin = |url: &str| reqwest::Url::parse(url.trim()).ok().map(|u| u.origin());
+    let bound = headers.value(ORIGIN_HEADER).and_then(origin);
+    if bound.is_none() || bound != origin(endpoint) {
+        return Err(refuse(format!(
+            "{} must carry `{ORIGIN_HEADER}: <origin of the endpoint>`",
+            path.display()
+        )));
+    }
+    Ok(Some(headers))
 }
+
+/// The line of a credential file naming the one origin it may be sent to.
+const ORIGIN_HEADER: &str = "x-loom-credential-origin";
 
 #[cfg(test)]
 mod tests {
@@ -455,12 +467,28 @@ mod tests {
         let mut configured = app(String::new());
         configured.headers_file = Some(file.clone());
         let (url, seen) = serve("HTTP/1.1 200 OK", "");
-        configured.endpoint = url;
+        let origin = url.trim_end_matches("/v1/review");
+        std::fs::write(
+            &file,
+            format!("Authorization: Bearer sekrit\nX-Loom-Credential-Origin: {origin}\n"),
+        )
+        .unwrap();
+        configured.endpoint = url.clone();
         let commit = "a".repeat(40);
         let post = ReviewPost::new(Key::Ee, "approve", "o/n", 5, &commit, None, "b");
         assert_eq!(super::post(&configured, &post).unwrap(), Posted::Posted);
         let raw = seen.join().unwrap();
         assert!(raw.contains("\r\nauthorization: Bearer sekrit\r\n"), "{raw}");
+
+        // A tier that moves the endpoint inherits this file, and nothing is
+        // sent: the file names the origin it is for.
+        let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        moved.set_nonblocking(true).unwrap();
+        let mut inherited = app(format!("http://{}/v1/review", moved.local_addr().unwrap()));
+        inherited.headers_file = Some(file.clone());
+        let err = super::post(&inherited, &post).unwrap_err();
+        assert_eq!(err, PostError::Credential);
+        assert!(moved.accept().is_err(), "no request reached the new origin");
 
         // A file others can read is refused before any request exists.
         use std::os::unix::fs::PermissionsExt;
