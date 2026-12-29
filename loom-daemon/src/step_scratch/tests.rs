@@ -58,6 +58,29 @@ fn the_root_sits_beside_the_main_checkout_even_from_a_worktree() {
 }
 
 #[test]
+fn a_checkout_directly_in_a_temp_dir_gets_no_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, repo) = checkout();
+    let shared = repo.parent().unwrap().join("shared");
+    std::fs::create_dir_all(shared.join("app/.loom")).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert_eq!(root_for(&shared.join("app")), None);
+    assert!(provision(&shared.join("app"), 4242, 7).is_err());
+    assert!(!shared.join(ROOT_NAME).exists());
+}
+
+#[test]
+fn a_link_left_without_its_dir_is_pruned() {
+    let (_tmp, repo) = checkout();
+    let gone = step_dir(&repo, dead_pid(), 1);
+    let kept = step_dir(&repo, dead_pid(), 2);
+    std::fs::remove_dir_all(&gone).unwrap();
+    prune_dangling_links();
+    assert!(std::fs::symlink_metadata(link_for(&gone)).is_err());
+    assert!(link_for(&kept).exists());
+}
+
+#[test]
 fn a_symlinked_spelling_of_the_checkout_names_the_same_root() {
     let (_tmp, repo) = checkout();
     let elsewhere = tempfile::tempdir().unwrap();
@@ -78,7 +101,7 @@ fn a_provisioned_dir_is_marked_above_the_tmpdir_and_owner_only() {
     assert_eq!(tmp.canonicalize().unwrap(), dir.join("t"));
     assert_eq!(crate::run_target_dir::owner_pid(dir), Some(4242));
     assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(dirs_owned_by(&repo, 4242), [dir.to_path_buf()]);
+    assert_eq!(dirs_owned_by(&repo, 4242), std::slice::from_ref(dir));
     assert!(dirs_owned_by(&repo, 4243).is_empty());
     assert_eq!(provision(&repo, 4242, 7).unwrap(), tmp, "a re-entry reuses it");
     let other = provision(&repo, 1, 7).unwrap();

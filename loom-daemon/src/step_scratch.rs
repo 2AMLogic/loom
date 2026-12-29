@@ -105,8 +105,19 @@ fn main_checkout(repo_root: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Whether `dir` is a temp directory: world-writable, or the host's temp base.
+/// A root there would be shared between users, and no pass returns to one left
+/// by a throwaway checkout.
+fn is_temp_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
+        || crate::forge_etag_store::host_tmp_base()
+            .canonicalize()
+            .is_ok_and(|base| base == dir)
+}
+
 /// `<repo parent>/.loom-step-tmp/<repo name>`. `None` for a checkout that is,
-/// or sits directly under, the filesystem root.
+/// or sits directly under, the filesystem root, or directly in a temp dir.
 #[must_use]
 pub fn root_for(repo_root: &Path) -> Option<PathBuf> {
     let main = main_checkout(repo_root);
@@ -114,7 +125,9 @@ pub fn root_for(repo_root: &Path) -> Option<PathBuf> {
     // checkout differently; they must all arrive at one root.
     let main = main.canonicalize().unwrap_or(main);
     let name = main.file_name()?;
-    let parent = main.parent().filter(|p| p.parent().is_some())?;
+    let parent = main
+        .parent()
+        .filter(|p| p.parent().is_some() && !is_temp_dir(p))?;
     Some(parent.join(ROOT_NAME).join(name))
 }
 
@@ -168,6 +181,19 @@ pub fn unlink(dir: &Path) {
     }
 }
 
+/// Remove the links that name nothing: their step dir went some other way. A
+/// link is made after its target, so a live one never dangles.
+pub fn prune_dangling_links() {
+    for entry in std::fs::read_dir(LINK_BASE).into_iter().flatten().flatten() {
+        let link = entry.path();
+        let dangles = std::fs::read_link(&link).is_ok()
+            && std::fs::metadata(&link).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if dangles {
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+}
+
 /// A directory of ours, created `0700` if absent.
 fn private_dir(dir: &Path) -> Result<(), String> {
     crate::native_tools::provision::private_directory_with(
@@ -189,7 +215,7 @@ pub fn provision(repo_root: &Path, owner_pid: u32, stamp: i64) -> Result<PathBuf
     if !main_checkout(repo_root).join(".loom").is_dir() {
         return Err("not a Loom workspace (no .loom directory)".to_string());
     }
-    let root = root_for(repo_root).ok_or("the checkout has no parent directory to use")?;
+    let root = root_for(repo_root).ok_or("no directory beside the checkout to use")?;
     let dir = root.join(format!("{owner_pid}-{stamp}"));
     let tmp = dir.join(TMP_LEAF);
     let link = link_for(&dir);

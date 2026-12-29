@@ -878,6 +878,10 @@ pub fn run_scoped(
             scope: RootScope::StepScratch,
         });
     }
+    // Host-wide, and a unit test stays off the real `/tmp`.
+    if !dry_run && !cfg!(test) {
+        crate::step_scratch::prune_dangling_links();
+    }
     let protected = host_configured_target_dirs(repo_root);
     let live_issues = crate::worktree_ops::liveness::active_spawn_loop_issues(repo_root);
     let probes = Probes {

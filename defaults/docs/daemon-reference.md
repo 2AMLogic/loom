@@ -10606,16 +10606,18 @@ canonical paths sees the long form.
 
 `worker_spawn` logs `# LOOM_STEP_TMPDIR <link>`. It logs `unset: <why>`, and the
 run keeps the `TMPDIR` it would have had, when the checkout has no `.loom`
-directory, or the root or `/tmp/loom-st` is not a directory of this user's (the
-root also has to be on the checkout's volume). A containerized re-entry and a
-replay keep the `TMPDIR` they have.
+directory or sits directly in a temp directory, or when the root or
+`/tmp/loom-st` is not a directory of this user's (the root also has to be on the
+checkout's volume). A containerized re-entry and a replay keep the `TMPDIR` they
+have.
 
 The directory goes when the step ends, by success, failure, timeout or cancel,
 under the run dir's gates: the process group has drained, the owner is gone and
 no process holds anything open under it. A role tick does the same when it
 returns. The orphan reclaim above collects what was kept, or what ended with no
 daemon running: a real directory of this user's, carrying the owner marker,
-under a root that is not a symlink.
+under a root that is not a symlink. It also removes a link in `/tmp/loom-st`
+that no longer names anything.
 
 What is shared across steps does not move under it. `LOOM_HOST_TMPDIR` carries
 the host's base, which the forge caches and sinks and the `LOOM_DAEMON_LOG`
