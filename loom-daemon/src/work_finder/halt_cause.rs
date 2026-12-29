@@ -69,11 +69,16 @@ pub enum HaltCause {
     /// version directory a committed link points at, is missing on this host
     /// (#16408). Clears on the first workspace pass after the path exists.
     LinkRootMissing,
+    /// A volume the daemon writes to is below the disk admission floor
+    /// (#18036, [`crate::disk_floor`]). Daemon-global, and it outranks every
+    /// per-root cause: no probe or red-main fix lane passes it. Clears once
+    /// free space is back above the floor plus its hysteresis.
+    DiskFloor,
 }
 
 impl HaltCause {
     /// Every halt cause, in [`Self::as_str`] wire-token order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::MainRed,
         Self::GatePending,
         Self::TokenPool,
@@ -85,6 +90,7 @@ impl HaltCause {
         Self::MaintainOnly,
         Self::WeightZero,
         Self::LinkRootMissing,
+        Self::DiskFloor,
     ];
 
     /// The cause whose [`Self::as_str`] is `raw`, or `None` when `raw` is not
@@ -115,6 +121,7 @@ impl HaltCause {
             Self::MaintainOnly => "maintain_only",
             Self::WeightZero => "weight_zero",
             Self::LinkRootMissing => "link_root_missing",
+            Self::DiskFloor => "disk_floor",
         }
     }
 }
@@ -134,6 +141,18 @@ pub fn held_summary(causes: &[Option<HaltCause>]) -> String {
         })
         .collect();
     parts.join(", ")
+}
+
+/// Hold every root as [`HaltCause::DiskFloor`] while the disk admission floor
+/// is engaged (#18036), over any per-root cause: it is the one in force on all
+/// of them. Applied to [`causes_per_root`]'s result.
+#[must_use]
+pub fn apply_disk_floor(causes: Vec<Option<HaltCause>>, held: bool) -> Vec<Option<HaltCause>> {
+    if held {
+        vec![Some(HaltCause::DiskFloor); causes.len()]
+    } else {
+        causes
+    }
 }
 
 /// Determine why each root is held using its health, gate and pre-flight state

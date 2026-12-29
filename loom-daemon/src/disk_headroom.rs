@@ -4,8 +4,9 @@
 //! its nearest existing ancestor, matching the shell helper's probe target.
 //! The daemon reads native filesystem counters so source and mount names
 //! cannot affect measurements. A failed reading is absent (#4164). The disk
-//! hygiene passes ([crate::eager_reclaim], [crate::worktree_reaper]) and the
-//! exported loom.host.* disk metrics use these probes.
+//! hygiene passes ([crate::eager_reclaim], [crate::worktree_reaper]), the disk
+//! admission floor ([crate::disk_floor], #18036) and the exported loom.host.*
+//! disk metrics use these probes.
 //!
 //! # Why the reclaim predicates read this directly, not `host_status` (#12114)
 //!
@@ -27,8 +28,10 @@
 //! | `docker_image_clean.rs` | kept raw | measures Docker's data root, a volume `host_status` does not publish |
 //! | `fetch_headroom.rs` | kept raw | measures the checkout's own volume, not the published one |
 //!
-//! None of these gates dispatch (the work finder's disk term was removed in
-//! #12406), so nothing here changes admission behaviour.
+//! None of the call sites above gates dispatch (the work finder's disk term was
+//! removed in #12406). The one admission use of these probes is the pause
+//! below a low hard floor in [`crate::disk_floor`] (#18036), which also reads
+//! them raw.
 
 use std::{fs::File, path::Path};
 
@@ -229,6 +232,42 @@ pub fn sample_host_disks(repo_root: &Path) -> HostDiskSample {
     )
 }
 
+/// One volume's capacity as the disk admission floor reads it (#18036).
+/// Every field is independent: `None` means unmeasurable, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Capacity {
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    /// The filesystem's device ID, to judge two paths on one volume once.
+    pub device: Option<u64>,
+    /// Mounted read-only: nothing can be written there, so it cannot run out.
+    pub read_only: bool,
+}
+
+#[cfg(unix)]
+fn is_read_only(path: &Path) -> bool {
+    rustix::fs::statvfs(path)
+        .is_ok_and(|stats| stats.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+}
+
+#[cfg(not(unix))]
+fn is_read_only(_path: &Path) -> bool {
+    false
+}
+
+/// Capacity of the filesystem hosting `path` or its nearest existing ancestor.
+#[must_use]
+pub(crate) fn probe_capacity(path: &Path) -> Capacity {
+    let probe = nearest_existing_ancestor(path);
+    let observation = probe_host_disk(probe);
+    Capacity {
+        free_bytes: observation.space.available_bytes,
+        total_bytes: observation.space.total_bytes,
+        device: observation.device,
+        read_only: is_read_only(probe),
+    }
+}
+
 /// Whole GiB (integer floor) from a byte count (#8857).
 #[must_use]
 pub fn bytes_to_whole_gb(bytes: u64) -> u64 {
@@ -319,6 +358,16 @@ esac
         let free = sample.worktree_free.expect("worktree available bytes");
         assert!(free <= sample.worktree_total.expect("worktree total bytes"));
         assert!(worktree_root_free_gb(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn floor_capacity_reads_a_writable_volume_through_a_missing_leaf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let here = probe_capacity(tmp.path());
+        let missing = probe_capacity(&tmp.path().join("not/yet"));
+        assert!(here.free_bytes.is_some() && here.total_bytes.is_some());
+        assert!(!here.read_only);
+        assert_eq!(missing.device, here.device);
     }
 
     #[test]

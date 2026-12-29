@@ -2690,7 +2690,7 @@ pub fn plan_idle_runs(
     }
     if draining {
         log::debug!(
-            "role_runner: idle edge for {} suppressed — drain in progress (#4090)",
+            "role_runner: idle edge for {} suppressed — drain or disk floor in force (#4090, #18036)",
             root.display()
         );
         return Vec::new();
@@ -3459,9 +3459,11 @@ pub(crate) fn spawn_multi_role_task_with(
                     }
                     // A run that found its queue empty spent no agent: give
                     // its slot to a root this tick deferred (#9391), unless
-                    // a drain or the rate-limit cooldown now holds dispatch.
+                    // a drain, low disk or the rate-limit cooldown now holds
+                    // dispatch.
                     if dispatcher.resume_due()
                         && !drain.load(std::sync::atomic::Ordering::Relaxed)
+                        && !crate::disk_floor::is_held()
                         && !crate::rate_limit_breaker::global_is_suppressed()
                     {
                         let _report = dispatcher.resume_after_queue_empty(&in_progress);
@@ -3485,6 +3487,16 @@ pub(crate) fn spawn_multi_role_task_with(
             if drain.load(std::sync::atomic::Ordering::Relaxed) {
                 log::debug!(
                     "role_runner: {} multi-workspace tick skipped — drain in progress",
+                    spec.name
+                );
+                continue;
+            }
+            // Disk admission floor (#18036): a role run shares the host budget
+            // with steps (#17548) and writes to the same volumes, so no role
+            // tick starts while the floor holds. A running one finishes.
+            if crate::disk_floor::check(&primary_root).await {
+                log::debug!(
+                    "role_runner: {} multi-workspace tick skipped — below the disk admission floor",
                     spec.name
                 );
                 continue;

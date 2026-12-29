@@ -1171,7 +1171,13 @@ impl StepDriver {
         // normally, outside the gather's read deadline (#12074).
         let _spawning = crate::gh_invocation::read_deadline::suspend();
         let draw_started = Instant::now();
-        let free_slots = input.max_concurrent.saturating_sub(total);
+        // #18036: a host held for low disk asks a captain for no work.
+        let disk_held = input.halt_causes.contains(&Some(HaltCause::DiskFloor));
+        let free_slots = if disk_held {
+            0
+        } else {
+            input.max_concurrent.saturating_sub(total)
+        };
         crate::fleet_dispatch::worker::note_capacity(free_slots, &host_roles);
         let offers = self.request_work(input.roots.first(), free_slots, &host_roles);
         // #12450: a host in fleet-dispatch fallback draws one round, with no

@@ -1185,8 +1185,12 @@ pub fn spawn_multi_worktree_reaper_task(
                 }
                 let warn_below_gb = resolve_disk_warn_free_gb(&config);
                 let root_for_task = root.clone();
-                let joined =
-                    tokio::task::spawn_blocking(move || reap_repo(&root_for_task, &config)).await;
+                let joined = tokio::task::spawn_blocking(move || {
+                    // #18036: never beside an eager or disk-hold reclaim pass.
+                    let _running = crate::eager_reclaim::lock_reclaim_pass();
+                    reap_repo(&root_for_task, &config)
+                })
+                .await;
                 match joined {
                     Ok(report) => log_report(&root, &report, warn_below_gb),
                     Err(e) => log::error!(

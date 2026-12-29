@@ -178,7 +178,7 @@ impl QueueDisposition {
             Self::DeferredBuildBackoff => "waiting: build back-off (review/merge debt high)",
             Self::DeferredFileOverlap => "waiting: affected files overlap in-flight work",
             Self::WorkspaceHalted => {
-                "blocked: repo dispatch held (red main, gate, token pool or drain)"
+                "blocked: repo dispatch held (red main, gate, token pool, drain or low disk)"
             }
             Self::WorkspaceCommandsMissing => "blocked: workspace missing sweep command",
             Self::HostConstraint => "not for this host (host affinity)",

@@ -198,6 +198,7 @@ pub mod dep_recheck;
 /// Fleet discovery (#12306): one snapshot of what work exists per step tick,
 /// from the mirror's worklist or per-repo listings.
 pub mod discovery;
+pub mod disk_floor;
 pub mod disk_headroom;
 pub mod docker_bin;
 pub mod docker_image_clean;

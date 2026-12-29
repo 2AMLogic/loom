@@ -5355,7 +5355,9 @@ row in the config reference table (below, under "Config surface").
 
 Operators steer the cap from fleet config and watch host pressure from
 outside, through the exported `loom.host.*` disk, RAM and load metrics. If a
-host runs short of disk or memory, lower its `maxConcurrent`.
+host runs short of disk or memory, lower its `maxConcurrent`. Below a low hard
+floor of free disk, new dispatch also pauses: see
+[Disk admission floor](#disk-admission-floor-18036).
 
 The other work-finder tuning keys ride the same per-tick read (#12090), so
 the fleet state store can retune a live daemon without a restart:
@@ -5397,6 +5399,52 @@ the daemon no longer reads `LOOM_PER_WORKTREE_GB`), the per-repo cap
 ignored by the validator. The `/loom:sweep` skill's own wave sizing
 (`defaults/scripts/lib/disk-headroom.sh`) still reads `LOOM_PER_WORKTREE_GB`;
 that is a separate, script-side reader.
+
+#### Disk admission floor (#18036)
+
+While any volume the daemon writes to is below a low hard floor of free space,
+**no new step and no new role tick starts**. Running steps and role runs are
+not stopped. This is a pause, not a cap: `maxConcurrent` is unchanged and the
+whole budget returns when the space does. It is the one disk limit the operator
+ruled back in after #12406.
+
+| Setting | Env | Default |
+|---|---|---|
+| `autonomous.diskAdmissionFloorGb` (GiB; `0` disables; re-read every tick) | `LOOM_DISK_ADMISSION_FLOOR_GB` | `10` |
+
+**Probed:** the worktree root of every registered repo, `/`, `/tmp`, and
+Docker's data root (`docker info`'s `DockerRootDir`, re-asked every 10 minutes)
+on a host with containerized (session-managed) seats. Paths on one filesystem
+are judged once. A volume that cannot be measured never holds (unknown is not
+zero), a Docker data root this host cannot see (a Docker VM or remote engine)
+is skipped, and so is a read-only filesystem.
+
+**Edges:** a volume goes low below the floor and recovers only **above the
+floor plus 2 GiB** (a fifth of the floor when that is less). A volume smaller
+than four floors is judged against a quarter of its own size, so an 8 GiB tmpfs
+`/tmp` holds below 2 GiB rather than always.
+
+**While it holds:**
+
+- Every workspace reads `halt_cause` `disk_floor` (it outranks the per-root
+  causes, red-main fix lanes included), `loom.dispatch.held{reason="disk_floor"}`
+  is `1`, and a tick that dispatched nothing reads `halted_disk_floor`. A fleet
+  worker reports no free slot to its captain.
+- The role runner starts no interval or idle-edge role tick. Role runs share the
+  host budget with steps (#17548) and write to the same volumes.
+- `disk_floor:` log lines name the low volumes when the hold starts, and say
+  when it lifts.
+- Entering the hold runs an [eager reclaim](#eager-out-of-cycle-reclaim-from-the-dispatch-loop-7512) pass in the
+  same work-finder tick (the next one if the role runner noticed first),
+  inside that pass's cooldown and empty-pass backoff if need be. Each sub-pass
+  still keeps its own cooldown. If a reclaim pass is already running (the
+  scheduled reaper's included), no second one starts and the request is kept
+  for the next tick. With `eagerReclaim.enabled=false` no pass runs.
+- A pass is then due on every tick (subject to its cooldown), and escalates
+  through its tiers while the hold stands, even with the worktree volume above
+  `diskWarnFreeGb`.
+
+An operator's explicit dispatch request is not held.
 
 #### Same-repo file-overlap deferral (#9781)
 
@@ -10704,8 +10752,7 @@ immediately.
 dispatch loop runs the *existing* reclaim passes for that root right then, on
 the blocking pool, and re-probes free space after each tier. No new removal
 code exists in this path — only a decision about *when* to ask, and how far to
-escalate. Since #12406 free space does not limit dispatch, so the pass never
-changes the tick's cap.
+escalate. The pass never changes the tick's cap.
 
 **Tiers, safest first (#11192).** The pass escalates through three tiers and
 re-probes free space between them, moving on only while free space is still
@@ -10724,8 +10771,9 @@ The scheduled reaper still runs `docker_image_clean` on its own cadence.
 this trigger neither reads nor resets. Triggering eagerly only makes an
 *already-due* pass run promptly instead of up to 15 minutes late.
 
-**One trigger, plus its own cooldown (#11192, #12406).** The pass is due on
-every tick while free space is below the floor (`diskWarnFreeGb`). The older
+**The floor trigger, plus its own cooldown (#11192, #12406).** The pass is due
+on every tick while free space is below the floor (`diskWarnFreeGb`), or while
+the [disk admission floor](#disk-admission-floor-18036) holds. The older
 triggers (the disk term binding the cap, and the `fallStepGb` level step) went
 with the disk term in #12406. A pass runs at most once per
 `minIntervalSecs` (default 10 min) per root, which protects the one sub-pass

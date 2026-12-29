@@ -112,6 +112,8 @@ const TABLE: &[(&str, Reloadability)] = &[
     // #12246: the per-agent-scope `MemoryMax` knobs are resolved by
     // `loom-daemon ram-scope-limit`, a fresh process per agent spawn
     // (`ram_scope_limit::resolve`), never cached by the daemon.
+    // #18036: resolved by `disk_floor::evaluate` on every tick.
+    ("autonomous.diskAdmissionFloorGb", Reloadability::Live),
     ("autonomous.agentMemoryMax", Reloadability::Live),
     ("autonomous.agentMemoryMaxPct", Reloadability::Live),
     ("autonomous.agentMemoryMaxMinMb", Reloadability::Live),
@@ -258,6 +260,7 @@ mod tests {
 
     #[test]
     fn role_runner_subtree_is_live() {
+        assert_eq!(classify("autonomous.diskAdmissionFloorGb"), Reloadability::Live);
         assert_eq!(classify("autonomous.roleRunner"), Reloadability::Live);
         assert_eq!(classify("autonomous.roleRunner.enabled"), Reloadability::Live);
         assert_eq!(classify("autonomous.roleRunner.onIdle.judge"), Reloadability::Live);

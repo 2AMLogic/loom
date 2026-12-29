@@ -1,6 +1,10 @@
 //! The eager pass's trigger: the free-disk floor (#11192, re-keyed by
 //! #12406).
 //!
+//! While the disk admission hold ([`crate::disk_floor`], #18036) is engaged a
+//! pass is due on every tick as well, and entering the hold asks for one that
+//! skips the pass cooldown.
+//!
 //! The pass used to fire when "the disk term binds the dispatch cap down",
 //! plus level conditions on top. #12406 removed the disk term from the cap,
 //! so the trigger is now the floor alone: while free space on the worktree
@@ -31,10 +35,12 @@ pub fn pass_due(r: &TickReading) -> bool {
     r.free_gb.is_some_and(|free| free < r.floor_gb)
 }
 
-/// One dispatch tick, production wiring: probe free space and the floor,
-/// and run [`super::run_for`] on the blocking pool if a pass is due.
-/// Returns the pass report when one was asked for.
+/// One dispatch tick, production wiring: judge the disk admission floor,
+/// probe the worktree volume, and run a pass on the blocking pool if one is
+/// due. Returns the pass report when one was asked for.
 pub async fn tick(root: &Path) -> Option<super::EagerReclaimReport> {
+    let held = crate::disk_floor::check(root).await;
+    let hold_entry = crate::disk_floor::take_reclaim_request();
     let probe_root = root.to_path_buf();
     let reading = tokio::task::spawn_blocking(move || pressure_probe(&probe_root))
         .await
@@ -42,13 +48,20 @@ pub async fn tick(root: &Path) -> Option<super::EagerReclaimReport> {
             free_gb: None,
             floor_gb: 0,
         });
-    if !pass_due(&reading) {
+    if !held && !pass_due(&reading) {
         return None;
     }
     let pass_root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || super::run_for(&pass_root))
+    let report = tokio::task::spawn_blocking(move || super::run_for_with(&pass_root, hold_entry))
         .await
-        .ok()
+        .ok();
+    let ran_into_one = report
+        .as_ref()
+        .is_none_or(|r| r.skipped.as_deref() == Some(super::single_flight::PASS_RUNNING));
+    if hold_entry && ran_into_one {
+        crate::disk_floor::request_reclaim();
+    }
+    report
 }
 
 /// Free GB on `root`'s worktree volume and the floor. Blocking (`df`, config

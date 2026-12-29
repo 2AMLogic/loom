@@ -1935,6 +1935,47 @@ async fn test_drain_stops_role_ticks_from_starting() {
     handle.abort();
 }
 
+/// #18036: the disk admission floor stops role ticks from starting, as a drain
+/// does, and they resume once the volume recovers. The pin is per thread and
+/// this runtime is single-threaded, so the loop sees it.
+#[tokio::test]
+#[serial]
+async fn test_disk_floor_stops_role_ticks_from_starting() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spec = RoleSpec {
+        name: "champion",
+        prompt: "/loom:champion",
+        default_interval_secs: 1,
+        interval_default: true,
+    };
+    let pinned = pin(vec![volume("/", 1, 2, 200)]);
+    let handle = spawn_multi_role_task_with(
+        spec,
+        ws.path().to_path_buf(),
+        Duration::from_millis(20),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        new_in_progress_guard(),
+        None,
+        fake_runner_factory(vec![RoleTickOutcome::Success; 3], calls.clone()),
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no role tick may start below the disk floor"
+    );
+
+    drop(pinned);
+    wait_for_calls(&calls, 1, Duration::from_secs(2)).await;
+
+    handle.abort();
+}
+
 /// #17558: a burst overlay that quickens Architect and Hermit moves their
 /// next ticks in the same daemon process — no restart — and its end moves
 /// their cadence back, by its deadline and by a manual stop alike. An

@@ -1,0 +1,457 @@
+//! Pre-dispatch disk admission floor (#18036).
+//!
+//! While any volume the daemon writes to is below a low hard floor, no new
+//! step and no new role tick starts. Running work is never stopped. This is a
+//! pause, not a cap: it does not reduce `maxConcurrent` (#12406), it holds
+//! everything until space returns. The operator ruled it in on #18036 as the
+//! one exception to #12406's removal of the disk admission terms.
+//!
+//! # What is probed
+//!
+//! The worktree root of every registered repo, `/`, `/tmp`, and Docker's data
+//! root (`docker info`'s `DockerRootDir`) when this host has containerized
+//! (session-managed) seats. Paths on one filesystem are judged once. A volume
+//! that cannot be measured never holds (unknown is not zero, #4164), and a
+//! read-only filesystem is skipped: nothing can fill it.
+//!
+//! # Floor and hysteresis
+//!
+//! `autonomous.diskAdmissionFloorGb` (env `LOOM_DISK_ADMISSION_FLOOR_GB`),
+//! default 10 GiB, `0` disables. A volume smaller than four floors is judged
+//! against a quarter of its own size instead, so a small tmpfs `/tmp` cannot
+//! hold the host while empty. A volume goes low below the floor and recovers
+//! only above the floor plus a fifth of it, at most 2 GiB.
+//!
+//! # Reclaim
+//!
+//! Entering the hold records a reclaim request, which the work finder's next
+//! [`crate::eager_reclaim::tick`] takes (in the same tick when that tick is
+//! what noticed). See [`crate::eager_reclaim`] for what the request bypasses.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::disk_headroom::Capacity;
+
+/// Env override for the floor, in GiB. `0` disables.
+pub const FLOOR_ENV: &str = "LOOM_DISK_ADMISSION_FLOOR_GB";
+
+/// Config path of the floor, in GiB. `0` disables.
+pub const FLOOR_CONFIG_PATH: &str = "autonomous.diskAdmissionFloorGb";
+
+/// Default floor, in GiB.
+pub const DEFAULT_FLOOR_GB: u64 = 10;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Paths named per low volume. A host can have hundreds of worktree roots on
+/// one filesystem.
+const MAX_NAMED_PATHS: usize = 4;
+
+/// The most free space above the floor a low volume needs before it recovers.
+const MAX_HYSTERESIS_BYTES: u64 = 2 * GIB;
+
+/// One probed path and its reading.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    /// What the path is, for the log lines.
+    pub label: &'static str,
+    pub path: PathBuf,
+    pub(crate) capacity: Capacity,
+}
+
+/// A filesystem identity: the device, or the path when the device is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum VolumeKey {
+    Device(u64),
+    Path(PathBuf),
+}
+
+/// One volume that is holding dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowVolume {
+    /// The probed paths on it, e.g. `/ (/), /tmp (/tmp)`; past
+    /// [`MAX_NAMED_PATHS`] the rest are counted.
+    pub paths: String,
+    pub free_bytes: u64,
+    /// The floor this volume is judged against.
+    pub floor_bytes: u64,
+}
+
+/// The floor and the free space a low volume must exceed to recover.
+fn thresholds(floor_bytes: u64, total_bytes: Option<u64>) -> (u64, u64) {
+    let floor = total_bytes.map_or(floor_bytes, |total| floor_bytes.min(total / 4));
+    (floor, floor.saturating_add(MAX_HYSTERESIS_BYTES.min(floor / 5)))
+}
+
+fn name_paths(paths: &[String]) -> String {
+    let named = paths[..paths.len().min(MAX_NAMED_PATHS)].join(", ");
+    match paths.len().saturating_sub(MAX_NAMED_PATHS) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+/// Which volumes are low, carried between evaluations for the hysteresis.
+#[derive(Debug, Default)]
+pub struct Latch {
+    low: BTreeSet<VolumeKey>,
+}
+
+impl Latch {
+    /// Judge `samples` against `floor_gb` and return the volumes that hold
+    /// dispatch. Empty means not held.
+    pub fn update(&mut self, samples: &[Sample], floor_gb: u64) -> Vec<LowVolume> {
+        let mut volumes: BTreeMap<VolumeKey, (Vec<String>, u64, Option<u64>)> = BTreeMap::new();
+        let floor_bytes = floor_gb.saturating_mul(GIB);
+        for sample in samples.iter().filter(|_| floor_gb > 0) {
+            let capacity = sample.capacity;
+            // An unmeasurable volume never holds; a read-only one cannot fill.
+            let Some(free) = capacity.free_bytes.filter(|_| !capacity.read_only) else {
+                continue;
+            };
+            let key = capacity
+                .device
+                .map_or_else(|| VolumeKey::Path(sample.path.clone()), VolumeKey::Device);
+            let name = format!("{} ({})", sample.label, sample.path.display());
+            let entry = volumes
+                .entry(key)
+                .or_insert_with(|| (Vec::new(), free, capacity.total_bytes));
+            if !entry.0.contains(&name) {
+                entry.0.push(name);
+            }
+        }
+        let mut low = Vec::new();
+        let mut keys = BTreeSet::new();
+        for (key, (paths, free, total)) in volumes {
+            let (floor, resume_above) = thresholds(floor_bytes, total);
+            let is_low = if self.low.contains(&key) {
+                free <= resume_above
+            } else {
+                free < floor
+            };
+            if is_low {
+                keys.insert(key);
+                low.push(LowVolume {
+                    paths: name_paths(&paths),
+                    free_bytes: free,
+                    floor_bytes: floor,
+                });
+            }
+        }
+        self.low = keys;
+        low
+    }
+
+    #[must_use]
+    pub fn held(&self) -> bool {
+        !self.low.is_empty()
+    }
+}
+
+/// The latch plus the pending reclaim request.
+#[derive(Debug, Default)]
+struct State {
+    latch: Latch,
+    reclaim_requested: bool,
+}
+
+impl State {
+    fn apply(&mut self, samples: &[Sample], floor_gb: u64) -> bool {
+        let was_held = self.latch.held();
+        let low = self.latch.update(samples, floor_gb);
+        let held = self.latch.held();
+        if held && !was_held {
+            self.reclaim_requested = true;
+            log::warn!(
+                "disk_floor: holding new dispatch — below the admission floor: {}. Running work \
+                 continues; a reclaim pass is requested (#18036)",
+                describe(&low)
+            );
+        } else if was_held && !held {
+            self.reclaim_requested = false;
+            log::info!("disk_floor: dispatch hold lifted — every volume is above the floor");
+        }
+        held
+    }
+}
+
+fn describe(low: &[LowVolume]) -> String {
+    let gib = |bytes: u64| {
+        #[allow(clippy::cast_precision_loss)]
+        let value = bytes as f64 / GIB as f64;
+        format!("{value:.1}G")
+    };
+    low.iter()
+        .map(|v| format!("{}: {} free, floor {}", v.paths, gib(v.free_bytes), gib(v.floor_bytes)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(not(test))]
+fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<State>> = std::sync::OnceLock::new();
+    let mut state = STATE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut state)
+}
+
+/// Unit-test builds keep the latch per thread, so one test's hold never leaks
+/// into another running beside it.
+#[cfg(test)]
+fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    test_override::STATE.with(|state| f(&mut state.borrow_mut()))
+}
+
+/// Resolve the floor in GiB — precedence **env > config > default**. `0`
+/// disables; an unparseable value falls through.
+#[must_use]
+pub fn resolve_floor_gb(root: &Path) -> u64 {
+    let effective = crate::config_resolver::resolve_effective_config(root);
+    floor_from(
+        std::env::var(FLOOR_ENV).ok().as_deref(),
+        crate::config_resolver::get_path(&effective, FLOOR_CONFIG_PATH)
+            .and_then(serde_json::Value::as_u64),
+    )
+}
+
+fn floor_from(env: Option<&str>, config: Option<u64>) -> u64 {
+    env.and_then(|raw| raw.trim().parse().ok())
+        .or(config)
+        .unwrap_or(DEFAULT_FLOOR_GB)
+}
+
+/// The floor and, unless it is disabled, a reading of every volume. Blocking
+/// (`statvfs` and config reads, one per registered repo); Docker's data root
+/// comes from the cache [`refresh_docker_root`] fills.
+fn measure(fallback_root: &Path) -> (u64, Vec<Sample>) {
+    let floor_gb = resolve_floor_gb(fallback_root);
+    let samples = if floor_gb == 0 {
+        Vec::new()
+    } else {
+        gather(fallback_root)
+    };
+    (floor_gb, samples)
+}
+
+/// Probe every volume and return whether new dispatch is held. Blocking.
+pub fn evaluate(fallback_root: &Path) -> bool {
+    let (floor_gb, samples) = measure(fallback_root);
+    with_state(|state| state.apply(&samples, floor_gb))
+}
+
+/// The async callers' [`evaluate`]: refreshes Docker's data root and takes the
+/// readings on the blocking pool. Readings that could not be taken leave the
+/// last verdict standing.
+pub async fn check(fallback_root: &Path) -> bool {
+    refresh_docker_root(fallback_root).await;
+    let root = fallback_root.to_path_buf();
+    #[cfg(not(test))]
+    let measured = tokio::task::spawn_blocking(move || measure(&root))
+        .await
+        .ok();
+    // The test seams are per thread.
+    #[cfg(test)]
+    let measured = Some(measure(&root));
+    match measured {
+        Some((floor_gb, samples)) => with_state(|state| state.apply(&samples, floor_gb)),
+        None => is_held(),
+    }
+}
+
+/// Whether the last evaluation held dispatch.
+#[must_use]
+pub fn is_held() -> bool {
+    with_state(|state| state.latch.held())
+}
+
+/// Whether an engaged hold is still warranted right now: the reclaim pass's
+/// between-tier check. Never engages a hold that is not already in force.
+pub fn still_held(fallback_root: &Path) -> bool {
+    is_held() && evaluate(fallback_root)
+}
+
+/// Take the pending reclaim request, if any.
+#[must_use]
+pub fn take_reclaim_request() -> bool {
+    with_state(|state| std::mem::take(&mut state.reclaim_requested))
+}
+
+/// Put a taken request back: its pass could not run yet.
+pub fn request_reclaim() {
+    with_state(|state| state.reclaim_requested = state.latch.held());
+}
+
+#[cfg(not(test))]
+fn gather(fallback_root: &Path) -> Vec<Sample> {
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
+    // The fixed mounts first: they are the ones a log line names.
+    let mut paths: Vec<(&'static str, PathBuf)> =
+        vec![("/", PathBuf::from("/")), ("/tmp", PathBuf::from("/tmp"))];
+    // Not walked up to an ancestor: a data root this host cannot see (a Docker
+    // VM, a remote engine) is unavailable, not the volume above it.
+    if let Some(docker) = docker_data_root().filter(|path| path.exists()) {
+        paths.push(("Docker data root", docker));
+    }
+    paths.extend(
+        roots
+            .iter()
+            .filter(|root| root.is_dir())
+            .map(|root| ("worktree root", crate::worktree_root::worktree_root(root))),
+    );
+    paths
+        .into_iter()
+        .map(|(label, path)| {
+            let capacity = crate::disk_headroom::probe_capacity(&path);
+            Sample {
+                label,
+                path,
+                capacity,
+            }
+        })
+        .collect()
+}
+
+/// Unit-test builds never consult the host's real disks: a CI runner below the
+/// floor must not flip unrelated dispatch tests to held.
+#[cfg(test)]
+fn gather(_fallback_root: &Path) -> Vec<Sample> {
+    test_override::SAMPLES.with(|samples| samples.borrow().clone())
+}
+
+// ============================================================================
+// Docker's data root
+// ============================================================================
+
+/// How long a `DockerRootDir` answer is reused.
+#[cfg(not(test))]
+const DOCKER_ROOT_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+static DOCKER_ROOT: std::sync::Mutex<(Option<std::time::Instant>, Option<PathBuf>)> =
+    std::sync::Mutex::new((None, None));
+
+/// The cached `DockerRootDir`, when containerized seats are configured.
+#[must_use]
+pub fn docker_data_root() -> Option<PathBuf> {
+    DOCKER_ROOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .1
+        .clone()
+}
+
+/// Refresh the cached `DockerRootDir` when it is stale. A failed `docker info`
+/// keeps the previous path (its free space is still read live).
+async fn refresh_docker_root(fallback_root: &Path) {
+    #[cfg(test)]
+    let _ = fallback_root;
+    #[cfg(not(test))]
+    {
+        let fresh = DOCKER_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .is_some_and(|at| at.elapsed() < DOCKER_ROOT_TTL);
+        if fresh {
+            return;
+        }
+        let root = fallback_root.to_path_buf();
+        let probed = tokio::task::spawn_blocking(move || {
+            docker_seats_enabled(&root).then(query_docker_root)
+        })
+        .await;
+        let mut cache = DOCKER_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.0 = Some(std::time::Instant::now());
+        match probed {
+            Ok(None) => cache.1 = None,
+            Ok(Some(Some(path))) => cache.1 = Some(path),
+            Ok(Some(None)) | Err(_) => {}
+        }
+    }
+}
+
+/// Whether this host runs containerized seats: a session-managed Codex account
+/// in any registered root, or an adopted Claude or OpenCode seat.
+#[cfg(not(test))]
+fn docker_seats_enabled(fallback_root: &Path) -> bool {
+    use crate::tokens_pool::{claude_seat, opencode_seat, session_lifecycle, session_seats};
+
+    let has_adopted = |seat_root: PathBuf| {
+        std::fs::read_dir(seat_root).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| session_lifecycle::is_session_managed(&entry.path()))
+        })
+    };
+    [claude_seat::seat_root(), opencode_seat::seat_root()]
+        .into_iter()
+        .flatten()
+        .any(has_adopted)
+        || !session_seats::seats(fallback_root).is_empty()
+}
+
+#[cfg(not(test))]
+fn query_docker_root() -> Option<PathBuf> {
+    let mut command = std::process::Command::new(crate::docker_bin::resolve().ok()?);
+    command.args(["info", "--format", "{{.DockerRootDir}}"]);
+    let timeout = std::time::Duration::from_secs(10);
+    match crate::proc_exec::run_bounded(command, timeout) {
+        Ok(crate::proc_exec::Completion::Exited(output)) if output.status.success() => {
+            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            path.is_absolute().then_some(path)
+        }
+        _ => None,
+    }
+}
+
+/// Test-only: pin the volumes [`evaluate`] sees on the current thread.
+#[cfg(test)]
+pub(crate) mod test_override {
+    use super::{Capacity, Sample, State, GIB};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        pub(super) static STATE: RefCell<State> = RefCell::default();
+        pub(super) static SAMPLES: RefCell<Vec<Sample>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A writable volume `device` with `free_gb` of `total_gb` free.
+    pub(crate) fn volume(label: &'static str, device: u64, free_gb: u64, total_gb: u64) -> Sample {
+        Sample {
+            label,
+            path: PathBuf::from(label),
+            capacity: Capacity {
+                free_bytes: Some(free_gb * GIB),
+                total_bytes: Some(total_gb * GIB),
+                device: Some(device),
+                read_only: false,
+            },
+        }
+    }
+
+    /// Pin the probed volumes until the returned guard drops, which also
+    /// clears this thread's latch.
+    pub(crate) fn pin(samples: Vec<Sample>) -> Pinned {
+        SAMPLES.with(|s| *s.borrow_mut() = samples);
+        Pinned
+    }
+
+    pub(crate) struct Pinned;
+
+    impl Drop for Pinned {
+        fn drop(&mut self) {
+            SAMPLES.with(|s| s.borrow_mut().clear());
+            STATE.with(|s| *s.borrow_mut() = State::default());
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "disk_floor_tests.rs"]
+mod tests;
