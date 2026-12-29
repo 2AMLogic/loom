@@ -95,6 +95,7 @@ pub mod billing;
 pub(crate) mod cwd_route;
 pub mod discovery_isolation;
 mod outcome;
+pub mod owed;
 pub(crate) mod own_writes;
 mod paged;
 pub mod purpose;
@@ -1203,10 +1204,11 @@ impl GhInvocation {
             return Ok(());
         };
         let root = self.cwd.clone().unwrap_or_else(write_permit::ambient_root);
-        let answer = write_permit::acquire(
+        let answer = write_permit::acquire_for(
             &root,
             crate::fleet_dispatch::write_budget::DEFAULT_WRITER,
             class,
+            Some(self.operation.as_str()),
             write_permit::wait_from_env(),
         );
         if let Some((reason, retry_after_s)) = answer.wait() {

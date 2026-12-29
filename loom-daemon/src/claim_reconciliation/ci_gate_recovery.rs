@@ -832,7 +832,8 @@ impl Forge for GhForge<'_> {
 
     fn comment(&mut self, number: u32, body: &str) -> Result<()> {
         let n = number.to_string();
-        let out = gh_call::output(
+        // The branch update precedes its marker comment: held, it is owed.
+        let out = gh_call::output_or_owe(
             gh_call::write("ci_gate.recovery_comment", self.gh_bin, self.root)
                 .args(["pr", "comment", &n, "--body", body])
                 .args(gh_call::loom_repo_flag()),

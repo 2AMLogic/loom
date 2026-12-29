@@ -148,6 +148,10 @@
 //! is [`WithheldClass::ReadShed`]: one class on the tick, in the key span and
 //! nowhere else — not in the ledger, so no cap ever holds a key for one.
 //!
+//! A content-creation hold is the same case on the write side (#18046): the
+//! review is kept, withheld as [`WithheldClass::WriteHeld`], counted nowhere,
+//! and posted by a pass after the hold.
+//!
 //! # Operator request (#17493)
 //!
 //! A human operator can ask for the keys at a PR's head
@@ -824,6 +828,10 @@ pub trait CommentSink {
     ///
     /// The forge refused or could not be reached; the text is logged.
     fn post(&self, pr: u64, body: &str) -> Result<(), String>;
+
+    /// Keep `body`, which a content-creation hold turned away and no later
+    /// pass writes again, to be posted after `wait` (#18046).
+    fn owe(&self, _pr: u64, _body: &str, _wait: std::time::Duration) {}
 }
 
 impl Key {
@@ -1807,6 +1815,12 @@ pub enum WithheldClass {
     /// window ([`ratification_attempts::MAX_NO_VERDICT_PER_WINDOW`]) and the
     /// PR gets one fixed notice; the reviewer's reason stays on the host.
     NoVerdict,
+    /// A content-creation hold turned a comment of the review away (#18046):
+    /// the captain said to wait, or GitHub refused it as content creation.
+    /// Nothing about the review or the PR was wrong, so no counted attempt
+    /// and no backoff; the review is kept on the host, as for
+    /// [`WithheldClass::ReadShed`], and posted by a pass after the hold.
+    WriteHeld,
 }
 
 impl WithheldClass {
@@ -1823,6 +1837,7 @@ impl WithheldClass {
             Self::ReadShed => "read_shed",
             Self::VerdictTooLong => "verdict_too_long",
             Self::NoVerdict => "no_verdict",
+            Self::WriteHeld => "write_held",
         }
     }
 }
@@ -1983,9 +1998,18 @@ fn post_no_verdict_notice(
     if no_verdict_notice_in(&comments, key, head_sha) {
         return "the notice is already on the PR".into();
     }
-    match sink.post(pr, &no_verdict_notice_body(key, head_sha, pr)) {
+    let body = no_verdict_notice_body(key, head_sha, pr);
+    match sink.post(pr, &body) {
         Ok(()) => "notice posted".into(),
-        Err(e) => format!("notice post failed: {e}"),
+        Err(e) => match crate::gh_invocation::owed::held_wait(&e) {
+            // The key is held for its whole window, so no later pass writes
+            // the notice again.
+            Some(wait) => {
+                sink.owe(pr, &body, wait);
+                format!("notice held, to be posted after the hold: {e}")
+            }
+            None => format!("notice post failed: {e}"),
+        },
     }
 }
 
@@ -2073,17 +2097,24 @@ fn publish_review(
         body.push_str(part);
         body.push('\n');
         if let Err(e) = sink.post(pr, &body) {
-            return KeyPost::Withheld(
-                WithheldClass::PostFailed,
-                format!("continuation post failed: {e}"),
-            );
+            return post_refused("continuation", &e);
         }
     }
     sink.post(pr, &marker_comment(key, &review.token, block, head_sha, reviewer, date, &parts))
         .map(|()| KeyPost::Posted)
-        .unwrap_or_else(|e| {
-            KeyPost::Withheld(WithheldClass::PostFailed, format!("marker post failed: {e}"))
-        })
+        .unwrap_or_else(|e| post_refused("marker", &e))
+}
+
+/// The outcome of a review whose `what` comment did not land for `reason`:
+/// [`WithheldClass::WriteHeld`] when a content-creation hold turned it away
+/// (#18046), else [`WithheldClass::PostFailed`].
+fn post_refused(what: &str, reason: &str) -> KeyPost {
+    let class = if crate::gh_invocation::owed::held_wait(reason).is_some() {
+        WithheldClass::WriteHeld
+    } else {
+        WithheldClass::PostFailed
+    };
+    KeyPost::Withheld(class, format!("{what} post failed: {reason}"))
 }
 
 /// Whether a forge read that failed with `reason` was **shed** — not sent,
@@ -2191,7 +2222,19 @@ fn post_review(
     if let Some(found) = marked_in(&comments, key, head_sha, &block_id) {
         return KeyPost::Superseded(superseded_by(&found));
     }
-    publish_review(pr, key, review, block, head_sha, date, sink)
+    let posted = publish_review(pr, key, review, block, head_sha, date, sink);
+    if matches!(posted, KeyPost::Withheld(WithheldClass::WriteHeld, _)) {
+        kept.insert(super::ratification_kept::KeptReview {
+            repo: nwo.to_string(),
+            pr,
+            head_sha: head_sha.to_ascii_lowercase(),
+            key: key.wire().to_string(),
+            token: review.token.clone(),
+            text: review.text.clone(),
+            at: chrono::Utc::now(),
+        });
+    }
+    posted
 }
 
 /// Post the review this host kept for `key` of `pr` at `head_sha` (#17855),
@@ -2261,11 +2304,16 @@ fn post_kept(
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     );
     let review = ParsedReview {
-        token: kept_review.token,
-        text: kept_review.text,
+        token: kept_review.token.clone(),
+        text: kept_review.text.clone(),
     };
     let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    Ok(publish_review(pr, key, &review, &block_id, head_sha, &date, sink))
+    let posted = publish_review(pr, key, &review, &block_id, head_sha, &date, sink);
+    // Still held: kept as it was, for a later pass (#18046).
+    if matches!(posted, KeyPost::Withheld(WithheldClass::WriteHeld, _)) {
+        kept.insert(kept_review);
+    }
+    Ok(posted)
 }
 
 /// Per-PR key results of one lane pass.
@@ -3084,7 +3132,7 @@ pub struct TickOutcome {
 /// [`KeyPost::Superseded`]'s column among a key's counts: after `posted`
 /// (column 0) and each withheld class ([`WithheldClass`]'s discriminant),
 /// the last of which must stay last: this is one past it.
-const SUPERSEDED_COLUMN: usize = 1 + WithheldClass::NoVerdict as usize;
+const SUPERSEDED_COLUMN: usize = 1 + WithheldClass::WriteHeld as usize;
 const CLASSES_PER_KEY: usize = SUPERSEDED_COLUMN + 1;
 
 impl TickOutcome {
@@ -3315,6 +3363,7 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     "loom.ratification.ee.read_shed",
     "loom.ratification.ee.verdict_too_long",
     "loom.ratification.ee.no_verdict",
+    "loom.ratification.ee.write_held",
     "loom.ratification.ee.superseded",
     "loom.ratification.market.posted",
     "loom.ratification.market.pre_launch_failed",
@@ -3326,6 +3375,7 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     "loom.ratification.market.read_shed",
     "loom.ratification.market.verdict_too_long",
     "loom.ratification.market.no_verdict",
+    "loom.ratification.market.write_held",
     "loom.ratification.market.superseded",
 ];
 
@@ -4598,6 +4648,18 @@ impl CommentSink for GhCommentSink<'_> {
             body,
         )
         .map(|_| ())
+    }
+
+    fn owe(&self, pr: u64, body: &str, wait: std::time::Duration) {
+        use crate::gh_invocation::owed;
+        let (root, nwo, body) = (self.root.to_path_buf(), self.nwo.to_string(), body.to_string());
+        owed::owe(format!("{nwo}#{pr} {body}"), wait, move || {
+            let sink = GhCommentSink {
+                root: &root,
+                nwo: &nwo,
+            };
+            owed::attempt_of_post(sink.post(pr, &body))
+        });
     }
 }
 

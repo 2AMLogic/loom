@@ -1905,7 +1905,7 @@ impl SweepRegistry {
             .arg(self.dashboard_comment_body(issue, &body));
         comment = comment.args(crate::claim_reconciliation::gh_call::loom_repo_flag());
         let timeout = reap_gh_timeout();
-        match self.run_counted(comment) {
+        match self.run_or_owe(comment) {
             Ok(Some(output)) if output.status.success() => {}
             Ok(Some(output)) => log::warn!(
                 "lease-yield comment for #{issue} exited {:?}: {}",

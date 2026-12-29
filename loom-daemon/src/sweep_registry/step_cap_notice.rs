@@ -72,7 +72,7 @@ impl SweepRegistry {
         ];
         let repo_flag = crate::claim_reconciliation::gh_call::loom_repo_flag();
         comment.extend(repo_flag.iter().map(String::as_str));
-        if let Err(e) = self.gh_write("step_cap.comment", comment) {
+        if let Err(e) = self.gh_comment_or_owe("step_cap.comment", comment) {
             log::debug!("step_ledger: repeat-cap comment for #{item} failed: {e}");
         }
     }

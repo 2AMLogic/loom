@@ -61,7 +61,7 @@ impl SweepRegistry {
         let repo_flag = crate::claim_reconciliation::gh_call::loom_repo_flag();
         comment.extend(repo_flag.iter().map(String::as_str));
         let timeout = reap_gh_timeout();
-        match self.gh_write("watchdog.gaveup_comment", comment) {
+        match self.gh_comment_or_owe("watchdog.gaveup_comment", comment) {
             Ok(Some(output)) if output.status.success() => {}
             Ok(Some(output)) => log::warn!(
                 "watchdog: give-up comment for #{issue} exited {:?}: {}",
@@ -105,7 +105,7 @@ impl SweepRegistry {
         let repo_flag = crate::claim_reconciliation::gh_call::loom_repo_flag();
         comment.extend(repo_flag.iter().map(String::as_str));
         let timeout = reap_gh_timeout();
-        match self.gh_write("watchdog.stale_comment", comment) {
+        match self.gh_comment_or_owe("watchdog.stale_comment", comment) {
             Ok(Some(output)) if output.status.success() => {}
             Ok(Some(output)) => log::warn!(
                 "stale-sweep-watchdog: reap comment for #{} exited {:?}: {}",

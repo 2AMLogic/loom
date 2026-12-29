@@ -2323,3 +2323,7 @@ pub fn spawn_maintenance<I: Identity>(
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "held_comment_tests.rs"]
+mod held_comment_tests;

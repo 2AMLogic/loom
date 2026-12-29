@@ -761,9 +761,9 @@ impl ParkForge for GhForge<'_> {
             .ok_or_else(|| "the create response carried no issue number".to_string())
     }
 
+    // Only ever after the close, so no later pass writes it: held, it is owed.
     fn comment(&mut self, issue: u32, body: &str) -> Result<(), String> {
-        crate::forge_comment::post_comment(self.gh, Some(self.root), self.nwo, issue, false, body)
-            .map(|_| ())
+        crate::gh_invocation::owed::post_comment(self.gh, self.root, self.nwo, issue, false, body)
     }
 
     fn close(&mut self, issue: u32) -> Result<(), String> {

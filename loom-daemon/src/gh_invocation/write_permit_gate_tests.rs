@@ -169,6 +169,30 @@ fn a_content_block_on_a_granted_write_is_reported_with_its_retry_after() {
     assert!(server.requests_to(proto::RELEASE_PATH).is_empty());
 }
 
+/// #18046: GraphQL's wording of the same block, as porcelain `gh pr comment`
+/// reports it, answers the permit as blocked, never as landed.
+#[test]
+#[serial]
+fn a_submitted_too_quickly_refusal_is_reported_as_blocked() {
+    reset_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let server = captain(granted);
+    enable(dir.path(), &server.url(), true);
+    let program = gh(
+        dir.path(),
+        "gh",
+        "echo 'GraphQL: was submitted too quickly (addComment)' >&2; exit 1",
+    );
+    let Ok(out) = comment(dir.path(), &program).into_result() else {
+        panic!("it ran")
+    };
+    assert!(!out.status.success());
+    let refused = server.requests_to(proto::REFUSE_PATH);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["reason"], crate::writer_limit::CONTENT_BLOCK_OUTCOME);
+    assert!(server.requests_to(proto::RELEASE_PATH).is_empty());
+}
+
 #[test]
 #[serial]
 fn an_unrelated_failure_releases_the_permit_and_keeps_its_error() {

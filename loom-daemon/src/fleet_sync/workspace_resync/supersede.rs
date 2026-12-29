@@ -204,6 +204,11 @@ pub(super) fn close_superseded(claimant: &Claimant<'_>, running: Version, keep: 
     }
 }
 
+/// Whether `answer` is a write hold turning the comment away.
+fn is_held(answer: &str) -> bool {
+    crate::gh_invocation::owed::held_wait(answer).is_some()
+}
+
 fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, reason: &str) {
     let nwo = claimant.repo;
     let ok = |r: anyhow::Result<crate::fleet_store::fetch::Reply>| {
@@ -214,6 +219,16 @@ fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, reason: &st
         &format!("repos/{nwo}/issues/{number}/comments"),
         &serde_json::json!({ "body": reason }),
     );
+    let held = match &commented {
+        Ok(reply) => !(200..300).contains(&reply.status) && is_held(&reply.body),
+        Err(e) => is_held(&format!("{e:#}")),
+    };
+    if held {
+        // Closing now would lose the reason: the PR stays open, and the next
+        // pass comments and closes it (#18046).
+        log::info!("workspace_resync: {nwo}: superseded resync PR #{number} is held");
+        return;
+    }
     if !ok(commented) {
         log::warn!("workspace_resync: {nwo}: could not comment on superseded resync PR #{number}");
     }

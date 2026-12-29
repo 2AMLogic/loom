@@ -24,6 +24,8 @@ pub(crate) enum Fault {
     Unreachable,
     /// Do it, then lose the reply.
     LostReply,
+    /// Refuse with GitHub's content-creation block (#18046).
+    ContentBlock,
 }
 
 /// A called-before-every-request hook, for interleaving a second host.
@@ -307,6 +309,12 @@ impl FakeRefForge {
                 self.handle(method, path, body);
                 bail!("scripted: {method} {path} timed out (a write may still have been applied)")
             }
+            Some(Fault::ContentBlock) => Ok(Reply {
+                status: 403,
+                etag: None,
+                body: json!({"message": "You have been temporarily blocked from content creation"})
+                    .to_string(),
+            }),
             None => Ok(self.handle(method, path, body)),
         }
     }

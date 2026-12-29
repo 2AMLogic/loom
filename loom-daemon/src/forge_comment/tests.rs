@@ -318,6 +318,26 @@ fn graphql_fallback_failure_returns_the_original_rest_error() {
     assert!(!error.contains("GraphQL"), "the REST error, not the fallback's: {error}");
 }
 
+/// #18046: a content-creation block is on the App, so GraphQL is refused the
+/// same way: one request, whichever way GitHub words it. (An exhausted quota
+/// still falls back: the tests above.)
+#[test]
+fn a_content_creation_block_does_not_try_graphql() {
+    let _env = DefaultDashboardEnv::hold();
+    for refusal in [
+        "gh: You have exceeded a secondary rate limit and have been temporarily blocked from \
+         content creation (HTTP 403)",
+        "gh: was submitted too quickly (HTTP 422)",
+    ] {
+        let stub = temp_stub_gh_rest_limited(refusal, true);
+        let error = post_comment(stub.path().join("gh"), None, "o/r", 42, false, "b")
+            .expect_err("the block is reported, not retried");
+        let args = std::fs::read_to_string(stub.path().join("gh.args")).unwrap();
+        assert_eq!(args.lines().count(), 1, "{refusal}: {args}");
+        assert!(crate::writer_limit::is_content_creation_block(&error), "{error}");
+    }
+}
+
 #[test]
 fn non_rate_limit_rest_failure_does_not_try_graphql() {
     let _env = DefaultDashboardEnv::hold();

@@ -791,10 +791,11 @@ forge_update_branch_pinned "$@" 2>&1 || exit 1
         if !write_permit::asking_enabled() {
             return None;
         }
-        Some(write_permit::acquire(
+        Some(write_permit::acquire_for(
             &write_permit::ambient_root(),
             DEFAULT_WRITER,
             Class::Verdict,
+            Some("pr.merge"),
             write_permit::wait_from_env(),
         ))
     }

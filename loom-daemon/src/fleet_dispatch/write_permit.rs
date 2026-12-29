@@ -298,18 +298,37 @@ pub fn settle(permit: &Option<Permit>, settled: Settled) {
 /// wait). Blocking: never call it inline on a tokio runtime worker.
 #[must_use]
 pub fn acquire(root: &Path, writer: &str, class: Class, wait: Duration) -> Answer {
+    acquire_for(root, writer, class, None, wait)
+}
+
+/// [`acquire`] naming the write's `operation`, which the call's span carries
+/// beside its class (#18046).
+#[must_use]
+pub fn acquire_for(
+    root: &Path,
+    writer: &str,
+    class: Class,
+    operation: Option<&str>,
+    wait: Duration,
+) -> Answer {
     let Some(url) = worker::host_endpoint(root) else {
         return Answer::Off;
     };
-    acquire_at(&url, writer, class, wait)
+    ask(&url, writer, class, operation, wait)
 }
 
 /// [`acquire`] against a known captain `url`.
 #[must_use]
 pub fn acquire_at(url: &str, writer: &str, class: Class, wait: Duration) -> Answer {
+    ask(url, writer, class, None, wait)
+}
+
+fn ask(url: &str, writer: &str, class: Class, operation: Option<&str>, wait: Duration) -> Answer {
     let started = Instant::now();
     let mut facts = CallFacts {
         endpoint: proto::WRITE_PERMIT_PATH,
+        write_class: Some(class.as_str()),
+        operation: operation.map(str::to_string),
         ..CallFacts::default()
     };
     if worker::mode() == Mode::Fallback {
@@ -407,8 +426,11 @@ fn fall_open(facts: &mut CallFacts, started: Instant, token: &str, detail: Optio
     facts.latency = started.elapsed();
     client::record(facts);
     log::warn!(
-        "write_permit: the captain could not be asked ({}); writing unpaced (fallback #{}, #17578)",
+        "write_permit: the captain could not be asked ({}); writing a {} write ({}) unpaced \
+         (fallback #{}, #17578)",
         detail.unwrap_or(token),
+        facts.write_class.unwrap_or("?"),
+        facts.operation.as_deref().unwrap_or("unnamed"),
         fallbacks()
     );
     Answer::FailOpen {

@@ -337,7 +337,17 @@ impl<'a> GhStackForge<'a> {
     pub(super) fn comment(&self, pr: u32, body: &str) -> Result<(), String> {
         let path = format!("repos/{{owner}}/{{repo}}/issues/{pr}/comments");
         let field = format!("body={body}");
-        self.api_write(self.ops.comment, &["-X", "POST", &path, "-f", &field])
+        // Several callers report a move already made: held, it is owed.
+        let out = super::gh_call::output_or_owe(
+            super::gh_call::write(self.ops.comment, self.gh_bin, self.root)
+                .args(["api", "-X", "POST", &path, "-f", &field]),
+        )
+        .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(super::gh_call::stderr(&out))
+        }
     }
 }
 

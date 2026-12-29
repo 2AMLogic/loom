@@ -513,6 +513,10 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.fleet_dispatch.hold_rung",
     "loom.fleet_dispatch.hold_set_by_outcome",
     "loom.fleet_dispatch.hold_set_by_assignment_id",
+    // The write a permit was asked for, so an unpaced one is identified
+    // (#18046).
+    "loom.fleet_dispatch.write_class",
+    "loom.fleet_dispatch.operation",
     "loom.fleet_dispatch.holder_assignment_id",
     "loom.fleet_dispatch.merge_slot_holder",
     "loom.fleet_dispatch.hold_ms",

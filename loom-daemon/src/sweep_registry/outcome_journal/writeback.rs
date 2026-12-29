@@ -311,7 +311,7 @@ impl SweepRegistry {
             body.as_str(),
         ];
         let timeout = reap_gh_timeout();
-        match self.gh_write("outcome.writeback_comment", args) {
+        match self.gh_comment_or_owe("outcome.writeback_comment", args) {
             Ok(Some(o)) if o.status.success() => {
                 log::info!(
                     "sweep_outcomes: posted sweep-outcome write-back comment on issue #{issue} \

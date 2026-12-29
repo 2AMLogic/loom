@@ -2702,6 +2702,7 @@ fn assert_buckets(o: &TickOutcome, expected: &[(&str, &str)]) {
             "read_shed",
             "verdict_too_long",
             "no_verdict",
+            "write_held",
             "superseded",
         ] {
             let name = format!("loom.ratification.{key}.{class}");
@@ -2926,9 +2927,9 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
         (sql_at(&format!("{ee}posted")), sql_at(&format!("{market}posted")));
     let (ee_superseded, market_superseded) =
         (sql_at(&format!("{ee}superseded")), sql_at(&format!("{market}superseded")));
-    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 14, 15, 25));
+    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 15, 16, 27));
     let block = market_posted - ee_posted;
-    assert_eq!(block, 11, "posted, nine withheld classes, superseded");
+    assert_eq!(block, 12, "posted, ten withheld classes, superseded");
     let mut needles = vec![format!(
         "['{KEY_POSTED}', '{KEY_WITHHELD}', '{KEY_SUPERSEDED}'],"
     )];
@@ -2939,7 +2940,7 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
         format!(
             "- n[{ee_posted}] - n[{market_posted}] - n[{ee_superseded}] - n[{market_superseded}]"
         ),
-        "'verdict_too_long', 'no_verdict', 'superseded'] AS outcomes".to_string(),
+        "'verdict_too_long', 'no_verdict', 'write_held', 'superseded'] AS outcomes".to_string(),
         // #17855: the shed re-read is a withheld class of its own, in KEYS'
         // order inside the query's `outcomes`.
         "'read_shed', 'verdict_too_long'".to_string(),
@@ -5091,6 +5092,83 @@ mod bound {
                 Ok(())
             }
         }
+    }
+
+    /// A forge behind a content-creation hold while `held`, keeping what
+    /// was posted and what it was asked to keep for later (#18046).
+    #[derive(Default)]
+    struct Holding {
+        held: std::cell::Cell<bool>,
+        posted: RefCell<Vec<String>>,
+        owed: RefCell<Vec<String>>,
+    }
+
+    impl CommentSink for Holding {
+        fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
+            if self.held.get() {
+                return Err("write_deferred: the captain said to wait (write_held)".into());
+            }
+            self.posted.borrow_mut().push(body.to_string());
+            Ok(())
+        }
+        fn owe(&self, _pr: u64, body: &str, _wait: std::time::Duration) {
+            self.owed.borrow_mut().push(body.to_string());
+        }
+    }
+
+    /// #18046: a review a content-creation hold turned away is not a refused
+    /// post. It is kept: nothing is counted, no session runs for it again,
+    /// and a pass after the hold posts it.
+    #[test]
+    fn a_held_review_is_kept_uncounted_and_posted_after_the_hold() {
+        let bench = Bench::new();
+        let prs = Heads::one();
+        let forge = Holding::default();
+        forge.held.set(true);
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let pass = |r: &mut Scripted, now: DateTime<Utc>| {
+            bench.run(&prs, &bench.instr, &forge, r, &move || now)
+        };
+
+        let first = pass(&mut r, mins(0));
+        assert_eq!(r.take(), [EE, MARKET]);
+        assert!(
+            first.results[0]
+                .1
+                .iter()
+                .all(|(_, p)| matches!(p, KeyPost::Withheld(WithheldClass::WriteHeld, _))),
+            "{:?}",
+            first.results
+        );
+        assert_buckets(
+            &TickOutcome::from_pass(&first),
+            &[("ee", "write_held"), ("market", "write_held")],
+        );
+
+        let still = pass(&mut r, mins(5));
+        assert!(r.take().is_empty(), "a kept review buys no new session");
+        assert_eq!(TickOutcome::from_pass(&still).withheld, 2);
+        assert!(bench.records().is_empty(), "a hold counts nothing");
+
+        forge.held.set(false);
+        let served = pass(&mut r, mins(10));
+        assert!(r.take().is_empty());
+        assert_eq!(TickOutcome::from_pass(&served).posted, 2);
+        assert_eq!(forge.posted.borrow().len(), 2);
+        assert!(forge.owed.borrow().is_empty(), "the lane keeps reviews itself");
+    }
+
+    /// #18046: no later pass writes the no-verdict notice again (the key is
+    /// held for the window), so a held one is handed to the queue.
+    #[test]
+    fn a_held_no_verdict_notice_is_owed() {
+        let bench = Bench::new();
+        let prs = Heads::one();
+        let forge = Holding::default();
+        forge.held.set(true);
+        let mut r = Scripted::new(Ends::WrittenNoVerdict, Ends::PreLaunch);
+        bench.run(&prs, &bench.instr, &forge, &mut r, &move || mins(0));
+        assert_eq!(forge.owed.borrow().len(), 1, "{:?}", forge.owed.borrow());
     }
 
     #[test]

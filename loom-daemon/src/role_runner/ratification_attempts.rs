@@ -135,7 +135,8 @@ pub fn ledger_path(root: &Path) -> PathBuf {
 /// failures, a launched host failure ([`is_host_failure_class`]), a timeout on
 /// a saturated host ([`AttemptFailure::HostLoad`]), a version-roll stop, and a
 /// re-read the router shed ([`WithheldClass::ReadShed`], #17855) — nothing
-/// was sent, so the forge refused nothing.
+/// was sent, so the forge refused nothing — and a comment a content-creation
+/// hold turned away ([`WithheldClass::WriteHeld`], #18046).
 #[must_use]
 pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>) -> bool {
     match class {
@@ -145,7 +146,7 @@ pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>)
         | WithheldClass::VerdictTooLong
         | WithheldClass::NoVerdict
         | WithheldClass::PostFailed => true,
-        WithheldClass::ReadShed => false,
+        WithheldClass::ReadShed | WithheldClass::WriteHeld => false,
         WithheldClass::InvocationFailed => matches!(
             failure,
             Some(AttemptFailure::Launched(c)) if !c.as_deref().is_some_and(is_host_failure_class)
@@ -214,6 +215,7 @@ pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Ba
         },
         WithheldClass::PostFailed
         | WithheldClass::ReadShed
+        | WithheldClass::WriteHeld
         | WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
         | WithheldClass::VerdictPlaceholder

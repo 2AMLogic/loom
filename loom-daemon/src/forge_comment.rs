@@ -147,7 +147,7 @@ pub fn footer_or_body(
 ///
 /// When the REST POST is rate-limited, the same footered body is posted via
 /// the GraphQL `addComment` mutation instead (#10025); see
-/// [`post_comment_graphql`].
+/// [`post_comment_graphql`]. Not on a content-creation block (#18046).
 ///
 /// # Errors
 ///
@@ -279,8 +279,12 @@ fn post_comment_gh(
     // #10025: REST core and GraphQL are separate quotas, so an exhausted REST
     // pool usually leaves GraphQL with budget to spare. Only a rate limit
     // earns the fallback — any other REST failure (404, auth) would fail the
-    // same way over GraphQL and is reported as-is.
-    if !crate::rate_limit_breaker::indicates_rate_limit(&rest_error) {
+    // same way over GraphQL and is reported as-is. #18046: a content-creation
+    // block is on the App, so GraphQL is refused too, and the second attempt
+    // prolongs the block.
+    if crate::writer_limit::is_content_creation_block(&rest_error)
+        || !crate::rate_limit_breaker::indicates_rate_limit(&rest_error)
+    {
         return Err(rest_error);
     }
     match post_comment_graphql(gh_bin, root, nwo, number, full_body) {

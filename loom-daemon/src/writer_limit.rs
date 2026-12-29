@@ -396,11 +396,14 @@ pub struct ContentBlock {
     pub retry_after_s: Option<u64>,
 }
 
-/// Whether `text` (gh's stderr) is GitHub's content-creation block. Pure.
+/// Whether `text` (gh's stderr) is GitHub's content-creation block: the REST
+/// wording, or GraphQL's `was submitted too quickly (addComment)` for the
+/// same limit (#18046). Pure.
 #[must_use]
 pub fn is_content_creation_block(text: &str) -> bool {
-    text.to_ascii_lowercase()
-        .contains("blocked from content creation")
+    let lowered = text.to_ascii_lowercase();
+    lowered.contains("blocked from content creation")
+        || lowered.contains("was submitted too quickly")
 }
 
 impl ContentBlock {
@@ -1157,5 +1160,26 @@ mod tests {
         assert_eq!(retry_after_secs("retry-after: 60"), Some(60));
         assert_eq!(retry_after_secs("retry after 90000"), None, "bounded to a day");
         assert_eq!(retry_after_secs("Retry After 30 seconds"), Some(30));
+    }
+
+    /// #18046: GraphQL words the same content-creation block differently, and
+    /// an exhausted quota is neither.
+    #[test]
+    fn both_wordings_of_the_content_creation_block_classify() {
+        for text in [
+            "gh: You have exceeded a secondary rate limit and have been temporarily blocked \
+             from content creation (HTTP 403)",
+            "GraphQL: was submitted too quickly (addComment)",
+        ] {
+            assert!(is_content_creation_block(text), "{text}");
+            assert!(ContentBlock::classify(WriterStage::LeasePost, text).is_some(), "{text}");
+        }
+        for text in [
+            "HTTP 403: API rate limit exceeded for installation ID 1",
+            "You have exceeded a secondary rate limit.",
+            "HTTP 404: Not Found",
+        ] {
+            assert!(!is_content_creation_block(text), "{text}");
+        }
     }
 }

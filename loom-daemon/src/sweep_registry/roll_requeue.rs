@@ -632,7 +632,7 @@ impl SweepRegistry {
         let mut comment = vec!["issue", "comment", &issue_arg, "--body", &body];
         let repo_flag = crate::claim_reconciliation::gh_call::loom_repo_flag();
         comment.extend(repo_flag.iter().map(String::as_str));
-        match self.gh_write("roll.requeue_comment", comment) {
+        match self.gh_comment_or_owe("roll.requeue_comment", comment) {
             Ok(Some(output)) if output.status.success() => Ok(()),
             Ok(Some(output)) => Err(anyhow::anyhow!(
                 "roll-requeue comment for #{issue} exited {:?}: {}",

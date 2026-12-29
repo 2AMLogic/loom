@@ -325,7 +325,7 @@ impl SweepRegistry {
         }
         let mut args = vec!["issue", "comment", &issue_arg, "--body", comment];
         args.extend(repo_flag.iter().map(String::as_str));
-        match self.gh_write("quarantine.comment", args) {
+        match self.gh_comment_or_owe("quarantine.comment", args) {
             Ok(Some(_)) => {}
             Ok(None) => log::debug!(
                 "sweep_registry: quarantine comment for #{issue} exceeded {}s, killed (#3973)",

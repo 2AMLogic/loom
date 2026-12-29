@@ -209,7 +209,7 @@ impl SweepRegistry {
             .args(crate::claim_reconciliation::gh_call::loom_repo_flag())
             .arg("--body")
             .arg(self.dashboard_comment_body(item, &body));
-        match self.run_counted(comment) {
+        match self.run_or_owe(comment) {
             Ok(Some(output)) if output.status.success() => true,
             Ok(Some(output)) => {
                 log::warn!(

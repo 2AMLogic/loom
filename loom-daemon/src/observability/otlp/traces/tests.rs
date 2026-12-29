@@ -199,6 +199,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 "read_shed",
                 "verdict_too_long",
                 "no_verdict",
+                "write_held",
             ] {
                 let count = count(&format!("loom.ratification.{key}.{class}"));
                 if class == "posted" {
@@ -259,6 +260,9 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         // #17855: the shed re-read's columns likewise.
         "loom.ratification.ee.read_shed",
         "loom.ratification.market.read_shed",
+        // #18046: and the held write's.
+        "loom.ratification.ee.write_held",
+        "loom.ratification.market.write_held",
     ] {
         assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
     }

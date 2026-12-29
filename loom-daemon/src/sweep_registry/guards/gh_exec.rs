@@ -51,11 +51,7 @@ impl SweepRegistry {
         &self,
         inv: GhInvocation,
     ) -> std::io::Result<Option<Output>> {
-        match inv.run() {
-            CmdOutcome::Ran(out) => Ok(Some(out)),
-            CmdOutcome::Unavailable(Unavailable::TimedOut { .. }) => Ok(None),
-            CmdOutcome::Unavailable(u) => Err(std::io::Error::other(u.to_string())),
-        }
+        bounded_shape(inv.run())
     }
 
     /// The configured `gh` binary, or the crate's single resolver
@@ -116,6 +112,39 @@ impl SweepRegistry {
     {
         let gh = self.configured_gh();
         self.run_counted(self.gh_inv(op, AccessIntent::Write, &gh).args(args))
+    }
+
+    /// [`Self::gh_write`] for a comment written once, whose state change has
+    /// already landed (#18046): held by a content-creation block, it is
+    /// posted after the hold ([`crate::gh_invocation::owed`]).
+    pub(in crate::sweep_registry) fn gh_comment_or_owe<I, S>(
+        &self,
+        op: &'static str,
+        args: I,
+    ) -> std::io::Result<Option<Output>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let gh = self.configured_gh();
+        self.run_or_owe(self.gh_inv(op, AccessIntent::Write, &gh).args(args))
+    }
+
+    /// [`Self::run_counted`] for such a comment.
+    pub(in crate::sweep_registry) fn run_or_owe(
+        &self,
+        inv: GhInvocation,
+    ) -> std::io::Result<Option<Output>> {
+        bounded_shape(crate::gh_invocation::owed::run(inv))
+    }
+}
+
+/// [`SweepRegistry::run_counted`]'s shape of `outcome`.
+fn bounded_shape(outcome: CmdOutcome) -> std::io::Result<Option<Output>> {
+    match outcome {
+        CmdOutcome::Ran(out) => Ok(Some(out)),
+        CmdOutcome::Unavailable(Unavailable::TimedOut { .. }) => Ok(None),
+        CmdOutcome::Unavailable(u) => Err(std::io::Error::other(u.to_string())),
     }
 }
 

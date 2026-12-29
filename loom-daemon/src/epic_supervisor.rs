@@ -1650,7 +1650,7 @@ pub mod forge {
                     gh_call::stderr(&label)
                 ));
             }
-            let posted = gh_call::output(
+            let posted = gh_call::output_or_owe(
                 gh_call::write("epic_revisit.comment", &gh_bin, &root)
                     .args(["issue", "comment", &n, "--body", comment])
                     .args(gh_call::loom_repo_flag()),

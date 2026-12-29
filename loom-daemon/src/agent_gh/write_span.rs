@@ -149,10 +149,11 @@ pub fn gate(args: &[String], booked: bool) -> Option<write_permit::Answer> {
     // `Off` (no captain configured for this host) asked nothing: report it
     // as `None` like every other "nothing to ask", so `Some(_)` always means
     // the captain was asked and answered.
-    match write_permit::acquire(
+    match write_permit::acquire_for(
         &write_permit::ambient_root(),
         crate::fleet_dispatch::write_budget::DEFAULT_WRITER,
         class,
+        Some(operation_of(args).unwrap_or_else(|| permitted_op(args))),
         write_permit::wait_from_env(),
     ) {
         write_permit::Answer::Off => None,
