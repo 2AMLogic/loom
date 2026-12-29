@@ -515,10 +515,10 @@ AGENT_SKILL_MARKER='<!-- loom-managed-skill -->'
 # marker as the whole line 1. This is resync-installed.sh's
 # agent_skill_is_generated and no looser (#17962): a file that merely quotes
 # the marker, in a fence or mid-line, is the consumer's. One trailing CR ends
-# a line, so a CRLF copy still qualifies. As there, a final line needs no LF, NUL is mapped to a byte
-# that matches nothing, a long line costs linear time, and all of stdin is
-# read, so the producer of a large blob is not killed by SIGPIPE under
-# pipefail. Read from stdin, so the HEAD blob needs no checkout.
+# a line, so a CRLF copy still qualifies. As there, a final line needs no LF,
+# NUL is mapped to a byte that matches nothing, a long line costs linear time,
+# and all of stdin is read, so the producer of a large blob is not killed by
+# SIGPIPE under pipefail. Read from stdin, so the HEAD blob needs no checkout.
 generated_skill_md() {
     LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -v page="${1:-0}" -v marker="$AGENT_SKILL_MARKER" '
         done { next }
@@ -588,6 +588,9 @@ is_agent_skill_resync() {
                 [[ ! -e "$RELEASE_DEFAULTS/$dir" && ! -L "$RELEASE_DEFAULTS/$dir" ]] || return 1
             else
                 page=1
+                # The installer walks only skill directories: a file sitting
+                # directly in .agents/skills is not a page.
+                [ "${path#"$dir/"}" != "$path" ] || return 1
                 [ "${path##*/}" != SKILL.md ] || return 1
                 [[ ! -e "$RELEASE_DEFAULTS/$path" && ! -L "$RELEASE_DEFAULTS/$path" ]] || return 1
                 # The installer leaves alone a skill whose SKILL.md path holds

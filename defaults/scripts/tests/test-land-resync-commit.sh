@@ -113,7 +113,8 @@
 #   (v2) deleting a page the installer keeps -> each is refused as non-resync
 #                                              dirt: unproven, a symlink,
 #                                              pinned, still shipped, a nested
-#                                              SKILL.md
+#                                              SKILL.md, a file outside any
+#                                              skill directory
 #
 # Usage:
 #   ./.loom/scripts/tests/test-land-resync-commit.sh
@@ -1975,11 +1976,12 @@ LINKED="$KEEP/notes/link.md"
 PINNED="$KEEP/notes/pinned.md"
 NESTED="$KEEP/notes/SKILL.md"
 UNDER_LINK="$KEEP/moved/page.md"
+STRAY=".agents/skills/loom-stray.md"
 mkdir -p "$V/$KEEP/notes" "$V/$KEEP/moved"
 printf '%s\n' '# My notes' > "$V/$UNMARKED"
 printf '%s\n' '# My notes' '```' "$V_MARKER" '```' > "$V/$QUOTED"
 ln -s -- "$V_MARKER" "$V/$LINKED"
-for page in "$PINNED" "$NESTED" "$UNDER_LINK"; do
+for page in "$PINNED" "$NESTED" "$UNDER_LINK" "$STRAY"; do
     printf '%s\n' "$V_MARKER" 'mine' > "$V/$page"
 done
 printf 'agents-skills/%s\n' "${PINNED#.agents/skills/}" > "$V/.loom/resync-ignore"
@@ -1996,7 +1998,7 @@ v_resync
 
 V_RETIRED="$GONE/SKILL.md"$'\n'"$GONE/references/page.md"$'\n'"$KEEP/references/old.md"
 V_KEPT=1
-for page in "$UNMARKED" "$QUOTED" "$LINKED" "$PINNED" "$NESTED" "$UNDER_LINK" "$KEEP/references/kept.md"; do
+for page in "$UNMARKED" "$QUOTED" "$LINKED" "$PINNED" "$NESTED" "$UNDER_LINK" "$STRAY" "$KEEP/references/kept.md"; do
     [[ -e "$V/$page" || -L "$V/$page" ]] || V_KEPT=0
 done
 if [[ "$(git -C "$V" ls-files --deleted)" == "$V_RETIRED" && $V_KEPT -eq 1 ]]; then
@@ -2036,6 +2038,7 @@ v_refused "$PINNED" "page pinned in .loom/resync-ignore"
 v_refused "$KEEP/references/kept.md" "page the release still ships"
 v_refused "$NESTED" "nested SKILL.md below the skill directory"
 v_refused "$UNDER_LINK" "page whose directory the release replaced with a link"
+v_refused "$STRAY" "marked file directly in .agents/skills, outside any skill directory"
 # The skill's SKILL.md path holds a directory: nothing under it is retired.
 printf '%s\n' "$V_MARKER" 'mine' > "$V/$KEEP/notes/genuine.md"
 git -C "$V" add -- "$KEEP/notes/genuine.md"
