@@ -145,6 +145,31 @@ eq "failed issue-list read marks discovery incomplete" "$complete" "no"
 read -r _ closed complete _ <<<"$(run FAIL_VIEW=24)"
 eq "failed per-ref read marks discovery incomplete" "$complete" "no"
 
+echo "Test 2b: Step 2 never releases a dependent on a partial read (#10935)"
+# Run the real classification block: blocker o/r#23 is an open epic.
+awk '/^### Step 2 — classify/{s=1} s&&/^```bash$/{f=1;next} f&&/^```$/{exit} f' "$COMMON" > "$TMP/step2.sh"
+[[ -s "$TMP/step2.sh" ]] || fail "Step 2 block not found in $COMMON"
+cat > "$TMP/gh-epic" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *"--json state,labels,comments"* ]]; then
+    echo '{"state":"OPEN","labels":[{"name":"loom:epic"}],"comments":[]}'
+else exec gh "$@"; fi
+STUB
+chmod +x "$TMP/gh-epic"
+classify() { # classify <env assignments...> -> prints EPIC_BLOCK_STATE
+    env PATH="$TMP:$PATH" GH_READ="$TMP/gh-epic" "$@" bash -c '
+        source "$1"; BLOCKER_REPO=o/r; BLOCKER_NUM=23; source "$2"; echo "$EPIC_BLOCK_STATE"
+    ' _ "$TMP/fn.sh" "$TMP/step2.sh" 2>/dev/null
+}
+printf '%s' '[{"number":60,"state":"CLOSED","body":"<!-- loom:epic:23:phase:1 -->","title":"t","labels":["loom:epic-phase"]}]' \
+    > "$TMP/one-closed-phase.json"
+eq "complete read, open child: keeps blocking" "$(classify X=1)" "blocked-in-progress"
+eq "complete read, only closed children: releases" \
+    "$(classify EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "epic-complete-unpromoted"
+# The failed list reads hide open child #103, leaving open=0 closed=2.
+eq "failed list reads, only closed children seen: keeps blocking" \
+    "$(classify FAIL_LIST=1)" "blocked-in-progress"
+
 echo "Test 3: long task list is not truncated silently"
 read -r _ _ complete _ <<<"$(run BIG_TASKLIST=1)"
 eq ">100 task refs marks discovery incomplete" "$complete" "no"

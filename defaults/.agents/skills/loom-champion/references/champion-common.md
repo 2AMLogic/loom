@@ -329,9 +329,9 @@ discover_epic_children() {
 
   # (c) same-repo task-list entries in the epic body ("- [ ] #123" / "- [x] #123")
   # and (f) same-repo refs in the epic's park record (`<!-- loom:park Blocked by:
-  # #N by=… -->`; cross-repo refs are skipped). Each ref's state is resolved; the
-  # fan-out is capped at 100 and refs beyond it mark discovery incomplete, never
-  # truncating silently (#10935).
+  # #N by=… -->`; cross-repo refs are skipped). Each ref's state is resolved.
+  # Task-list refs are capped at 100, and more of them mark discovery incomplete,
+  # never truncating silently (#10935); park-record refs are added after the cap.
   local body refs c='[]' all_refs
   body=$(${GH_READ:-gh} issue view "$num" --repo "$repo" --json body --jq '.body // ""' 2>/dev/null) \
     || { body=""; EPIC_CHILD_DISCOVERY_COMPLETE=no; }
@@ -394,10 +394,11 @@ discover_epic_children() {
 
 **An incomplete discovery is never evidence of completion (#10935).** Every
 source read ends in an explicit failure branch, never `|| echo '[]'`:
-`EPIC_CHILD_DISCOVERY_COMPLETE=no` means the counts are a lower bound, and
-`champion-epic.md` Step 0a then refuses a completion candidate. Source (c)'s
-ref list is capped at 100; a longer list sets the flag instead of truncating
-silently.
+`EPIC_CHILD_DISCOVERY_COMPLETE=no` means the counts are a lower bound: Step 2
+below keeps the dependent blocked, and `champion-epic.md` Step 0a refuses a
+completion candidate. Source (c)'s task-list refs are capped at 100 (a longer
+list sets the flag instead of truncating silently); source (f)'s park-record
+refs are added after that cap.
 
 **A source finding nothing is never evidence of completion.** Every counter
 starts at 0, so "no children anywhere" is `STRONG_CLOSED == 0`: both callers
@@ -431,8 +432,8 @@ else
   OPEN_COUNT="$EPIC_CHILD_STRONG_OPEN"
   CLOSED_COUNT="$EPIC_CHILD_STRONG_CLOSED"
 
-  if [ "$OPEN_COUNT" -gt 0 ]; then
-    EPIC_BLOCK_STATE="blocked-in-progress"        # genuinely still working — keep blocking, no change here
+  if [ "$OPEN_COUNT" -gt 0 ] || [ "$EPIC_CHILD_DISCOVERY_COMPLETE" != "yes" ]; then
+    EPIC_BLOCK_STATE="blocked-in-progress"        # open child, or a partial read may have missed one (#10935) — keep blocking
   elif [ "$CLOSED_COUNT" -eq 0 ]; then
     EPIC_BLOCK_STATE="blocked-not-started"        # no children found by ANY containment source — keep blocking, no change here
   else

@@ -2,7 +2,7 @@
 
 History for `champion-common.md` (under `.claude/commands/loom/`): the incidents, the rejected alternatives and the explanations behind its rules, moved out of the prompt in #17878 so that a Champion pass loads rules, commands and markers only. No role loads this file, and nothing here modifies a rule in the prompt: where the two differ, the prompt is right.
 
-Each section quotes the prompt as it read before the cut, under the heading it came from. Where a paragraph mixed a rule with its history, the history left and the rule stayed in the prompt in shorter form, so a quotation shows the whole paragraph as it was, rule included. A comment block inside fenced code is quoted whole when any of its lines changed. No executable line changed: every fenced code line of the prompt that is not a comment is byte-identical to what it was.
+Each section quotes the prompt as it read before the cut, under the heading it came from. Where a paragraph mixed a rule with its history, the history left and the rule stayed in the prompt in shorter form, so a quotation shows the whole paragraph as it was, rule included. A comment block inside fenced code is quoted whole when any of its lines changed. The cut changed no executable line. One has changed since, in review: Step 2 now keeps a dependent blocked (`blocked-in-progress`) when `EPIC_CHILD_DISCOVERY_COMPLETE` is not `yes`, because a partial read can miss the open child (#10935).
 
 A bare file name below (`champion-common.md`, `champion-epic.md`, `champion-pr-merge.md`, `champion-epic-standdown.md`) is relative to `defaults/.claude/commands/loom/` in the Loom repository. The source prompt is [champion-common.md](https://github.com/2AMLogic/loom/blob/main/defaults/.claude/commands/loom/champion-common.md).
 
