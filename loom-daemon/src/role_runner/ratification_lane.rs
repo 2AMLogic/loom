@@ -4707,8 +4707,11 @@ impl<'a> GhPrSource<'a> {
         let key = (self.root.to_path_buf(), endpoint.to_string());
         let mut walk = self
             .page_budget
-            .and_then(|_| partial_walks().remove(&key))
-            .filter(|walk| walk.started.elapsed() < PARTIAL_WALK_TTL)
+            .and_then(|_| {
+                let mut walks = partial_walks();
+                walks.retain(|_, walk| walk.started.elapsed() < PARTIAL_WALK_TTL);
+                walks.remove(&key)
+            })
             .filter(|walk| walk.revision == self.revision)
             .unwrap_or_else(|| PartialWalk {
                 revision: self.revision.clone(),
@@ -4727,7 +4730,9 @@ impl<'a> GhPrSource<'a> {
             if let Some(budget) = self.page_budget {
                 let spare = budget.get().checked_sub(1);
                 let Some(spare) = spare else {
-                    partial_walks().insert(key, walk);
+                    if walk.pages > 0 {
+                        partial_walks().insert(key, walk);
+                    }
                     return Err("listing deferred: this tick's read budget is spent".into());
                 };
                 budget.set(spare);
@@ -7065,6 +7070,34 @@ esac"#,
             "api --include repos/o/r/pulls/7/reviews?per_page=100&page=1\n\
              api --include repos/o/r/pulls/7/reviews?per_page=100&page=2\n"
         );
+    }
+
+    #[test]
+    fn a_budgeted_review_read_evicts_abandoned_walks_and_never_saves_empty_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let abandoned = (dir.path().to_path_buf(), "repos/o/r/pulls/6/reviews".to_string());
+        let empty = (dir.path().to_path_buf(), "repos/o/r/pulls/7/reviews".to_string());
+        partial_walks().insert(
+            abandoned.clone(),
+            PartialWalk {
+                revision: None,
+                started: std::time::Instant::now() - PARTIAL_WALK_TTL,
+                pages: 1,
+                rows: vec![review(1)],
+            },
+        );
+        let policy = lane_policy();
+        let budget = std::cell::Cell::new(0);
+        let why = GhPrSource::new(dir.path(), "o/r", &policy)
+            .with_page_budget(&budget)
+            .pr_reviews(7)
+            .unwrap_err();
+        assert!(why.contains("read budget"), "{why}");
+        // Inspect the map directly: reading through the cache would evict the
+        // stale entry here and hide a failure to evict it on the previous read.
+        let walks = partial_walks();
+        assert!(!walks.contains_key(&abandoned));
+        assert!(!walks.contains_key(&empty));
     }
 
     /// #17858: a row saved on an earlier tick can be dismissed before the

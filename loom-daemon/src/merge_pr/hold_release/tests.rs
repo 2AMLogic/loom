@@ -1563,3 +1563,14 @@ fn refuses_implausible_operator_logins() {
         );
     }
 }
+
+#[test]
+fn clean_merge_release_uses_the_base_commit_from_the_pull() {
+    let fx = update_branch_fixture("feature.txt", "feature", "base.txt", "base");
+    let head = fx.update_branch();
+    let assess =
+        |base| clean_merge::assess_at_base(&fx.fx.repo, Some(9), &fx.reviewed, &head, base).0;
+    assert_eq!(assess(&fx.base), Evidence::Proven);
+    assert_eq!(assess(&fx.reviewed), Evidence::Refuted);
+    assert_eq!(assess("0000000000000000000000000000000000000000"), Evidence::Indeterminate);
+}

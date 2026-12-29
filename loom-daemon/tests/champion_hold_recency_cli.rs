@@ -136,32 +136,55 @@ fn quiet_pr() -> Fixture {
 /// Run `champion-hold recency --pr 2 --repo acme/widgets`; returns the
 /// output and the mock's call log.
 fn run(fx: &Fixture, env: &[(&str, &str)]) -> (Output, String) {
+    run_against(fx, env, "acme/widgets")
+}
+
+fn run_against(fx: &Fixture, env: &[(&str, &str)], repo: &str) -> (Output, String) {
     let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widgets.git",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
     let gh = write_mock_gh(dir.path());
     let log = dir.path().join("gh.log");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
-    cmd.args([
-        "champion-hold",
-        "recency",
-        "--pr",
-        "2",
-        "--repo",
-        "acme/widgets",
-    ])
-    .current_dir(dir.path())
-    .env("LOOM_GH_BIN", &gh)
-    .env("MOCK_LOG", &log)
-    .env("MOCK_PULL", &fx.pull)
-    .env("MOCK_COMMITS", &fx.commits)
-    .env("MOCK_COMMENTS", &fx.comments)
-    .env("LOOM_FORGE_TYPE", "github")
-    .env("LOOM_CONFIG_DEFAULTS_FILE", "")
-    .env("LOOM_WORKSPACES_PATH", dir.path().join("workspaces.json"));
+    cmd.args(["champion-hold", "recency", "--pr", "2", "--repo", repo])
+        .current_dir(dir.path())
+        .env("LOOM_GH_BIN", &gh)
+        .env("MOCK_LOG", &log)
+        .env("MOCK_PULL", &fx.pull)
+        .env("MOCK_COMMITS", &fx.commits)
+        .env("MOCK_COMMENTS", &fx.comments)
+        .env("LOOM_FORGE_TYPE", "github")
+        .env("LOOM_CONFIG_DEFAULTS_FILE", "")
+        .env_remove("LOOM_WORKSPACE")
+        .env("LOOM_WORKSPACES_PATH", dir.path().join("workspaces.json"));
     for (k, v) in env {
         cmd.env(k, v);
     }
     let out = cmd.output().unwrap();
     (out, std::fs::read_to_string(&log).unwrap_or_default())
+}
+
+#[test]
+fn an_unmanaged_target_cannot_use_the_checkout_trust_policy() {
+    let (out, log) = run_against(&quiet_pr(), &[], "acme/unmanaged");
+    assert_eq!(out.status.code(), Some(3));
+    assert!(stdout(&out).is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("workspace"));
+    assert!(!log.contains("/comments"), "{log}");
 }
 
 fn stdout(out: &Output) -> String {

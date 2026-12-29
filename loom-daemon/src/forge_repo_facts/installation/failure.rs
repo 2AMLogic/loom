@@ -55,6 +55,119 @@ pub(super) fn response_head(raw: &str) -> String {
     raw[..end].to_string()
 }
 
+/// Why a page read failed (#18042): what it says about the listing already
+/// held, and whether to back off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// The read ran out of its own timeout. Retried once; then transient.
+    TimedOut,
+    /// Cut or never sent at the work-finder tick's deadline (or shed): says
+    /// nothing about the forge, so it sets no backoff.
+    Deadline,
+    /// A 5xx or an identified transport failure.
+    Transient,
+    /// The forge refused the credential (401, 403, 404; a suspended
+    /// installation): the listing held is no longer usable.
+    Refused,
+    /// A rate limit or anything else: no stand-in, the listing is kept.
+    Other,
+}
+
+impl Cause {
+    /// Whether a recently verified listing may stand in for this read.
+    pub(super) fn is_transient(self) -> bool {
+        matches!(self, Self::TimedOut | Self::Deadline | Self::Transient)
+    }
+
+    /// Classify the response or fall back to explicit evidence from the CLI.
+    pub(super) fn of(
+        response: Option<&HttpResponse>,
+        stderr: &str,
+        exit_code: Option<i32>,
+    ) -> Self {
+        match response {
+            None => Self::of_stderr(stderr, exit_code),
+            Some(r) => match r.status {
+                500..=599 => Self::Transient,
+                401 | 404 => Self::Refused,
+                403 if !super::is_rate_limited(r, stderr) => Self::Refused,
+                _ => Self::Other,
+            },
+        }
+    }
+
+    /// Absence of HTTP output is also common for a local CLI error. Require
+    /// positive evidence of a server or transport failure to reuse a listing.
+    fn of_stderr(stderr: &str, exit_code: Option<i32>) -> Self {
+        let status = crate::gh_invocation::accounting::stderr_status(stderr);
+        // The CLI reserves exit code 4 for missing authentication.
+        if exit_code == Some(4) || matches!(status, Some(401 | 404)) {
+            return Self::Refused;
+        }
+        if crate::rate_limit_breaker::indicates_rate_limit(stderr)
+            || crate::rate_limit_breaker::evidence::is_secondary_limit(stderr)
+        {
+            return Self::Other;
+        }
+        let lower = stderr.to_ascii_lowercase();
+        match status {
+            Some(500..=599) => Self::Transient,
+            Some(403) => Self::Refused,
+            Some(_) => Self::Other,
+            None if [
+                "bad credentials",
+                "suspended",
+                "not accessible by",
+                "gh auth login",
+                "not logged in",
+                "authentication required",
+                "failed to read configuration",
+            ]
+            .iter()
+            .any(|s| lower.contains(s)) =>
+            {
+                Self::Refused
+            }
+            None if exit_code == Some(1)
+                && (lower.starts_with("error connecting to ")
+                    || crate::forge_gateway::outage::is_transport_error(&lower)) =>
+            {
+                Self::Transient
+            }
+            None => Self::Other,
+        }
+    }
+}
+
+/// A read that produced no page.
+#[derive(Debug)]
+pub(super) struct ReadFailure {
+    pub(super) cause: Cause,
+    pub(super) why: String,
+    pub(super) installation_confirmed: bool,
+}
+
+impl ReadFailure {
+    pub(super) fn new(cause: Cause, why: impl Into<String>) -> Self {
+        Self {
+            cause,
+            why: why.into(),
+            installation_confirmed: false,
+        }
+    }
+
+    pub(super) fn after_first_page(mut self) -> Self {
+        self.installation_confirmed = true;
+        self
+    }
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// One failed page read.
 pub(super) struct Refusal<'a> {
     pub(super) response: Option<&'a HttpResponse>,

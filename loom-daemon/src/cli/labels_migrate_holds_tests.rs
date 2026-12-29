@@ -286,7 +286,9 @@ fn a_refused_write_scope_makes_no_call() {
         repo: "o/r".into(),
         root: std::path::PathBuf::from("/nonexistent"),
     };
-    let forge_for = |_: &Target| -> Box<dyn HoldsForge> { panic!("no forge call when refused") };
+    let forge_for = |_: &Target| -> Result<Box<dyn HoldsForge>, String> {
+        panic!("no forge call when refused")
+    };
     let reports = run_targets(&[t], true, &forge_for, &|_| Err("not this repo".into()));
     assert_eq!(reports[0].exit, 2);
 }

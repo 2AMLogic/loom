@@ -952,12 +952,10 @@ pub(crate) fn dispatch_holds(scope: Scope, apply: bool, json: bool) -> i32 {
     for root in &unresolved {
         eprintln!("labels migrate --holds: UNRESOLVED {} (no GitHub origin)", root.display());
     }
-    let forge_for = |t: &Target| -> Box<dyn super::labels_migrate_holds::HoldsForge> {
-        Box::new(super::labels_migrate_holds::GhHoldsForge {
-            repo: t.repo.clone(),
-            root: t.root.clone(),
-        })
-    };
+    let forge_for =
+        |t: &Target| -> Result<Box<dyn super::labels_migrate_holds::HoldsForge>, String> {
+            Ok(Box::new(super::labels_migrate_holds::GhHoldsForge::new(t)?))
+        };
     let reports =
         super::labels_migrate_holds::run_targets(&targets, apply, &forge_for, &write_gate);
     super::labels_migrate_holds::finish(&reports, apply, fleet, json)

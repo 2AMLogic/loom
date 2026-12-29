@@ -58,6 +58,106 @@ fn fired(thread: &[String], n: usize) -> Option<crate::champion_hold::review_thr
     review_thrash::read(thread, n).thrash
 }
 
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn an_app_cap_must_survive_the_current_policy_and_a_fresh_thread() {
+    use crate::env_test_support::EnvGuard;
+    use crate::forge_identity::{Placement, RouteDecision};
+    use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+    use crate::gh_invocation::test_routing::{self, TestRouting};
+    use crate::gh_invocation::test_support::stub;
+    use crate::role_runner::ratification_lane::{AppReviews, Review};
+    use serde_json::json;
+    use std::fs;
+
+    let _defaults = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", "");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let scripts = root.join(".loom/scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let policy_file = root.join(".loom/config.json");
+    let config = json!({"ratificationLane":{"reviewApps":{
+        "counts": "reviews",
+        "ee": {"endpoint": "https://ee.example/reviews", "accountId": 1},
+        "market": {"endpoint": "https://market.example/reviews", "accountId": 2}
+    }}});
+    fs::write(&policy_file, config.to_string()).unwrap();
+    let reviews: Vec<_> = (1..=5)
+        .map(|i| {
+            json!({
+                "id": i, "user": {"id": 1, "login": "ee[bot]"},
+                "state": "CHANGES_REQUESTED", "commit_id": format!("{i:040x}"),
+                "submitted_at": format!("2026-12-06T00:0{i}:00Z"),
+                "body": ee("request-changes", i), "html_url": format!("https://example/reviews/{i}")
+            })
+        })
+        .collect();
+    let initial = TrustedComments::default().with_app_reviews(
+        Some(AppReviews {
+            apps: crate::role_runner::ratification_policy::from_tiers(root).unwrap(),
+            reviews: reviews
+                .iter()
+                .map(|row| Review::from_record(row).unwrap())
+                .collect(),
+        }),
+        "o/r#7",
+    );
+    let marker = PullMarkers::from_trusted_bounded(&initial, "o/r", 7, 5);
+    assert!(marker.app_reviewed);
+    let thrash = marker.thrash_record_due.unwrap();
+
+    let live = root.join("live-comments.json");
+    fs::write(&live, "[]").unwrap();
+    let review_file = root.join("reviews.json");
+    fs::write(&review_file, json!(reviews).to_string()).unwrap();
+    let cached = root.join("used-cached-wrapper");
+    stub(&scripts, "gh-cached", &format!("touch '{}'\nprintf '[]\\n'", cached.display()));
+    let gh = stub(
+        root,
+        "gh-live",
+        &format!(
+            "case \" $* \" in\n *'/issues/7/comments '*) cat '{}' ;;\n *'/pulls/7/reviews?'*) printf 'HTTP/2 200 OK\\r\\n\\r\\n'; cat '{}' ;;\n *) exit 64 ;;\nesac",
+            live.display(),
+            review_file.display()
+        ),
+    );
+    let reader = root.join("reader");
+    fs::create_dir(&reader).unwrap();
+    let _route = test_routing::install_with_program(
+        TestRouting {
+            decision: RouteDecision::Reader {
+                dir: reader,
+                app_id: "fixture-reader".into(),
+                placement: Placement::Home,
+            },
+            env: DeriveEnv::default(),
+            checkout: CwdAnswer::Unresolved,
+        },
+        gh,
+    );
+    assert!(confirmed("o/r", root, 7, &thrash, marker.app_reviewed));
+
+    // The App history seen by discovery no longer counts.
+    fs::write(&policy_file, "{}").unwrap();
+    assert!(!confirmed("o/r", root, 7, &thrash, marker.app_reviewed));
+
+    // The cached thread would still justify the streak. A newer reviewed
+    // head approved by Judge ends it in the live thread.
+    fs::write(&policy_file, config.to_string()).unwrap();
+    fs::write(
+        &live,
+        json!([{
+            "id": 10, "created_at": "2026-12-06T00:06:00Z", "author_association": "MEMBER",
+            "user": {"login": "judge", "type": "User"},
+            "body": format!("<!-- loom:verdict-sha sha={:040x} verdict=approved -->", 6)
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!confirmed("o/r", root, 7, &thrash, marker.app_reviewed));
+    assert!(!cached.exists(), "confirmation must bypass gh-cached");
+}
+
 #[derive(Default)]
 struct FakeForge {
     posted: Vec<(u32, String)>,

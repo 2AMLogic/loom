@@ -20,7 +20,8 @@
 //! - **Tests and fixtures** — `tests/**`, `*_tests.rs`, `tests.rs`,
 //!   `test-*.sh`. #9777 classifies fixtures rather than counting them as
 //!   active operations.
-//! - **Prohibitions** — `defaults/hooks/guard-*.sh` match forge command text in
+//! - **Prohibitions** — `defaults/hooks/guard-*.sh` and
+//!   `loom-daemon/src/agent_gh/guard.rs` match or print forge command text in
 //!   order to *deny* it. A guard that recognises the forbidden native-merge verb
 //!   is the opposite of a caller, and counting it would make the gate fight its
 //!   own safety net.
@@ -145,7 +146,10 @@ pub fn is_excluded(path: &str) -> bool {
     if path.starts_with(".loom/") || path.contains("/.loom/") || path.starts_with("target/") {
         return true;
     }
-    if path.starts_with("defaults/hooks/guard-") || path.starts_with("tests/") {
+    if path.starts_with("defaults/hooks/guard-")
+        || path == "loom-daemon/src/agent_gh/guard.rs"
+        || path.starts_with("tests/")
+    {
         return true;
     }
     if path.contains("/tests/") || path.ends_with("_tests.rs") || path.ends_with("/tests.rs") {

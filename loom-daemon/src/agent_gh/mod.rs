@@ -47,6 +47,7 @@
 
 pub mod classify;
 pub mod go_sort;
+pub mod guard;
 pub mod ledger;
 pub mod listing_capture;
 pub mod next_gh;
@@ -162,7 +163,15 @@ fn env_on(key: &str) -> bool {
 }
 
 /// Any of the documented "force a real call" switches.
+///
+/// Ignored inside an active guarded agent session (#18048) unless an explicit
+/// exemption (`LOOM_GH_UNSAFE=1`, `LOOM_GH_BOOKED=1`, or
+/// `LOOM_GH_SANCTIONED_SCRIPT=1`) is set, so agents cannot turn off ETag
+/// revalidation in subshells.
 fn no_cache() -> bool {
+    if guard::is_active() {
+        return false;
+    }
     [
         "LOOM_GH_NO_CACHE",
         "GH_CACHE_DISABLE",
@@ -206,6 +215,12 @@ pub fn run(raw: &[OsString]) -> i32 {
         return 127;
     };
     if depth == 0 {
+        // #18048: refuse raw credentials extraction and unsanctioned gh calls
+        // that bypass Loom's Cloudflare Workers / scripts before anything is
+        // journaled, booked, or sent.
+        if let Some(code) = guard::enforce(raw) {
+            return code;
+        }
         // #10432: a role tick's forge writes (claims, verdict labels, merges),
         // journaled for its `pick.decision`. Parses argv only; a no-op outside
         // a role tick.

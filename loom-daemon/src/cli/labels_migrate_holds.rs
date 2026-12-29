@@ -532,8 +532,8 @@ fn pr_hold(
 
 /// [`HoldsForge`] over `gh api` (REST), scoped to one repo and checkout.
 pub(crate) struct GhHoldsForge {
-    pub repo: String,
-    pub root: PathBuf,
+    repo: String,
+    root: PathBuf,
 }
 
 /// Every `gh api` call of this pass is accounted under this operation.
@@ -557,19 +557,6 @@ pub(crate) fn parse_hold_items(stdout: &str) -> Result<Vec<HoldItem>, ForgeError
     })
 }
 
-/// `records` with the Apps' effective reviews spliced in, under the policy of
-/// `repo`'s own workspace.
-fn migration_history(
-    root: &std::path::Path,
-    repo: &str,
-    number: u64,
-    records: Vec<serde_json::Value>,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    use crate::role_runner::ratification_policy::{stop_history, target_workspace};
-    let root = target_workspace(root, repo)?;
-    Ok(stop_history(&root, repo, number, &records)?.unwrap_or(records))
-}
-
 impl HoldsForge for GhHoldsForge {
     fn open_page(&self, label: &str, page: u32) -> Result<Vec<HoldItem>, ForgeError> {
         let jq = ".[] | [.number, [.labels[].name], (.pull_request != null)] | @json";
@@ -591,8 +578,11 @@ impl HoldsForge for GhHoldsForge {
             .trusted_listing(&out)
             .ok_or_else(|| ForgeError::Other("comment listing did not parse".to_string()))?;
         // #17858: the same effective history the capped routing reads.
-        let records = migration_history(&self.root, &self.repo, number, records)
-            .map_err(|why| ForgeError::Other(format!("review history: {why:#}")))?;
+        let records = crate::role_runner::ratification_policy::stop_history(
+            &self.root, &self.repo, number, &records,
+        )
+        .map_err(|why| ForgeError::Other(format!("review history: {why:#}")))?
+        .unwrap_or(records);
         let thread: Vec<crate::champion_hold::Record> =
             records.iter().map(crate::champion_hold::Record).collect();
         Ok(routing_stands(&thread))
@@ -634,6 +624,16 @@ impl HoldsForge for GhHoldsForge {
 }
 
 impl GhHoldsForge {
+    pub(crate) fn new(target: &Target) -> Result<Self, String> {
+        let root = super::forge_identity_cmd::workspace_of(&target.root);
+        let root = crate::role_runner::ratification_policy::target_workspace(&root, &target.repo)
+            .map_err(|why| format!("the review workspace could not be resolved: {why:#}"))?;
+        Ok(Self {
+            repo: target.repo.clone(),
+            root,
+        })
+    }
+
     /// A reason-only park record, then `loom:blocked`.
     fn park_reason_only(&self, number: u64, reason: &str, by: &str) -> Result<(), ForgeError> {
         // Two writes at most: the body record, then the label.
@@ -668,22 +668,26 @@ impl GhHoldsForge {
 pub(crate) fn run_targets(
     targets: &[Target],
     apply: bool,
-    forge_for: &dyn Fn(&Target) -> Box<dyn HoldsForge>,
+    forge_for: &dyn Fn(&Target) -> Result<Box<dyn HoldsForge>, String>,
     gate: &dyn Fn(&Target) -> Result<(), String>,
 ) -> Vec<Report> {
+    let stopped = |t: &Target, why| Report {
+        repo: t.repo.clone(),
+        apply,
+        events: vec![Event::Stopped { why }],
+        summary: Summary::default(),
+        exit: 2,
+        rate_limited: false,
+    };
     run_targets_with(
         targets,
         apply,
         gate,
-        |t, why| Report {
-            repo: t.repo.clone(),
-            apply,
-            events: vec![Event::Stopped { why }],
-            summary: Summary::default(),
-            exit: 2,
-            rate_limited: false,
+        stopped,
+        |t| match forge_for(t) {
+            Ok(forge) => run(forge.as_ref(), &t.repo, apply),
+            Err(why) => stopped(t, why),
         },
-        |t| run(forge_for(t).as_ref(), &t.repo, apply),
         |r| r.rate_limited,
     )
 }

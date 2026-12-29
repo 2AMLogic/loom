@@ -63,7 +63,10 @@ pub trait CapForge {
 /// Post each due record, in `due`'s order. A post that fails leaves the
 /// streak due (nothing else changed on the PR), so the next tick reads the
 /// thread again and posts. Returns what was posted.
-pub fn apply<F: CapForge>(mut forge: Option<&mut F>, due: &[(u32, Thrash)]) -> Vec<(u32, Thrash)> {
+pub fn apply<'a, F: CapForge>(
+    mut forge: Option<&mut F>,
+    due: impl IntoIterator<Item = &'a (u32, Thrash)>,
+) -> Vec<(u32, Thrash)> {
     let mut posted = Vec::new();
     for (pr, thrash) in due {
         let Some(f) = forge.as_deref_mut() else {
@@ -150,7 +153,6 @@ pub fn tick(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         unrecorded(slug, due, &mut recorded)
     };
-    let due = confirmed(slug, root, due);
     if due.is_empty() {
         return 0;
     }
@@ -171,7 +173,11 @@ pub fn tick(
                 root,
                 nwo: slug,
             }),
-            &due,
+            due.iter().filter(|(pr, thrash)| {
+                markers
+                    .get(pr)
+                    .is_some_and(|marker| confirmed(slug, root, *pr, thrash, marker.app_reviewed))
+            }),
         )
     } else {
         apply(None::<&mut GhForge<'_>>, &due)
@@ -194,42 +200,35 @@ pub fn tick(
     posted.len()
 }
 
-/// `due` as it may be recorded. A cap record is durable, and where App reviews
-/// count, the markers behind it can hold a review page saved on an earlier
-/// tick, so each streak is derived again from a thread and review history
-/// read whole now. An unread one is left for a later tick.
-fn confirmed(slug: &str, root: &Path, due: Vec<(u32, Thrash)>) -> Vec<(u32, Thrash)> {
-    use crate::role_runner::ratification_lane::{AppReviews, Form, GhPrSource};
+/// Confirm each streak immediately before posting its durable cap. If either
+/// discovery or the current policy counts App reviews, rebuild the streak
+/// from the current policy and a fresh thread, including any reviews it counts.
+fn confirmed(slug: &str, root: &Path, pr: u32, thrash: &Thrash, app_reviewed: bool) -> bool {
+    use crate::role_runner::ratification_lane::{AppReviews, GhPrSource};
     let apps = match crate::role_runner::ratification_policy::from_tiers(root) {
-        Ok(apps) if apps.form == Form::Comments => return due,
+        Ok(apps) if !app_reviewed && !apps.reads_reviews() => return true,
         Ok(apps) => apps,
         Err(e) => {
             log::warn!("review_thrash: {slug}: review policy unread, no cap record: {e:#}");
-            return Vec::new();
+            return false;
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
-    let heads = crate::hyperparams::review_thrash_heads(root);
     let source = GhPrSource::new(root, slug, &policy);
-    due.into_iter()
-        .filter(|(pr, thrash)| {
-            let Some(comments) = crate::comment_trust::records::fetch_trusted_comments(
-                slug,
-                &pr.to_string(),
-                root,
-                true,
-            ) else {
-                return false;
-            };
-            let Ok(reviews) = AppReviews::read(&apps, &source, u64::from(*pr)) else {
-                return false;
-            };
-            let thread = TrustedComments::filtered(&policy, comments)
-                .with_app_reviews(reviews, &format!("{slug}#{pr}"));
-            let fresh = PullMarkers::from_trusted_bounded(&thread, slug, *pr, heads);
-            fresh.thrash_record_due.as_ref() == Some(thrash)
-        })
-        .collect()
+    let Ok(reviews) = AppReviews::read(&apps, &source, u64::from(pr)) else {
+        return false;
+    };
+    let Some(comments) =
+        crate::comment_trust::records::fetch_comment_listing(slug, &pr.to_string(), root, false)
+            .and_then(|out| crate::comment_trust::parse_listing(&out))
+    else {
+        return false;
+    };
+    let thread = TrustedComments::filtered(&policy, comments)
+        .with_app_reviews(reviews, &format!("{slug}#{pr}"));
+    let heads = crate::hyperparams::review_thrash_heads(root);
+    let fresh = PullMarkers::from_trusted_bounded(&thread, slug, pr, heads);
+    fresh.thrash_record_due.as_ref() == Some(thrash)
 }
 
 /// One `review_thrash.park` span (the streak: its length and each reviewer's

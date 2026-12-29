@@ -339,6 +339,64 @@ fn two_hosts_on_one_version_with_different_payloads_cannot_ping_pong() {
     assert_eq!(fx.forge.calls.borrow().len(), calls);
 }
 
+/// #17974: the floor repair is this version's one floor commit. A stamp put
+/// back by hand is not repaired again (one alert, no commit), but the
+/// version's file resync is still to come: the floor commit installed no
+/// file. After that, stale again at this version is the loop as ever.
+#[test]
+fn a_floor_repair_is_once_per_version_and_leaves_the_file_resync_to_come() {
+    let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+    let a = Host::new(&fx, "host-a");
+    let commits = fx.origin_commits();
+    assert_eq!(only(&a.pass()).state, WState::W0);
+    assert_eq!(fx.origin_commits(), commits + 1, "the floor commit");
+    let head = fx.origin_head();
+    assert_eq!(
+        changed_paths(&fx, &format!("{head}^"), &head),
+        vec![INSTALL_METADATA_PATH.to_string()]
+    );
+
+    // The old stamp, put back by a tool: stale again for the floor alone.
+    fx.push_from_seed("the stale stamp, by hand", |seed| {
+        write(&seed.join(INSTALL_METADATA_PATH), &metadata(RUNNING, Some(STALE_FLOOR)));
+    });
+    a.advance(INTERVAL);
+    let pass = a.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(
+        reason(report).starts_with("resync-loop: this host already resynced it to v0.19.880 in "),
+        "{report:?}"
+    );
+    assert_eq!(pass.alerts.len(), 1);
+    assert_eq!(pass.alerts[0].kind, "resync-loop");
+    assert_eq!(fx.origin_commits(), commits + 2, "the person's commit and no other");
+    assert_eq!(origin_metadata(&fx)["requires_daemon"], STALE_FLOOR, "not repaired again");
+
+    // A file resync at this version is still made.
+    fx.push_from_seed("a hand edit", |seed| {
+        write(&seed.join(".loom/scripts/a.sh"), "#!/bin/sh\necho edited\n");
+    });
+    a.advance(INTERVAL);
+    let pass = a.pass();
+    assert_eq!(only(&pass).state, WState::W0, "{pass:?}");
+    assert_eq!(fx.origin_commits(), commits + 4, "the hand edit and the file resync");
+    assert_eq!(fx.origin_file(".loom/scripts/a.sh"), "#!/bin/sh\necho new");
+    let meta = origin_metadata(&fx);
+    assert_eq!(meta["requires_daemon"], REQUIRED, "and the floor with it");
+    assert_eq!(meta["loom_version"], RUNNING);
+
+    // Stale again at this version, now for a file: the loop as ever.
+    fx.push_from_seed("another hand edit", |seed| {
+        write(&seed.join(".loom/scripts/a.sh"), "#!/bin/sh\necho edited again\n");
+    });
+    a.advance(INTERVAL);
+    let pass = a.pass();
+    assert_eq!(only(&pass).state, WState::W1);
+    assert!(reason(only(&pass)).starts_with("resync-loop: "), "{pass:?}");
+    assert_eq!(fx.origin_commits(), commits + 5, "the person's commit and no other");
+}
+
 #[test]
 fn a_second_resync_at_one_version_is_refused_under_the_claim_too() {
     // host-b classifies the repo as stale before host-a's resync lands, so

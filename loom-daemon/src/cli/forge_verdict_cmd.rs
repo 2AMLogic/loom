@@ -590,7 +590,7 @@ fn comment_count(row: &Value) -> Option<usize> {
 
 /// The PR's trusted comments on the configured forge. Validate the full
 /// listing, including IDs from untrusted authors, before using it as proof.
-fn read_trusted_comments<'a>(
+pub(crate) fn read_trusted_comments<'a>(
     repo: &str,
     pr: u64,
     root: &Path,
@@ -1552,7 +1552,21 @@ pub(crate) fn doctor_handback(
             std::process::exit(hb::EXIT_FAILED)
         }
     };
-    let root = super::forge_identity_cmd::workspace();
+    let invoking = super::forge_identity_cmd::workspace();
+    let root = crate::role_runner::ratification_policy::target_workspace(&invoking, &repo)
+        .unwrap_or_else(|why| {
+            println!("{} FAILED the review workspace could not be resolved: {why:#}", hb::SENTINEL);
+            std::process::exit(hb::EXIT_FAILED)
+        });
+    if root != invoking {
+        // The target checkout can select a different writer credential.
+        if let crate::write_scope::Verdict::Deny(why) =
+            crate::write_scope::may_write_from(&root, Some(&repo))
+        {
+            println!("{} FAILED may not write from the review workspace: {why}", hb::SENTINEL);
+            std::process::exit(hb::EXIT_FAILED);
+        }
+    }
     install_termination_release();
     arm_deadline_watchdog(deadline_secs);
     let outcome = handback_under_lock(
