@@ -78,6 +78,16 @@ const COMMON_VALUED: &[&str] = &["-R", "--repo", "--json", "-q", "--jq", "-t", "
 /// a gateway, which asks as its own App, would answer for itself (#9872).
 const VIEWER: &str = "viewer";
 
+/// Boolean flags shared by read-safe `gh api` (REST and read-only GraphQL).
+const API_BOOLS: &[&str] = &[
+    "-i",
+    "--include",
+    "--paginate",
+    "--silent",
+    "--verbose",
+    "--slurp",
+];
+
 /// `gh api` flags that change the method or send a body.
 const API_WRITE_FLAGS: &[&str] = &[
     "-X",
@@ -187,17 +197,7 @@ fn spec(cmd: &str, verb: &str) -> Option<Spec> {
             ],
             &[],
         ),
-        ("api", _) => (
-            &["-H", "--header", "--cache", "-p", "--preview"],
-            &[
-                "-i",
-                "--include",
-                "--paginate",
-                "--silent",
-                "--verbose",
-                "--slurp",
-            ],
-        ),
+        ("api", _) => (&["-H", "--header", "--cache", "-p", "--preview"], API_BOOLS),
         _ => return None,
     };
     Some(Spec { valued, bools })
@@ -356,15 +356,6 @@ const GRAPHQL_VALUED: &[&str] = &[
     "--field",
     "-X",
     "--method",
-];
-
-const GRAPHQL_BOOLS: &[&str] = &[
-    "-i",
-    "--include",
-    "--paginate",
-    "--silent",
-    "--verbose",
-    "--slurp",
 ];
 
 struct GraphqlField<'a> {
@@ -701,8 +692,8 @@ fn analyze_graphql_query(src: &str) -> Option<QueryFacts<'_>> {
 }
 
 fn parse_graphql_read(rest: &[String]) -> Option<GraphqlRead<'_>> {
-    let toks = tokenize_with(rest, |f| GRAPHQL_VALUED.contains(&f), |f| GRAPHQL_BOOLS.contains(&f))
-        .ok()?;
+    let toks =
+        tokenize_with(rest, |f| GRAPHQL_VALUED.contains(&f), |f| API_BOOLS.contains(&f)).ok()?;
     let paths: Vec<&str> = toks
         .iter()
         .filter_map(|t| if let Tok::Arg(a) = t { Some(*a) } else { None })
