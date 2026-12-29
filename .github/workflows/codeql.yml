@@ -28,6 +28,10 @@ jobs:
       # runs, so building/uploading them is wasted work (#9565).
       # NOTE: action-internal override; a codeql-action bump could rename it.
       CODEQL_ACTION_OVERLAY_ANALYSIS: "false"
+      # #17942: leave `#[cfg(test)]` modules out of the Rust database. The
+      # extractor enables cargo's `test` cfg by default; `-test` removes it.
+      # Read at extraction, which `build-mode: none` does in the analyze step.
+      CODEQL_EXTRACTOR_RUST_CARGO_CFG_OVERRIDES: "-test"
     strategy:
       fail-fast: false
       matrix:
@@ -38,10 +42,72 @@ jobs:
             build-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:${{ matrix.language }}"
+
+  # #17942: open and dismissed alert counts per rule, in the run summary and the
+  # job log. On a branch it does the same for the default branch, so a
+  # before/after is readable without the code-scanning API.
+  # Counts only: this repository is public, so its run logs and summaries are
+  # too. Never print an alert's number, path, line or message here; that would
+  # publish a finding before anyone has triaged or fixed it.
+  alerts:
+    name: Code-scanning alert counts
+    needs: analyze
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: read
+    steps:
+      - name: Count alerts per rule
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          # list <Open|Dismissed> <ref>: writes alerts-<state>.txt, one rule id
+          # per alert. The ref goes in as a field so that gh encodes it: a
+          # branch name may contain `&`, `#` or `+`.
+          list() {
+            local state=$1 ref=$2 _
+            state="${state,,}"
+            for _ in 1 2 3; do
+              if gh api --method GET --paginate \
+                "repos/$GITHUB_REPOSITORY/code-scanning/alerts" \
+                -f state="$state" -f per_page=100 -f ref="$ref" \
+                --jq '.[].rule.id' \
+                >| "$RUNNER_TEMP/alerts-$1.txt"; then
+                return 0
+              fi
+              sleep 15
+            done
+            return 1
+          }
+          table() {
+            echo "| Rule | $1 |"
+            echo "| --- | ---: |"
+            sort "$RUNNER_TEMP/alerts-$1.txt" | uniq -c | sort -rn \
+              | awk '{ printf "| `%s` | %s |\n", $2, $1 }'
+          }
+          # The upload ended with `analyze`, but alert creation is asynchronous.
+          sleep 30
+          refs=("$GITHUB_REF")
+          [ "$GITHUB_REF" != "$DEFAULT_REF" ] && refs+=("$DEFAULT_REF")
+          for ref in "${refs[@]}"; do
+            list Open "$ref"
+            list Dismissed "$ref"
+            {
+              echo "## Code-scanning alerts on \`$ref\`"
+              echo
+              table Open
+              echo
+              table Dismissed
+              echo
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          done

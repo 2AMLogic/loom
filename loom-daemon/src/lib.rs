@@ -482,6 +482,8 @@ pub mod step_dispatch;
 /// The role a step runs and the claim it holds (#11898): `SweepKind::Step`'s
 /// role, its claim label and its restore stage.
 pub mod step_role;
+/// A per-step `TMPDIR` beside the checkout, removed at step end (#18035).
+pub mod step_scratch;
 /// `points:*` story-point size labels (#9432, epic #9429) — the one parser both
 /// telemetry consumers (`sweep.started` at dispatch, `sweep.outcome` at the
 /// terminal transition) resolve points through, including the daemon-side

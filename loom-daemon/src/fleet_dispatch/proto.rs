@@ -19,6 +19,8 @@
 //! | [`KEY_MARKS_PATH`] | [`KeyMarksRequest`] | [`KeyMarksResponse`] |
 //! | [`KEY_MARKS_READ_PATH`] | [`KeyMarksReadRequest`] | [`KeyMarksReadResponse`] |
 //! | [`WRITE_PERMIT_PATH`] | [`WritePermitRequest`] | [`WritePermitResponse`] |
+//! | [`ROLE_PASS_PATH`] | [`RolePassRequest`] | [`RolePassResponse`] |
+//! | [`ROLE_PASS_DONE_PATH`] | [`RolePassDoneRequest`] | [`AckResponse`] |
 //!
 //! A `claim` refusal is an **answer** (HTTP 200, `granted: false`), never a
 //! failure. Non-200 statuses carry an [`ErrorResponse`]: `400` malformed,
@@ -97,8 +99,14 @@ pub const KEY_MARKS_READ_PATH: &str = "/v1/key-marks-read";
 /// `POST` path of a content-creating write's permit request (#17578).
 pub const WRITE_PERMIT_PATH: &str = "/v1/write-permit";
 
+/// `POST` path a host asks before a fleet-wide role pass (#18026).
+pub const ROLE_PASS_PATH: &str = "/v1/role-pass";
+
+/// `POST` path a host reports that pass's end on (#18026).
+pub const ROLE_PASS_DONE_PATH: &str = "/v1/role-pass-done";
+
 /// Every path.
-pub const PATHS: [&str; 12] = [
+pub const PATHS: [&str; 14] = [
     HEARTBEAT_PATH,
     CLAIM_PATH,
     REFUSE_PATH,
@@ -111,6 +119,8 @@ pub const PATHS: [&str; 12] = [
     KEY_MARKS_PATH,
     KEY_MARKS_READ_PATH,
     WRITE_PERMIT_PATH,
+    ROLE_PASS_PATH,
+    ROLE_PASS_DONE_PATH,
 ];
 
 /// The `refuse` reason that holds the item for the forge lease TTL: someone
@@ -728,6 +738,48 @@ pub struct WritePermitResponse {
 pub struct FilingUnlockRequest {
     pub host_id: String,
     pub holder: String,
+}
+
+/// `POST /v1/role-pass`: "may I make `role`'s pass of this queue?" (#18026).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePassRequest {
+    pub host_id: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub role: String,
+    /// An opaque digest of the queue's rows; equal means unchanged.
+    pub fingerprint: String,
+}
+
+/// The answer: `{granted: true}`, or `{granted: false, reason, held_by,
+/// retry_after_s}`. A refusal is an answer (HTTP 200).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePassResponse {
+    pub server_epoch: String,
+    pub granted: bool,
+    /// [`ROLE_PASS_UNCHANGED`] or [`ROLE_PASS_IN_FLIGHT`], on a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The host that made, or is making, the pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+}
+
+/// The refusal: a successful pass already saw this queue.
+pub const ROLE_PASS_UNCHANGED: &str = "unchanged";
+/// The refusal: another host is making a pass of this queue.
+pub const ROLE_PASS_IN_FLIGHT: &str = "in_flight";
+
+/// `POST /v1/role-pass-done`: a granted pass ended; `ok` when it succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePassDoneRequest {
+    pub host_id: String,
+    pub repo: String,
+    pub role: String,
+    pub fingerprint: String,
+    pub ok: bool,
 }
 
 /// `POST /v1/tokens-refresh`: "run your token-pool probe now" (#13943, part

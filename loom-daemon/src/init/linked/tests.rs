@@ -616,11 +616,32 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
     fs::write(&config, serde_json::to_string_pretty(&value).unwrap()).unwrap();
     fs::write(ws.join(".loom/CLAUDE.md"), "# consumer notes\n").unwrap();
     commit(&ws);
+    // An untracked note and a local edit at a shipped path both quote the
+    // marker. The linked install must leave their contents and mtime alone.
+    let quoted_text =
+        format!("# Note\n\nThe installer keys on\n\n```\n{}\n```\n", crate::agent_skills::MARKER);
+    let quoted = ".agents/skills/loom-builder/references/note.md";
+    let skill = ".agents/skills/loom-builder/SKILL.md";
+    let edited = ".agents/skills/loom-judge/SKILL.md";
+    assert!(ws.join(edited).is_file(), "fixture ships {edited}");
+    let times = fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH);
+    for path in [quoted, edited] {
+        fs::write(ws.join(path), &quoted_text).unwrap();
+        fs::File::open(ws.join(path))
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+    // Unreadable notes do not hold up migration. They cannot be proven generated.
+    let unreadable = ws.join(".agents/skills/loom-builder/references/unreadable.md");
+    fs::write(&unreadable, &quoted_text).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let host_before = snapshot(&fx.root);
 
     let report =
-        consumer::install(&ws, &fx.defaults, InstallMode::Default, false, &fx.opts("stable"))
-            .unwrap();
+        consumer::install(&ws, &fx.defaults, InstallMode::Default, false, &fx.opts("stable"));
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    let report = report.unwrap();
     assert_linked(&fx, &ws, "stable", V1);
     assert_eq!(
         report.replaced,
@@ -636,6 +657,20 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         "every payload directory that held a copy"
     );
 
+    for path in [quoted, edited] {
+        let file = ws.join(path);
+        assert_eq!(read(&file), quoted_text, "{path} contents changed");
+        assert_eq!(
+            file.metadata().unwrap().modified().unwrap(),
+            SystemTime::UNIX_EPOCH,
+            "{path} was rewritten"
+        );
+        for list in [&report.removed, &report.init.updated, &report.init.removed] {
+            assert!(!list.iter().any(|p| p == path), "{path} is reported changed: {list:?}");
+        }
+    }
+    assert_eq!(read(&unreadable), quoted_text);
+
     // Loom's unmodified copies go.
     for path in [
         ".loom/README.md",
@@ -649,14 +684,11 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         assert!(report.removed.iter().any(|p| p == path), "{path} is reported removed");
     }
     assert!(
-        report
-            .removed
-            .iter()
-            .any(|p| p == ".agents/skills/loom-builder/SKILL.md"),
+        report.removed.iter().any(|p| p == skill),
         "the materialized skills are reported removed: {:?}",
         report.removed
     );
-    assert!(!ws.join(".agents/skills/loom-builder").exists());
+    assert!(!ws.join(skill).exists(), "the materialized skill copy is gone");
 
     // What the consumer changed stays exactly as it was.
     assert_eq!(read(&ws.join(".loom/CLAUDE.md")), "# consumer notes\n");

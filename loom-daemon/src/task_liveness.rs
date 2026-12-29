@@ -93,6 +93,20 @@ struct Slot {
     dead_reason: Option<String>,
 }
 
+impl Slot {
+    /// Follow a changed interval, keeping whatever slack the task registered
+    /// beyond [`default_stale_after`].
+    fn retime(&mut self, interval: Duration) {
+        if interval != self.interval {
+            let slack = self
+                .stale_after
+                .saturating_sub(default_stale_after(self.interval));
+            self.stale_after = default_stale_after(interval).saturating_add(slack);
+            self.interval = interval;
+        }
+    }
+}
+
 /// The liveness registry. Process-global through [`global`]; a fresh one in
 /// tests, driven with explicit instants.
 #[derive(Debug, Default)]
@@ -127,7 +141,8 @@ impl Registry {
     }
 
     /// Record one completed iteration of `task`. An unregistered task is
-    /// registered with [`default_stale_after`] of `interval`.
+    /// registered with [`default_stale_after`] of `interval`; a registered one
+    /// whose interval changed has its window moved with it.
     pub fn beat(&self, task: &str, interval: Duration, now: Instant, wall: DateTime<Utc>) {
         self.with_slots(|slots| {
             let slot = slots.entry(task.to_string()).or_insert_with(|| Slot {
@@ -137,9 +152,21 @@ impl Registry {
                 last_beat_wall: None,
                 dead_reason: None,
             });
+            slot.retime(interval);
             slot.since = now;
             slot.last_beat_wall = Some(wall);
             slot.dead_reason = None;
+        });
+    }
+
+    /// A registered task's interval changed between beats: its staleness
+    /// window follows at once, still counted from the last beat. A longer
+    /// interval would otherwise read as dead before the next beat.
+    pub fn set_interval(&self, task: &str, interval: Duration) {
+        self.with_slots(|slots| {
+            if let Some(slot) = slots.get_mut(task) {
+                slot.retime(interval);
+            }
         });
     }
 
@@ -212,6 +239,11 @@ pub fn beat_if_registered(task: &str) {
 /// A beat from the role-runner loop for `role` (`role_runner.<role>`).
 pub fn beat_role(role: &str, interval: Duration) {
     beat(&format!("{ROLE_RUNNER_PREFIX}{role}"), interval);
+}
+
+/// [`Registry::set_interval`] for the role-runner loop of `role`.
+pub fn set_role_interval(role: &str, interval: Duration) {
+    global().set_interval(&format!("{ROLE_RUNNER_PREFIX}{role}"), interval);
 }
 
 /// [`Registry::mark_dead`] on the global registry.

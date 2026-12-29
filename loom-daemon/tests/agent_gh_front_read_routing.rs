@@ -191,7 +191,11 @@ impl Sandbox {
             "DEBUG",
             "LOOM_FORGE_CALL_STATS_DIR",
             "LOOM_GH_BOOKED",
+            "LOOM_GH_GUARD",
+            "LOOM_GH_SANCTIONED_SCRIPT",
+            "LOOM_GH_UNSAFE",
             "LOOM_ROLE",
+            "LOOM_SWEEP_ID",
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "LOOM_PICK_JOURNAL",
@@ -720,4 +724,75 @@ fn a_missing_configured_gateway_profile_sheds_front_and_cli_reads() {
     std::fs::remove_dir_all(&base).unwrap();
     ok(&sb.gh(VIEW, &env));
     assert_eq!(sb.dirs_for("api --include repos/acme/widget/issues/42"), [sb.p("writer")]);
+}
+
+/// #18048: read-only `gh api graphql` queries route through `github-proxy`
+/// (gateway) -> reader App -> shed (`EX_TEMPFAIL`), never falling back to the
+/// writer; mutations, `viewer` queries, and cross-org queries stay on the
+/// writer.
+#[test]
+fn read_only_graphql_queries_route_through_gateway_then_reader_and_never_writer() {
+    let sb = Sandbox::new();
+    let (base, gateway) = sb.publish_gateway("acme");
+    let query = [
+        "api",
+        "graphql",
+        "-F",
+        "owner=acme",
+        "-F",
+        "repo=widget",
+        "-f",
+        "query=query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){pullRequest(number:42){mergeStateStatus}}}",
+    ];
+    let mut env = vec![("LOOM_GH_GATEWAY_DIR", base.as_path())];
+
+    // 1. Live gateway serves the GraphQL read.
+    ok(&sb.gh(&query, &env));
+    assert_eq!(sb.dirs_for("api graphql"), std::slice::from_ref(&gateway));
+
+    // 2. Gateway fails, no reader published -> shed (exit 75), never sent on writer.
+    env.extend([
+        ("STUB_FAIL_DIR", gateway.as_path()),
+        ("STUB_FAIL_MSG", Path::new("gh: Bad credentials (HTTP 401)")),
+    ]);
+    shed(&sb.gh(&query, &env));
+    assert_eq!(sb.dirs_for("api graphql"), [gateway.clone(), gateway.clone()]);
+
+    // 3. Reader published -> reader serves the GraphQL read after gateway refusal.
+    let reader = sb.publish_reader("acme");
+    let ws = sb.p("ws");
+    env.push(("LOOM_GH_READER_ROOT", &ws));
+    ok(&sb.gh(&query, &env));
+    assert_eq!(sb.dirs_for("api graphql"), [gateway.clone(), gateway.clone(), gateway, reader]);
+
+    // 4. Mutation, `viewer` query, and cross-org disagreement keep the session writer.
+    let clean_env = [
+        ("LOOM_GH_GATEWAY_DIR", base.as_path()),
+        ("GH_REPO", Path::new("acme/widget")),
+    ];
+    let mutation = [
+        "api",
+        "graphql",
+        "-f",
+        "query=mutation { addComment(input: {subjectId: \"1\", body: \"hi\"}) { clientMutationId } }",
+    ];
+    let viewer = ["api", "graphql", "-f", "query=query { viewer { login } }"];
+    let cross_org = [
+        "api",
+        "graphql",
+        "-F",
+        "owner=other-org",
+        "-F",
+        "repo=other",
+        "-f",
+        "query=query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){id}}",
+    ];
+    for direct in [&mutation[..], &viewer[..], &cross_org[..]] {
+        ok(&sb.gh(direct, &clean_env));
+        assert_eq!(
+            sb.dirs_for("api graphql").last(),
+            Some(&sb.p("writer")),
+            "{direct:?} must stay on writer"
+        );
+    }
 }

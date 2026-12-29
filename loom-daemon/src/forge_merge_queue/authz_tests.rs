@@ -165,6 +165,7 @@ impl QueueApi for FakeForge {
 
 fn handoff(f: &FakeForge, store: &MemoryGrantStore) -> Result<EnqueueOutcome, HandoffError> {
     authorize_and_enqueue(MergeMode::Queue, true, f, store, f, &|| f.read_facts(), PR, SHA1)
+        .map(|authorized| authorized.queue)
 }
 
 fn revoke(f: &FakeForge, store: &MemoryGrantStore) -> Revocation {
@@ -500,6 +501,7 @@ fn handoff_at(
 ) -> Result<EnqueueOutcome, HandoffError> {
     // Facts still approve SHA1 only: evaluation denies a moved head.
     authorize_and_enqueue(MergeMode::Queue, true, f, store, f, &|| f.read_facts(), PR, sha)
+        .map(|authorized| authorized.queue)
 }
 
 // ---- #12579: idempotent handoff and the writer preflight
@@ -641,6 +643,7 @@ mod status_command_route {
     ) -> Result<EnqueueOutcome, HandoffError> {
         f.require_head_status.set(false);
         authorize_and_enqueue(MergeMode::Queue, true, f, s, forge, &|| f.read_facts(), PR, SHA1)
+            .map(|authorized| authorized.queue)
     }
 
     #[test]

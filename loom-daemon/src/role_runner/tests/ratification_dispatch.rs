@@ -435,6 +435,44 @@ fn lane_contract_never_carries_a_heading_or_a_verdict_line() {
     }
 }
 
+/// #17857: the market contract offers `not-applicable` only together with its
+/// conditions and the row list's format, and the ee contract does not offer
+/// the word at all. Like the rest of the contract (critique A4), that part
+/// supplies no row list of its own: no line of it is the label or a table
+/// row, so beside a `not-applicable` verdict line it is still invalid.
+#[test]
+fn not_applicable_is_offered_to_the_market_key_with_its_conditions_only() {
+    let market = lane_contract(Key::Market);
+    assert!(market.contains(Key::NOT_APPLICABLE), "{market}");
+    for needle in [
+        "no row is yours to score",
+        "only when every row the PR adds or changes is out of scope",
+        "when a row is doubtful score that row as usual",
+        "a line reading Out-of-scope rows",
+        "directly under it a Markdown table",
+        "Row and Why it is out of scope",
+        "then a separator row",
+        "the reason a buyer or device cannot observe it in the second",
+        "never an angle-bracket placeholder",
+        "is invalid, and Loom posts nothing for it",
+    ] {
+        assert!(market.contains(needle), "the contract lacks {needle:?}: {market}");
+    }
+    assert!(market.is_ascii(), "{market}");
+    let ee = lane_contract(Key::Ee);
+    assert!(!ee.contains(Key::NOT_APPLICABLE), "{ee}");
+    assert!(!ee.contains("Out-of-scope rows"), "{ee}");
+    for line in market.lines() {
+        assert!(!line.trim_start().starts_with('|'), "{line}");
+        let block = format!(
+            "{} fixture\n{line}\n**Overall verdict:** not-applicable, why.\n",
+            Key::Market.review_heading()
+        );
+        let e = parse_review(Key::Market, &block).unwrap_err().to_string();
+        assert!(e.contains("Out-of-scope rows"), "{line}: {e}");
+    }
+}
+
 /// #16371: a lane session starts in the workspace's primary checkout, so the
 /// prompt must say how to read the PR's tree without moving it. Pinned: the
 /// note names the isolated review worktree and the read-only shapes, forbids
