@@ -385,6 +385,18 @@ impl GhTransport {
             Ok(GhCompletion::DeadlineReached | GhCompletion::DeadlineCut { .. }) => {
                 Err(TickDeadlineReached.into())
             }
+            // #18046: nothing was sent. Keep the deferral's words, so a
+            // writer can tell a held write from a timeout.
+            Ok(GhCompletion::WriteDeferred {
+                reason,
+                retry_after_s,
+            }) => Err(anyhow::Error::msg(
+                crate::cmd_out::Unavailable::WriteDeferred {
+                    reason,
+                    retry_after_s,
+                }
+                .to_string(),
+            )),
             Ok(_) => anyhow::bail!(
                 "{} timed out after {}s (a write may still have been applied)",
                 self.gh_bin,

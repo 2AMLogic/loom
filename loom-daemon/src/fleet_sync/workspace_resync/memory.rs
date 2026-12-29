@@ -123,6 +123,10 @@ pub struct Memory {
     pub(super) resynced: HashMap<PathBuf, (String, String)>,
     /// Workspaces whose remote (or forge) did not answer when last asked.
     pub(super) down: HashSet<PathBuf>,
+    /// Superseded-PR cleanup still owed (#18046): the repo and a commit to
+    /// claim it at. Kept apart from the verdicts, which settle a current
+    /// workspace without taking the claim again.
+    pub(super) unswept: HashMap<PathBuf, (String, String)>,
     /// Whether the payload differs from each checkout's installed files, per
     /// (HEAD, stamp): the checkout half of the dispatch hold (#10719).
     pub(super) checkout: HashMap<PathBuf, (String, bool)>,

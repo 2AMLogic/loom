@@ -246,6 +246,16 @@ pub(crate) fn output_or_owe(inv: GhInvocation) -> Result<Output> {
     answered(op, crate::gh_invocation::owed::run(inv))
 }
 
+/// [`output_or_owe`] for a comment a later event can overtake
+/// ([`crate::gh_invocation::owed::run_if`]).
+pub(crate) fn output_or_owe_if(
+    inv: GhInvocation,
+    bind: impl FnOnce() -> crate::gh_invocation::owed::Stands,
+) -> Result<Output> {
+    let op = inv.operation().as_str();
+    answered(op, crate::gh_invocation::owed::run_if(inv, bind))
+}
+
 fn answered(op: &str, outcome: CmdOutcome) -> Result<Output> {
     match outcome {
         CmdOutcome::Ran(out) => Ok(out),

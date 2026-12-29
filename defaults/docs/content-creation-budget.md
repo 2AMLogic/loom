@@ -233,10 +233,11 @@ A comment the running daemon could not post because of a hold is written again:
   its next pass writes it;
 - a writer that has already moved the state, or that runs once, posts through
   `gh_invocation/owed.rs`, which queues the comment and posts it after the
-  hold (one FIFO per process, at most 256, tried every 30 s, stopping at the
-  first one still held; in memory, so a daemon restart drops it);
-- a superseded resync PR stays open while its comment is held, so the next
-  pass comments and closes it;
+  hold (one FIFO per process, never trimmed, tried every 30 s, stopping at the
+  first one still held; in memory, so a daemon restart drops it). A held
+  "base conflict cleared" marker is not posted if a newer flag has landed;
+- a superseded resync PR stays open while its comment is held, and a later
+  pass comments and closes it, also when the workspace is already current;
 - the ratification lane keeps the parsed review (`write_held`,
   [ratification-lane.md](ratification-lane.md)).
 

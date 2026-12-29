@@ -82,7 +82,8 @@ fn forge(dir: &Path) -> PathBuf {
         dir,
         "gh",
         &format!(
-            "printf '%s\\n' \"$1 $2\" >> '{d}/calls'\n\
+            "case \"$2\" in *per_page=*) cat '{d}/thread' 2>/dev/null || echo '[]'; exit 0;; esac\n\
+             printf '%s\\n' \"$1 $2\" >> '{d}/calls'\n\
              if [ -f '{d}/blocked' ] && [ \"$2\" != edit ]; then\n\
                if [ \"$1\" = api ]; then\n\
                  echo 'gh: You have been temporarily blocked from content creation (HTTP 403)' >&2\n\
@@ -137,6 +138,21 @@ fn a_hold_lets_only_the_probe_reach_the_forge_and_posts_what_it_held() {
     let error = lane_post().unwrap_err();
     assert!(owed::held_wait(&error).is_some(), "{error}");
     assert_eq!(calls(dir.path()).len(), 1, "{:?}", calls(dir.path()));
+    // #18046: the fleet-store transport (the resync's comment, then close)
+    // reports the deferral as one, not as a timeout.
+    std::env::set_var("LOOM_GH_BIN", &gh);
+    let transport = crate::fleet_store::gh::GhTransport::with_test_readers(
+        dir.path(),
+        "o/r",
+        false,
+        Box::new(|| None),
+        Box::new(|_: &str, _: &str, _, _: &str| {}),
+    );
+    std::env::remove_var("LOOM_GH_BIN");
+    let held = transport
+        .write_raw("POST", "repos/o/r/issues/9/comments", &serde_json::json!({"body": "b"}))
+        .unwrap_err();
+    assert!(owed::held_wait(&format!("{held:#}")).is_some(), "{held:#}");
     // While it stands nothing else reaches the forge.
     for _ in 0..3 {
         assert!(lane_post().is_err());

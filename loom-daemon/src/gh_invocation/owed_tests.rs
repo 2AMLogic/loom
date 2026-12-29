@@ -58,18 +58,17 @@ fn one_write_is_owed_once_and_a_landed_one_not_at_all() {
 
 #[test]
 #[serial(owed_writes)]
-fn an_unrelated_failure_is_not_retried_and_the_queue_is_bounded() {
+fn an_unrelated_failure_is_not_retried_and_a_long_queue_drops_nothing() {
     clear_for_test();
     let tried = Arc::new(Mutex::new(Vec::new()));
     let failed = Attempt::Failed("HTTP 404".into());
     owe("a".into(), Duration::ZERO, write(&tried, "a", vec![failed]));
     assert_eq!(flush_at(later()), 0);
     assert_eq!(pending(), 0);
-    for i in 0..=CAPACITY {
+    for i in 0..=BACKLOG_WARN {
         owe(i.to_string(), Duration::ZERO, || Attempt::Posted);
     }
-    assert_eq!(pending(), CAPACITY);
-    clear_for_test();
+    assert_eq!(flush_at(later()), BACKLOG_WARN + 1);
 }
 
 /// A `forge_comment` post GitHub refuses is queued; the caller still learns
@@ -91,6 +90,42 @@ fn a_blocked_post_is_queued_and_its_answer_returned() {
     assert!(answer.unwrap_err().contains("content creation"));
     assert_eq!(pending(), 1);
     clear_for_test();
+}
+
+/// A held "base conflict cleared" marker is dropped once a newer flag has
+/// landed, and posted when none has.
+#[test]
+#[serial(owed_writes)]
+fn a_held_clear_marker_is_not_posted_over_a_newer_flag() {
+    use crate::claim_reconciliation::review_conflict::{clear, BASE_CONFLICT_MARKER};
+    let flag = format!(r#"{{"author_association":"OWNER","body":"{BASE_CONFLICT_MARKER}"}}"#);
+    for (newer_flag, posts) in [(true, 0), (false, 1)] {
+        clear_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let gh = crate::gh_invocation::test_support::stub(
+            dir.path(),
+            "gh",
+            &format!(
+                "case \"$2\" in *per_page=*) cat '{d}/thread'; exit 0;; edit) exit 0;; esac\n\
+                 if [ -f '{d}/blocked' ]; then\n\
+                   echo 'GraphQL: was submitted too quickly (addComment)' >&2; exit 1\n\
+                 fi\n\
+                 echo posted >> '{d}/posts'"
+            ),
+        );
+        std::fs::write(dir.path().join("thread"), format!("[{flag}]")).unwrap();
+        std::fs::write(dir.path().join("blocked"), "").unwrap();
+        assert!(clear(&gh, dir.path(), 7).is_err());
+        assert_eq!(pending(), 1);
+        std::fs::remove_file(dir.path().join("blocked")).unwrap();
+        if newer_flag {
+            std::fs::write(dir.path().join("thread"), format!("[{flag},{flag}]")).unwrap();
+        }
+        assert_eq!(flush_at(later()), posts, "newer flag: {newer_flag}");
+        assert_eq!(dir.path().join("posts").exists(), !newer_flag);
+        assert_eq!(pending(), 0);
+    }
 }
 
 #[test]

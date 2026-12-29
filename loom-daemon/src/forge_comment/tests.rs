@@ -338,6 +338,26 @@ fn a_content_creation_block_does_not_try_graphql() {
     }
 }
 
+/// #18046: a fallback the block turned away reports the block, so the caller
+/// can keep the write.
+#[test]
+fn a_blocked_graphql_fallback_reports_the_block() {
+    let _env = DefaultDashboardEnv::hold();
+    let dir = tempfile::tempdir().unwrap();
+    let gh = crate::gh_invocation::test_support::stub(
+        dir.path(),
+        "gh",
+        "case \"$*\" in *graphql*) ;; *) echo 'API rate limit exceeded' >&2; exit 1;; esac\n\
+         for f in \"$@\"; do :; done\n\
+         if grep -q addComment \"$f\"; then\n\
+           echo 'GraphQL: was submitted too quickly (addComment)' >&2; exit 1\n\
+         fi\n\
+         echo '{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"id\":\"I_1\"}}}}'",
+    );
+    let error = post_comment(&gh, None, "o/r", 42, false, "b").expect_err("both refused");
+    assert!(crate::gh_invocation::owed::held_wait(&error).is_some(), "{error}");
+}
+
 #[test]
 fn non_rate_limit_rest_failure_does_not_try_graphql() {
     let _env = DefaultDashboardEnv::hold();

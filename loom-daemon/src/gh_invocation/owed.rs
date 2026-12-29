@@ -28,8 +28,9 @@ use crate::fleet_dispatch::write_hold;
 /// How often the queue is tried when nothing named a longer wait.
 pub const RETRY: Duration = Duration::from_secs(30);
 
-/// The most writes kept; the oldest is dropped, and logged, past it.
-pub const CAPACITY: usize = 256;
+/// A queue this long is logged. Nothing is dropped: for some writers the
+/// queued copy is the only retry there is.
+pub const BACKLOG_WARN: usize = 256;
 
 /// How one try at a queued write ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub enum Attempt {
     Posted,
     /// Still held: try again, no sooner than `wait`.
     Held { wait: Duration },
+    /// What it says is no longer true. Dropped unsent.
+    Moot,
     /// It failed for a reason the hold does not explain. Not retried.
     Failed(String),
 }
@@ -67,13 +70,10 @@ pub fn owe(key: String, wait: Duration, post: impl FnMut() -> Attempt + Send + '
     if let Some(queued) = queue.iter_mut().find(|o| o.key == entry.key) {
         *queued = entry;
     } else {
-        if queue.len() >= CAPACITY {
-            queue.pop_front();
-            log::warn!(
-                "owed_writes: {CAPACITY} comments are already held; dropped the oldest (#18046)"
-            );
-        }
         queue.push_back(entry);
+        if queue.len() % BACKLOG_WARN == 0 {
+            log::warn!("owed_writes: {} comments are held (#18046)", queue.len());
+        }
     }
     drop(queue);
     start_worker();
@@ -118,6 +118,9 @@ pub(crate) fn flush_at(now: Instant) -> usize {
                     queue.push_front(owed);
                 }
                 return posted;
+            }
+            Attempt::Moot => {
+                log::info!("owed_writes: a held comment was overtaken; not posted (#18046)");
             }
             Attempt::Failed(why) => {
                 log::warn!("owed_writes: a held comment could not be posted: {why} (#18046)");
@@ -200,6 +203,17 @@ pub fn attempt_of(outcome: &CmdOutcome) -> Attempt {
 /// The queued write is this argv run again, so it must carry its own body:
 /// not one in a temp file the caller removes (`--input <file>`).
 pub fn run(inv: GhInvocation) -> CmdOutcome {
+    run_if(inv, || Box::new(|| Some(true)))
+}
+
+/// Whether a queued write should still be sent: `None` when that cannot be
+/// read now.
+pub type Stands = Box<dyn FnMut() -> Option<bool> + Send>;
+
+/// [`run`] for a comment a later event can overtake. `bind` is called only
+/// when the write is held, to record what it answers; the [`Stands`] it
+/// returns is asked before each replay.
+pub fn run_if(inv: GhInvocation, bind: impl FnOnce() -> Stands) -> CmdOutcome {
     // One write: the same argv from the same checkout.
     let key = format!("{:?} {:?}", inv.cwd, inv.args);
     let again = inv.clone();
@@ -209,9 +223,15 @@ pub fn run(inv: GhInvocation) -> CmdOutcome {
         Attempt::Posted => paid(&key),
         Attempt::Held { wait } => {
             log::info!("owed_writes: {operation} is held; it is posted after the hold (#18046)");
-            owe(key, wait, move || attempt_of(&again.clone().run()));
+            let mut stands = bind();
+            owe(key, wait, move || match stands() {
+                Some(true) => attempt_of(&again.clone().run()),
+                Some(false) => Attempt::Moot,
+                None => Attempt::Held { wait: RETRY },
+            });
         }
-        Attempt::Failed(_) => {}
+        // `attempt_of` never calls a run moot.
+        Attempt::Failed(_) | Attempt::Moot => {}
     }
     outcome
 }

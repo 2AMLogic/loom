@@ -298,8 +298,13 @@ fn post_comment_gh(
             log::warn!(
                 "forge_comment: GraphQL addComment fallback on {nwo}#{number} also failed: {graphql_error}"
             );
-            // The REST error is the one the caller's log should carry: it
-            // names the rate limit the operator has to wait out.
+            // #18046: a fallback the hold turned away must say so, or the
+            // caller cannot keep the write.
+            if crate::gh_invocation::owed::held_wait(&graphql_error).is_some() {
+                return Err(format!("{graphql_error} (GraphQL fallback after: {rest_error})"));
+            }
+            // Otherwise the REST error is the one the caller's log should
+            // carry: it names the rate limit the operator has to wait out.
             Err(rest_error)
         }
     }
