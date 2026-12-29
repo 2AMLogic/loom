@@ -957,8 +957,8 @@ only when an App-authored record like this names its session and runtime.
   hysteresis. No answer — fleet mode off, fallback, a captain in its grace
   window, a captain from before the read (`404`) — leaves the lease comment
   the evidence. `claim-staleness.sh`'s `forge claim-liveness` still reads
-  the forge alone. The contract is §5.7 of
-  [`fleet-captain-dispatch.md`](../../docs/design/fleet-captain-dispatch.md).
+  the forge alone. The contract is §5.7 of the Loom repository's
+  `docs/design/fleet-captain-dispatch.md`, which this file is not installed with.
 - **Renewal** is a detached `lease pr renew-loop`, one per
   `(repo, host, sweep#pr-<role>, pr)` through the issue renewer's ownership
   store (#10229). Every 300 s (`SWEEP_LEASE_RENEW_INTERVAL_SECS`) it makes one
