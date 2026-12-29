@@ -10,7 +10,9 @@ pub(crate) mod no_progress;
 pub(crate) mod pid_identity;
 pub(crate) mod pr_park;
 mod run_dir_end;
+mod tree_end;
 pub(crate) use group_drain::{GroupDrain, PendingGroupReap};
+use tree_end::{end_leader_tree, signal_sweep_pid};
 
 // ============================================================================
 // Constants
@@ -381,26 +383,6 @@ pub(crate) fn send_signal(_pid: u32, _sig: i32) -> bool {
     false
 }
 
-/// Single-PID delivery, for a sweep with no usable process group. On Linux
-/// the pid may be a step supervisor (#17984), which cannot catch SIGKILL:
-/// that signal takes its whole tree, the shared `sccache` server aside, and
-/// returns once it has ended. A TERM the supervisor forwards itself.
-fn signal_sweep_pid(pid: u32, sig: i32) -> bool {
-    #[cfg(target_os = "linux")]
-    if sig == libc::SIGKILL {
-        return i32::try_from(pid).is_ok_and(|pid| {
-            crate::subreaper::kill_tree(pid, |pid| {
-                std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
-                    environ
-                        .split(|byte| *byte == 0)
-                        .any(|entry| entry.starts_with(b"SCCACHE_START_SERVER="))
-                })
-            })
-        });
-    }
-    send_signal(pid, sig)
-}
-
 /// Send a signal to the entire process GROUP led by `pgid` (Issue #3800).
 ///
 /// POSIX `kill(-pgid, sig)` delivers `sig` to every process in the group
@@ -558,6 +540,11 @@ impl SweepRegistry {
                  Falling back to single-PID delivery to pid {pid} (#4980)."
             );
             return signal_sweep_pid(pid, sig);
+        }
+        // A group SIGKILL also ends a step supervisor (#17984), so what it
+        // owns outside the group has to end first.
+        if sig == 9 && !end_leader_tree(pid, pgid) {
+            return false;
         }
         send_group_signal(pgid, sig)
     }
@@ -732,6 +719,14 @@ impl SweepRegistry {
             false
         } else {
             let killed = self.signal_sweep(sweep_id, pid, 9);
+            if !killed && self.keep_unfinished_cancel(sweep_id, pid) {
+                return CancelOutcome {
+                    sweep_id: sweep_id.to_string(),
+                    pid,
+                    sigkill_sent: true,
+                    was_running: true,
+                };
+            }
             if !killed {
                 log::warn!("cancel_sweep: SIGKILL to pid {pid} also failed");
             }
@@ -945,6 +940,7 @@ impl SweepRegistry {
     fn reap_once_impl(&mut self, defer_resume_poll: bool) -> ReapOnceOutcome {
         let mut changes = 0usize;
         let mut pending_resumes: Vec<PendingResumeDispatch> = Vec::new();
+        self.retry_unfinished_cancels();
 
         // Insta-crash quarantine TTL (#3939): release any issue whose quarantine
         // has aged past the configured window before this tick's work. Cheap

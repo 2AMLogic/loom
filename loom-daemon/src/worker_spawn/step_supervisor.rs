@@ -27,16 +27,17 @@
 //! |---|---|
 //! | running | adopted by the step's supervisor the moment its launching process exits; its parent belongs to the step, never to the user manager |
 //! | normal exit | once the harness has exited: TERM, then KILL after the grace. The step is reported exited only once they are gone (`defaults/docs/long-running-compute.md`: nothing a step starts may outlive it) |
-//! | cancellation | one TERM each: a TERM to the group is forwarded only outside it, a TERM to the launcher alone to every descendant. After the grace, KILL ends what is outside both the group and the harness's tree; the rest once the harness has exited |
+//! | cancellation | one TERM each: a TERM to the group is forwarded only outside it, a TERM to the launcher alone to every descendant, and neither below a nested supervisor, which forwards to its own. After the grace, KILL ends what is outside both the group and the harness's tree; the rest once the harness has exited |
 //!
 //! Limits, stated plainly:
 //!
 //! * The harness, what is below it and its process group are never killed
 //!   here while it runs: it may be waiting on them, and the daemon's cancel
-//!   grace decides when the group is SIGKILLed. That KILL ends the supervisor
-//!   with it, so what ignored TERM outside the group is then adopted by the
-//!   user manager, as before — the agent-residue reaper's scope stop is the
-//!   backstop.
+//!   grace decides when they are.
+//! * A group SIGKILL ends the supervisor, so the registry ends the leader's
+//!   tree first ([`crate::subreaper::kill_tree`]) and keeps the claim if it
+//!   cannot. A group SIGKILL from anyone else leaves what is outside the
+//!   group to the user manager.
 //! * A group TERM and a TERM to the launcher alone look the same to their
 //!   receiver. A *witness*, a child in the step's group with every signal
 //!   blocked, tells them apart: only a group signal is left pending on it.
@@ -187,7 +188,7 @@ mod linux {
                         libc::_exit(0);
                     }
                     // Not `loom-daemon`, so a by-name signal does not hit it.
-                    libc::prctl(libc::PR_SET_NAME, c"loom-step-wit".as_ptr());
+                    libc::prctl(libc::PR_SET_NAME, WITNESS_NAME.as_ptr());
                     // Hold none of the step's pipes or sockets open.
                     libc::syscall(libc::SYS_close_range, 0_u32, u32::MAX, 0_u32);
                     loop {
@@ -203,9 +204,9 @@ mod linux {
             }
         }
 
-        /// Whether a TERM is pending on the witness. Unreadable means no, so
+        /// Whether `signal` is pending on the witness. Unreadable means no, so
         /// that the harness is told rather than missed.
-        fn saw_term(&self) -> bool {
+        fn saw(&self, signal: i32) -> bool {
             std::thread::sleep(DELIVERY);
             let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", self.0)) else {
                 return false;
@@ -217,7 +218,7 @@ mod linux {
                         .or_else(|| line.strip_prefix("ShdPnd:"))
                 })
                 .filter_map(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-                .any(|mask| mask & (1 << (libc::SIGTERM - 1)) != 0)
+                .any(|mask| mask & (1 << (signal - 1)) != 0)
         }
     }
 
@@ -238,7 +239,14 @@ mod linux {
         spare: Option<PathBuf>,
         grace: Duration,
         witness: Witness,
+        /// The same for INT, replaced once it has seen one: a pending signal
+        /// stays pending, and each INT is judged on its own.
+        interrupts: Witness,
     }
+
+    /// The name a witness runs under. It also marks its parent as a step
+    /// supervisor to any supervisor further up.
+    const WITNESS_NAME: &std::ffi::CStr = c"loom-step-wit";
 
     impl Supervisor {
         pub(super) fn arm(spare: Option<PathBuf>) -> Result<Self> {
@@ -275,6 +283,7 @@ mod linux {
                 spare: spare.and_then(|path| resolve(&path)),
                 grace: grace(),
                 witness: Witness::start().context("cannot start the signal witness (#17984)")?,
+                interrupts: Witness::start().context("cannot start the signal witness (#17984)")?,
             })
         }
 
@@ -286,7 +295,7 @@ mod linux {
             std::process::exit(status);
         }
 
-        fn serve(self, root: Child, on_exit: impl FnOnce()) -> Result<i32> {
+        fn serve(mut self, root: Child, on_exit: impl FnOnce()) -> Result<i32> {
             #[allow(clippy::cast_possible_wrap)]
             let root_pid = root.id() as i32;
             // The handle is never waited on: every child, the root included,
@@ -309,14 +318,21 @@ mod linux {
                 if drained {
                     break;
                 }
-                // An INT from elsewhere than the terminal goes to the harness
-                // alone and starts no teardown.
-                if INTERRUPT.swap(0, Ordering::Relaxed) != 0
-                    && status.is_none()
-                    && !terminal_foreground()
-                {
-                    // SAFETY: `root_pid` is unreaped, so the pid is still the harness's.
-                    unsafe { libc::kill(root_pid, libc::SIGINT) };
+                // An INT starts no teardown. One the harness has not had from
+                // the terminal or its group is forwarded to it alone.
+                if INTERRUPT.swap(0, Ordering::Relaxed) != 0 && status.is_none() {
+                    let group = self.interrupts.saw(libc::SIGINT);
+                    if group {
+                        if let Ok(next) = Witness::start() {
+                            self.interrupts = next;
+                        }
+                    }
+                    // SAFETY: getpgid and getpgrp only read process groups.
+                    let delivered = group && unsafe { libc::getpgid(root_pid) == libc::getpgrp() };
+                    if !delivered && !terminal_foreground() {
+                        // SAFETY: `root_pid` is unreaped, so the pid is still the harness's.
+                        unsafe { libc::kill(root_pid, libc::SIGINT) };
+                    }
                 }
                 let stop = STOP.load(Ordering::Relaxed);
                 match stopping {
@@ -324,12 +340,16 @@ mod linux {
                     // harness exited: whatever is left is told to stop.
                     None if stop != 0 || status.is_some() => {
                         // SAFETY: getpgrp only reads this process's group.
-                        let already_signalled_group = (stop == TERM && self.witness.saw_term())
-                            .then(|| unsafe { libc::getpgrp() });
+                        let already_signalled_group = (stop == TERM
+                            && self.witness.saw(libc::SIGTERM))
+                        .then(|| unsafe { libc::getpgrp() });
+                        // A nested supervisor forwards to its own tree.
+                        let nested = below_nested_supervisors()?;
                         self.signal_tree(libc::SIGTERM, |pid| {
                             // SAFETY: getpgid only reads the process's group.
-                            already_signalled_group
-                                .is_some_and(|pgid| unsafe { libc::getpgid(pid) } == pgid)
+                            nested.contains(&pid)
+                                || already_signalled_group
+                                    .is_some_and(|pgid| unsafe { libc::getpgid(pid) } == pgid)
                         })?;
                         // A stopped process acts on the signal only once resumed.
                         self.signal_tree(libc::SIGCONT, |_| false)?;
@@ -404,7 +424,7 @@ mod linux {
         /// `SCCACHE_START_SERVER` in its environment.
         fn spared(&self, pid: i32) -> bool {
             // The witness is the supervisor's own, not the step's.
-            if pid == self.witness.0 {
+            if pid == self.witness.0 || pid == self.interrupts.0 {
                 return true;
             }
             self.spare.as_ref().is_some_and(|exe| {
@@ -417,6 +437,22 @@ mod linux {
                     })
             })
         }
+    }
+
+    /// Everything below a step supervisor that is itself below this one.
+    fn below_nested_supervisors() -> Result<Vec<i32>> {
+        let parents = parent_table()?;
+        let own = i32::try_from(std::process::id()).unwrap_or_default();
+        let name = WITNESS_NAME.to_bytes();
+        Ok(parents
+            .iter()
+            .filter(|(pid, parent)| {
+                **parent != own
+                    && std::fs::read(format!("/proc/{pid}/comm"))
+                        .is_ok_and(|comm| comm.trim_ascii_end() == name)
+            })
+            .flat_map(|(_, supervisor)| below(*supervisor, &parents))
+            .collect())
     }
 
     /// The executable `wrapper` runs: a bare name is found on `PATH`, as
