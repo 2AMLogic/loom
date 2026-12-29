@@ -177,6 +177,8 @@
 //! issue is left as found — never reopened and held on a host fault — and
 //! a hold whose notice cannot be posted is not applied at all.
 
+pub mod ac_route;
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -433,7 +435,8 @@ pub fn incomplete_record_expired(observed_at: &str, now: &str) -> bool {
 /// way Champion's own marker grep works (content, not trust — a copied marker
 /// can only make the pass skip a comment, never post a second one):
 ///
-/// - the AC-hold notice: its full `<!-- champion:ac-hold pr=P sha=H -->`
+/// - the AC-hold notice and the AC return / triage notices (#18044): their
+///   full `<!-- champion:ac-hold pr=P sha=H -->` or `<!-- loom:ac-route … -->`
 ///   marker line, byte-for-byte;
 /// - `## Partial Increment Merged…` / `## Premature Auto-Close Reverted`:
 ///   the heading plus the `PR #N` token, so two different PRs merging
@@ -465,7 +468,10 @@ enum DedupeKey {
 fn dedupe_key(body: &str) -> Option<DedupeKey> {
     if let Some(marker) = body
         .lines()
-        .find(|l| l.trim_start().starts_with("<!-- champion:ac-hold "))
+        .find(|l| {
+            let l = l.trim_start();
+            l.starts_with("<!-- champion:ac-hold ") || l.starts_with("<!-- loom:ac-route ")
+        })
         .map(str::trim)
     {
         return Some(DedupeKey::Marker(marker.to_string()));
@@ -570,6 +576,9 @@ pub trait Forge {
     fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close;
     /// `gh issue edit <n> --add-label <label>`; true on ok.
     fn add_label(&self, repo: &str, issue: &str, label: &str) -> bool;
+    /// Whether the issue's author clears the automatic-promotion gate
+    /// (`forge promotion-author`, #10827); false when it cannot be read.
+    fn author_trusted(&self, repo: &str, issue: &str) -> bool;
 }
 
 /// Adapt a [`Forge`] into the [`bookkeeping::Host`] the retired passes take,
@@ -908,6 +917,11 @@ pub fn run_pass(
             ),
         }
     }
+    // Returned steps are checked before any new one is routed, so a step is
+    // never judged on the reads of the tick that returned it (#18044).
+    if ac_gate_on {
+        ac_route::enforce_pass_limit(f, store, &is_suppressed);
+    }
     // An unreadable listing no longer ends the pass: recorded merges still
     // retry below, since a record is self-sufficient.
     let pulls = f.merged_pulls().unwrap_or_default();
@@ -1021,7 +1035,7 @@ fn process(
 
     if !rec.done.iter().any(|d| d == CLOSE_CHECK) {
         let mut out = Vec::new();
-        if close_check(f, rec, &targets, ac_gate_on, &mut out) {
+        if close_check(f, store, rec, &targets, ac_gate_on, &mut out) {
             log_records(rec, &out);
             rec.mark(CLOSE_CHECK);
             let _ = store.store(rec);
@@ -1225,6 +1239,7 @@ fn partial_reset_observed(
 /// applied is left for a later tick rather than lost or applied blind.
 fn close_check(
     f: &impl Forge,
+    store: &RecordStore,
     rec: &MergeRecord,
     targets: &str,
     ac_gate_on: bool,
@@ -1247,9 +1262,10 @@ fn close_check(
         }
 
         if ac_gate_on {
+            let trusted = f.trusted_evidence(&rec.repo, n, false);
             let mut evidence = String::new();
-            for body in f.trusted_evidence(&rec.repo, n, false) {
-                evidence.push_str(&body);
+            for body in &trusted {
+                evidence.push_str(body);
                 evidence.push('\n');
             }
             for body in f.trusted_evidence(&rec.repo, rec.pr, true) {
@@ -1276,7 +1292,15 @@ fn close_check(
                 continue;
             }
             if let Some(hold) = AcHold::from_rc(rc) {
-                if !hold_for_unverified_ac(f, rec, &n_s, &view, hold, &report, out) {
+                let unmet = ac_route::Unmet {
+                    rec,
+                    issue: &n_s,
+                    issue_json: &issue_json,
+                    hold,
+                    report: &report,
+                    trusted: &trusted,
+                };
+                if !ac_route::route_unmet(f, store, &unmet, out) {
                     complete = false;
                 }
                 continue;
@@ -1480,7 +1504,8 @@ impl AcHold {
     }
 }
 
-/// The out-of-band AC hold (#6883): post the marker-idempotent notice, reopen
+/// The out-of-band AC hold (#6883), the route of a criterion that needs a
+/// person ([`ac_route`], #18044): post the marker-idempotent notice, reopen
 /// if the merge already closed the issue, then add `loom:operator`.
 ///
 /// The notice comes first and gates the rest (#17154): a hold whose reason is
@@ -1496,7 +1521,11 @@ impl AcHold {
 /// the label are applied on every pass that reaches the hold; only the
 /// comment is skipped.
 ///
+/// `why` says why a criterion that would otherwise be routed to a worker or
+/// the Curator is held.
+///
 /// Returns false when the notice did not post and nothing was held.
+#[allow(clippy::too_many_arguments)]
 fn hold_for_unverified_ac(
     f: &impl Forge,
     rec: &MergeRecord,
@@ -1504,9 +1533,11 @@ fn hold_for_unverified_ac(
     view: &IssueView,
     hold: AcHold,
     report: &str,
+    why: Option<&str>,
     out: &mut Vec<bookkeeping::Record>,
 ) -> bool {
     let reason = hold.reason(rec);
+    let why = why.map_or_else(String::new, |w| format!("**Held for a person because** {w}.\n\n"));
     let quoted = report
         .lines()
         .filter_map(|l| {
@@ -1518,7 +1549,7 @@ fn hold_for_unverified_ac(
     let body = format!(
         "{marker}\n**Loom is holding this issue open.** PR #{pr} merged, but this issue's own \
          acceptance criteria include a step that CI structurally cannot perform, and {reason}.\n\
-         \nUnmet criteria:\n\n{quoted}\nA green suite is not evidence for these — merging proves \
+         \n{why}Unmet criteria:\n\n{quoted}\nA green suite is not evidence for these — merging proves \
          the criteria CI can check, not a live-source, real-run, or over-time observation. See \
          `champion-pr-merge.md` → \"Out-of-Band Acceptance-Criteria Gate\" (#6883).\n\n**To clear \
          this**: perform the step, then post a comment on this issue (or on PR #{pr}) saying what \
@@ -1883,6 +1914,13 @@ impl Forge for GhForge<'_> {
             ]),
         )
         .is_ok_and(|o| o.status.success())
+    }
+
+    fn author_trusted(&self, repo: &str, issue: &str) -> bool {
+        issue.parse().is_ok_and(|n| {
+            crate::cli::promotion_author_gate(self.root, repo, n)
+                == crate::promotion_author::Gate::Trusted
+        })
     }
 }
 

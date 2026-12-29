@@ -700,3 +700,23 @@ mod write_permit {
         }
     }
 }
+
+#[test]
+fn base_change_during_backoff_needs_a_new_file_decision() {
+    let mut inputs = default_inputs();
+    inputs.checked_base = Some(("main".into(), "abc".into()));
+    let original = r#"{"base":{"ref":"main","sha":"abc"}}"#;
+    for changed in [
+        r#"{"base":{"ref":"other","sha":"abc"}}"#,
+        r#"{"base":{"ref":"main","sha":"def"}}"#,
+        "{}",
+    ] {
+        let host = FakeHost::new(
+            vec![err_call(b"Base branch was modified")],
+            vec![original, original, changed],
+        );
+        let result = execute(&inputs, &host);
+        assert!(matches!(result.outcome, Outcome::ComparisonChanged { .. }), "{result:?}");
+        assert_eq!(host.merge_calls.borrow().len(), 1);
+    }
+}

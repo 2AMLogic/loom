@@ -179,6 +179,9 @@ const TABLE: &[(&str, Reloadability)] = &[
     // `forge_read_pool` (`resolve_effective_config` per read).
     ("forge.githubApp", Reloadability::Live),
     ("forge.githubAppReadPool", Reloadability::Live),
+    // Both agent_gh::worker_comment and forge_write_worker::gate (used by
+    // try_comment and try_create_issue) call Settings::resolve per command.
+    ("forge.writeWorker", Reloadability::Live),
     // `safehouse::resolve_config` is called once by
     // `WorkspacePool::start_merge_reporter` at start, and the reporter it
     // builds is held for the process.
@@ -194,6 +197,9 @@ const TABLE: &[(&str, Reloadability)] = &[
     // No `loom-daemon` process reads it: ratification keys are consumed by
     // the branch-update/sign-off scripts, fresh on each invocation.
     ("ratification", Reloadability::Live),
+    // role_runner::ratification_lane::tick_inner resolves the effective config
+    // before checking enabled or reading the reviewer instruction pins.
+    ("ratificationLane", Reloadability::Live),
 ];
 
 /// A path with any `_`-prefixed segment is an annotation (`fleet._sync_note`),
@@ -321,11 +327,17 @@ mod tests {
             ("autonomous.operatorPriority.propagate", Live),
             ("runtimes.default", Live),
             ("forge.gateway", RestartRequired),
+            ("forge.unlisted", RestartRequired),
+            ("forge.writeWorker", Live),
+            ("forge.writeWorker.enabled", Live),
+            ("forge.writeWorker.createLabels", Live),
             ("forge.githubApp.mintTimeoutSeconds", Live),
             ("forge.githubAppReadPool", Live),
             ("safehouse.enabled", RestartRequired),
             ("codesign.identity", Live),
             ("ratification.key", Live),
+            ("ratificationLane", Live),
+            ("ratificationLane.ee.commit", Live),
         ] {
             assert_eq!(classify(path), want, "{path}");
             let block = path.split('.').next().unwrap();

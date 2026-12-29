@@ -416,28 +416,10 @@ pub(crate) fn may_write(repo: Option<String>) -> Result<()> {
 /// verdict token, then the one-time notice body when the issue is held. Exits 1
 /// when the issue could not be read, so a caller cannot take silence for trust.
 pub(crate) fn promotion_author(number: u64, repo: Option<&str>) -> Result<()> {
-    use crate::promotion_author::{classify, notice_body};
+    use crate::promotion_author::notice_body;
     let root = workspace();
     let repo = repo.unwrap_or("{owner}/{repo}");
-    let issue =
-        crate::comment_trust::records::fetch_issue_object(repo, &number.to_string(), &root, false);
-    let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut gate = classify(&policy, issue.as_ref());
-    if matches!(gate, crate::promotion_author::Gate::Untrusted(_)) {
-        // #13578: a human maintainer's earlier `loom:issue` is a durable
-        // adoption. Any read failure keeps the verdict above (fail closed). A
-        // withdrawal of the label, or an edit of the body by a non-trusted
-        // editor since the adoption, ends it. The reads below need the real
-        // `owner/name`: GraphQL does not expand the `gh` placeholder.
-        let adopted = issue
-            .as_ref()
-            .and_then(|i| real_repo(repo, i))
-            .and_then(|real| adopter(&policy, &real, number, &root));
-        if let Some(who) = adopted {
-            eprintln!("promotion-author: adopted by {who} (maintainer `labeled loom:issue`)");
-            gate = crate::promotion_author::Gate::Trusted;
-        }
-    }
+    let (gate, issue, policy) = evaluate_author_gate(&root, repo, number);
     println!("{}", gate.token());
     let text = |key: &str| {
         issue
@@ -459,6 +441,43 @@ pub(crate) fn promotion_author(number: u64, repo: Option<&str>) -> Result<()> {
         std::process::exit(1)
     }
     Ok(())
+}
+
+/// The verdict of `forge promotion-author` for issue `number`, for the daemon's
+/// own automatic promotions (#18044).
+pub(crate) fn promotion_author_gate(
+    root: &Path,
+    repo: &str,
+    number: u64,
+) -> crate::promotion_author::Gate {
+    evaluate_author_gate(root, repo, number).0
+}
+
+fn evaluate_author_gate(
+    root: &Path,
+    repo: &str,
+    number: u64,
+) -> (crate::promotion_author::Gate, Option<Value>, crate::comment_trust::TrustPolicy) {
+    let issue =
+        crate::comment_trust::records::fetch_issue_object(repo, &number.to_string(), root, false);
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    let mut gate = crate::promotion_author::classify(&policy, issue.as_ref());
+    if matches!(gate, crate::promotion_author::Gate::Untrusted(_)) {
+        // #13578: a human maintainer's earlier `loom:issue` is a durable
+        // adoption. Any read failure keeps the verdict above (fail closed). A
+        // withdrawal of the label, or an edit of the body by a non-trusted
+        // editor since the adoption, ends it. The reads below need the real
+        // `owner/name`: GraphQL does not expand the `gh` placeholder.
+        let adopted = issue
+            .as_ref()
+            .and_then(|i| real_repo(repo, i))
+            .and_then(|real| adopter(&policy, &real, number, root));
+        if let Some(who) = adopted {
+            eprintln!("promotion-author: adopted by {who} (maintainer `labeled loom:issue`)");
+            gate = crate::promotion_author::Gate::Trusted;
+        }
+    }
+    (gate, issue, policy)
 }
 
 /// The real `owner/name` the issue was read from: `repo` itself when it is

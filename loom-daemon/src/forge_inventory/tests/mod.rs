@@ -716,6 +716,7 @@ fn the_scanner_scope_excludes_mirrors_fixtures_and_prohibitions() {
     assert!(gate::is_excluded("loom-daemon/src/merge_pr/tests.rs"));
     // A guard that recognises `gh pr merge` in order to DENY it is not a caller.
     assert!(gate::is_excluded("defaults/hooks/guard-destructive-gh.sh"));
+    assert!(gate::is_excluded("loom-daemon/src/agent_gh/guard.rs"));
     assert!(!gate::is_excluded("defaults/scripts/merge-pr.sh"));
 }
 

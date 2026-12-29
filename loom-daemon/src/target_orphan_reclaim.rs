@@ -18,6 +18,10 @@
 //!   enough outside the repo: a human's `~/.cache/cargo-target-shared` is
 //!   theirs.
 //!
+//! A third kind is scanned beside the checkout: step scratch dirs
+//! ([`crate::step_scratch`], #18035) whose step ended while no daemon saw it.
+//! They carry the run dirs' owner marker and pass the same gates.
+//!
 //! Out of scope: Claude Code session scratchpads and `$TMPDIR/opencode/*`
 //! clones. Neither has a stable prefix this module could match without also
 //! matching things that are not build output.
@@ -245,6 +249,9 @@ pub enum RootScope {
     /// A directory other users and other tools also write to (`/tmp`,
     /// `$TMPDIR`, `~/.cache`). A child must be owned by this process's euid.
     Shared,
+    /// This repo's step-scratch root, beside the checkout (#18035). The root
+    /// and its children must be real directories owned by this user.
+    StepScratch,
 }
 
 /// Which child names under a [`ScanRoot`] are candidates.
@@ -259,6 +266,12 @@ pub enum NameMatcher {
     /// Any of these prefixes followed by an agent-shaped suffix
     /// ([`is_agent_shaped`]). For the shared roots.
     AgentShaped(Vec<&'static str>),
+    /// A step's scratch dir, `<pid>-<secs>`, with the owner marker.
+    StepScratch {
+        /// The workspace keeps step output: wait the max age, not the
+        /// dead-owner grace.
+        keep_until_max_age: bool,
+    },
 }
 
 /// Whether `suffix` (what follows a `cargo-target-` / `loom-target-` prefix)
@@ -308,6 +321,7 @@ impl NameMatcher {
             Self::AgentShaped(prefixes) => prefixes
                 .iter()
                 .any(|p| name.strip_prefix(p).is_some_and(is_agent_shaped)),
+            Self::StepScratch { .. } => crate::step_scratch::is_step_dir_name(name),
         }
     }
 }
@@ -317,8 +331,11 @@ impl ScanRoot {
     #[must_use]
     pub fn gates(&self) -> RootGates {
         RootGates {
-            require_owner_marker: self.matcher == NameMatcher::RunDir,
-            require_own_uid: self.scope == RootScope::Shared,
+            require_owner_marker: matches!(
+                self.matcher,
+                NameMatcher::RunDir | NameMatcher::StepScratch { .. }
+            ),
+            require_own_uid: self.scope != RootScope::Repo,
         }
     }
 }
@@ -339,10 +356,14 @@ pub struct RootGates {
 /// just the last) and its canonical path is inside the canonical repo root.
 /// `Err` carries why; a root that does not exist is `Err` too, and silent.
 pub fn vet_root(repo_root: &Path, root: &ScanRoot) -> Result<(), String> {
-    if root.scope == RootScope::Shared {
-        return Ok(());
+    match root.scope {
+        RootScope::Shared => Ok(()),
+        RootScope::Repo => vet_path_inside(repo_root, &root.dir),
+        RootScope::StepScratch => match std::fs::symlink_metadata(&root.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(MISSING_ROOT.to_string()),
+            _ => crate::step_scratch::vet_root(&root.dir),
+        },
     }
-    vet_path_inside(repo_root, &root.dir)
 }
 
 /// [`vet_root`]'s check for a root inside the repo, for any `dir` under any
@@ -738,6 +759,15 @@ pub fn run_with(
             continue;
         }
         let gates = root.gates();
+        let ages = match root.matcher {
+            NameMatcher::StepScratch {
+                keep_until_max_age: true,
+            } => AgeGates {
+                dead_owner_grace_secs: ages.max_age_secs,
+                ..ages
+            },
+            _ => ages,
+        };
         let Ok(entries) = std::fs::read_dir(&root.dir) else {
             continue;
         };
@@ -761,6 +791,9 @@ pub fn run_with(
                 } else {
                     std::fs::remove_dir_all(&candidate.path)
                 };
+                if removed.is_ok() && matches!(root.matcher, NameMatcher::StepScratch { .. }) {
+                    crate::step_scratch::unlink(&candidate.path);
+                }
                 match removed {
                     Ok(()) => report.removed.push(candidate.clone()),
                     Err(e) => report.failed.push((candidate.path.clone(), e.to_string())),
@@ -833,6 +866,21 @@ pub fn run_scoped(
     }
     if run_dirs_only {
         roots.retain(|r| r.matcher == NameMatcher::RunDir);
+    }
+    // #18035: per repo, so safe in a test too; marker-gated like the run dirs,
+    // so part of the cheap pass.
+    if let Some(dir) = crate::step_scratch::root_for(repo_root) {
+        roots.push(ScanRoot {
+            dir,
+            matcher: NameMatcher::StepScratch {
+                keep_until_max_age: !crate::step_scratch::removal_enabled(repo_root),
+            },
+            scope: RootScope::StepScratch,
+        });
+    }
+    // Host-wide, and a unit test stays off the real `/tmp`.
+    if !dry_run && !cfg!(test) {
+        crate::step_scratch::prune_dangling_links();
     }
     let protected = host_configured_target_dirs(repo_root);
     let live_issues = crate::worktree_ops::liveness::active_spawn_loop_issues(repo_root);

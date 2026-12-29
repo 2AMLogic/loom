@@ -1974,8 +1974,8 @@ workspace's default branch (never the working tree) and classifies it:
 
 | State | Meaning | What the pass does |
 |---|---|---|
-| `W0` | the installed files equal this daemon's payload | nothing |
-| `W1` | compatible, but the files differ | tries the claim |
+| `W0` | nothing is owed: the installed files equal this daemon's payload, and the recorded `requires_daemon` covers the payload's | nothing |
+| `W1` | compatible, and a write is owed: the files differ, or only `requires_daemon` is below the payload's | tries the claim |
 | `W3` | too old for this daemon or the floor, and the files differ | as `W1`, first. Dispatch is held only if nothing vouches for the files (see "Dispatch holds") |
 | `W4` | the installed files need a newer daemon, or record a version that cannot be ordered | reports only |
 | `repo-ahead` | installed by a newer daemon, and still compatible with this one | reports only |
@@ -1994,10 +1994,32 @@ workspace's default branch (never the working tree) and classifies it:
   over it either way; `install.sh --link` repairs it. Its marker holds no
   dispatch; a checkout whose links dangle on this host is still held
   `link-root-missing` (#16408, see "Dispatch holds").
-- **An empty payload diff is `W0`, whatever the stamp says.** A resync that
-  changes no installed file writes nothing, so a daemon-only release makes no
-  claim and no commit, and a stamp that is old or lacks `requires_daemon` over
-  matching files is left alone.
+- **Matching files and a sufficient floor are `W0` once any pending resync
+  is complete.** A daemon-only release makes no claim or commit for that
+  workspace. An old `loom_version` over matching files stays in place.
+- **The floor travels with the files (#17974).** The one field a resync
+  writes over matching files is `requires_daemon`. Installed files that equal
+  the payload need exactly the payload's
+  [`REQUIRES_DAEMON`](release-cadence.md#compatibility-contract-10716),
+  whoever wrote the stamp: a workspace copied together with a stale floor, or
+  stamped by a resync that predates the contract (no `requires_daemon` at
+  all), is otherwise `W0` for good while a daemon between the recorded floor
+  and the payload's can clear the compatibility check and be dispatched into
+  files it cannot run, a possible cause of #17966. When no installed file
+  differs, no payload tree is held and the recorded floor is absent or below the
+  payload's, the workspace is `W1` and the pass makes one metadata-only
+  commit: `requires_daemon` is raised to the payload's, no installed file is
+  touched, and any retired manifest entries are pruned in the same commit.
+  The version stamp advances only when completing an interrupted resync.
+  The next pass finds nothing owed. A floor above the payload's is the
+  repo's own claim and stays. Check mode names the repair and writes
+  nothing. The repair is never a hold on this host, whose payload the files
+  already are; it holds daemons *below* the floor. The one gap: a repo whose
+  ignore rules exclude a payload file that differs from the payload has a
+  non-empty diff and no floor repair until that file matches again. Where the
+  default branch refuses a direct push, the repair is proposed from
+  `chore/loom-resync-v<version>-floor`, so a branch left behind by a squash
+  merge never blocks that version's file resync.
 - **Never a downgrade.** `W4` and `repo-ahead` are never claimed or written.
   `W4` holds dispatch and asks for a host roll; `repo-ahead` does neither,
   except that an interrupted resync to a newer release is held (and asks for
@@ -2041,6 +2063,7 @@ cannot work with this daemon. The checkout copy is
 | installed by a newer daemon, `requires_daemon` at or below this one (`repo-ahead`) | not held | | no |
 | a linked consumer (metadata `"mode": "linked"`, #16392): its files are the host's, not this payload's, and no resync of this daemon's would ever clear a hold on it. Its links are judged first (`link-root-missing`, above) | not held by its metadata, layout intact or not | | no |
 | compatible, or a resync owed (no `requires_daemon`) | not held | | no |
+| files equal to the payload and `requires_daemon` below it (`W1`, the floor repair of #17974 is owed) | not held: this daemon runs these files; the floor it raises holds daemons below it | | no |
 | could not be read this pass | the previous verdict stands | | as before |
 
 - **`maintain-only` is the operator's hold (#11186).** A workspace whose
@@ -2285,7 +2308,11 @@ The record is the default branch itself: the last 300 commits are searched for
 `Loom-Resync-Version`. A workspace that is stale again at a version it was
 already resynced to is left alone, reported as `resync-loop`, and alerted once.
 The next release resyncs it. There is no wait between resyncs to different
-versions: a host never installs a version older than the repo's.
+versions: a host never installs a version older than the repo's. The floor
+repair (#17974) is bound the same way, once per version: its commit carries
+`Loom-Resync-Floor` as well, a stamp put back by hand is not repaired again
+at that version, and the version's file resync is still made after it, since
+the floor commit installed no file.
 
 | Outcome | Result |
 |---|---|
@@ -2313,12 +2340,15 @@ does that.
 One table in the daemon (`loom-daemon/src/init/payload/surfaces.rs`) names every
 surface. All of them are diffed against the default branch together, so a
 release that changes none of them makes no claim and no commit in any repo, and
-a second resync at the same release writes nothing.
+a second resync at the same release writes nothing. The one exception is the
+recorded floor (#17974, under "Workspace resync"): a workspace whose
+`requires_daemon` is below what those unchanged files need gets one
+metadata-only commit, and nothing more at that release.
 
 | Surface | Rule |
 |---|---|
 | `.loom/{roles,scripts,hooks,docs,runtimes}/`, `.loom/bin/`, `.loom/README.md`, `.loom/pricing.json`, `.loom/biome.jsonc`, `.claude/commands/loom/` | the installer's own payload step: written, and removed only when `installed_files` lists the file |
-| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A marker-carrying skill the release no longer generates is removed |
+| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A skill the release no longer generates is removed only when the marker is a whole line right after its closed frontmatter (#17962) |
 | `.claude/README.md`, `.github/CONFIGURATION.md` | copied, only when the repo already has the file |
 | `.claude/biome.jsonc` | copied, created when absent |
 | `.claude/agents/<name>.md` | each shipped file copied, only when the repo has a real `.claude/agents/` directory (#11033). A symlinked one (this repo's dogfood link) is left alone; a file the release does not ship is the repo's |
@@ -2337,10 +2367,11 @@ form the shell resync accepts (`.agents/skills/loom-<name>/SKILL.md` or
 directory, is left alone. A file the repo's ignore rules exclude is never
 committed.
 
-Removing a dropped skill is something only the daemon resync does (the shell
-resync never removes one), and it goes by the marker, not by who wrote the
-file: a copy of a Loom skill kept under another `loom-<name>/` directory with
-the marker line still in it is removed on the next resync. To keep a customised
+Both the daemon resync and the shell resync remove a dropped skill, and each
+goes by the marker, not by who wrote the file: a copy of a Loom skill kept
+under another `loom-<name>/` directory with the marker line still right after
+its frontmatter is removed on the next resync. A file that only quotes the
+marker, in a fence or mid-line, is kept (#17962). To keep a customised
 skill, detach it: delete the `<!-- loom-managed-skill -->` line from its
 `SKILL.md` (or pin the path). Loom then never writes or removes it.
 
@@ -2437,7 +2468,11 @@ non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
 other outcome keeps the `loom:review-requested` lane: a differing byte, a
 rename, a removal that is not a retirement (next paragraph), an unmapped file
 or one outside the install set, or a path pinned in `.loom/resync-ignore` at
-the PR head (or an unreadable pin file). The
+the PR head or at the target branch's live tip (or an unreadable pin file or
+tip, or a tip that moves during the proof, or a PR retargeted during it). The
+landing re-reads head, destination branch and tip immediately before the merge,
+which itself enforces only the head. A changed path holding a tab or newline
+also keeps the review lane. The
 Repo Skills kind still refuses gate paths. Since operator ruling 2026-11-17
 (#13982) Champion's non-strict `forge resync-waiver` proof applies the same
 gate rule as the strict proof: byte-identical merge-gate, role and skill files
@@ -2450,15 +2485,14 @@ the non-strict proof still byte-checks only the kept set. `forge resync-waiver
 the same fields and `retired_removed`.
 
 A **removal** lands on the strict proof only as a retirement the installer
-itself makes (#16535), and only for the Loom kind. Two installer mechanisms
+itself makes (#16535), and only for the Loom kind. Every "PR base" read below
+is of the target branch's live tip, not the base SHA the PR reports. Two installer mechanisms
 retire files: `resync-installed.sh`'s `remove_retired_files`, which deletes a
 path when `defaults/.loom-retired.list` names it, and `retire_agent_skills`
 (#12507), which derives retired `.agents/skills/loom-<name>/SKILL.md` mirrors
-from the `<!-- loom-managed-skill -->` ownership marker without listing them in
-`defaults/.loom-retired.list` (#16670). Since #17871 that pass also derives a
-retired `references/` page of a skill that still ships, by the same marker;
-the proof admits only the `SKILL.md` shape below, so a PR that removes such a
-page is handed to the ordinary lane. For a listed payload path, the proof
+— and, since #17871, the pages beside them — from the
+`<!-- loom-managed-skill -->` ownership marker without listing them in
+`defaults/.loom-retired.list` (#16670). For a listed payload path, the proof
 requires an entry in `defaults/.loom-retired.list` **at the tag** that resolves to
 the exact installed destination (for example,
 `commands/loom/<f>` maps to `.claude/commands/loom/<f>`), a complete Git tree
@@ -2468,12 +2502,31 @@ from the tree — the contents API follows a symlink and calls it a file).
 For a `.agents/skills/loom-<name>/SKILL.md` removal, the proof requires a
 complete Git tree listing at the tag confirming `defaults/.agents/skills` is
 present while `defaults/.agents/skills/loom-<name>` is absent, and a regular
-file at the destination in the PR base whose content carries
-`<!-- loom-managed-skill -->` (leaving consumer-authored or detached `SKILL.md`
-files refused). The installer retires nothing unless the release ships at least
-one readable `loom-*/SKILL.md` carrying that marker, so the proof also reads
+file at the destination in the PR base with `<!-- loom-managed-skill -->` as
+the whole line right after its closed frontmatter (#17962), leaving a
+consumer-authored or detached `SKILL.md`, or one that only quotes the marker,
+refused. The installer retires nothing unless the release ships at least
+one readable `loom-*/SKILL.md` of that shape, so the proof also reads
 the tag's `defaults/.agents/skills/loom-*/SKILL.md` files (once per proof) and
-refuses when none carries it.
+refuses when none has it.
+
+Since #17871 the same pass also removes a **page** beside a `SKILL.md`
+(`.agents/skills/loom-<name>/<path>`, basename not `SKILL.md`) that the release
+no longer generates, whether or not the skill still ships, and the strict
+proof admits that removal as the installer's own (#17896) under the same
+marker and marker-bearing-release conditions, plus all of these: the tag's
+tree holds `defaults/.agents/skills` and nothing at the page's own path; the
+PR base held a regular file at the page, never a symlink, whose line 1 is
+the marker; the skill's `SKILL.md` in the PR base is a regular file
+or absent (both installers leave alone a skill whose `SKILL.md` path holds a
+directory, and the daemon's one a symlink); and
+`defaults/scripts/resync-installed.sh` **at
+the tag** defines `retire_agent_skill_file()`, the removal a page has only had
+since #17871 — a release whose installer predates it keeps the page, so the
+proof admits no page removal for one. A page whose path matches a
+merge-gate pattern is refused like any gate removal. The merge comment names
+an admitted page as a page of a generated skill `retire_agent_skills`
+removes.
 
 **Mode-only changes.** GitHub's `/pulls/{number}/files` omits `"sha"` (`null`)
 for an executable-bit-only update (`100644 -> 100755`). The proof then resolves
@@ -2497,7 +2550,8 @@ removal** (`*judge*`, `*champion*`, `merge-pr.sh`, …): a gate cannot vouch for
 its own deletion, so `scripts/experiments/judge-fanout-corpus-runner.sh`, which
 the list names, keeps the human hold, while `.loom/scripts/tests/` decides
 nothing at merge time and its retirements land like any other. A retired path
-pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`)
+pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`,
+or that spelling of a page)
 holds, as every pinned path does. A verified
 kept-set retirement can be the PR's only change. The merge comment lists
 each admitted removal as an exception to the byte-identical
@@ -5653,6 +5707,29 @@ repository is now the parallelism boundary:
   With event triggers enabled, Guide's existing backlog-change trigger and
   quiet ceiling decide its full passes. Hermit and Architect keep their idle
   trigger.
+- **One Champion and Guide pass per fleet for an unchanged queue (#18026).**
+  On a host with `fleetDispatch.enabled`, each pass (interval, full and
+  idle-edge) first asks the captain, with a fingerprint of the rows that open
+  the role's gate: number, `updated_at` (which a new head, comment or label
+  moves) and labels, plus Guide's `loom:curated` numbers. The captain refuses
+  it when a successful pass on any host saw the same fingerprint less than
+  **6 hours** ago, or another host is making one now (an unreported pass
+  expires after 35 minutes). A changed row is granted at once, and only a
+  successful pass counts, and a pass that ends late does not replace a later
+  one's. A live grant also holds against its own host, and repo names compare
+  without case. With Guide's event trigger on, the captain's answer replaces
+  the local ready/backlog gate; that gate decides when the captain cannot be
+  asked. The skip ends `QueueUnchanged`
+  (`skipped_queue_unchanged`, detail `queue-unchanged` or
+  `queue-pass-in-flight`): no agent is spent, the slot goes to a deferred
+  root, and Champion's ratification scan still runs. The 6-hour rerun covers
+  work the rows do not show (rollout checks, batch-wide repairs, a moved
+  `main`). **It fails open** to one pass per host: fleet dispatch off, the
+  host in fallback, a failed listing, an unreachable captain, or a captain
+  without `/v1/role-pass` (an older version), or a refusal with no known
+  reason. These calls never count toward
+  claim fallback. The ledger is in the captain's memory, so its restart costs
+  one more pass per queue.
 
 **Observability.** `loom-daemon status` prints the live count and its ceiling
 immediately under the in-flight sweep table, plus the total:
@@ -5814,6 +5891,9 @@ Curator had a third trigger (open `loom:triage` issues, trigger
   so a primary clone nobody fetches still gets a daily pass.
 - **A failed run advances nothing.** The SHA / set is recorded only after a
   run ends in success, so a failed audit retries on the next tick.
+- **Another host's pass counts.** A launch skipped because the fleet already
+  passed over the same queue (above, #18026) records the SHA / set and resets
+  the quiet clock; one skipped because a pass is still in flight does not.
 - **Skips are not failures.** A skipped tick ends `QueueEmpty` (no agent spent,
   `skipped_queue_empty` telemetry), never feeds the failure sentinel, and lets
   the dispatcher hand its slot to a deferred root, like the judge/doctor queue
@@ -9606,7 +9686,18 @@ flips spend. A read never goes to it, whatever its class or cause:
   `GET repos/<o>/<r>`); otherwise the read is shed, never read as "absent".
   The installation snapshot's telemetry reads (visibility, story key) use
   the reader's snapshot only; with no reader they answer unavailable, which
-  visibility maps to private.
+  visibility maps to private. The write-scope probe's read of the writer's
+  snapshot has one bounded fallback (#18042): when a timeout, a tick deadline,
+  a 5xx or a connection error keeps the listing from being read, repos on a
+  listing verified within ten minutes stay writable (also across the forget a
+  restart or re-mint performs). It never answers "not listed", the WRITE is not
+  cached, and authentication failures, explicit refusals, and rate limits
+  rule out fallback. A timed-out page is retried once. A read stopped at the
+  tick deadline sets no backoff. The daemon logs "from the old listing verified
+  Ns ago" when it uses fallback. One caller per credential reads the listing at
+  a time. A re-mint invalidates reads already in flight. The first successful
+  page identifies the installation, so a later page failure can return
+  `Unknown` without a per-repo read even on an empty cache.
 - **Read-your-write rides the readers too (#12555, #12584).** The read-back helpers
   that pinned the writer (`gh_call::read_own_write`,
   `SweepRegistry::gh_read_own_write`) are removed. The writer bought a read
@@ -10565,6 +10656,68 @@ Each pass logs
 | `LOOM_TARGET_ORPHAN_RECLAIM_MAX_AGE_HOURS` / `….maxAgeHours` | 3 |
 | `LOOM_TARGET_ORPHAN_RECLAIM_MIN_INTERVAL_SECS` / `….minIntervalSecs` (per repo, full pass) | 1800 |
 | `LOOM_TARGET_ORPHAN_RECLAIM_DEAD_OWNER_GRACE_MINUTES` / `….deadOwnerGraceMinutes` (never longer than the max age) | 10 |
+
+#### Per-step scratch and step-end removal (#18035)
+
+A host-native run gets its own `TMPDIR` beside the checkout, on the workspace
+volume:
+
+```text
+<repo parent>/.loom-step-tmp/<repo name>/<pid>-<secs>/    owner marker
+<repo parent>/.loom-step-tmp/<repo name>/<pid>-<secs>/t   where the files are
+/tmp/loom-st/<16 hex>                                     TMPDIR, a link to t
+```
+
+`TMPDIR` is the short link because yosys's `abc` pass deadlocks under a longer
+one (#13935, below). It replaces the short pin a guarded native launch sets. A
+path under it resolves through a symlink, as on macOS: a program that compares
+canonical paths sees the long form.
+
+A `TMPDIR` the launcher already has is replaced, unlike an operator's
+`CARGO_TARGET_DIR`: systems set it unasked (macOS does for every user), so a set
+value does not show that anybody chose it.
+
+`worker_spawn` logs `# LOOM_STEP_TMPDIR <link>`. It logs `unset: <why>`, and the
+run keeps the `TMPDIR` it would have had, when the checkout has no `.loom`
+directory, sits directly in a world-writable directory or anywhere inside the
+host's temp base (`TMPDIR`, else `/tmp`), or when the root or
+`/tmp/loom-st` is not a directory of this user's (the root also has to be on the
+checkout's volume). A containerized re-entry and a replay keep the `TMPDIR` they
+have.
+
+The directory goes when the step ends, by success, failure, timeout or cancel,
+under the run dir's gates: the process group has drained, the owner is gone and
+no process holds anything open under it. A role tick does the same when it
+returns. The orphan reclaim above collects what was kept, or what ended with no
+daemon running: a real directory of this user's, carrying the owner marker,
+under a root that is not a symlink. It also removes a link in `/tmp/loom-st`
+that no longer names anything.
+
+What is shared across steps does not move under it. `LOOM_HOST_TMPDIR` carries
+the host's base, which the forge caches and sinks and the `LOOM_DAEMON_LOG`
+default keep using; the shared `sccache` server pins its own.
+`LOOM_STEP_SCRATCH_DIR` names the step's `TMPDIR`. Being under `/tmp`, the
+link's paths stay removable under the destructive-command guard.
+
+The step's `loom.sweep` close records what the step-end pass removed, as
+`loom.step.reclaimed.run_target_bytes` and `.scratch_bytes`. Both are absent
+when nothing was removed or the measurement took more than 2 s.
+
+**Private seats** build every step into `/workspace/cache/target`. At step end,
+after the step's processes are reaped, it is removed when the session uses
+`sccache` with a remote backend or a `SCCACHE_DIR` under `/workspace/cache`.
+Otherwise it is kept until it exceeds the cap, then removed. A cancelled step
+leaves it for the next step's end. This needs the seat image to carry this
+release.
+
+| Knob | Default |
+|---|---|
+| `LOOM_STEP_END_REMOVAL` / `stepScratch.removeAtStepEnd` (workspace or fleet config) | on |
+| `stepScratch.seatTargetMaxGib` | 16 |
+
+With removal off, step scratch waits the orphan reclaim's max age and the seat
+target is left alone. The run target dir's own removal (#8370, #11031) is not
+affected.
 
 #### Eager (out-of-cycle) reclaim from the dispatch loop (#7512)
 

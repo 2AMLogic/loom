@@ -270,6 +270,7 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
         pr_number: "42".to_string(),
         precondition_sha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".to_string(),
         merge_method: "squash".to_string(),
+        checked_base: None,
         max_retries: 3,
         initial_delay_secs: 5,
         await_delay_secs: None,
@@ -314,6 +315,7 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
         Outcome::HelperError(err) => host.push_out_bytes(&err.message),
         Outcome::HeldRequiredCheck { warning }
         | Outcome::StrictBaseUpdated { warning }
+        | Outcome::ComparisonChanged { warning }
         | Outcome::WriteDeferred { warning } => {
             host.push_out_bytes(b"warning\t");
             host.push_out_bytes(&warning);

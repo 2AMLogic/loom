@@ -590,7 +590,7 @@ fn comment_count(row: &Value) -> Option<usize> {
 
 /// The PR's trusted comments on the configured forge. Validate the full
 /// listing, including IDs from untrusted authors, before using it as proof.
-fn read_trusted_comments<'a>(
+pub(crate) fn read_trusted_comments<'a>(
     repo: &str,
     pr: u64,
     root: &Path,

@@ -552,12 +552,13 @@ fn gate_outcome(role: &'static str, probe: QueueProbe) -> (RoleTickOutcome, usiz
     let outcome = run_gated(
         &mut runner,
         Some(&probe),
+        || fleet_pass::PassClaim::Run(None),
         root.path(),
         role,
         "/loom:x",
         Duration::from_secs(300),
     )
-    .map_or(RoleTickOutcome::QueueEmpty, |run| run.outcome);
+    .map_or_else(|skipped| skipped, |run| run.outcome);
     (outcome, calls.load(Ordering::SeqCst))
 }
 
@@ -1813,11 +1814,13 @@ mod usage_owed {
                 run_gated(
                     runner,
                     Some(&queue_has_work()),
+                    || fleet_pass::PassClaim::Run(None),
                     root,
                     "doctor",
                     "/loom:doctor",
                     Duration::from_secs(300),
                 )
+                .ok()
             },
         );
     }

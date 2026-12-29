@@ -636,10 +636,10 @@ for name in RELEASE_DEFS BASIS_DEFS; do
     check "$(sed -n "/^ *$name='$/,/^'$/p" "$T/tick.sh")" "$(sed -n "/^ *$name='$/,/^'$/p" "$T/census.sh" | sed 's/^  \('"$name"'\)/\1/')" "$name is the same in the tick and the census"
 done
 { sed -n "/^ *RELEASE_DEFS='$/,/^'$/p; /^ *BASIS_DEFS='$/,/^'$/p" "$T/census.sh"
-  echo 'jq -e --argjson classes "[\"locked-deps-only\"]" "$RELEASE_DEFS$BASIS_DEFS"'"'"
-  sed -n '/(\[\.\[\]\.body | select/,/release_state(\$classes)\.state/p' "$T/census.sh" | sed "s/' 2>\/dev\/null); then.*//"
+  echo 'jq -e --argjson classes "[\"locked-deps-only\"]" --arg head "$1" --arg since "" "$RELEASE_DEFS$BASIS_DEFS"'"'"
+  sed -n '/(\[\.\[\]\.body | select/,/release_state(\$classes; \$head; \$since)\.state/p' "$T/census.sh" | sed "s/' 2>\/dev\/null); then.*//"
   echo "' >/dev/null"; } >"$T/waits.sh"
-waits() { jq '[.[] | .isOperator = (.author.login == "rjwalters")]' "$T/comments.json" | bash "$T/waits.sh" && echo yes || echo no; }
+waits() { jq '[.[] | .isOperator = (.author.login == "rjwalters")]' "$T/comments.json" | bash "$T/waits.sh" "$(cat "$T/head")" && echo yes || echo no; }
 reset "$A"; tick; operator_release; comment_as rjwalters "$CITES"; tick
 check "yes" "$(waits)" "waiting acknowledgement: listed"
 comment_as rjwalters "OK to merge?"
@@ -670,6 +670,23 @@ tick; check "" "$WRITES" "the next tick writes nothing"
 check "yes" "$(waits)" "and still listed after the migration notice"
 reset "$A"; legacy_release; operator_reassert; tick
 check "" "$WRITES" "label back on: no waiting notice"
+
+echo "--- #18013: a release belongs to one label episode; scope needs an operator; the audited verb counts ---"
+reset "$A"; tick; operator_release; tick; operator_reassert; unlabel User rjwalters 2026-01-04T00:00:00Z; tick
+check "COMMENT:waiting:same-head" "$WRITES" "re-applied then removed bare: the earlier decision is not inherited"
+check "no" "$(handoff "$A")" "and nothing hands off"
+reset "$A"; tick; comment_as ci-user "release-scope: docs/run.md"; operator_release; tick; echo scoped >"$T/mode"; push "$D"
+tick; check "COMMENT:hold(rearm);LABEL+:loom:blocked" "$WRITES" "a service account's release-scope line carries nothing"
+audit() { comment_as "$1" "**Champion hold released by operator** @$1 released the human-merge hold.
+
+<!-- champion:hold-released-by-operator head=$2 -->"; }
+reset "$A"; tick; audit rjwalters "$A"; bare_release; tick
+check "COMMENT:released:same-head" "$WRITES" "merge-pr.sh --release-hold's audit record is a decision"
+check "yes" "$(handoff "$A")" "so a failed merge is retried"
+reset "$A"; tick; audit rjwalters "$B"; bare_release; tick
+check "no" "$(handoff "$A")" "an audit record for another head decides nothing"
+reset "$A"; tick; audit ci-user "$A"; bare_release; tick
+check "no" "$(handoff "$A")" "nor does one from a service account"
 
 echo "--- #16798: recorded critical-file release — once the step is dispatched, the tick leaves a record ---"
 # What the PR carried on 2026-12-04, as the daemon's step_dispatch tests

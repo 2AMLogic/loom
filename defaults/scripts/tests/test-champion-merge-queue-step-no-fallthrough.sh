@@ -50,11 +50,12 @@ bash -n "$TMP/step3.sh" || { echo "FAIL: Step 3 block is not valid bash"; exit 1
 
 cat > "$TMP/bin/git" <<S
 #!/usr/bin/env bash
-[ "\$1" = rev-parse ] && echo "$TMP"
+# Step 3 refuses to merge when it cannot resolve the repository (#17033).
+[ "\$*" = "rev-parse --path-format=absolute --git-common-dir" ] && echo /fixture/.git
 exit 0
 S
 # The pass's PR facts (the evaluated head) live under the stubbed repo's key.
-FACTS="/tmp/loom-champion/$(echo "$TMP" | sha256sum | cut -c1-12)"
+FACTS="/tmp/loom-champion/$(echo /fixture/.git | sha256sum | cut -c1-12)"
 # gh: head read prints $FAKE_HEAD; `pr comment` appends to $TMP/comments;
 # `pr view --json comments` returns what was posted (for the dedup check).
 cat > "$TMP/bin/gh" <<S

@@ -9,7 +9,10 @@
 //!   that is behind but compatible ([`behind_compatible`]) is not held
 //!   (#11052); it stays W3, so the pass still resyncs it first. It is
 //!   recorded as behind ([`Finding::behind`]) so `status` shows it and the
-//!   daemon says so once (#14015). A
+//!   daemon says so once (#14015). A W1 that owes only the recorded floor
+//!   (#17974) is clear too, whatever the version stamp says: its files are
+//!   this daemon's own payload, and the floor the pass raises is for daemons
+//!   below it. A
 //!   repo-ahead workspace is clear unless what the gate refused is an
 //!   interrupted newer resync, which holds and asks for no roll.
 //! * **The checkout** is `<root>/.loom/install-metadata.json` in the working
@@ -51,7 +54,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{git, Env, LazyPayload, Memory, NotCurrent, WState, WorkspaceReport};
 use crate::init::payload::linked_roots::LinkedInstall;
-use crate::init::payload::{gate_metadata, materialize_with, ResyncRefusal};
+use crate::init::payload::{gate_metadata, materialize_with, pending_resync, ResyncRefusal};
 use crate::install_compat::{
     Compat, DaemonCompat, InstallMeta, Version, INSTALL_METADATA_PATH, SUPPORTS_INSTALLED,
 };
@@ -378,10 +381,9 @@ fn judged(judge: &Judge<'_>, raw: &str, diff_stale: Option<bool>) -> Finding {
 
 /// The release an interrupted resync was heading for, if the metadata records
 /// one (`resync_pending` present and not null).
-fn pending_resync(raw: &str) -> Option<String> {
+fn pending_version(raw: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    match value.get("resync_pending")? {
-        serde_json::Value::Null => None,
+    match pending_resync(&value)? {
         serde_json::Value::String(s) => Some(s.clone()),
         other => Some(other.to_string()),
     }
@@ -418,10 +420,11 @@ fn checkout(
     let daemon = judge.daemon();
     // A half-applied resync is held whatever its versions say: the stamp is
     // written last, so it still names the old release (#11109).
-    if let Some(pending) = pending_resync(&raw) {
-        // A newer stamp (`RepoAheadOfDaemon`) is held too: `gate_metadata`
-        // returns it before it looks at the pending key, and the refusal
-        // alone maps to Clear. Other refusals keep their own verdicts.
+    if let Some(pending) = pending_version(&raw) {
+        // A newer stamp (`RepoAheadOfDaemon`, returned here only for a
+        // marker this daemon is at or above) is held too: that refusal alone
+        // maps to Clear. Other refusals keep their own verdicts, among them
+        // `PendingAheadOfDaemon` for a newer marker, whatever the stamp says.
         if matches!(
             gate_metadata(&raw, &daemon),
             Ok(_) | Err(ResyncRefusal::RepoAheadOfDaemon { .. })

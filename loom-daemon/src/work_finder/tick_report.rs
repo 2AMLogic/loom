@@ -169,6 +169,10 @@ pub struct TickReport {
     /// `spawn_wait` when its wait on its spawns ended (#14560).
     /// `None` when it never stopped.
     pub spawn_hold: Option<String>,
+    /// Seats the daemon's walks left untried because they had just refused
+    /// the repository's clone as dirty, counted since the previous step tick
+    /// (#18060). A spawn that outlives its tick is counted by a later one.
+    pub dirty_seats_skipped: usize,
     /// Issues skipped because they are inside a per-issue dispatch-backoff
     /// window after a failed dispatch (Issue #4485): filtered out before the
     /// capacity gate, or refused by the registry's step-2.8 guard with the

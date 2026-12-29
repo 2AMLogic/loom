@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use super::{Alert, WState, WorkspaceReport, ALERT_AFTER, BACKOFF_CAP};
+use crate::install_compat::Version;
 
 /// Longest a host stays off the network after passes in which no remote
 /// answered.
@@ -40,6 +41,9 @@ pub(super) struct Backoff {
     /// The failure is a refused push whose resync pull request is open: the
     /// repo stays stale until someone merges it, so the alert is Critical.
     pub(super) pr_open: bool,
+    /// That pull request was already open at the attempt before this one, a
+    /// [`BACKOFF_CAP`] ago: it is late, not just waiting for its review.
+    pub(super) pr_late: bool,
 }
 
 /// What a workspace was found to be at one default-branch commit, for one
@@ -54,6 +58,9 @@ pub(super) struct Verdict {
     pub(super) requires_daemon: Option<String>,
     pub(super) reason: Option<String>,
     pub(super) refusal: Option<crate::init::payload::ResyncRefusal>,
+    /// The floor a W1 verdict's resync would raise, when that is all it
+    /// owes (#17974); see [`WorkspaceReport::floor`].
+    pub(super) floor: Option<Version>,
 }
 
 impl Verdict {
@@ -69,8 +76,23 @@ impl Verdict {
         report.requires_daemon.clone_from(&self.requires_daemon);
         report.reason.clone_from(&self.reason);
         report.refusal.clone_from(&self.refusal);
+        report.floor = self.floor;
     }
 }
+
+/// This process's resync of a repo at one version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Resynced {
+    /// The version it installed.
+    pub(super) version: String,
+    /// The commit it landed.
+    pub(super) commit: String,
+    /// It only raised `requires_daemon` (#17974).
+    pub(super) floor: bool,
+}
+
+/// Between a stranded pull request's own error and the latest one after it.
+const SINCE: &str = "; since then: ";
 
 /// How a failure counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +135,9 @@ pub struct Memory {
     /// Where the next pass starts, so a pass that ran out of time does not
     /// starve the workspaces at the end of the list.
     pub(super) cursor: usize,
-    /// The version and commit of this process's one resync of each repo.
-    pub(super) resynced: HashMap<PathBuf, (String, String)>,
+    /// The version and commit of this process's one resync of each repo, and
+    /// whether it only raised the floor (#17974).
+    pub(super) resynced: HashMap<PathBuf, Resynced>,
     /// Workspaces whose remote (or forge) did not answer when last asked.
     pub(super) down: HashSet<PathBuf>,
     /// Whether the payload differs from each checkout's installed files, per
@@ -150,11 +173,14 @@ impl Memory {
         interval: Duration,
         now: DateTime<Utc>,
     ) -> (DateTime<Utc>, Option<Alert>) {
-        let failures = self
-            .backoff
-            .get(&report.root)
-            .map_or(0, |b| b.failures)
-            .saturating_add(1);
+        let prior = self.backoff.get(&report.root);
+        let failures = prior.map_or(0, |b| b.failures).saturating_add(1);
+        // A resync pull request left open is still open after a later failure
+        // of another kind: only a pass that reads the install ends it (#18014).
+        let stranded = prior.filter(|b| b.pr_open).map(|b| {
+            let first = b.last_error.split(SINCE).next().unwrap_or_default();
+            format!("{first}{SINCE}{detail}")
+        });
         let delay = match kind {
             FailureKind::Protected => BACKOFF_CAP,
             FailureKind::Unreachable | FailureKind::Refused | FailureKind::Other => {
@@ -168,12 +194,13 @@ impl Memory {
                 failures,
                 next_attempt,
                 state: report.state,
-                last_error: detail.to_string(),
+                pr_open: stranded.is_some(),
+                pr_late: stranded.is_some(),
+                last_error: stranded.unwrap_or_else(|| detail.to_string()),
                 installed: report.installed.clone(),
                 requires_daemon: report.requires_daemon.clone(),
                 refusal: report.refusal.clone(),
                 kind,
-                pr_open: false,
             },
         );
         let alerts = match kind {
@@ -226,6 +253,7 @@ impl Memory {
                 requires_daemon: report.requires_daemon.clone(),
                 reason: report.reason.clone(),
                 refusal: report.refusal.clone(),
+                floor: report.floor,
             },
         );
     }
@@ -310,7 +338,7 @@ impl Memory {
         if self
             .backoff
             .get(root)
-            .is_some_and(|b| b.kind == FailureKind::Refused)
+            .is_some_and(|b| b.kind == FailureKind::Refused && !b.pr_open)
         {
             self.backoff.remove(root);
         }

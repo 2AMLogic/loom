@@ -7,6 +7,7 @@
 //! | verb | stdout | exit |
 //! |---|---|---|
 //! | `classify --pr N` | `LOOM-CHAMPION-HOLD state=<s> pr=<N> detail=<d>` | 0 |
+//! | `classify`, a hold `merge-pr.sh`'s protected-file gate opened (#17672) | `state=champion-hold … detail=kept-set` | 0 |
 //! | `classify`, a hold with `loom:operator`, events unreadable | `state=champion-hold` (no repair this pass) | 0 |
 //! | `classify`, labels or (blocked PR) comments unreadable | (nothing) | 3 |
 //! | `classify`, a clear PR's base unreadable | (nothing) | 3 |
@@ -29,10 +30,12 @@
 
 use crate::champion_hold::capped_routing::live_routing;
 use crate::champion_hold::classify::{
-    classify_operator, fetch_operator_adder, merge_failed_notice_due, needs_comments, stacked_base,
-    stray_operator_candidate, with_stacked_base, PrClass,
+    classify_operator, fetch_label_events, fetch_operator_adder, line_with_trusted,
+    merge_failed_notice_due, needs_comments, stacked_base, stray_operator_candidate,
+    with_stacked_base, PrClass,
 };
 use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
+use crate::champion_hold::{release_bound, HoldKind};
 use crate::cmd_out::CmdOutcome;
 use crate::comment_trust::{parse_listing, records::parse_records, TrustPolicy};
 use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
@@ -205,6 +208,24 @@ impl TargetArgs {
         stacked_base(&pull).ok_or("base")
     }
 
+    /// [`release_bound::stale_release`] over the live head and label events;
+    /// read only when a release acknowledgement stands. Exits 3 when unread.
+    fn stale_release(&self, records: &[Value], root: &Path) -> bool {
+        if !release_bound::acknowledged(records) {
+            return false;
+        }
+        let (repo, pr) = (self.repo(), self.pr);
+        let pull = Self::read_json(repo, &format!("repos/{repo}/pulls/{pr}"), root);
+        let head = pull
+            .as_ref()
+            .and_then(|p| p.pointer("/head/sha"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| unreadable("classify", pr, "head"));
+        let events = fetch_label_events(repo, pr, root)
+            .unwrap_or_else(|| unreadable("classify", pr, "label events"));
+        release_bound::stale_release(records, head, &events)
+    }
+
     /// The PR's live head, its trusted comment records (oldest first) and
     /// the operator grant read off them. Exits 3 when any read failed.
     fn grant_reading(
@@ -281,7 +302,8 @@ impl ChampionHoldCommand {
                     .unwrap_or_else(|| unreadable("classify", t.pr, "labels"));
                 // The records, not their bodies: the stray test places the
                 // grant close's restoration by its edit time (#17616).
-                let records = if needs_comments(&labels) {
+                // `loom:pr` can merge: its critical-file episode binds too (#18013).
+                let records = if needs_comments(&labels) || labels.iter().any(|l| l == "loom:pr") {
                     trusted_comments(t.repo(), t.pr, &root, &TrustPolicy::for_root(&root))
                         .unwrap_or_else(|| unreadable("classify", t.pr, "trusted comments"))
                 } else {
@@ -301,11 +323,16 @@ impl ChampionHoldCommand {
                     let base = t
                         .loom_stack_base(&root)
                         .unwrap_or_else(|what| unreadable("classify", t.pr, what));
-                    with_stacked_base(class, base.as_deref())
+                    let class = with_stacked_base(class, base.as_deref());
+                    if class == PrClass::Clear && t.stale_release(&records, &root) {
+                        PrClass::ChampionHold(HoldKind::CriticalFile)
+                    } else {
+                        class
+                    }
                 } else {
                     class
                 };
-                println!("{}", class.line(t.pr));
+                println!("{}", line_with_trusted(&class, &trusted, t.pr));
                 Ok(())
             }
             ChampionHoldCommand::SelfReleaseCalibration {

@@ -11,9 +11,12 @@
 //! **Unclassified means direct.** A call is a read only when its shape says
 //! so: `issue|pr view|list`, `pr checks|diff`, `repo view`,
 //! `run|workflow view|list`, `label list`, `search issues|prs` confined to
-//! one `--repo` ([`one_repo_search`]), and `gh api <path>` with no
-//! method, field or input flag and a path that is not `graphql` — and only
-//! when every flag is one that shape is known to take. `issue|pr status`,
+//! one `--repo` ([`one_repo_search`]), `gh api <path>` with no
+//! method, field or input flag and a path that is not `graphql`, and
+//! read-only `gh api graphql` queries (#18048: one inline `query=…` field,
+//! no `mutation`/`subscription` operation, no `viewer*` identifier or global
+//! `search`, no `@file` field expansion, `--input`, or `--hostname`) — and
+//! only when every flag is one that shape is known to take. `issue|pr status`,
 //! and any call whose `--json`/`--jq`/`--template` names a `viewer*` value,
 //! are answered for the caller and stay on it (#9872). Everything
 //! else — every mutation, `gh api -X …`, `gh release`, `gh auth` (the git
@@ -74,6 +77,16 @@ const COMMON_VALUED: &[&str] = &["-R", "--repo", "--json", "-q", "--jq", "-t", "
 /// Fields and filters naming these are answered for the caller (`viewer*`):
 /// a gateway, which asks as its own App, would answer for itself (#9872).
 const VIEWER: &str = "viewer";
+
+/// Boolean flags shared by read-safe `gh api` (REST and read-only GraphQL).
+const API_BOOLS: &[&str] = &[
+    "-i",
+    "--include",
+    "--paginate",
+    "--silent",
+    "--verbose",
+    "--slurp",
+];
 
 /// `gh api` flags that change the method or send a body.
 const API_WRITE_FLAGS: &[&str] = &[
@@ -184,17 +197,7 @@ fn spec(cmd: &str, verb: &str) -> Option<Spec> {
             ],
             &[],
         ),
-        ("api", _) => (
-            &["-H", "--header", "--cache", "-p", "--preview"],
-            &[
-                "-i",
-                "--include",
-                "--paginate",
-                "--silent",
-                "--verbose",
-                "--slurp",
-            ],
-        ),
+        ("api", _) => (&["-H", "--header", "--cache", "-p", "--preview"], API_BOOLS),
         _ => return None,
     };
     Some(Spec { valued, bools })
@@ -214,8 +217,19 @@ enum Tok<'a> {
 /// an unknown flag, a valued flag with no value, `--`, or bundled short
 /// booleans.
 fn tokenize<'a>(rest: &'a [String], spec: &Spec) -> Result<Vec<Tok<'a>>, ()> {
-    let valued = |f: &str| COMMON_VALUED.contains(&f) || spec.valued.contains(&f);
-    let known = |f: &str| valued(f) || spec.bools.contains(&f);
+    tokenize_with(
+        rest,
+        |f| COMMON_VALUED.contains(&f) || spec.valued.contains(&f),
+        |f| spec.bools.contains(&f),
+    )
+}
+
+fn tokenize_with<'a>(
+    rest: &'a [String],
+    valued: impl Fn(&str) -> bool,
+    is_bool: impl Fn(&str) -> bool,
+) -> Result<Vec<Tok<'a>>, ()> {
+    let known = |f: &str| valued(f) || is_bool(f);
     let mut out = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -270,8 +284,8 @@ fn parse(args: &[String]) -> Option<(&str, Vec<Tok<'_>>)> {
 /// Whether `args` (argv without the program) is a read this front may send
 /// to the gateway: a classified shape, every flag understood, no `--web` /
 /// `--help` / `--watch`, no field or filter that names a `viewer*` value,
-/// and for `gh api` one path that is not `graphql` and no method, field or
-/// input flag.
+/// and for `gh api` either one non-`graphql` path with no method/field/input
+/// flag or a validated read-only `gh api graphql` query (#18048).
 #[must_use]
 pub fn is_read(args: &[String]) -> bool {
     if args
@@ -280,16 +294,19 @@ pub fn is_read(args: &[String]) -> bool {
     {
         return false;
     }
-    if args.first().is_some_and(|c| c == "api")
-        && args[1..].iter().any(|a| {
+    if args.first().is_some_and(|c| c == "api") {
+        if parse_graphql_read(&args[1..]).is_some() {
+            return true;
+        }
+        if args[1..].iter().any(|a| {
             API_WRITE_FLAGS.iter().any(|f| {
                 a == f
                     || a.starts_with(&format!("{f}="))
                     || (f.len() == 2 && a.len() > 2 && a.starts_with(f))
             })
-        })
-    {
-        return false;
+        }) {
+            return false;
+        }
     }
     let Some((cmd, toks)) = parse(args) else {
         return false;
@@ -317,6 +334,570 @@ pub fn is_read(args: &[String]) -> bool {
         return matches!(paths.as_slice(), [p] if p.trim_start_matches('/') != "graphql");
     }
     true
+}
+
+/// Valued flags accepted on a read-only `gh api graphql` invocation (#18048).
+/// Deliberately omits `--input` and `--hostname`.
+const GRAPHQL_VALUED: &[&str] = &[
+    "-R",
+    "--repo",
+    "-q",
+    "--jq",
+    "-t",
+    "--template",
+    "-H",
+    "--header",
+    "--cache",
+    "-p",
+    "--preview",
+    "-f",
+    "--raw-field",
+    "-F",
+    "--field",
+    "-X",
+    "--method",
+];
+
+struct GraphqlField<'a> {
+    typed: bool,
+    key: &'a str,
+    val: &'a str,
+}
+
+struct GraphqlRead<'a> {
+    toks: Vec<Tok<'a>>,
+    fields: Vec<GraphqlField<'a>>,
+    query: QueryFacts<'a>,
+}
+
+#[derive(Default)]
+struct QueryFacts<'a> {
+    literal_owners: Vec<String>,
+    owner_vars: Vec<&'a str>,
+    literal_repos: Vec<String>,
+    repo_vars: Vec<&'a str>,
+    ambiguous_owner: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GqlTok<'a> {
+    Ident(&'a str),
+    Punct(&'a str),
+    Str(String),
+    Number,
+}
+
+fn lex_graphql(src: &str) -> Result<Vec<GqlTok<'_>>, ()> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        if src[i..].starts_with('\u{feff}') {
+            i += '\u{feff}'.len_utf8();
+            continue;
+        }
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',') {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+            continue;
+        }
+        if src[i..].starts_with("\"\"\"") {
+            i += 3;
+            let mut decoded = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if src[i..].starts_with("\\\"\"\"") {
+                    decoded.push_str("\"\"\"");
+                    i += 4;
+                    continue;
+                }
+                if src[i..].starts_with("\"\"\"") {
+                    i += 3;
+                    closed = true;
+                    break;
+                }
+                let ch = src[i..].chars().next().ok_or(())?;
+                decoded.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(());
+            }
+            out.push(GqlTok::Str(decoded));
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut decoded = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let ch = src[i..].chars().next().ok_or(())?;
+                if matches!(ch, '\n' | '\r') {
+                    return Err(());
+                }
+                if ch == '\\' {
+                    i += 1;
+                    let esc = src.get(i..).and_then(|s| s.chars().next()).ok_or(())?;
+                    i += esc.len_utf8();
+                    match esc {
+                        '"' | '\\' | '/' => decoded.push(esc),
+                        'b' => decoded.push('\u{0008}'),
+                        'f' => decoded.push('\u{000c}'),
+                        'n' => decoded.push('\n'),
+                        'r' => decoded.push('\r'),
+                        't' => decoded.push('\t'),
+                        'u' => {
+                            if src.get(i..).is_some_and(|s| s.starts_with('{')) {
+                                let end = src[i + 1..].find('}').ok_or(())?;
+                                let hex = &src[i + 1..i + 1 + end];
+                                let cp = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+                                decoded.push(char::from_u32(cp).ok_or(())?);
+                                i += end + 2;
+                            } else {
+                                let hex = src.get(i..i + 4).ok_or(())?;
+                                let cp = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+                                decoded.push(char::from_u32(cp).ok_or(())?);
+                                i += 4;
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                decoded.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(());
+            }
+            out.push(GqlTok::Str(decoded));
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(GqlTok::Ident(&src[start..i]));
+            continue;
+        }
+        if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            if b == b'-' {
+                i += 1;
+            }
+            let digits_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == digits_start {
+                return Err(());
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                let frac = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == frac {
+                    return Err(());
+                }
+            }
+            if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                    i += 1;
+                }
+                let exp = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == exp {
+                    return Err(());
+                }
+            }
+            if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                return Err(());
+            }
+            let _ = &src[start..i];
+            out.push(GqlTok::Number);
+            continue;
+        }
+        if src[i..].starts_with("...") {
+            out.push(GqlTok::Punct("..."));
+            i += 3;
+            continue;
+        }
+        if matches!(
+            b,
+            b'!' | b'$'
+                | b'&'
+                | b'('
+                | b')'
+                | b':'
+                | b'='
+                | b'@'
+                | b'['
+                | b']'
+                | b'{'
+                | b'|'
+                | b'}'
+        ) {
+            out.push(GqlTok::Punct(&src[i..i + 1]));
+            i += 1;
+            continue;
+        }
+        return Err(());
+    }
+    Ok(out)
+}
+
+fn analyze_graphql_query(src: &str) -> Option<QueryFacts<'_>> {
+    let toks = lex_graphql(src).ok()?;
+    match toks.first()? {
+        GqlTok::Ident("query" | "fragment") | GqlTok::Punct("{") => {}
+        _ => return None,
+    }
+    let mut brace_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
+    let mut saw_brace = false;
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok {
+            GqlTok::Punct("{") => {
+                brace_depth += 1;
+                saw_brace = true;
+            }
+            GqlTok::Punct("}") => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return None;
+                }
+            }
+            GqlTok::Punct("(") => {
+                paren_depth += 1;
+            }
+            GqlTok::Punct(")") => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return None;
+                }
+            }
+            GqlTok::Ident(id) => {
+                if brace_depth == 0
+                    && paren_depth == 0
+                    && (id.eq_ignore_ascii_case("mutation")
+                        || id.eq_ignore_ascii_case("subscription"))
+                {
+                    return None;
+                }
+                // #9872: `viewer` and `viewer*` fields answer for the calling
+                // credential, so a gateway/reader App would answer for itself.
+                if id.to_ascii_lowercase().starts_with(VIEWER) {
+                    return None;
+                }
+                // A GraphQL `rateLimit` or `search(...)` selection answers for
+                // the calling credential or across orgs; keep it on the session.
+                let prev = idx.checked_sub(1).and_then(|p| toks.get(p));
+                let next = toks.get(idx + 1);
+                if brace_depth >= 1
+                    && paren_depth == 0
+                    && !matches!(prev, Some(GqlTok::Punct("$" | "@")))
+                {
+                    if *id == "rateLimit" && !matches!(next, Some(GqlTok::Punct(":"))) {
+                        return None;
+                    }
+                    if *id == "search" && matches!(next, Some(GqlTok::Punct("("))) {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_brace || brace_depth != 0 || paren_depth != 0 {
+        return None;
+    }
+
+    let mut facts = QueryFacts::default();
+    let mut idx = 0;
+    while idx < toks.len() {
+        if let (Some(GqlTok::Ident(call)), Some(GqlTok::Punct("("))) =
+            (toks.get(idx), toks.get(idx + 1))
+        {
+            let prev = idx.checked_sub(1).and_then(|p| toks.get(p));
+            let is_field_call = !matches!(prev, Some(GqlTok::Punct("$" | "@")));
+            if is_field_call
+                && matches!(*call, "repository" | "organization" | "repositoryOwner" | "user")
+            {
+                let mut depth = 1_i32;
+                let mut k = idx + 2;
+                while k < toks.len() && depth > 0 {
+                    match &toks[k] {
+                        GqlTok::Punct("(") => depth += 1,
+                        GqlTok::Punct(")") => depth -= 1,
+                        GqlTok::Ident(arg)
+                            if depth == 1 && toks.get(k + 1) == Some(&GqlTok::Punct(":")) =>
+                        {
+                            let wants_owner = (*call == "repository" && *arg == "owner")
+                                || (matches!(*call, "organization" | "repositoryOwner" | "user")
+                                    && *arg == "login");
+                            let wants_repo = *call == "repository" && *arg == "name";
+                            if wants_owner {
+                                match (toks.get(k + 2), toks.get(k + 3)) {
+                                    (Some(GqlTok::Str(lit)), _) => {
+                                        facts.literal_owners.push(lit.clone());
+                                    }
+                                    (Some(GqlTok::Punct("$")), Some(GqlTok::Ident(var))) => {
+                                        if !facts.owner_vars.contains(var) {
+                                            facts.owner_vars.push(var);
+                                        }
+                                    }
+                                    _ => facts.ambiguous_owner = true,
+                                }
+                            } else if wants_repo {
+                                match (toks.get(k + 2), toks.get(k + 3)) {
+                                    (Some(GqlTok::Str(lit)), _) => {
+                                        facts.literal_repos.push(lit.clone());
+                                    }
+                                    (Some(GqlTok::Punct("$")), Some(GqlTok::Ident(var)))
+                                        if !facts.repo_vars.contains(var) =>
+                                    {
+                                        facts.repo_vars.push(var);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+        }
+        idx += 1;
+    }
+    Some(facts)
+}
+
+fn parse_graphql_read(rest: &[String]) -> Option<GraphqlRead<'_>> {
+    let toks =
+        tokenize_with(rest, |f| GRAPHQL_VALUED.contains(&f), |f| API_BOOLS.contains(&f)).ok()?;
+    let paths: Vec<&str> = toks
+        .iter()
+        .filter_map(|t| if let Tok::Arg(a) = t { Some(*a) } else { None })
+        .collect();
+    if !matches!(paths.as_slice(), [p] if p.trim_start_matches('/') == "graphql") {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut queries = Vec::new();
+    for tok in &toks {
+        match *tok {
+            Tok::Flag("-q" | "--jq" | "-t" | "--template", Some(v))
+                if v.to_ascii_lowercase().contains(VIEWER) =>
+            {
+                return None;
+            }
+            Tok::Flag("-X" | "--method", Some(m)) if !m.eq_ignore_ascii_case("POST") => {
+                return None;
+            }
+            Tok::Flag(f @ ("-f" | "--raw-field" | "-F" | "--field"), Some(raw)) => {
+                let typed = matches!(f, "-F" | "--field");
+                let (key, val) = raw.split_once('=')?;
+                // `-F key=@path` / `-F key=@-` reads disk or consumes stdin.
+                if typed && val.starts_with('@') {
+                    return None;
+                }
+                if key == "query" {
+                    queries.push(val);
+                } else {
+                    fields.push(GraphqlField { typed, key, val });
+                }
+            }
+            _ => {}
+        }
+    }
+    let &[query_doc] = queries.as_slice() else {
+        return None;
+    };
+    let query = analyze_graphql_query(query_doc)?;
+    Some(GraphqlRead {
+        toks,
+        fields,
+        query,
+    })
+}
+
+fn valid_owner_part(s: &str) -> bool {
+    !s.is_empty() && !s.contains('/') && valid_slug(&format!("{s}/repo"))
+}
+
+fn valid_repo_part(s: &str) -> bool {
+    !s.is_empty() && !s.contains('/') && valid_slug(&format!("owner/{s}"))
+}
+
+fn normalize_var_key(key: &str) -> &str {
+    key.strip_prefix("variables[")
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(key)
+}
+
+/// Resolve `(lowercased_owner, optional_owner_repo)` for a read-only
+/// `gh api graphql` call (#18048). Returns `None` whenever no owner can be
+/// established or any two sources (`-f/-F` variables, inline query literals,
+/// `-R`/`--repo`, `GH_REPO`, or the checkout's `origin`) disagree.
+fn graphql_target(
+    gql: &GraphqlRead<'_>,
+    gh_repo: Option<&str>,
+    remote: impl FnOnce() -> Option<String>,
+) -> Option<(String, Option<String>)> {
+    if gql.query.ambiguous_owner {
+        return None;
+    }
+
+    let mut explicit_owners: Vec<String> = Vec::new();
+    let mut explicit_slugs: Vec<String> = Vec::new();
+    let mut repo_names: Vec<String> = Vec::new();
+    let mut needs_context = false;
+
+    let mut has_repo_flag = false;
+    for tok in &gql.toks {
+        if let Tok::Flag("-R" | "--repo", Some(v)) = *tok {
+            has_repo_flag = true;
+            let slug = github_slug(v)?;
+            let owner = crate::credential_preflight::owner_of_nwo(slug);
+            explicit_owners.push(owner.to_string());
+            explicit_slugs.push(slug.to_string());
+        }
+    }
+
+    for &var in &gql.query.owner_vars {
+        if !gql.fields.iter().any(|f| normalize_var_key(f.key) == var) {
+            return None;
+        }
+    }
+
+    for field in &gql.fields {
+        let key = normalize_var_key(field.key);
+        let is_owner = matches!(key, "owner" | "org") || gql.query.owner_vars.contains(&key);
+        let is_repo = matches!(key, "repo" | "name") || gql.query.repo_vars.contains(&key);
+        if is_owner {
+            if field.typed && field.val == "{owner}" {
+                needs_context = true;
+            } else if valid_owner_part(field.val) {
+                explicit_owners.push(field.val.to_string());
+            } else {
+                return None;
+            }
+        } else if is_repo {
+            if field.typed && field.val == "{repo}" {
+                needs_context = true;
+            } else if field.val.contains('/') {
+                let slug = github_slug(field.val)?;
+                let owner = crate::credential_preflight::owner_of_nwo(slug);
+                explicit_owners.push(owner.to_string());
+                explicit_slugs.push(slug.to_string());
+            } else if valid_repo_part(field.val) {
+                repo_names.push(field.val.to_string());
+            } else {
+                return None;
+            }
+        }
+    }
+
+    for lit in &gql.query.literal_owners {
+        if !valid_owner_part(lit) {
+            return None;
+        }
+        explicit_owners.push(lit.clone());
+    }
+    for lit in &gql.query.literal_repos {
+        if !valid_repo_part(lit) {
+            return None;
+        }
+        repo_names.push(lit.clone());
+    }
+
+    if let Some(first) = explicit_owners.first() {
+        if explicit_owners
+            .iter()
+            .any(|o| !o.eq_ignore_ascii_case(first))
+        {
+            return None;
+        }
+    }
+
+    // Without at least one owner anchor on the command itself (`-R`, `-f/-F`
+    // owner/repo, `{owner}`/`{repo}` placeholder, or inline `repository` /
+    // `organization` / `repositoryOwner` / `user`), `/graphql` sends no
+    // implicit repository context to GitHub, so never invent an owner from
+    // `cwd` alone (e.g. `{ node(id: "...") { id } }`).
+    if explicit_owners.is_empty() && !needs_context {
+        return None;
+    }
+
+    // Consult ambient repo context (`GH_REPO`, else `cwd` `origin`) when `-R`
+    // was not given, and require unanimity between explicit fields/literals
+    // and ambient context so a cross-org query never 404s on this checkout's
+    // gateway profile.
+    let mut context_slug: Option<String> = None;
+    if !has_repo_flag {
+        if let Some(r) = gh_repo.filter(|r| !r.is_empty()) {
+            let slug = github_slug(r)?;
+            let owner = crate::credential_preflight::owner_of_nwo(slug);
+            explicit_owners.push(owner.to_string());
+            context_slug = Some(slug.to_string());
+        } else if let Some(slug) = remote() {
+            let owner = crate::credential_preflight::owner_of_nwo(&slug);
+            explicit_owners.push(owner.to_string());
+            context_slug = Some(slug);
+        }
+    }
+
+    if needs_context && !has_repo_flag && context_slug.is_none() {
+        return None;
+    }
+
+    let first_owner = explicit_owners.first()?;
+    if explicit_owners
+        .iter()
+        .any(|o| !o.eq_ignore_ascii_case(first_owner))
+    {
+        return None;
+    }
+    let lower_owner = first_owner.to_ascii_lowercase();
+    if lower_owner.is_empty() {
+        return None;
+    }
+
+    // Determine the single target `owner/repo` when unambiguous (so a reader
+    // App can also serve it behind the owner-scoped gateway).
+    let mut candidate_repos: Vec<String> = explicit_slugs;
+    for r in &repo_names {
+        candidate_repos.push(format!("{first_owner}/{r}"));
+    }
+    let full_repo = if let Some(first_repo) = candidate_repos.first() {
+        candidate_repos
+            .iter()
+            .all(|r| r.eq_ignore_ascii_case(first_repo))
+            .then(|| first_repo.clone())
+    } else {
+        context_slug
+    };
+
+    Some((lower_owner, full_repo))
 }
 
 /// Whether a search is confined to one repo it names itself. `gh search`
@@ -424,6 +1005,11 @@ pub fn target_repo(
     gh_repo: Option<&str>,
     remote: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
+    if args.first().is_some_and(|c| c == "api") {
+        if let Some(gql) = parse_graphql_read(&args[1..]) {
+            return graphql_target(&gql, gh_repo, remote).and_then(|(_, repo)| repo);
+        }
+    }
     match argv_repo(args) {
         Err(()) => None,
         Ok(Some(r)) => Some(r),
@@ -441,6 +1027,11 @@ pub fn target_owner(
     gh_repo: Option<&str>,
     remote: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
+    if args.first().is_some_and(|c| c == "api") {
+        if let Some(gql) = parse_graphql_read(&args[1..]) {
+            return graphql_target(&gql, gh_repo, remote).map(|(owner, _)| owner);
+        }
+    }
     let repo = target_repo(args, gh_repo, remote)?;
     let owner = crate::credential_preflight::owner_of_nwo(&repo);
     (!owner.is_empty()).then(|| owner.to_ascii_lowercase())
@@ -448,7 +1039,7 @@ pub fn target_owner(
 
 /// How to run `args`, with the lookups injected: `gateway` maps an owner to
 /// its live gateway profile, `reader` maps an `owner/repo` to a reader App's
-/// directory. A read whose repo is not certain gets neither.
+/// directory. A read whose owner is not certain gets neither.
 #[must_use]
 pub fn plan(
     args: &[String],
@@ -464,6 +1055,20 @@ pub fn plan(
         read: true,
         ..FrontRoute::default()
     };
+    if args.first().is_some_and(|c| c == "api") {
+        if let Some(gql) = parse_graphql_read(&args[1..]) {
+            let Some((owner, repo)) = graphql_target(&gql, gh_repo, remote) else {
+                return read_only;
+            };
+            return FrontRoute {
+                gateway: gateway(&owner),
+                reader: repo.as_deref().and_then(reader),
+                read: true,
+                pooled: true,
+                owner: Some(owner),
+            };
+        }
+    }
     let Some(repo) = target_repo(args, gh_repo, remote) else {
         return read_only;
     };

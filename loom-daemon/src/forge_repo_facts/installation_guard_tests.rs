@@ -203,6 +203,11 @@ fn a_future_stamp_is_not_fresh_and_a_damaged_backoff_is_bounded() {
         pages: Vec::new(),
         verified_at,
         failed_until,
+        transient_failure: false,
+        refused: false,
+        superseded: false,
+        installation_confirmed: false,
+        generation: 0,
     };
     assert!(snap(now - 10, None).fresh(now, 3600));
     assert!(snap(now, None).fresh(now, 3600));
@@ -359,18 +364,14 @@ fn the_slug_lookup_ignores_case() {
 fn a_corrupt_store_entry_is_refetched_or_private() {
     let env = Env::new(&[]);
     let store_dir = env.tmp.path().join("store");
-    crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
+    crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir));
     let fake = Listing::new(env.tmp.path());
     fake.set("page1", &page(1, &[(1, "acme/pub", false)]));
     let cred = writer(&env);
     assert_eq!(lookup(&fake.gh, &cred, "acme/pub"), listed("acme/pub", 1, false));
+    let path = snapshot_path(&cred.key()).unwrap();
     let corrupt = || {
-        let entry = std::fs::read_dir(&store_dir)
-            .unwrap()
-            .flatten()
-            .find(|e| e.file_name().to_string_lossy().starts_with("instsnap-"))
-            .expect("an instsnap- entry");
-        std::fs::write(entry.path(), "{\"kind\":\"installation\",\"verified_at\":").unwrap();
+        std::fs::write(&path, "{\"kind\":\"installation\",\"verified_at\":").unwrap();
         // A second process: empty memory, the same (damaged) store.
         state::set_test_enabled(true);
     };

@@ -73,6 +73,7 @@ use super::fetch::{Reply, Transport};
 use crate::credential_preflight::{self as cp, GithubAppMinter, GithubAppOutcome};
 use crate::forge_bucket_book::Resource;
 use crate::forge_call_stats::{ops, ForgeOp};
+use crate::forge_etag_store::TickDeadlineReached;
 use crate::forge_identity::{served, Failure, IdentityRole, RouteDecision, RouteRequest};
 use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
 use crate::proc_exec::Completion;
@@ -163,6 +164,8 @@ pub struct GhTransport {
     /// Looked up for each cacheable read so a transport follows its owner's
     /// configured policy and profile availability through refreshes.
     gateway: Box<GatewayLookup>,
+    /// Deadline for each `gh api` request ([`GH_TIMEOUT`]; tests shorten it).
+    timeout: Duration,
 }
 
 impl GhTransport {
@@ -247,6 +250,7 @@ impl GhTransport {
             writer: RefCell::new(None),
             last_used: RefCell::new(None),
             gateway: Box::new(crate::forge_gateway::profile_status),
+            timeout: GH_TIMEOUT,
         }
     }
 
@@ -341,7 +345,7 @@ impl GhTransport {
         intent: AccessIntent,
         cred: &Credential,
     ) -> GhInvocation {
-        self.invocation_within(op, forge_op, intent, cred, GH_TIMEOUT)
+        self.invocation_within(op, forge_op, intent, cred, self.timeout)
     }
 
     /// [`Self::invocation`] with its own deadline.
@@ -374,13 +378,17 @@ impl GhTransport {
 
     /// Run `inv` to an exit (any status); a spawn failure or timeout is `Err`.
     /// A timed-out write may still have been applied — the error says so.
+    /// A read the tick deadline stopped is [`TickDeadlineReached`] (#18027).
     fn output(&self, inv: GhInvocation) -> Result<Output> {
         match inv.execute() {
             Ok(GhCompletion::Captured(Completion::Exited(out))) => Ok(out),
+            Ok(GhCompletion::DeadlineReached | GhCompletion::DeadlineCut { .. }) => {
+                Err(TickDeadlineReached.into())
+            }
             Ok(_) => anyhow::bail!(
                 "{} timed out after {}s (a write may still have been applied)",
                 self.gh_bin,
-                GH_TIMEOUT.as_secs()
+                self.timeout.as_secs()
             ),
             Err(e) => Err(e).with_context(|| format!("failed to invoke {}", self.gh_bin)),
         }
@@ -419,7 +427,7 @@ impl GhTransport {
         match crate::forge_gateway::gateway_decision(&request, now, &*self.gateway) {
             RouteDecision::NoPool => return self.read_direct(api_path, accept, etag),
             RouteDecision::Reader { dir, .. } => {
-                if let Some(reply) = self.gateway_read(dir, api_path, accept, etag, now) {
+                if let Some(reply) = self.gateway_read(dir, api_path, accept, etag, now)? {
                     return Ok(reply);
                 }
             }
@@ -438,7 +446,9 @@ impl GhTransport {
     /// The cacheable read on the gateway profile, with its `If-None-Match`
     /// intact so the relay answers an unchanged file from its ETag cache.
     ///
-    /// `None` leaves the read to any available readers. The gateway returns
+    /// `Err` only when the tick deadline stopped the attempt (#18027): no
+    /// fault of the gateway's, and a reader could not be asked either.
+    /// `Ok(None)` leaves the read to any available readers. The gateway returns
     /// an answer here for `2xx` or `304`. The readers judge coverage on a
     /// `404`. A fault the gateway signals itself withdraws it.
     ///
@@ -453,7 +463,7 @@ impl GhTransport {
         accept: Option<&str>,
         etag: Option<&str>,
         now: SystemTime,
-    ) -> Option<Reply> {
+    ) -> Result<Option<Reply>> {
         use crate::forge_gateway::{outage, GATEWAY_APP_ID};
         let cred = Credential::ConfigDir {
             dir,
@@ -463,13 +473,14 @@ impl GhTransport {
         let (response, stderr) = match self.run(&cred, Some(GATEWAY_APP_ID), api_path, accept, etag)
         {
             Ok((response, stderr, _)) => (response, stderr),
+            Err(e) if e.is::<TickDeadlineReached>() => return Err(e),
             Err(e) => {
                 // A timeout or a spawn failure: the gateway did not answer.
                 log::info!("fleet_store: gateway read of {api_path} failed ({e}); using readers");
                 if outage::escalate(outage::Fault::Rerun) == outage::Fault::Withdraw {
                     outage::withdraw_for_outage("fleet_store");
                 }
-                return None;
+                return Ok(None);
             }
         };
         let status = response.as_ref().map(|r| r.status);
@@ -480,7 +491,7 @@ impl GhTransport {
                 served::endpoint_family(api_path),
                 now,
             );
-            return reply_of(api_path, response, &stderr).ok();
+            return Ok(reply_of(api_path, response, &stderr).ok());
         }
         let fault = outage::escalate(outage::fault(response.as_ref(), "", &stderr));
         if fault.reruns() {
@@ -521,7 +532,7 @@ impl GhTransport {
             "fleet_store: gateway did not answer {api_path} (status {status:?}, fault {fault:?}); \
              using readers"
         );
-        None
+        Ok(None)
     }
 
     /// One store read on the direct route (see the module docs): a reader's

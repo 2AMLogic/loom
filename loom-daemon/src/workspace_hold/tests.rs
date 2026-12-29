@@ -104,6 +104,36 @@ fn the_decision_table() {
     }
 }
 
+/// #17974: the copied workspace, through the gate the hold reads. Its files
+/// are 0.20.193's, its floor was left at 0.20.34 by an older resync, and a
+/// 0.20.187 worker clears the check over them. Once the floor is what the
+/// payload stamps, the same worker is held before it runs a step and asked
+/// to roll to that floor; a worker at the floor clears it. A floor on record
+/// that is above the payload's is never the repair's to lower: a worker
+/// below it is held just the same.
+#[test]
+fn a_stale_floor_lets_a_daemon_between_the_minima_in_and_the_raised_floor_holds_it() {
+    let between = daemon("0.20.187", None);
+    let at_floor = daemon("0.20.189", None);
+    for requires in [Some("0.20.34"), None, Some("unknown")] {
+        let stale = meta(Some("0.20.193"), requires);
+        assert_eq!(decide(&stale, &between, Some(false)), Verdict::Clear, "{requires:?}");
+    }
+    let raised = meta(Some("0.20.193"), Some("0.20.189"));
+    assert_eq!(decide(&raised, &between, None), Verdict::Hold(HoldKind::DaemonTooOld));
+    assert_eq!(
+        demanded(raised.requires_daemon.as_deref(), between.running),
+        Some(v("0.20.189")),
+        "the roll demand is the payload's floor"
+    );
+    assert!(!demand_is_guessed(raised.requires_daemon.as_deref()));
+    assert_eq!(decide(&raised, &at_floor, None), Verdict::Clear);
+    // The hold is not this daemon's to judge by files: the default-branch
+    // copy was never diffed (`None`), and the checkout copy, whose files
+    // equal the payload, is held on the floor alone.
+    assert_eq!(decide(&raised, &between, Some(false)), Verdict::Hold(HoldKind::DaemonTooOld));
+}
+
 #[test]
 fn the_other_refusals() {
     for (refusal, want) in [

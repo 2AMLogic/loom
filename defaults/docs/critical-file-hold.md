@@ -311,3 +311,10 @@ GitHub 403s that merge unless the operator's `gh` token has the `workflow` scope
 (see `github-authentication.md`). The hold comment therefore appends the fix
 (`gh auth refresh -h github.com -s workflow`) for such PRs, and only for them;
 `merge-pr.sh` also refuses up front with the same command.
+
+## Where the release decision binds (#18013)
+
+- **Without the label.** `champion-hold classify` answers `champion-hold detail=critical-file` for a `loom:pr` PR whose latest critical-file record is a hold or waiting notice, or an acknowledgement that has no decision basis, names another head, or predates a re-apply of `loom:blocked`. The default Champion profile and Step 3 both merge only on `clear`.
+- **One label episode.** Re-applying `loom:blocked` expires earlier decisions, in the tick and in the census.
+- **Scope.** Only an operator's `release-scope:` line carries a changed diff.
+- **Audited release.** An operator's `merge-pr.sh --release-hold` record for the current head is a decision, so a merge that failed after it is retried.

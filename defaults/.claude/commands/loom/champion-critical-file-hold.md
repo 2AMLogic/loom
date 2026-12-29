@@ -215,13 +215,13 @@ STATE_HEAD=$(printf '%s' "$LAST_STATE" \
   | sed -n 's/.*champion:hold-state head=\([0-9a-f]*\).*/\1/p' | head -1)
 
 # The operator's `release-scope: <path> [<path>...]` line (#13114): the paths the
-# Doctor was asked to change. Only a TRUSTED, non-bot, non-Champion comment posted
+# Doctor was asked to change. Only an OPERATOR's (`isOperator`), non-Champion comment posted
 # AFTER the latest hold/release record counts; a marker is never evidence.
 CF_SCOPE=$(jq -r --arg h "$HOLD_MARKER" --arg r "$RELEASED_MARKER" --arg w "$WAITING_MARKER" '
   .comments as $c
   | ([range(0; $c | length) | select(($c[.].body | startswith($h)) or ($c[.].body | startswith($r)) or ($c[.].body | startswith($w)))] | last // -1) as $i
   | [$c[($i + 1):][]
-     | select((.author.login | test("\\[bot\\]$") | not) and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
+     | select(.isOperator == true and (.author.login | test("\\[bot\\]$") | not) and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
      | .body | split("\n")[] | capture("^release-scope:[ \\t]+(?<p>.+)$").p][-1] // ""
   | split(" ")[] | select(test("^[A-Za-z0-9._/@+-]+$"))' <<<"$CF_JSON" 2>/dev/null | head -50 | paste -sd' ' -)   # explicit `-`: BSD paste (macOS) has no implicit stdin
 
@@ -262,39 +262,49 @@ BASIS_DEFS='
       elif $m.isOperator == true then "decision"
       elif $m.isOperator == false then empty
       else error("operator authority unread") end;
-  def release_state($classes):
+  # `$head` is the current head, `$since` the latest re-apply of the label: an
+  # older decision or acknowledgement belongs to an earlier label episode.
+  def audited($head):
+    .isOperator == true and (.body | startswith("**Champion hold released by operator** @")
+      and contains("<!-- champion:hold-released-by-operator head=" + $head + " -->"));
+  def release_state($classes; $head; $since):
     . as $c
     | ([range(0; $c | length) | select($c[.].body | startswith("<!-- champion:critical-file-hold -->"))] | last // -1) as $i
-    | ([$c[($i + 1):][].body | select(startswith("<!-- champion:critical-file-release-waiting -->"))] | last) as $w
+    | ([$c[($i + 1):][] | select($since == "" or (.createdAt // "") > $since)] ) as $ep
+    | ([$ep[].body | select(startswith("<!-- champion:critical-file-release-waiting -->"))] | last) as $w
     | ((($w // "") | [capture("champion:release-assessed at=(?<a>[^ ]*) ")][0].a) // "") as $seen
-    | ([$c[($i + 1):][] | select($w == null or (.createdAt // "") > $seen) | . as $m
-        | release_basis($classes) | {state: ., at: ($m.createdAt // "")}] | last)
+    | ([$ep[] | select($w == null or (.createdAt // "") > $seen) | . as $m
+        | (if audited($head) then "decision" else release_basis($classes) end)
+        | {state: ., at: ($m.createdAt // "")}] | last)
       // {state: (if (($w // "") | contains("release-basis state=authorization-uncovered")) then "authorization" else "unconfirmed" end), at: $seen};
 '
-# The configured class ids. A failed read, or a seat that does not know the set
-# (`tier=unresolved`, which still exits 0), leaves this empty, never `[]`.
-CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
-  | jq -c --arg private "${LOOM_PRIVATE_WORKSPACE:-}" 'if .tier == "unresolved" or ($private == "1" and .tier != "dispatcher") then empty
-      else [(.value // [])[] | .id // empty | tostring | select(length > 0)] end' 2>/dev/null)
-read -r CF_RELEASE_BASIS CF_ASSESSED <<<"$(jq -r --argjson classes "${CF_CLASSES:-null}" "$RELEASE_DEFS$BASIS_DEFS"'
-  if $classes == null then error("classes unread") else . end
-  | .comments | release_state($classes) | "\(.state) \(.at)"' <<<"$CF_JSON" 2>/dev/null)"
-[ -n "$CF_RELEASE_BASIS" ] || CF_RELEASE_BASIS=unread   # an unreadable thread, class set or operator flag decides nothing
-
 # Evidence of a release (#18013). An absent label is none: the notice posts before the
 # label add, and `cf_park` ignores a failed write. `yes` = the LATEST `loom:blocked`
 # transition is a person's removal, after the latest hold notice; `no` = the events read
 # and say otherwise (an earlier removal does not outlive a re-applied label).
-CF_PROOF=unread
+CF_PROOF=unread; CF_SINCE=""
 HOLD_AT=$(jq -r --arg h "$HOLD_MARKER" '[.comments[] | select(.body | startswith($h))] | last | .createdAt // ""' <<<"$CF_JSON")
 if [ "$HOLD_LABEL_NOW" = false ] && [ -n "$HOLD_AT" ] && TRANSITIONS=$(gh api "repos/{owner}/{repo}/issues/$PR_NUMBER/events" --paginate --jq \
   '.[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "loom:blocked") | "\(.event) \(.created_at) \(.actor.type // "-") \(.actor.login // "-")"' 2>/dev/null); then
   CF_PROOF=no
+  # The latest re-apply of the label opens a new episode (#18013).
+  CF_SINCE=$(awk '$1 == "labeled" { at = $2 } END { print at }' <<<"$TRANSITIONS")
+  [[ "$CF_SINCE" > "$HOLD_AT" ]] || CF_SINCE=""
   read -r EV EV_AT EV_TYPE EV_LOGIN <<<"$(tail -n1 <<<"$TRANSITIONS")"
   if [ "$EV" = unlabeled ] && [[ "$EV_AT" > "$HOLD_AT" ]] && [ "$EV_TYPE" = User ] && [ "$EV_LOGIN" != - ] && [[ "$EV_LOGIN" != *"[bot]" ]]; then
     CF_PROOF=yes
   fi
 fi
+# The configured class ids. A failed read, or a seat that does not know the set
+# (`tier=unresolved`, which still exits 0), leaves this empty, never `[]`.
+CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
+  | jq -c --arg private "${LOOM_PRIVATE_WORKSPACE:-}" 'if .tier == "unresolved" or ($private == "1" and .tier != "dispatcher") then empty
+      else [(.value // [])[] | .id // empty | tostring | select(length > 0)] end' 2>/dev/null)
+read -r CF_RELEASE_BASIS CF_ASSESSED <<<"$(jq -r --argjson classes "${CF_CLASSES:-null}" --arg head "$HEAD_SHA" --arg since "$CF_SINCE" "$RELEASE_DEFS$BASIS_DEFS"'
+  if $classes == null then error("classes unread") else . end
+  | .comments | release_state($classes; $head; $since) | "\(.state) \(.at)"' <<<"$CF_JSON" 2>/dev/null)"
+[ -n "$CF_RELEASE_BASIS" ] || CF_RELEASE_BASIS=unread   # an unreadable thread, class set or operator flag decides nothing
+
 # Head moved; did the PR's change? Sets CF_EQUIV_KIND (empty => re-arm), CF_EQUIV_WHY,
 # CF_EQUIV_CAUSE (`unread`: the forge compare never answered, #13114; `base-unread`: the PR base branch was unreadable, #13149).
 # requires-daemon: forge optional   Without `forge verdict-equivalent` an equivalent head move re-arms (pre-#9416 behavior: one extra removal, never an unreviewed merge).
@@ -350,6 +360,7 @@ cf_post_released() {
   [ "$CF_QUEUE" = 1 ] && CF_MERGE_NOTE="This repo merges through the merge queue, so Champion hands the PR to the queue pinned to \`$HEAD_SHA\` on its next pass if every other criterion passes (#13321); do not run \`merge-pr.sh\`. "
   ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$RELEASED_MARKER
 <!-- champion:hold-state head=$HEAD_SHA -->
+<!-- champion:release-basis state=decision -->
 $CF_EQUIV_LINE
 **Champion: Critical-File Hold Released by Operator (#9016)**
 
@@ -415,7 +426,11 @@ if [ "$CRITICAL_FILES_RESULT" = "FAIL" ]; then
             CF_WANT=$CF_RELEASE_BASIS; [ "$CF_WANT" != authorization ] || CF_WANT=authorization-uncovered
             [[ "$LAST_STATE" == "$WAITING_MARKER"* && "$LAST_STATE" == *"release-basis state=$CF_WANT -->"* \
               && "$LAST_STATE" == *"release-assessed at=$CF_ASSESSED -->"* ]] || cf_post_waiting ;;
-          decision) [[ "$LAST_STATE" != "$WAITING_MARKER"* ]] || [ "$CF_PROOF" != yes ] || cf_post_released ;;
+          decision)
+            LAST_AT=$(jq -r --arg b "$LAST_STATE" '[.comments[] | select(.body == $b)] | last | .createdAt // ""' <<<"$CF_JSON")
+            if [ "$CF_PROOF" = yes ] && { [[ "$LAST_STATE" != *"release-basis state=decision -->"* ]] || [[ -n "$CF_SINCE" && ! "$LAST_AT" > "$CF_SINCE" ]]; }; then
+              cf_post_released
+            fi ;;
         esac
       fi
       ;;

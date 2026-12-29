@@ -31,6 +31,9 @@
 //!   pure on an injected wall clock (#16596): where a host publishes a
 //!   shared key's exhaustion or rate limit and its recovery, and where the
 //!   next host reads them before choosing a key.
+//! - [`role_pass`]: the captain's ledger of fleet-wide role passes, so an
+//!   unchanged queue gets one Champion or Guide pass, not one per host, pure
+//!   (#18026); [`crate::role_runner::fleet_pass`]: the worker's side of it.
 //! - [`worker`]: the worker's claim, refuse, release and heartbeat, behind
 //!   the per-host `fleetDispatch.enabled` flag (#12450).
 //! - [`table`]: the soft assignment table and its policy, pure, on an
@@ -55,6 +58,7 @@ pub mod key_marks;
 pub mod proto;
 pub mod queue;
 pub mod request;
+pub mod role_pass;
 pub mod roster;
 pub mod server;
 pub mod table;

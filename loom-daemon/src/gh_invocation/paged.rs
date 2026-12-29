@@ -76,7 +76,7 @@
 //! `--paginate` execution exactly as before (booked `pu`, or counted from
 //! its own status blocks when it passed `--include`).
 
-use super::{GhInvocation, OutputContract};
+use super::{GhCompletion, GhInvocation, OutputContract};
 use crate::proc_exec::{Completion, ExecError};
 use std::ffi::OsString;
 use std::process::Output;
@@ -381,6 +381,50 @@ fn incomplete(why: &str) -> ExecError {
     ExecError::Collect(std::io::Error::other(format!(
         "REST page walk: {why}; the listing is incomplete"
     )))
+}
+
+/// [`walk`] over facade executions: a walk the work-finder tick's deadline
+/// ended — a page it cut short, or one it left unsent after the first — is
+/// [`GhCompletion::DeadlineCut`], not a timeout of the listing's own (#18027).
+///
+/// # Errors
+///
+/// As [`walk`].
+pub(super) fn walk_completion(
+    inv: &GhInvocation,
+    endpoint: usize,
+    timeout: Duration,
+    mut execute_page: impl FnMut(GhInvocation) -> Result<GhCompletion, ExecError>,
+) -> Result<GhCompletion, ExecError> {
+    let (mut pages, mut cut, mut unsent) = (0, false, false);
+    let done = walk(inv, endpoint, timeout, |page| {
+        let (stdout, stderr) = match execute_page(page)? {
+            GhCompletion::Captured(completion) => {
+                pages += 1;
+                return Ok(completion);
+            }
+            GhCompletion::DeadlineCut { stdout, stderr } => (stdout, stderr),
+            GhCompletion::DeadlineReached => {
+                unsent = pages == 0;
+                (Vec::new(), Vec::new())
+            }
+            _ => {
+                return Err(ExecError::Collect(std::io::Error::other(
+                    "a captured page did not capture",
+                )))
+            }
+        };
+        cut = true;
+        Ok(Completion::TimedOut { stdout, stderr })
+    })?;
+    Ok(match done {
+        // Not even the first page was sent.
+        _ if unsent => GhCompletion::DeadlineReached,
+        Completion::TimedOut { stdout, stderr } if cut => {
+            GhCompletion::DeadlineCut { stdout, stderr }
+        }
+        completion => GhCompletion::Captured(completion),
+    })
 }
 
 /// Walk `inv`'s pages, running each through `run_page` (one ordinary facade

@@ -32,6 +32,7 @@ printf '%s\n' "$*" >> "$MOCK_LOG"
 [ "$1" = api ] || exit 1
 case "$2" in
   */issues/*/labels*) printf '%s' "$MOCK_LABELS" ;;
+  */issues/*/comments*) echo '[]' ;;
   */pulls\?*) exit 1 ;;
   */pulls/*)
     [ "${MOCK_PULL_RC:-0}" = 0 ] || exit "$MOCK_PULL_RC"

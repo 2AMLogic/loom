@@ -48,7 +48,7 @@ from a hold-plus-feedback one before it acts on either.
 ```bash
 PR_NUMBER=<number>
 # The same "0. PR facts" value the mergeable criterion already read.
-CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
 MERGEABLE=$(jq -r '.mergeable' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json")
 
 if [ "$MERGEABLE" = "CONFLICTING" ] && [ "${MERGE_BLOCKED_BY_HOLD:-false}" = true ]; then
@@ -370,13 +370,20 @@ BASIS_DEFS='
       elif $m.isOperator == true then "decision"
       elif $m.isOperator == false then empty
       else error("operator authority unread") end;
-  def release_state($classes):
+  # `$head` is the current head, `$since` the latest re-apply of the label: an
+  # older decision or acknowledgement belongs to an earlier label episode.
+  def audited($head):
+    .isOperator == true and (.body | startswith("**Champion hold released by operator** @")
+      and contains("<!-- champion:hold-released-by-operator head=" + $head + " -->"));
+  def release_state($classes; $head; $since):
     . as $c
     | ([range(0; $c | length) | select($c[.].body | startswith("<!-- champion:critical-file-hold -->"))] | last // -1) as $i
-    | ([$c[($i + 1):][].body | select(startswith("<!-- champion:critical-file-release-waiting -->"))] | last) as $w
+    | ([$c[($i + 1):][] | select($since == "" or (.createdAt // "") > $since)] ) as $ep
+    | ([$ep[].body | select(startswith("<!-- champion:critical-file-release-waiting -->"))] | last) as $w
     | ((($w // "") | [capture("champion:release-assessed at=(?<a>[^ ]*) ")][0].a) // "") as $seen
-    | ([$c[($i + 1):][] | select($w == null or (.createdAt // "") > $seen) | . as $m
-        | release_basis($classes) | {state: ., at: ($m.createdAt // "")}] | last)
+    | ([$ep[] | select($w == null or (.createdAt // "") > $seen) | . as $m
+        | (if audited($head) then "decision" else release_basis($classes) end)
+        | {state: ., at: ($m.createdAt // "")}] | last)
       // {state: (if (($w // "") | contains("release-basis state=authorization-uncovered")) then "authorization" else "unconfirmed" end), at: $seen};
 '
 # The configured class ids. A failed read, or a seat that does not know the set
@@ -406,12 +413,20 @@ CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/de
              # an operator's decision (`release_state`, the tick's own rule) does,
              # whatever an older acknowledgement says. With the class set or the
              # operator flag unread the line is unavailable, never `none`.
+             # The same boundary as the tick: the current head, and the latest re-apply of the label.
              if [ -z "$CF_CLASSES" ]; then
                RELEASED_WAITING_UNREAD="standing-authorization classes unread"
-             elif ! RELEASED_WAITS=$(printf '%s\n' "$RELEASED_COMMENTS" | jq -r --argjson classes "$CF_CLASSES" "$RELEASE_DEFS$BASIS_DEFS"'
+             elif ! RELEASED_HEAD=$(gh pr view "$RELEASED_PR" --json headRefOid -q .headRefOid </dev/null) \
+               || ! RELEASED_SINCE=$(gh api "repos/{owner}/{repo}/issues/$RELEASED_PR/events" --paginate --jq \
+                 '.[] | select(.event == "labeled" and .label.name == "loom:blocked") | .created_at' </dev/null); then
+               RELEASED_WAITING_UNREAD="head or label events unread"
+             elif RELEASED_SINCE=$(tail -n1 <<<"$RELEASED_SINCE")
+               RELEASED_HOLD_AT=$(jq -r '[.[] | select(.body | startswith("<!-- champion:critical-file-hold -->"))] | last | .createdAt // ""' <<<"$RELEASED_COMMENTS" 2>/dev/null)
+               [[ "$RELEASED_SINCE" > "$RELEASED_HOLD_AT" ]] || RELEASED_SINCE=""
+               ! RELEASED_WAITS=$(printf '%s\n' "$RELEASED_COMMENTS" | jq -r --argjson classes "$CF_CLASSES" --arg head "$RELEASED_HEAD" --arg since "$RELEASED_SINCE" "$RELEASE_DEFS$BASIS_DEFS"'
                ([.[].body | select(startswith("<!-- champion:critical-file-hold -->") or startswith("<!-- champion:critical-file-hold-cleared -->"))]
                  | last // "" | startswith("<!-- champion:critical-file-hold -->"))
-                 and (release_state($classes).state != "decision")' 2>/dev/null); then
+                 and (release_state($classes; $head; $since).state != "decision")' 2>/dev/null); then
                RELEASED_WAITING_UNREAD="operator authority unread"
              elif [ "$RELEASED_WAITS" = true ]; then
                RELEASED_WAITING="${RELEASED_WAITING:+$RELEASED_WAITING }#$RELEASED_PR"

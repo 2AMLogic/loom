@@ -644,6 +644,7 @@ fn tick_skip_reason(result: RoleTickResult) -> Option<PickSkipReason> {
         | RoleTickResult::SkippedModelRuntimeMismatch
         | RoleTickResult::SkippedLoad
         | RoleTickResult::SkippedQueueEmpty
+        | RoleTickResult::SkippedQueueUnchanged
         | RoleTickResult::SkippedDeferred => Some(PickSkipReason::TickSkipped),
     }
 }

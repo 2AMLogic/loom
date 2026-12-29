@@ -290,3 +290,269 @@ fn a_reader_refusal_is_coverage_credential_or_rate_limit_only() {
     assert!(!refused("unknown flag: --what"));
     assert!(!refused(""));
 }
+
+fn words(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn read_only_graphql_queries_classify_as_reads_with_comment_and_string_stripping() {
+    for case in [
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequest(number:7){mergeStateStatus}}}",
+            "-f",
+            "owner=acme",
+            "-f",
+            "name=widget",
+        ][..],
+        &[
+            "api",
+            "/graphql",
+            "-X",
+            "POST",
+            "--paginate",
+            "--slurp",
+            "-F",
+            "owner=acme",
+            "-F",
+            "repo=widget",
+            "-f",
+            "query=query($owner:String!,$repo:String!,$endCursor:String){repository(owner:$owner,name:$repo){issues(first:50,after:$endCursor){nodes{number}}}}",
+        ],
+        // Comments and string/block-string literals mentioning `mutation`, `subscription`, or `viewer` must not false-reject.
+        &[
+            "api",
+            "graphql",
+            "--method=POST",
+            "-f",
+            "query=# mutation viewer subscription in comment\nquery { repository(owner: \"acme\", name: \"widget\") { issue(number: 1) { title } } }",
+            "-q",
+            ".data.repository.issue.title",
+        ],
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query { repository(owner: \"\"\"acme\"\"\", name: \"widget\") { discussions(first: 1, categoryId: \"mutation viewer\") { totalCount } } }",
+        ],
+        // Shorthand query (`{ ... }`) and fragment definition.
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=fragment F on Issue { title } query { repository(owner: \"acme\", name: \"widget\") { issue(number: 1) { ...F } } }",
+        ],
+    ] {
+        assert!(is_read(&words(case)), "{case:?}");
+    }
+}
+
+#[test]
+fn unsafe_or_caller_scoped_graphql_calls_stay_direct() {
+    for case in [
+        // Mutations and subscriptions.
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=mutation { addComment(input: {subjectId: \"1\", body: \"hi\"}) { clientMutationId } }",
+        ][..],
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=subscription { issueUpdated { id } }",
+        ],
+        // Multi-operation document containing a mutation beside a query.
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query Q { repository(owner: \"acme\", name: \"w\") { id } } mutation M { addStar(input: {starrableId: \"1\"}) { clientMutationId } }",
+            "-f",
+            "operationName=Q",
+        ],
+        // `viewer` and `viewer*` fields (#9872).
+        &["api", "graphql", "-f", "query=query { viewer { login } }"],
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query { repository(owner: \"acme\", name: \"w\") { pullRequest(number: 1) { viewerCanUpdate } } }",
+        ],
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query { repository(owner: \"acme\", name: \"w\") { id } }",
+            "--jq",
+            ".data.viewer",
+        ],
+        // Global GraphQL search could return short results on a single-org App.
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query={ search(query: \"is:open\", type: ISSUE, first: 5) { issueCount } }",
+        ],
+        // Disk/stdin reads, `--input`, `--hostname`, non-POST methods, duplicate/missing `query=`.
+        &["api", "graphql", "-F", "query=@query.graphql"],
+        &["api", "graphql", "-F", "query=@-"],
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query={ repository(owner: \"acme\", name: \"w\") { id } }",
+            "-F",
+            "extra=@/etc/hosts",
+        ],
+        &["api", "graphql", "--input", "body.json"],
+        &["api", "graphql", "--input=-"],
+        &[
+            "api",
+            "graphql",
+            "--hostname",
+            "ghe.example.com",
+            "-f",
+            "query={ repository(owner: \"acme\", name: \"w\") { id } }",
+        ],
+        &[
+            "api",
+            "graphql",
+            "-X",
+            "GET",
+            "-f",
+            "query={ repository(owner: \"acme\", name: \"w\") { id } }",
+        ],
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query={ repository(owner: \"acme\", name: \"w\") { id } }",
+            "-f",
+            "query={ repository(owner: \"acme\", name: \"w\") { id } }",
+        ],
+        // Unterminated strings / malformed GraphQL.
+        &["api", "graphql", "-f", "query={ repository(owner: \"acme) { id } }"],
+        &["api", "graphql", "-f", "query={ repository(owner: \"\"\"acme) { id } }"],
+        &["api", "graphql", "-f", "query=   # comment only"],
+        // Global GraphQL `search(...)` or `rateLimit` (including aliased) stays on the session.
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query={ s: search(query: \"repo:acme/w is:open\", type: ISSUE, first: 5) { issueCount } }",
+        ],
+        &["api", "graphql", "-f", "query={ rateLimit { remaining resetAt } }"],
+        &["api", "graphql", "-f", "query={ rl: rateLimit { remaining } }"],
+    ] {
+        assert!(!is_read(&words(case)), "{case:?}");
+    }
+}
+
+#[test]
+fn graphql_owner_resolution_requires_unanimity_and_routes_through_gateway_and_reader() {
+    let gw = PathBuf::from("/ws/.loom/gh-config-gateway/acme");
+    let rd = PathBuf::from("/ws/.loom/gh-config-by-owner/acme/7");
+    let gateway = |o: &str| (o == "acme").then(|| gw.clone());
+    let reader = |r: &str| r.eq_ignore_ascii_case("acme/widget").then(|| rd.clone());
+    let acme_remote = || Some("Acme/widget".to_string());
+    let other_remote = || Some("other-org/other".to_string());
+
+    // Explicit `-F owner=acme -F repo=widget` agreeing with `cwd` origin -> pooled (gateway + reader).
+    let q_vars = words(&[
+        "api",
+        "graphql",
+        "-F",
+        "owner=acme",
+        "-F",
+        "repo=widget",
+        "-f",
+        "query=query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){id}}",
+    ]);
+    assert_eq!(
+        plan(&q_vars, None, acme_remote, &gateway, &reader),
+        FrontRoute {
+            gateway: Some(gw.clone()),
+            reader: Some(rd.clone()),
+            read: true,
+            pooled: true,
+            owner: Some("acme".to_string()),
+        }
+    );
+
+    // Same query run inside a checkout of `other-org/other` -> disagrees, so NOT pooled (never 404s across orgs).
+    assert_eq!(
+        plan(&q_vars, None, other_remote, &gateway, &reader),
+        FrontRoute {
+            gateway: None,
+            reader: None,
+            read: true,
+            pooled: false,
+            owner: None,
+        }
+    );
+
+    // Custom variable names (`$o`, `$r`) bound in `repository(owner: $o, name: $r)` are tracked too.
+    let q_custom_vars = words(&[
+        "api",
+        "graphql",
+        "-f",
+        "o=other-org",
+        "-f",
+        "r=other",
+        "-f",
+        "query=query($o:String!,$r:String!){repository(owner:$o,name:$r){id}}",
+    ]);
+    assert_eq!(target_owner(&q_custom_vars, None, acme_remote), None);
+    assert_eq!(target_owner(&q_custom_vars, None, other_remote).as_deref(), Some("other-org"));
+
+    // Inline `repository(owner: "...")` spanning two different orgs -> disagrees -> direct.
+    let q_cross_org = words(&[
+        "api",
+        "graphql",
+        "-f",
+        "query=query { a: repository(owner: \"acme\", name: \"widget\") { id } b: repository(owner: \"other\", name: \"x\") { id } }",
+    ]);
+    assert_eq!(target_owner(&q_cross_org, None, || None), None);
+    assert!(!plan(&q_cross_org, None, acme_remote, &gateway, &reader).pooled);
+
+    // `-F owner={owner} -F repo={repo}` placeholder resolves from ambient `origin`.
+    let q_placeholder = words(&[
+        "api",
+        "graphql",
+        "-F",
+        "owner={owner}",
+        "-F",
+        "repo={repo}",
+        "-f",
+        "query=query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){id}}",
+    ]);
+    assert_eq!(
+        plan(&q_placeholder, None, acme_remote, &gateway, &reader),
+        FrontRoute {
+            gateway: Some(gw.clone()),
+            reader: Some(rd.clone()),
+            read: true,
+            pooled: true,
+            owner: Some("acme".to_string()),
+        }
+    );
+    assert_eq!(target_owner(&q_placeholder, None, || None), None);
+
+    // Ownerless `node(id: ...)` query must NOT invent an owner from ambient `origin` unless `-R` is given.
+    let q_node = words(&[
+        "api",
+        "graphql",
+        "-f",
+        "query=query($id:ID!){node(id:$id){... on Issue{title}}}",
+        "-f",
+        "id=I_kwDO1234",
+    ]);
+    assert!(is_read(&q_node));
+    assert_eq!(target_owner(&q_node, None, acme_remote), None);
+    assert!(!plan(&q_node, None, acme_remote, &gateway, &reader).pooled);
+}
