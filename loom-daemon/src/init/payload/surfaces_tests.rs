@@ -83,12 +83,15 @@ fn generated_skill(defaults: &Path, name: &str) -> String {
 }
 
 /// A workspace with every surface current for `defaults`.
+/// A workspace with every surface equal to `defaults`', and a stamp whose
+/// floor covers [`stamp`]'s, so a resync from it is an empty diff (#17974).
 fn current_workspace(root: &Path, defaults: &Path) -> PathBuf {
     let ws = root.join("ws");
     fs::create_dir_all(ws.join(".git")).unwrap();
     write(
         &ws.join(META),
-        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": []\n}\n",
+        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": [],\n  \
+         \"requires_daemon\": \"0.19.772\"\n}\n",
     );
     let mut report = crate::init::InitReport::default();
     crate::init::install_payload_files(&ws, defaults, &ws.join(".loom"), true, &mut report)

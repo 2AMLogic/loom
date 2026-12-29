@@ -127,6 +127,49 @@ fn classify_resync_owed() {
     assert_eq!(classify(&InstallMeta::default(), &daemon()), Compat::ResyncOwed);
 }
 
+/// #17974: over files that equal a payload, the recorded floor has to cover
+/// the payload's, or a daemon between the two clears the gate. It is raised,
+/// never lowered, and a value that is not a version is no floor.
+#[test]
+fn floor_owed_raises_to_the_payload_and_never_lowers() {
+    let payload = v("0.20.189");
+    // Below the payload's: owed, by as much as it was behind.
+    assert_eq!(floor_owed(Some("0.20.34"), payload), Some(payload));
+    assert_eq!(floor_owed(Some("0.20.188"), payload), Some(payload));
+    // No floor on record, in each spelling the contract treats as none.
+    for none in [None, Some(""), Some("  "), Some("unknown"), Some("soon")] {
+        assert_eq!(floor_owed(none, payload), Some(payload), "{none:?}");
+    }
+    // Covering it: nothing owed, at or above.
+    assert_eq!(floor_owed(Some("0.20.189"), payload), None);
+    assert_eq!(floor_owed(Some(" v0.20.189\n"), payload), None);
+    assert_eq!(floor_owed(Some("0.20.193"), payload), None);
+    assert_eq!(floor_owed(Some("1.0.0"), payload), None);
+}
+
+/// #17974: what a daemon between the two minima sees. The copied workspace
+/// (`requires_daemon` 0.20.34 over 0.20.189's files) is compatible with a
+/// 0.20.187 host, which then runs a prompt calling a verb it lacks; once the
+/// floor is what the payload stamps, the same host is held as W4, and a
+/// daemon at the floor is dispatched.
+#[test]
+fn a_raised_floor_holds_a_daemon_between_the_two_minima() {
+    let stale = meta(Some("0.20.193"), Some("0.20.34"));
+    let raised = meta(Some("0.20.193"), Some("0.20.189"));
+    let between = DaemonCompat {
+        running: v("0.20.187"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    assert_eq!(classify(&stale, &between), Compat::Compatible);
+    assert_eq!(classify(&raised, &between), Compat::NeedsNewerDaemon);
+    let at_floor = DaemonCompat {
+        running: v("0.20.189"),
+        ..between
+    };
+    assert_eq!(classify(&raised, &at_floor), Compat::Compatible);
+}
+
 #[test]
 fn held_back_paths_make_an_otherwise_compatible_install_owe_a_resync() {
     // #14434: the stamp advanced past a file the resync withheld.
@@ -289,16 +332,17 @@ fn requires_daemon_covers_the_ratification_handoff() {
     assert_eq!(classify(&installed, &capable), Compat::Compatible);
 }
 
+const CHAMPION_RECENCY_MINIMUM: &str = "0.20.189";
+
 /// #17966: the short Champion contract (`defaults/roles/minimal/champion.md`,
 /// the one the default `auto` profile runs) gates every merge on
-/// `champion-hold recency` (#17869), which v0.20.188 lacks. A workspace whose
-/// recorded floor was 0.20.34 let a 0.20.187 host run that prompt: every
-/// merge it drew stopped `facts_unread`, and each stop climbed the captain's
-/// no-progress ladder to 24 h after the fleet had moved on. This payload's
-/// claim has to cover the verb, so such a host is held and asked to roll.
+/// `champion-hold recency` (#17869), which v0.20.188 lacks. A workspace
+/// recording 0.20.34 could dispatch a worker that lacks the verb, one
+/// possible cause of the `facts_unread` failures. The payload's claim must
+/// cover the verb so such a worker is held and asked to roll.
 #[test]
 fn requires_daemon_covers_the_champion_hold_recency_gate() {
-    let recency = v("0.20.189");
+    let recency = v(CHAMPION_RECENCY_MINIMUM);
     assert!(
         v(REQUIRES_DAEMON) >= recency,
         "REQUIRES_DAEMON {REQUIRES_DAEMON} is below loom-daemon {recency}, the first release \
@@ -309,7 +353,8 @@ fn requires_daemon_covers_the_champion_hold_recency_gate() {
         supports_installed: v(SUPPORTS_INSTALLED),
         floor: None,
     };
-    // The hole the incident went through: a workspace recording 0.20.34.
+    // A workspace recording 0.20.34 is compatible even with a worker that
+    // lacks the verb.
     assert_eq!(classify(&meta(Some("0.20.192"), Some("0.20.34")), &stale), Compat::Compatible);
     // The same workspace as this payload stamps it: held, and a roll demand.
     let installed = meta(Some("0.20.192"), Some(REQUIRES_DAEMON));
@@ -322,15 +367,9 @@ fn requires_daemon_covers_the_champion_hold_recency_gate() {
     assert_eq!(classify(&installed, &capable), Compat::Compatible);
 }
 
-/// #17966: the dispatch hold reads `requires_daemon` from the repo's own
-/// `.loom/install-metadata.json` on its default branch, and the post-merge
-/// version bump moves only `loom_version` there (`version-bump-on-merge.yml`).
-/// A resync that finds the installed files already equal to the payload
-/// writes nothing, so the recorded floor stays where the last resync that
-/// changed a file left it: 0.20.34 for this repo while its shipped files
-/// needed 0.20.189, which is how a 0.20.187 host was dispatched into it.
-/// The recorded floor has to keep covering the payload's claim, so a PR that
-/// raises `REQUIRES_DAEMON` raises this stamp too.
+/// #17966: the source checkout is exempt from daemon resync. Its dispatch
+/// floor must cover the shipped prompts, even before a release bump. The
+/// publisher permits only loom_version to change in the install stamp.
 #[test]
 fn this_repos_install_metadata_covers_requires_daemon() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

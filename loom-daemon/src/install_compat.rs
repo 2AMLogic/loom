@@ -275,13 +275,16 @@ impl InstallMeta {
     /// `MAJOR.MINOR.PATCH` is not an error: it parses, and [`classify`]
     /// treats it as not recorded.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        Self::from_value(&serde_json::from_str(json)?)
+    }
+
+    pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self, serde_json::Error> {
         // Via `Value` so a top-level array is refused: serde would otherwise
         // read `[]` as a struct with every field defaulted.
-        let value: serde_json::Value = serde_json::from_str(json)?;
         if !value.is_object() {
             return Err(serde::de::Error::custom("install metadata is not a JSON object"));
         }
-        serde_json::from_value(value)
+        Self::deserialize(value)
     }
 }
 
@@ -330,9 +333,10 @@ pub enum Compat {
     /// * No usable claim is recorded: `loom_version` or `requires_daemon` is
     ///   absent or not a version. Every install before #10716 lands here. It
     ///   keeps dispatching as today. The first resync that changes a file
-    ///   writes the fields; one whose files already match the payload writes
-    ///   nothing, so such an install stays `ResyncOwed` and the workspace pass
-    ///   treats its empty diff as W0 (#10718).
+    ///   writes the fields. One whose files already match the payload writes
+    ///   `requires_daemon` alone, when the payload's floor is above what is
+    ///   recorded ([`floor_owed`], #17974), and never `loom_version`, so an
+    ///   install with no version on record stays `ResyncOwed` (#10718).
     /// * `held_back` is not empty (#14434): the last resync withheld those
     ///   paths as local fixes and still advanced `loom_version`, so the stamp
     ///   does not describe every installed file. Only a resync that holds
@@ -394,6 +398,29 @@ pub fn classify(installed: &InstallMeta, daemon: &DaemonCompat) -> Compat {
         return Compat::ResyncOwed;
     }
     Compat::Compatible
+}
+
+/// The `requires_daemon` a copy of the installed files must record once they
+/// are known to equal a payload whose floor is `payload`: that floor when the
+/// recorded one is absent or below it, `None` when the recorded one already
+/// covers it. Pure.
+///
+/// A file-by-file match says the files need exactly what the payload's do,
+/// so a recorded floor under it is stale, not a lesser need: the dispatch
+/// hold reads the recorded floor, and a daemon between the two can be
+/// dispatched into files it cannot run (#17974). Absent, empty and
+/// `"unknown"` count as no floor, like everywhere in the contract.
+///
+/// Never below the recorded one. A floor above the payload's is the repo's
+/// own claim (its files under `.loom/` may need a newer daemon than Loom's
+/// do), and a value that cannot be ordered is refused by the resync gate
+/// before anything is written, so callers pass a floor the gate accepted.
+#[must_use]
+pub fn floor_owed(recorded: Option<&str>, payload: Version) -> Option<Version> {
+    match recorded.and_then(Version::parse) {
+        Some(r) if r >= payload => None,
+        _ => Some(payload),
+    }
 }
 
 /// Read a repo's install metadata as it stands on its default branch, from

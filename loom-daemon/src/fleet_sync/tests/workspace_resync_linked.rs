@@ -196,10 +196,20 @@ fn a_linked_consumer_with_a_stale_copy_stamp_in_its_marker_is_not_held() {
     });
     let host = Host::new(&fx, "host-a");
     let floor = Some("0.19.850");
+    let before = fx.origin_head();
 
     let pass = host.pass_with(Mode::Write, &|| Ok(()), floor);
     let report = only(&pass);
     assert_eq!(report.state, WState::W0, "{report:?}");
+    // #17974: a resync would owe this marker a floor (it records none over
+    // files that match the payload). A linked consumer's files are the
+    // host's, so the gate refuses it before the floor is read: the marker is
+    // never restamped, and nothing is claimed.
+    assert_eq!(fx.origin_head(), before, "no floor commit over a linked consumer");
+    assert!(fx
+        .origin_file(INSTALL_METADATA_PATH)
+        .contains("\"requires_daemon\": null"));
+    assert!(fx.forge.calls.borrow().is_empty());
 
     let mut holds = Holds::default();
     let seen = hold_pass(&host, floor, &mut holds);

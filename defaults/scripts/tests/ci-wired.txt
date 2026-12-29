@@ -363,6 +363,9 @@ tests/hermit/test-stateless-ceremony.sh
 # scripts/ — repo-root tooling suites. Hermetic: builds a disposable git
 # repo under mktemp -d with its own identity, no network, no gh.
 scripts/test-changelog.sh
+# #17974: the version bump preserves the source floor. Hermetic:
+# a disposable tree with cargo and npm stubbed on PATH; no network.
+scripts/test-version-requires-daemon.sh
 
 # #11790: spawn-claude.sh's container gh credentials and
 # `gh-shim container-mount` sink mount. Hermetic: stub docker + stub daemon
