@@ -3731,7 +3731,8 @@ fn a_removed_skill_without_the_marker_or_still_shipped_or_unverifiable_holds() {
     assert_eq!(
         why(&evaluate_strict(&f, 1)),
         format!(
-            "{RETIRED_SKILL} is removed but the PR base copy carries no {} marker",
+            "{RETIRED_SKILL} is removed but the PR base copy has no {} line where the generator \
+             writes it",
             crate::agent_skills::MARKER
         )
     );
@@ -3871,6 +3872,10 @@ fn marker_page(body: &str) -> String {
     format!("{}\n{body}\n", crate::agent_skills::MARKER)
 }
 
+fn marker_skill(name: &str) -> String {
+    format!("---\nname: {name}\n---\n{}\n# Skill\n", crate::agent_skills::MARKER)
+}
+
 /// The installer at a tag whose `retire_agent_skills` also removes a page
 /// beside a `SKILL.md`, as `resync-installed.sh` has since #17871.
 fn page_retiring_installer() -> String {
@@ -3887,7 +3892,7 @@ fn retired_page_pr() -> Fake {
     f.upstream
         .push((SHIPPED_SKILL.to_string(), "s1".to_string()));
     f.upstream_texts
-        .push((SHIPPED_SKILL.to_string(), marker_page("# Builder")));
+        .push((SHIPPED_SKILL.to_string(), marker_skill("loom-builder")));
     f.upstream_texts
         .push((RETIRED_LIST.to_string(), "roles/some-old-role.md\n".to_string()));
     f.upstream_texts
@@ -3895,11 +3900,14 @@ fn retired_page_pr() -> Fake {
     let files = f.files.as_mut().expect("files");
     files.push(file(RETIRED_PAGE, "p0", "removed"));
     f.changed = files.len();
-    for path in [RETIRED_PAGE, SHIPPED_SKILL_MD] {
+    for (path, text) in [
+        (RETIRED_PAGE, marker_page("# page")),
+        (SHIPPED_SKILL_MD, marker_skill("loom-builder")),
+    ] {
         f.modes
             .push((path.to_string(), BASE.to_string(), "100644".to_string()));
         f.texts
-            .push((path.to_string(), BASE.to_string(), Some(marker_page("# page"))));
+            .push((path.to_string(), BASE.to_string(), Some(text)));
     }
     f
 }
@@ -4117,7 +4125,8 @@ fn a_removed_page_whose_base_copy_is_not_a_marked_regular_file_holds() {
     assert_eq!(
         why(&evaluate_strict(&f, 1)),
         format!(
-            "{RETIRED_PAGE} is removed but the PR base copy carries no {} marker",
+            "{RETIRED_PAGE} is removed but the PR base copy has no {} line where the generator \
+             writes it",
             crate::agent_skills::MARKER
         )
     );
@@ -4951,4 +4960,62 @@ fn a_pin_padded_with_unicode_space_still_takes_the_lane() {
         ));
         assert!(!pinned_exact(&pins, ".loom/docs/guide.md"), "{space:?}");
     }
+}
+
+/// Ownership is the marker's position (#17962): a base copy that only quotes
+/// the marker is the consumer's, and the installer keeps it, so its removal is
+/// no retirement. The generated shape still lands from a CRLF checkout.
+#[test]
+fn a_removed_file_that_only_quotes_the_marker_holds() {
+    let marker = crate::agent_skills::MARKER;
+    let holds = |f: &Fake, path: &str| {
+        assert_eq!(
+            why(&evaluate_strict(f, 1)),
+            format!(
+                "{path} is removed but the PR base copy has no {marker} line where the generator \
+                 writes it"
+            )
+        );
+    };
+    for text in [
+        format!("---\nname: loom-probe-protocol\n---\n# Mine\n\n```\n{marker}\n```\n"),
+        format!("---\nname: loom-probe-protocol\n---\nsee {marker} here\n"),
+        format!("{marker}\n# Mine\n"),
+        format!("---\n{marker}\n# Mine\n"),
+    ] {
+        let mut f = retired_skill_pr();
+        f.texts[0].2 = Some(text);
+        holds(&f, RETIRED_SKILL);
+    }
+    for text in [
+        format!("# Notes\n\n```\n{marker}\n```\n"),
+        format!("see {marker} here\n"),
+        format!("---\nname: x\n---\n{marker}\n"),
+    ] {
+        let mut f = retired_page_pr();
+        f.texts[0].2 = Some(text);
+        holds(&f, RETIRED_PAGE);
+    }
+
+    let mut f = retired_skill_pr();
+    f.texts[0].2 =
+        Some(format!("---\r\nname: loom-probe-protocol\r\n---\r\n{marker}\r\n# Probe\r\n"));
+    assert!(matches!(evaluate_strict(&f, 1), Verdict::Eligible { .. }));
+    let mut f = retired_page_pr();
+    f.texts[0].2 = Some(format!("{marker}\r\n# Page\r\n"));
+    assert!(matches!(evaluate_strict(&f, 1), Verdict::Eligible { .. }));
+
+    // The release side: its one skill only quotes the marker.
+    let mut f = retired_skill_pr();
+    f.upstream_texts.retain(|(p, _)| p != SHIPPED_SKILL);
+    f.upstream_texts.push((
+        SHIPPED_SKILL.to_string(),
+        format!("---\nname: loom-builder\n---\nsee {marker}\n"),
+    ));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(
+            "{SKILLS_UPSTREAM} at v1.2.3 ships no {marker} skill; the installer retires nothing"
+        )
+    );
 }

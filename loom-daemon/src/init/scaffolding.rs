@@ -1279,12 +1279,6 @@ pub fn setup_repository_scaffolding(
         &|_| false,
     )?;
 
-    // Install `.agents/skills/loom-<name>/SKILL.md` (issue #8673, contract
-    // point 5) — the cross-vendor skill-discovery surface Codex, Kimi Code,
-    // Mistral Vibe, and Grok read natively. Marker-gated rather than a plain
-    // `copy_directory` merge: see `install_agent_skills` below for why.
-    install_agent_skills(defaults_path, workspace_path, report)?;
-
     // Provision `.agents/hooks.json` for Antigravity (`agy`, issue #17277).
     install_agents_hooks(defaults_path, workspace_path, report)?;
 

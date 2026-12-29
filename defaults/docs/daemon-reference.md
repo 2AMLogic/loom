@@ -2318,7 +2318,7 @@ a second resync at the same release writes nothing.
 | Surface | Rule |
 |---|---|
 | `.loom/{roles,scripts,hooks,docs,runtimes}/`, `.loom/bin/`, `.loom/README.md`, `.loom/pricing.json`, `.loom/biome.jsonc`, `.claude/commands/loom/` | the installer's own payload step: written, and removed only when `installed_files` lists the file |
-| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A marker-carrying skill the release no longer generates is removed |
+| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A skill the release no longer generates is removed only when the marker is a whole line right after its closed frontmatter (#17962) |
 | `.claude/README.md`, `.github/CONFIGURATION.md` | copied, only when the repo already has the file |
 | `.claude/biome.jsonc` | copied, created when absent |
 | `.claude/agents/<name>.md` | each shipped file copied, only when the repo has a real `.claude/agents/` directory (#11033). A symlinked one (this repo's dogfood link) is left alone; a file the release does not ship is the repo's |
@@ -2337,10 +2337,11 @@ form the shell resync accepts (`.agents/skills/loom-<name>/SKILL.md` or
 directory, is left alone. A file the repo's ignore rules exclude is never
 committed.
 
-Removing a dropped skill is something only the daemon resync does (the shell
-resync never removes one), and it goes by the marker, not by who wrote the
-file: a copy of a Loom skill kept under another `loom-<name>/` directory with
-the marker line still in it is removed on the next resync. To keep a customised
+Both the daemon resync and the shell resync remove a dropped skill, and each
+goes by the marker, not by who wrote the file: a copy of a Loom skill kept
+under another `loom-<name>/` directory with the marker line still right after
+its frontmatter is removed on the next resync. A file that only quotes the
+marker, in a fence or mid-line, is kept (#17962). To keep a customised
 skill, detach it: delete the `<!-- loom-managed-skill -->` line from its
 `SKILL.md` (or pin the path). Loom then never writes or removes it.
 
@@ -2471,12 +2472,13 @@ from the tree — the contents API follows a symlink and calls it a file).
 For a `.agents/skills/loom-<name>/SKILL.md` removal, the proof requires a
 complete Git tree listing at the tag confirming `defaults/.agents/skills` is
 present while `defaults/.agents/skills/loom-<name>` is absent, and a regular
-file at the destination in the PR base whose content carries
-`<!-- loom-managed-skill -->` (leaving consumer-authored or detached `SKILL.md`
-files refused). The installer retires nothing unless the release ships at least
-one readable `loom-*/SKILL.md` carrying that marker, so the proof also reads
+file at the destination in the PR base with `<!-- loom-managed-skill -->` as
+the whole line right after its closed frontmatter (#17962), leaving a
+consumer-authored or detached `SKILL.md`, or one that only quotes the marker,
+refused. The installer retires nothing unless the release ships at least
+one readable `loom-*/SKILL.md` of that shape, so the proof also reads
 the tag's `defaults/.agents/skills/loom-*/SKILL.md` files (once per proof) and
-refuses when none carries it.
+refuses when none has it.
 
 Since #17871 the same pass also removes a **page** beside a `SKILL.md`
 (`.agents/skills/loom-<name>/<path>`, basename not `SKILL.md`) that the release
@@ -2484,8 +2486,8 @@ no longer generates, whether or not the skill still ships, and the strict
 proof admits that removal as the installer's own (#17896) under the same
 marker and marker-bearing-release conditions, plus all of these: the tag's
 tree holds `defaults/.agents/skills` and nothing at the page's own path; the
-PR base held a regular file at the page, never a symlink, whose content
-carries the marker; the skill's `SKILL.md` in the PR base is a regular file
+PR base held a regular file at the page, never a symlink, whose line 1 is
+the marker; the skill's `SKILL.md` in the PR base is a regular file
 or absent (both installers leave alone a skill whose `SKILL.md` path holds a
 directory, and the daemon's one a symlink); and
 `defaults/scripts/resync-installed.sh` **at
