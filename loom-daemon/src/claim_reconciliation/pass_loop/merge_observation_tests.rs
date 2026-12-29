@@ -242,8 +242,8 @@ impl Forge for FakeForge {
     fn read_issue(&self, repo: &str, issue: &str) -> String {
         fake_read_issue(self, repo, issue)
     }
-    fn commit_messages(&self, _repo: &str, _pr: &str) -> String {
-        self.commits.clone()
+    fn commit_messages(&self, _repo: &str, _pr: &str) -> Option<String> {
+        (self.commits != UNREADABLE_COMMITS).then(|| self.commits.clone())
     }
     fn issue_kind(&self, repo: &str, issue: &str) -> String {
         fake_issue_kind(self, repo, issue)
@@ -313,7 +313,7 @@ impl bookkeeping::Host for FakeForge {
     fn read_issue(&self, repo: &str, issue: &str) -> String {
         fake_read_issue(self, repo, issue)
     }
-    fn commit_messages(&self, repo: &str, pr: &str) -> String {
+    fn commit_messages(&self, repo: &str, pr: &str) -> Option<String> {
         Forge::commit_messages(self, repo, pr)
     }
     fn issue_kind(&self, repo: &str, issue: &str) -> String {
@@ -1541,6 +1541,7 @@ fn script_merge_and_direct_forge_merge_converge_after_one_tick() {
     };
     let shell_facts = bookkeeping::Facts {
         close_targets: Some("3\n6\n11\n".into()),
+        close_targets_unreadable: false,
     };
     for pass in [
         bookkeeping::Pass::PartialReset,
@@ -2392,9 +2393,9 @@ esac"#
     );
     let forge = GhForge::new(&gh, dir.path());
     let rows = rows_after(|| {
-        assert_eq!(forge.commit_messages("o/r", "9"), "a");
-        assert_eq!(forge.commit_messages("o/r", "9"), "a");
-        assert_eq!(forge.commit_messages("o/r", "10"), "b");
+        assert_eq!(forge.commit_messages("o/r", "9").as_deref(), Some("a"));
+        assert_eq!(forge.commit_messages("o/r", "9").as_deref(), Some("a"));
+        assert_eq!(forge.commit_messages("o/r", "10").as_deref(), Some("b"));
         assert_eq!(
             forge.label_events("o/r", "5").as_deref().map(str::trim),
             Some(r#"[{"event":"labeled"}]"#)
@@ -2556,4 +2557,43 @@ fn observed_real_close_beats_the_refs_line() {
     observe(&f);
     assert_eq!(f.state("42"), "open");
     assert!(!f.calls().iter().any(|c| c.starts_with("close")));
+}
+
+/// A `FakeForge::commits` value standing for a failed commits read.
+const UNREADABLE_COMMITS: &str = "<unreadable>";
+
+#[test]
+fn observed_unreadable_commits_keep_the_refs_claim_and_retry() {
+    let mut f = branch_42_forge("Refs #42", "");
+    f.commits = UNREADABLE_COMMITS.into();
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, false);
+    assert!(!store.load(9).unwrap().complete());
+    assert_eq!(f.state("42"), "open");
+    assert_eq!(f.labels("42"), ["loom:building"]);
+    assert_eq!(f.comment_count("42"), 0);
+    // The read comes back: the next tick finishes the reset.
+    f.commits = String::new();
+    run(&f, &store, false);
+    assert!(store.load(9).unwrap().complete());
+    assert_partial_of_42(&f, "loom:issue", "Refs #42");
+}
+
+#[test]
+fn observed_close_targets_keep_only_this_repository() {
+    let json = br#"{"closingIssuesReferences":[
+        {"number":42,"url":"https://github.com/owner/elsewhere/issues/42"},
+        {"number":7,"url":"https://github.com/O/R/issues/7"},
+        {"number":7,"url":"https://github.com/o/r/issues/7"}]}"#;
+    assert_eq!(local_close_targets("o/r", json).as_deref(), Some("7"));
+    assert_eq!(
+        local_close_targets("o/r", br#"{"closingIssuesReferences":[]}"#).as_deref(),
+        Some("")
+    );
+    assert_eq!(local_close_targets("o/r", b"nope"), None);
+    // A foreign close of #42 leaves the local `Refs #42` a partial increment.
+    let f = branch_42_forge("Refs #42\nCloses owner/elsewhere#42", "");
+    observe(&f);
+    assert_partial_of_42(&f, "loom:issue", "foreign close");
 }

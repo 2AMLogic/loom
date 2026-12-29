@@ -122,6 +122,8 @@ pub struct Inputs {
 pub struct Facts {
     /// `forge_pr_close_targets`' output; `Some("")` is an answer.
     pub close_targets: Option<String>,
+    /// The caller's close-target lookup failed: not the same as no targets.
+    pub close_targets_unreadable: bool,
 }
 
 /// The only fact a pass can ask for.
@@ -171,8 +173,8 @@ pub trait Host {
     /// captured it (trailing newlines stripped).
     fn read_issue(&self, repo: &str, issue: &str) -> String;
     /// Every commit message of the PR, concatenated (`_pr_commit_messages`);
-    /// empty on any failure.
-    fn commit_messages(&self, repo: &str, pr: &str) -> String;
+    /// `None` when the read failed.
+    fn commit_messages(&self, repo: &str, pr: &str) -> Option<String>;
     /// `pr` / `open` / `closed` / empty for the branch-derived close's state read.
     fn issue_kind(&self, repo: &str, issue: &str) -> String;
     /// Run one `lib/forge-helpers.sh` function; true on exit 0.
@@ -224,12 +226,24 @@ fn partial_reset_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcom
     let mut issues = partial_increment_refs(&inputs.pr_body);
     // Decided before the first write, so the `LOOM-NEED` replay stays safe.
     if let Some(n) = branch_refs_declaration(&inputs.pr_body, &inputs.pr_branch) {
-        let Some(targets) = facts.close_targets.as_deref() else {
+        let targets = facts.close_targets.as_deref();
+        if targets.is_none() && !facts.close_targets_unreadable {
             return Outcome::Need(Need::CloseTargets);
-        };
-        let commits = host.commit_messages(&inputs.repo, &inputs.pr_number);
-        if !has_real_close(n, &inputs.pr_body, &commits, targets) {
-            issues.push(n);
+        }
+        let (repo, pr) = (&inputs.repo, &inputs.pr_number);
+        match targets.zip(host.commit_messages(repo, pr)) {
+            Some((targets, commits)) => {
+                if !has_real_close(repo, n, &inputs.pr_body, &commits, targets) {
+                    issues.push(n);
+                }
+            }
+            // Unknown whether something closes it: keep the claim (#18055).
+            None => out.push(rec(
+                "WARNING",
+                format!(
+                    "Issue #{n}: could not read PR #{pr}'s closing links or commits — leaving its claim as is. If nothing closed it: gh issue edit {n} --repo {repo} --remove-label loom:building --add-label loom:issue"
+                ),
+            )),
         }
     }
     for n in issues {
@@ -394,7 +408,9 @@ fn branch_close_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome
     if targets.lines().any(|l| l == issue) {
         return done(Vec::new());
     }
-    let msgs = host.commit_messages(&inputs.repo, &inputs.pr_number);
+    let msgs = host
+        .commit_messages(&inputs.repo, &inputs.pr_number)
+        .unwrap_or_default();
     if has_closing_keyword(&format!("{}\n{}\n", inputs.pr_body, msgs), issue) {
         return done(Vec::new());
     }
@@ -638,23 +654,22 @@ impl Host for SystemHost {
         s.trim_end_matches('\n').to_string()
     }
 
-    fn commit_messages(&self, repo: &str, pr: &str) -> String {
+    fn commit_messages(&self, repo: &str, pr: &str) -> Option<String> {
         let path = format!("repos/{repo}/pulls/{pr}/commits");
-        let Some(raw) = self.gh_stdout(self.ops.commits, repo, &["api", &path, "--paginate"])
-        else {
-            return String::new();
-        };
+        let raw = self.gh_stdout(self.ops.commits, repo, &["api", &path, "--paginate"])?;
         // `--paginate` concatenates one JSON array per page.
         let mut msgs = Vec::new();
         for doc in serde_json::Deserializer::from_str(&raw).into_iter::<Value>() {
-            let Ok(Value::Array(items)) = doc else { break };
+            let Ok(Value::Array(items)) = doc else {
+                return None;
+            };
             for c in items {
                 if let Some(m) = c.pointer("/commit/message").and_then(Value::as_str) {
                     msgs.push(m.to_string());
                 }
             }
         }
-        msgs.join("\n")
+        Some(msgs.join("\n"))
     }
 
     fn issue_kind(&self, repo: &str, issue: &str) -> String {

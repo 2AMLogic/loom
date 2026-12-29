@@ -185,6 +185,23 @@ FORGE_TYPE="github"
 result=$(forge_pr_close_targets "999" "$STUB_DIR/gh" | tr '\n' ' ' | sed 's/ $//')
 assert_eq "123 456" "$result" "GitHub path delegates to gh pr view --json closingIssuesReferences"
 
+# The real --jq filter over a fixture (#18055): a target in another repository
+# is dropped, and a failed lookup is non-zero rather than an empty list.
+cat > "$STUB_DIR/gh" <<'STUB'
+#!/usr/bin/env bash
+[[ -n "${STUB_FAIL:-}" ]] && exit 1
+while [[ $# -gt 1 && "$1" != "--jq" ]]; do shift; done
+jq -r "$2" <<'JSON'
+{"url":"https://github.com/o/r/pull/999","closingIssuesReferences":[
+ {"number":42,"url":"https://github.com/owner/elsewhere/issues/42"},
+ {"number":7,"url":"https://github.com/O/R/issues/7"}]}
+JSON
+STUB
+result=$(forge_pr_close_targets "999" "$STUB_DIR/gh" | tr '\n' ' ' | sed 's/ $//')
+assert_eq "7" "$result" "GitHub path keeps only targets in the PR's repository"
+result=$(STUB_FAIL=1 forge_pr_close_targets "999" "$STUB_DIR/gh") && rc=0 || rc=$?
+assert_eq "1:" "$rc:$result" "GitHub path reports a failed lookup"
+
 rm -rf "$STUB_DIR"
 
 # --- Test forge_get_pr_nocache does not pass --no-cache to plain gh (issue #3547) ---

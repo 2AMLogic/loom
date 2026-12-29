@@ -498,6 +498,11 @@ assert_not_contains "$LOG" "issue edit 123" "F2: ...and resets nothing"
 refs_case "Refs #123" "123"
 assert_not_contains "$LOG" "issue edit 123" "F3: a real close beats the 'Refs' line (no ready swap)"
 assert_not_contains "$LOG" "issue reopen 123" "F3: ...and nothing is reopened"
+forge_pr_close_targets() { return 1; }
+refs_case "Refs #123"
+assert_not_contains "$LOG" "issue edit 123" "F4: an unreadable close-target lookup keeps the claim"
+assert_contains "$OUT" "could not read PR #" "F4: ...and says so"
+forge_pr_close_targets() { printf '%s' "$FORGE_CLOSE_TARGETS"; }
 
 echo ""
 echo "Testing idempotence: a follow-up that already ran changes nothing..."

@@ -943,9 +943,14 @@ forge_pr_close_targets() {
         | grep -Eo '[0-9]+' \
         | sort -un; } || true
   else
-    { "$gh_cmd" pr view "$pr_number" --json closingIssuesReferences \
-        --jq '.closingIssuesReferences[].number' 2>/dev/null \
-        | sort -un; } || true
+    # Only targets in the PR's own repository: `Closes other/repo#N` is not
+    # this repository's #N. A failed lookup is non-zero, not "no targets".
+    local raw
+    raw=$("$gh_cmd" pr view "$pr_number" --json closingIssuesReferences,url \
+        --jq '(.url | sub("/pull/[0-9]+$"; "/issues/") | ascii_downcase) as $base
+          | .closingIssuesReferences[]
+          | select(.url | ascii_downcase | startswith($base)) | .number' 2>/dev/null) || return 1
+    printf '%s\n' "$raw" | sed '/^$/d' | sort -un
   fi
 }
 

@@ -2,6 +2,9 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+/// A `Fake::commits` value standing for a failed commits read.
+const UNREADABLE: &str = "<unreadable>";
+
 #[derive(Default)]
 struct Fake {
     issues: HashMap<String, String>,
@@ -25,8 +28,8 @@ impl Host for Fake {
         self.calls.borrow_mut().push(format!("read {i}"));
         self.issues.get(i).cloned().unwrap_or_else(|| "{}".into())
     }
-    fn commit_messages(&self, _: &str, _: &str) -> String {
-        self.commits.clone()
+    fn commit_messages(&self, _: &str, _: &str) -> Option<String> {
+        (self.commits != UNREADABLE).then(|| self.commits.clone())
     }
     fn issue_kind(&self, _: &str, i: &str) -> String {
         self.kinds.get(i).cloned().unwrap_or_default()
@@ -185,6 +188,7 @@ fn branch_close_asks_for_close_targets_before_anything() {
 fn facts(t: &str) -> Facts {
     Facts {
         close_targets: Some(t.into()),
+        close_targets_unreadable: false,
     }
 }
 
@@ -449,7 +453,7 @@ pub(in crate::merge_pr) fn exercise(host: &SystemHost) {
     assert_eq!(host.read_issue("o/r", "5"), "{\"message\":\"Not Found\"}\n{}");
     assert_eq!(host.issue_kind("o/r", "5"), "");
     assert_eq!(host.issue_kind("o/r", "6"), "pr");
-    assert_eq!(host.commit_messages("o/r", "9"), "a\nb");
+    assert_eq!(host.commit_messages("o/r", "9").as_deref(), Some("a\nb"));
     assert_eq!(
         host.label_events("o/r", "6").as_deref().map(str::trim),
         Some(r#"[{"event":"labeled"}]"#)
@@ -711,4 +715,54 @@ fn partial_reset_asks_for_close_targets_only_for_a_refs_line() {
     );
     assert!(f.calls().is_empty());
     done(run(Pass::PartialReset, &inputs("Part of #5\nRefs #7"), &Facts::default(), &f));
+}
+
+#[test]
+fn only_a_close_of_this_repository_beats_the_refs_line() {
+    for (body, commits) in [
+        ("Refs #42\nCloses owner/elsewhere#42", ""),
+        ("Refs #42", "Closes owner/elsewhere#42"),
+    ] {
+        let calls = attended(body, "", commits, OPEN_BUILDING);
+        assert!(partial_of_42(&calls, "loom:issue"), "{body:?} {commits:?}: {calls:?}");
+    }
+    for (body, commits) in [
+        ("Refs #42\nCloses o/r#42", ""),
+        ("Refs #42", "Closes O/R#42"),
+    ] {
+        let calls = attended(body, "", commits, OPEN_BUILDING);
+        assert!(calls.is_empty(), "{body:?} {commits:?}: {calls:?}");
+    }
+}
+
+#[test]
+fn refs_line_and_closing_keywords_are_read_outside_all_markdown_code() {
+    for code in ["~~~\n{}\n~~~", "    {}", "``{}``"] {
+        // An example `Refs` declares nothing: the branch issue still closes.
+        let body = format!("Summary.\n\n{}", code.replace("{}", "Refs #42"));
+        assert_eq!(attended(&body, "", "", OPEN_BUILDING), ["close 42"], "{body:?}");
+        // An example `Closes` does not beat a real `Refs`.
+        let body = format!("Refs #42\n\n{}", code.replace("{}", "Closes #42"));
+        let calls = attended(&body, "", "", OPEN_BUILDING);
+        assert!(partial_of_42(&calls, "loom:issue"), "{body:?}: {calls:?}");
+    }
+}
+
+#[test]
+fn an_unreadable_close_signal_keeps_the_refs_claim() {
+    let mut f = Fake {
+        commits: UNREADABLE.into(),
+        ..Fake::default()
+    };
+    f.issues.insert("42".into(), OPEN_BUILDING.into());
+    let unreadable_targets = Facts {
+        close_targets_unreadable: true,
+        ..Facts::default()
+    };
+    for facts in [facts(""), unreadable_targets] {
+        let records = done(run(Pass::PartialReset, &inputs("Refs #42"), &facts, &f));
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].0, "WARNING");
+        assert!(f.calls().is_empty(), "{:?}", f.calls());
+    }
 }
