@@ -665,10 +665,10 @@ impl GhHoldsForge {
 
 /// Run every target, gating `--apply` on write scope first; a rate limit ends
 /// the fleet run (every repo shares the identity whose budget ran out).
-pub(crate) fn run_targets(
+pub(crate) fn run_targets<F: HoldsForge>(
     targets: &[Target],
     apply: bool,
-    forge_for: &dyn Fn(&Target) -> Result<Box<dyn HoldsForge>, String>,
+    forge_for: impl Fn(&Target) -> Result<F, String>,
     gate: &dyn Fn(&Target) -> Result<(), String>,
 ) -> Vec<Report> {
     let stopped = |t: &Target, why| Report {
@@ -685,7 +685,7 @@ pub(crate) fn run_targets(
         gate,
         stopped,
         |t| match forge_for(t) {
-            Ok(forge) => run(forge.as_ref(), &t.repo, apply),
+            Ok(forge) => run(&forge, &t.repo, apply),
             Err(why) => stopped(t, why),
         },
         |r| r.rate_limited,
