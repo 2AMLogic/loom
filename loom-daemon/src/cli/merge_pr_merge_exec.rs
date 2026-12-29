@@ -39,6 +39,14 @@ pub(crate) struct MergeExecArgs {
     #[arg(long, value_name = "SHA", default_value = "")]
     precondition_sha: String,
 
+    /// Base ref checked by the protected-file gate.
+    #[arg(long, requires = "checked_base_sha")]
+    checked_base_ref: Option<String>,
+
+    /// Base commit checked by the protected-file gate.
+    #[arg(long, requires = "checked_base_ref")]
+    checked_base_sha: Option<String>,
+
     /// Repository merge method (`squash`, `merge`, `rebase`).
     #[arg(long, value_name = "METHOD", default_value = "squash")]
     merge_method: String,
@@ -82,6 +90,7 @@ impl MergeExecArgs {
             repo: self.repo,
             pr_number: self.pr,
             precondition_sha: self.precondition_sha,
+            checked_base: self.checked_base_ref.zip(self.checked_base_sha),
             merge_method: self.merge_method,
             max_retries: self.max_retries,
             initial_delay_secs: self.delay,

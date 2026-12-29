@@ -206,19 +206,20 @@ impl GrantStore for CommentGrantStore<'_> {
         })
     }
 
-    fn put(&self, grant: Grant) -> Result<(), StoreError> {
+    fn put(&self, grant: Grant) -> Result<bool, StoreError> {
         let sha = grant.approved_sha.to_ascii_lowercase();
         let rec = self.record(grant.pr)?;
         if let GrantRecord::Live { sha: live, .. } = &rec {
             if *live == sha {
-                return Ok(());
+                return Ok(false);
             }
         }
         let millis = u64::try_from(self.now.timestamp_millis()).unwrap_or(0);
         let nonce = millis.max(rec.nonce().map_or(0, |n| n + 1));
         self.forge
             .post_comment(grant.pr, &grant_body(grant.pr, &sha, nonce, &self.at()))
-            .map_err(StoreError)
+            .map_err(StoreError)?;
+        Ok(true)
     }
 
     fn revoke(&self, pr: u32) -> Result<(), StoreError> {

@@ -31,6 +31,7 @@ use crate::workspace_registry::{WorkspaceRegistry, REGISTRY_PATH_ENV};
 use crate::write_scope_test_support::WritableRoot;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const GROUP: &str = "9999999999999999999999999999999999999999";
 const NEVER: fn() -> bool = || false;
 
@@ -105,10 +106,12 @@ impl Fixture {
         );
         fx.write(
             "pull",
-            &json!({"state": "open", "merged": false, "head": {"sha": HEAD},
-                    "labels": [{"name": "loom:pr"}]})
+            &json!({"number": 1, "state": "open", "merged": false, "head": {"sha": HEAD},
+                    "base": {"ref": "main", "sha": BASE}, "labels": [{"name": "loom:pr"}],
+                    "changed_files": 1, "comments": 2})
             .to_string(),
         );
+        fx.set_changed_file("README.md");
         // The publisher: records the state and prepends it to the statuses.
         let d = fx.dir.path().display();
         script(
@@ -142,6 +145,7 @@ impl Fixture {
                  *commits/{GROUP}/statuses*) cat '{d}/statuses';;\n\
                  *commits/{GROUP}/status*) echo '{{\"total_count\":0,\"statuses\":[]}}';;\n\
                  *issues/1/comments*) cat '{d}/comments';;\n\
+                 *pulls/1/files*) cat '{d}/files';;\n\
                  *pulls/1*) cat '{d}/pull';;\n\
                  *apps/writer*) echo '{{\"id\":42}}';;\n\
                  *apps/other*) echo '{{\"id\":43}}';;\n\
@@ -207,11 +211,17 @@ impl Fixture {
         );
     }
 
+    /// The one file PR #1 changes.
+    fn set_changed_file(&self, path: &str) {
+        self.write("files", &json!([{"filename": path, "status": "modified"}]).to_string());
+    }
+
     fn set_comments(&self, bodies: &[String]) {
         let rows: Vec<_> = bodies
             .iter()
-            .map(|b| {
-                json!({"body": b, "author_association": "OWNER",
+            .zip(1..)
+            .map(|(b, id)| {
+                json!({"id": id, "body": b, "author_association": "OWNER",
                        "user": {"login": "judge", "type": "User"}})
             })
             .collect();
@@ -376,6 +386,25 @@ fn a_pass_that_may_not_run_writes_nothing() {
     fx.configure(&json!({"champion": {"mergeMode": "queue"}}));
     fx.pass();
     assert_eq!(fx.posted(), ["success"], "{}", fx.read("log"));
+}
+
+/// #17672: a queued PR that changes a protected file on one approval is not
+/// authorized, however it got into the queue. Only the file list differs
+/// between the two passes.
+#[test]
+#[serial]
+fn a_group_with_an_unproven_protected_file_is_not_authorized() {
+    let fx = Fixture::new();
+    fx.set_ci(Some("success"));
+    fx.set_changed_file(".loom/hooks/guard-destructive.sh");
+    fx.pass();
+    assert_eq!(fx.posted(), ["failure"], "{}", fx.read("log"));
+    let why = fx.read("statuses");
+    assert!(why.contains("it changes protected files"), "{why}");
+
+    fx.set_changed_file("README.md");
+    fx.pass();
+    assert_eq!(fx.posted(), ["failure", "success"], "{}", fx.read("log"));
 }
 
 /// #17850: through the real latest-status read, a group that stays `pending`

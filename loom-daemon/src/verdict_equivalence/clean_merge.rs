@@ -99,8 +99,42 @@ pub fn assess(
     head: &str,
     base_ref: &str,
 ) -> (Evidence, Option<String>) {
+    if !super::is_safe_ref(base_ref) {
+        return (Evidence::Indeterminate, Some("unsafe base ref".into()));
+    }
+    assess_with(repo, pr, reviewed, head, base_ref, &|parent| {
+        super::descends_from(gh_bin, cwd, parent, base_ref)
+    })
+}
+
+/// Prove a clean merge against the exact base commit returned by the PR's
+/// configured forge. Local commit identities suffice on GitHub and Gitea.
+pub(crate) fn assess_at_base(
+    repo: &Path,
+    pr: Option<u32>,
+    reviewed: &str,
+    head: &str,
+    base_sha: &str,
+) -> (Evidence, Option<String>) {
+    if base_sha.len() != 40 || !super::is_sha(base_sha) {
+        return (Evidence::Indeterminate, Some("invalid base commit".into()));
+    }
+    assess_with(repo, pr, reviewed, head, base_sha, &|parent| {
+        git_objects::ensure_commit(repo, None, base_sha).ok()?;
+        crate::claim_reconciliation::orphan_stack_git::is_ancestor(repo, parent, base_sha).ok()
+    })
+}
+
+fn assess_with(
+    repo: &Path,
+    pr: Option<u32>,
+    reviewed: &str,
+    head: &str,
+    base_ref: &str,
+    on_base: &dyn Fn(&str) -> Option<bool>,
+) -> (Evidence, Option<String>) {
     let unavailable = |why: String| (Evidence::Indeterminate, Some(why));
-    if !super::is_sha(reviewed) || !super::is_sha(head) || !super::is_safe_ref(base_ref) {
+    if !super::is_sha(reviewed) || !super::is_sha(head) {
         return unavailable("an argument is not a bare hex SHA / safe ref name".into());
     }
     if !git_objects::is_git_repo(repo) {
@@ -142,7 +176,7 @@ pub fn assess(
         noops: MAX_NOOP_COMMITS,
         merges: MAX_MERGES,
     };
-    match reduce(gh_bin, cwd, repo, &head_oid, &reviewed_oid, base_ref, &mut budget) {
+    match reduce(on_base, repo, &head_oid, &reviewed_oid, base_ref, &mut budget) {
         // Zero merges on the way down: `head` is a run of tree-identical
         // commits on the reviewed head. That IS equivalent, but it is the
         // tree kind's proof (`forge_tree_unchanged`), not this one's, so this
@@ -187,8 +221,7 @@ struct Budget {
 /// else on the way down (a real commit, a hand-edited or conflicted merge, a
 /// merge of a non-base branch, an octopus) still refutes.
 fn reduce(
-    gh_bin: &Path,
-    cwd: Option<&Path>,
+    on_base: &dyn Fn(&str) -> Option<bool>,
     repo: &Path,
     commit: &str,
     reviewed_oid: &str,
@@ -238,10 +271,10 @@ fn reduce(
                 // The merge must have been made ON the reviewed change: its
                 // first parent reduces to it (the pre-#10875 rule required
                 // equality, which this includes).
-                let below = reduce(gh_bin, cwd, repo, first, reviewed_oid, base_ref, budget)?;
+                let below = reduce(on_base, repo, first, reviewed_oid, base_ref, budget)?;
 
                 // The merged parent is base-branch content.
-                match super::descends_from(gh_bin, cwd, second, base_ref) {
+                match on_base(second) {
                     Some(true) => {}
                     Some(false) => return Err((Evidence::Refuted, None)),
                     None => {
