@@ -4395,7 +4395,7 @@ async fn held_is_identity_checked_and_answers_during_grace() {
     let addr = listen(Arc::clone(&s)).await;
     // A body naming another host.
     let (status, reply) =
-        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 1})).await;
+        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 1})).await;
     assert_eq!(status, 403);
     assert_eq!(reply["server_epoch"], json!("epoch-test"));
     // Malformed, or no repository named.
