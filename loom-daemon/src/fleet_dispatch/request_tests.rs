@@ -51,6 +51,7 @@ fn candidate(item: u64) -> Candidate {
             step: "builder".into(),
             ttl_s: 1200,
             lease_deferred: false,
+            record_only: false,
         }],
     };
     let mut got = worker::candidates_for_test("http://c:1", &resp);

@@ -72,6 +72,19 @@
 //!
 //! [`release_carries_inputs`]: crate::step_dispatch::input_fingerprint::release_carries_inputs
 //!
+//! # Record-only claims (#18065)
+//!
+//! With `fleetDispatch.recordOnlyClaims` ([`RECORD_ONLY_KEY`], off by
+//! default) a Curator or promotion claim asks `record_only`
+//! ([`proto::record_only_step`]), and a grant answered so is the whole claim:
+//! the step engine runs the claim's checks, records the fact beside the
+//! step's lease file ([`crate::pr_lease_reap::mark_record_only`]) and writes
+//! no lease comment. Such a claim **does not fail open**: in fallback, with
+//! no usable answer, or on `grace` it answers [`Ask::Wait`] and the step
+//! waits, since a claim taken without the captain could not be seen by the
+//! host that holds the item. An older captain ignores the field, so its grant
+//! is backed by a lease comment as before.
+//!
 //! # Burst
 //!
 //! Every answer that carries one — the heartbeat, a claim, a work request —
@@ -136,6 +149,10 @@ use crate::work_finder::step_item::Step;
 pub const ENABLED_KEY: &str = "fleetDispatch.enabled";
 /// The server's base URL (`http://<captain tailnet address>:<port>`).
 pub const URL_KEY: &str = "fleetDispatch.url";
+/// The switch (#18065): Curator and promotion claims run on the captain's
+/// record alone. Off by default; read fresh on every claim from the same
+/// config as [`ENABLED_KEY`], and without effect when that is off.
+pub const RECORD_ONLY_KEY: &str = "fleetDispatch.recordOnlyClaims";
 
 /// This binary's version (`MAJOR.MINOR.PATCH`), as every claim and release
 /// names it (#17966): the captain ends a hold a worker caused for a claim
@@ -192,6 +209,19 @@ pub fn endpoint_in(effective: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|u| !u.is_empty())?;
     Some(url.trim_end_matches('/').to_string())
+}
+
+/// Whether this host takes Curator and promotion claims on the captain's
+/// record alone ([`RECORD_ONLY_KEY`]): in fleet mode, with the switch on.
+#[must_use]
+pub fn record_only_enabled(root: &Path) -> bool {
+    host_endpoint(root).is_some()
+        && crate::config_resolver::get_path(
+            &crate::config_resolver::resolve_without_burst(&dispatch_root(root)),
+            RECORD_ONLY_KEY,
+        )
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Name the daemon's own workspace root: the root whose effective config
@@ -257,9 +287,17 @@ pub struct Grant {
     /// so the step starts without its lease comment and the worker writes
     /// the comment afterwards.
     lease_deferred: bool,
+    /// #18065: the grant is the whole claim; no lease comment is written.
+    record_only: bool,
 }
 
 impl Grant {
+    /// #18065: this grant is the whole claim.
+    #[must_use]
+    pub fn record_only(&self) -> bool {
+        self.record_only
+    }
+
     /// #17576: this grant deferred its lease comment.
     #[must_use]
     pub fn lease_deferred(&self) -> bool {
@@ -287,7 +325,16 @@ pub enum Ask {
     FailOpen,
     Granted(Grant),
     Refused(RefusalReason, Refusal),
+    /// #18065: a record-only claim got no grant and may not proceed without
+    /// one; the token says why (`captain_grace`, `captain_unanswered`).
+    Wait(&'static str),
 }
+
+/// [`Ask::Wait`]'s token for a captain that gave no usable answer, or a host
+/// in fallback (#18065).
+pub const WAIT_UNANSWERED: &str = "captain_unanswered";
+/// [`Ask::Wait`]'s token for a captain in its start-up grace window (#18065).
+pub const WAIT_GRACE: &str = "captain_grace";
 
 /// What a claim refusal said beyond its reason (#12707).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -449,7 +496,8 @@ pub(crate) fn repo_of(root: &Path) -> String {
 /// A claim answer, typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Decision {
-    Granted(String, Option<GrantLineage>, bool),
+    /// `(assignment_id, lineage, lease_deferred, record_only)`.
+    Granted(String, Option<GrantLineage>, bool, bool),
     Refused(RefusalReason, Refusal),
 }
 
@@ -468,7 +516,7 @@ fn decide(r: &ClaimResponse) -> Option<Decision> {
             }),
             _ => None,
         };
-        Some(Decision::Granted(id, lineage, r.lease_deferred))
+        Some(Decision::Granted(id, lineage, r.lease_deferred, r.record_only))
     } else {
         Some(Decision::Refused(
             r.reason.unwrap_or(RefusalReason::Other),
@@ -499,8 +547,13 @@ pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>, de
     let Some(url) = host_endpoint(root) else {
         return Ask::Off;
     };
+    let record_only = proto::record_only_step(role.as_str()) && record_only_enabled(root);
     if mode() == Mode::Fallback {
-        return Ask::FailOpen;
+        return if record_only {
+            Ask::Wait(WAIT_UNANSWERED)
+        } else {
+            Ask::FailOpen
+        };
     }
     let request = ClaimRequest {
         host_id: host_id(),
@@ -511,6 +564,7 @@ pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>, de
         fingerprint: inputs.map(|i| i.fingerprint.clone()),
         kind: inputs.map(|i| i.kind.clone()),
         daemon_version: Some(DAEMON_VERSION.to_string()),
+        record_only: record_only.then_some(true),
     };
     // The captain already granted this item in answer to a `next`: the grant
     // stands in for the claim, and the step goes on through the same gates,
@@ -526,6 +580,10 @@ pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>, de
         grant.inputs = inputs.cloned().map(Box::new);
         return match ask(root, url, request, role, inputs) {
             Ask::FailOpen | Ask::Off => Ask::Granted(grant),
+            Ask::Wait(token) => {
+                refuse(&grant, token);
+                Ask::Wait(token)
+            }
             answered => answered,
         };
     }
@@ -543,6 +601,7 @@ fn ask(
     inputs: Option<&Inputs>,
 ) -> Ask {
     let item = request.item;
+    let record_only_asked = request.record_only == Some(true);
     let started = Instant::now();
     let answer = client::post_blocking::<_, ClaimResponse>(&url, proto::CLAIM_PATH, &request)
         .and_then(|r| {
@@ -563,7 +622,7 @@ fn ask(
             // #17558: a grant, a refusal and `grace` are all answers.
             overlay::apply_answer(&dispatch_root(root), &url, burst);
             match decision {
-                Decision::Granted(assignment_id, lineage, lease_deferred) => {
+                Decision::Granted(assignment_id, lineage, lease_deferred, record_only) => {
                     observe(true, None);
                     facts.status = Some(200);
                     facts.result = client::RESULT_GRANTED;
@@ -585,6 +644,7 @@ fn ask(
                         lineage,
                         inputs: inputs.cloned().map(Box::new),
                         lease_deferred,
+                        record_only,
                     })
                 }
                 Decision::Refused(reason, refusal) => {
@@ -615,7 +675,9 @@ fn ask(
                             *hold = (*hold).max(until);
                         }
                     }
-                    if reason == RefusalReason::Grace {
+                    if reason == RefusalReason::Grace && record_only_asked {
+                        Ask::Wait(WAIT_GRACE)
+                    } else if reason == RefusalReason::Grace {
                         Ask::FailOpen
                     } else {
                         Ask::Refused(reason, refusal)
@@ -630,11 +692,17 @@ fn ask(
             facts.status = e.status();
             facts.result = client::RESULT_ERROR;
             facts.reason = Some(e.token().to_string());
+            let next = if record_only_asked {
+                ("waiting", Ask::Wait(WAIT_UNANSWERED))
+            } else {
+                ("claiming as today", Ask::FailOpen)
+            };
             log::info!(
-                "fleet_dispatch: claim of {} #{item} got no answer ({e}); claiming as today",
-                request.repo
+                "fleet_dispatch: claim of {} #{item} got no answer ({e}); {}",
+                request.repo,
+                next.0
             );
-            Ask::FailOpen
+            next.1
         }
     };
     client::record(&facts);
@@ -975,9 +1043,15 @@ pub enum Held {
         host: Option<String>,
         step: String,
         state: HeldState,
+        /// #18065: no lease comment backs the row.
+        record_only: bool,
     },
     /// No row stands, and the captain was past its start-up grace window.
     Free,
+    /// [`Free`](Self::Free), and the item's last record-only row ended this
+    /// many seconds ago (#18065): what a released or expired lease record
+    /// says of a claim that had one.
+    Lapsed { ended_ago_s: u64 },
     /// No row stands, but the captain was still rebuilding its table after
     /// a start: a holder may simply not have heartbeated yet.
     Rebuilding,
@@ -987,7 +1061,7 @@ impl Held {
     /// Whether the captain said outright that nobody holds the item.
     #[must_use]
     pub fn is_free(&self) -> bool {
-        matches!(self, Self::Free)
+        matches!(self, Self::Free | Self::Lapsed { .. })
     }
 }
 
@@ -1030,10 +1104,10 @@ pub fn held(root: &Path, item: u32) -> Option<Held> {
             facts.server_epoch = Some(r.server_epoch.clone());
             if !r.held {
                 facts.reason = Some("free".to_string());
-                Some(if r.grace {
-                    Held::Rebuilding
-                } else {
-                    Held::Free
+                Some(match r.record_only_ended_s {
+                    _ if r.grace => Held::Rebuilding,
+                    Some(ended_ago_s) => Held::Lapsed { ended_ago_s },
+                    None => Held::Free,
                 })
             } else {
                 facts.reason = Some("held".to_string());
@@ -1045,6 +1119,7 @@ pub fn held(root: &Path, item: u32) -> Option<Held> {
                             host: r.host.clone(),
                             step: step.to_string(),
                             state,
+                            record_only: r.record_only,
                         })
                     }
                     // A held answer naming no step or state is malformed:
@@ -1066,6 +1141,15 @@ pub fn held(root: &Path, item: u32) -> Option<Held> {
     };
     client::record(&facts);
     held
+}
+
+/// Whether the captain's record is another claimant's for a step `role` on
+/// this host would release or claim: a row for another host, or for another
+/// step of the item (#18065). `false` for this host's own row and for none.
+#[must_use]
+pub fn held_by_another(held: &Held, role: StepRole) -> bool {
+    matches!(held, Held::Row { host, step, .. }
+        if host.as_deref() != Some(host_id().as_str()) || step != role.as_str())
 }
 
 /// This host is being lost (#12876): release every assignment it holds with
@@ -1233,6 +1317,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         step: role.as_str().to_string(),
                         assignment_id,
                         started_at: Some(*started_at),
+                        record_only: crate::pr_lease_reap::record_only_path(root, id).exists(),
                     },
                 )
             })
@@ -1465,6 +1550,7 @@ pub fn request_next(root: &Path, free_slots: u32, roles_ok: &[String]) -> NextOu
         // lease comment; the captain offers only those while the gate stands.
         defer_lease: Some(true),
         daemon_version: Some(DAEMON_VERSION.to_string()),
+        record_only: record_only_enabled(root).then_some(true),
     };
     let started = Instant::now();
     let answer = client::post_blocking::<_, NextResponse>(&url, proto::NEXT_PATH, &request);
@@ -1537,6 +1623,7 @@ fn candidates_of(url: &str, resp: &NextResponse) -> Vec<Candidate> {
             lineage: None,
             inputs: None,
             lease_deferred: a.lease_deferred,
+            record_only: a.record_only,
         };
         match (a.step.parse::<StepRole>(), a.assignment_id.is_empty()) {
             (Ok(step), false) if u32::try_from(a.item).is_ok() => out.push(Candidate {

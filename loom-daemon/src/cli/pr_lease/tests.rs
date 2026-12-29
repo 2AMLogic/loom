@@ -2729,6 +2729,9 @@ fn the_two_readers_differ_only_on_the_role_token() {
 #[path = "step_claim_tests.rs"]
 mod step_claim;
 
+#[path = "record_only_tests.rs"]
+mod record_only;
+
 // ---- the operator's release of a backstop hold (#15096) -------------------
 
 /// A trusted no-verdict record row at `at` (the fake's own NDJSON shape).

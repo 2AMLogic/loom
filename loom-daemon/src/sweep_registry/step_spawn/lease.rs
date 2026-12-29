@@ -26,6 +26,10 @@
 //!   write's permit, posts nothing once the child has ended, and on landing
 //!   starts the renewer as an ordinary claim would. Until it lands the
 //!   step's claim is the captain's table alone.
+//! - **A record-only claim** (#18065): the pre-claim runs the checks and
+//!   writes nothing, as for a deferral, and nothing is written afterwards
+//!   either: no renewer and no writer. The captain's row, which the
+//!   heartbeat renews, is the claim.
 //! - **Reap**, when the step ends: `lease pr reap` for every lease still
 //!   listed, as the role runner does for a timed-out run (#11931), so a peer
 //!   need not wait out the TTL. A Champion merge step's reap carries that
@@ -332,6 +336,11 @@ impl SweepRegistry {
         }
         if role == StepRole::Builder {
             drop(self.start_lease_renewal_loop(item, sweep_id, pid, log_path));
+            return;
+        }
+        // #18065: a record-only step has no lease to attach to, and none is
+        // to be written: the heartbeat renews the captain's row.
+        if pr_lease_reap::record_only_path(&self.config.workspace_root, sweep_id).exists() {
             return;
         }
         // #17576: the deferral's record was written just before the spawn,

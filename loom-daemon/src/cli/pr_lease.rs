@@ -99,6 +99,7 @@ use chrono::{DateTime, Utc};
 pub(crate) mod activity;
 pub(crate) mod backstop;
 mod cancelled_ci;
+mod captain;
 pub(crate) mod renew;
 
 /// First-line prefix of a live PR lease record.
@@ -1594,6 +1595,9 @@ fn with_context_as(
         eprintln!("lease pr: PR leases are GitHub-only; on Gitea the label claim stands alone");
         return EXIT_HELD;
     }
+    // #18065: find the host's fleet config before `claim` or `check` asks the
+    // captain's record.
+    captain::adopt_host_root(common.role, &root);
     let mut common = common.clone();
     common.watch_pid = session_watch_pid(common.sweep_id.as_deref(), common.watch_pid);
     let sweep =
@@ -1736,6 +1740,19 @@ impl Ctx {
             println!("{} {}", self.me.host, self.me.sweep);
             return EXIT_HELD;
         }
+        // #18065: this session's step runs on the captain's record alone.
+        if self.owns_record() {
+            self.say(
+                "the step's claim is the captain's record (#18065): it has no lease comment — \
+                 nothing posted",
+            );
+            println!("{} {}", self.me.host, self.me.sweep);
+            return EXIT_HELD;
+        }
+        // #18065: someone else's record-only claim is on no thread.
+        if let Some(code) = self.captain_refusal() {
+            return code;
+        }
         // The Judge's backstop check and lease use the same head snapshot.
         // The daemon pre-claims before launching the session; re-attach and
         // renewal preserve this head even if the PR moves (#17488).
@@ -1832,7 +1849,16 @@ impl Ctx {
                 return EXIT_UNVERIFIED;
             }
         };
-        match self.verify_claim_order() {
+        let order = self.verify_claim_order();
+        // #18065: a record-only grant made since the question above. Its
+        // pre-claim may have read the thread before this comment landed.
+        if !matches!(order, Ordering::Lost(_)) {
+            if let Some(code) = self.captain_refusal() {
+                self.withdraw(own_id, &body);
+                return code;
+            }
+        }
+        match order {
             Ordering::Unverified if self.common.step.is_some() => {
                 self.withdraw_unverified(own_id, &body);
                 EXIT_UNVERIFIED
@@ -2053,19 +2079,25 @@ impl Ctx {
     /// Judge no-verdict record (the step never started). If the write fails
     /// too, the lease ages out at the TTL.
     fn withdraw_unverified(&self, own_id: u64, body: &str) {
-        let mut lines = body.lines();
-        lines.next();
-        let rest: Vec<&str> = lines.collect();
-        let released = format!("{}\n{}", self.me.released_marker_with(""), rest.join("\n"));
-        let withdrawn = if self.gh.patch(own_id, &released).is_ok() {
-            "released it"
-        } else {
-            "could not release it; it ages out at the TTL"
-        };
+        let withdrawn = self.withdraw(own_id, body);
         self.say(&format!(
             "could not verify the order of lease {own_id} after posting it; {withdrawn} — \
              claim_unverified, stand down"
         ));
+    }
+
+    /// Mark the lease `own_id` just posted released, so no peer waits out its
+    /// TTL; what became of it.
+    fn withdraw(&self, own_id: u64, body: &str) -> &'static str {
+        let mut lines = body.lines();
+        lines.next();
+        let rest: Vec<&str> = lines.collect();
+        let released = format!("{}\n{}", self.me.released_marker_with(""), rest.join("\n"));
+        if self.gh.patch(own_id, &released).is_ok() {
+            "released it"
+        } else {
+            "could not release it; it ages out at the TTL"
+        }
     }
 
     /// Read back until this claimant's own lease is visible, then confirm.
@@ -2507,7 +2539,13 @@ impl Ctx {
             // stderr only: stdout stays exactly `PR_LEASE_STATE=unknown`.
             self.say(&unreadable_check_line(why.as_deref()));
         }
-        let (lines, code) = self.check_report(rows.as_deref());
+        // #18065: with no live lease on the thread, the captain's record may
+        // still hold the item.
+        let (lines, code) = match self.state_of(rows.as_deref()) {
+            ClaimState::Free => self.record_check(),
+            _ => None,
+        }
+        .unwrap_or_else(|| self.check_report(rows.as_deref()));
         for line in lines {
             println!("{line}");
         }

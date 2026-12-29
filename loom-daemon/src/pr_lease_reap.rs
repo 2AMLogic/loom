@@ -345,6 +345,48 @@ pub fn deferred_for(lease_file: Option<&Path>, pr: u64, role: &str) -> bool {
     })
 }
 
+/// #18065: the record that step `item` of `root` runs on the captain's grant
+/// alone: no lease comment exists for it, and none is to be written. Beside
+/// the step's lease file, like the deferred record ([`deferred_path_for`]),
+/// and naming the same way the item and role it is for. It outlives a daemon
+/// restart, so the step's release, its heartbeat and its session all know
+/// that the forge holds nothing for this claim. Removed when the step ends.
+/// Such a step lists no lease in its lease file, so a reap has nothing to
+/// do for it: the captain's row is released instead.
+#[must_use]
+pub fn record_only_path(root: &Path, item: &str) -> PathBuf {
+    path_for(root, item).with_extension(RECORD_ONLY_SUFFIX)
+}
+
+/// The record-only file's suffix.
+const RECORD_ONLY_SUFFIX: &str = "captain";
+
+/// Record that step `item` claims `pr` (as `role`) on the captain's record
+/// alone.
+pub fn mark_record_only(root: &Path, item: &str, pr: u64, role: &str) -> std::io::Result<()> {
+    let path = record_only_path(root, item);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, deferred_line(pr, role) + "\n")
+}
+
+/// Forget step `item`'s record-only file.
+pub fn clear_record_only(root: &Path, item: &str) {
+    let _ = std::fs::remove_file(record_only_path(root, item));
+}
+
+/// Whether the lease file `lease_file`'s step claims `(pr, role)` on the
+/// captain's record alone, as a session's `lease pr` reads it.
+#[must_use]
+pub fn record_only_for(lease_file: Option<&Path>, pr: u64, role: &str) -> bool {
+    lease_file.is_some_and(|file| {
+        std::fs::read_to_string(file.with_extension(RECORD_ONLY_SUFFIX))
+            .ok()
+            .is_some_and(|text| parse_deferred(&text) == Some((pr, role)))
+    })
+}
+
 /// `lease pr claim`, on a won claim: list `held` in the run's lease file.
 /// Best-effort; never fails a claim.
 pub fn record_in(path: &Path, held: &Held) {

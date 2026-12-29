@@ -28,8 +28,15 @@
 //! Fail-open, like every release-path probe: an unreadable list, or no live
 //! lease of the role and no foreign label, is "not held elsewhere", so the
 //! claim is restored.
+//!
+//! A Curator's or a promotion's claim may be on the captain's record alone
+//! (#18065), so for those two the record is asked first: a row for another
+//! claimant holds the item. A step that was itself record-only has no lease
+//! to bound it: the record says when its claim ended, and with no answer it
+//! covered the claim no longer than a lease nothing renewed would have.
 
 use super::*;
+use crate::fleet_dispatch::worker::{self, Held};
 use crate::gh_invocation::AccessIntent;
 use crate::step_role::StepRole;
 
@@ -288,12 +295,55 @@ impl SweepRegistry {
         Some(rows)
     }
 
+    /// What the captain's record says of the claim of the ending step
+    /// `sweep_id` (#18065): `Err(())` when the item is another claimant's, or
+    /// cannot be shown to be this step's and so is left alone; `Ok(Some(t))`
+    /// when the step ran record-only and its claim covered the item up to
+    /// `t`; `Ok(None)` when the thread decides.
+    fn record_claim_end(
+        &self,
+        item: u32,
+        role: StepRole,
+        sweep_id: &str,
+        started_at: DateTime<Utc>,
+    ) -> std::result::Result<Option<DateTime<Utc>>, ()> {
+        if !matches!(role, StepRole::Curator | StepRole::ChampionPromote) {
+            return Ok(None);
+        }
+        let root = &self.config.workspace_root;
+        let record_only = crate::pr_lease_reap::record_only_path(root, sweep_id).exists();
+        let held = worker::held(root, item);
+        if held
+            .as_ref()
+            .is_some_and(|h| worker::held_by_another(h, role))
+        {
+            return Err(());
+        }
+        if !record_only {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        match held {
+            Some(Held::Row { .. }) => Ok(Some(now)),
+            Some(Held::Lapsed { ended_ago_s }) => Ok(i64::try_from(ended_ago_s)
+                .ok()
+                .and_then(chrono::Duration::try_seconds)
+                .map(|ago| now - ago)),
+            Some(Held::Free) => Ok(None),
+            // No answer: nobody else can have been granted an item whose
+            // claim is younger than a lease's life.
+            None | Some(Held::Rebuilding) if now - started_at < lease_ttl() => Ok(Some(now)),
+            None | Some(Held::Rebuilding) => Err(()),
+        }
+    }
+
     /// Whether a non-Builder step `sweep_id` that started at `started_at`
     /// no longer holds `item`, from one read of the role leases:
     ///
     /// - `role`'s earliest live lease belongs to another sweep (#11898); or
     /// - the role's claim label was applied after the step started and while
-    ///   no lease of this step's was live (#11969): a label-only claimant.
+    ///   no lease of this step's was live (#11969): a label-only claimant;
+    /// - or the captain's record says so (#18065, module docs).
     ///
     /// Fail-open: an unreadable lease list or label time is `false`.
     pub(crate) fn step_lease_held_elsewhere(
@@ -303,6 +353,9 @@ impl SweepRegistry {
         sweep_id: &str,
         started_at: DateTime<Utc>,
     ) -> bool {
+        let Ok(record_end) = self.record_claim_end(item, role, sweep_id, started_at) else {
+            return true;
+        };
         let Some(rows) = self.read_role_lease_rows(item) else {
             return false;
         };
@@ -315,7 +368,7 @@ impl SweepRegistry {
         let Some(claim) = role.claim_label() else {
             return false;
         };
-        let own_end = own_lease_end(&rows, role.role_name(), sweep_id, ttl);
+        let own_end = own_lease_end(&rows, role.role_name(), sweep_id, ttl).or(record_end);
         self.fetch_label_applied_at(item, claim)
             .is_some_and(|at| super::step_reap::label_claimed_elsewhere(at, started_at, own_end))
     }

@@ -45,6 +45,7 @@ fn live(repo: &str, item: u64, step: &str, id: Option<&str>) -> LiveStep {
         step: step.into(),
         assignment_id: id.map(str::to_string),
         started_at: None,
+        record_only: false,
     }
 }
 
@@ -1368,6 +1369,7 @@ fn ended_ids_are_forgotten_after_their_age_and_bounded() {
             state: RowState::Live,
             granted: true,
             deadline: later,
+            record_only: false,
         };
         t.note_ended(&key, &row, PrevEnd::Released, later);
     }

@@ -117,6 +117,16 @@
 //! cross-host mutex. Nor is a granted Doctor's: the cycle grant is consumed
 //! only once the step holds its lease.
 //!
+//! # A record-only claim (#18065)
+//!
+//! With `fleetDispatch.recordOnlyClaims`, a grant of a Curator or promotion
+//! step may be the whole claim ([`crate::fleet_dispatch::worker::Grant::record_only`]).
+//! The pre-claim then runs every check of `lease pr claim`, a peer's live
+//! lease included, and writes nothing; the fact is recorded beside the step's
+//! lease file, and nothing is ever written or renewed on the forge for it.
+//! Without a grant such a step waits (`captain_grace`,
+//! `captain_unanswered`): it never falls open.
+//!
 //! # After the spawn
 //!
 //! Every step's lease is renewed while it runs ([`lease`]); every step has
@@ -393,6 +403,10 @@ pub(crate) fn captain_claim(
         Ask::Off | Ask::FailOpen => Ok(None),
         Ask::Granted(grant) => Ok(Some(grant)),
         Ask::Refused(reason, refusal) => Err(StepRefusal::captain(reason, refusal)),
+        // #18065: a record-only claim waits for the captain; no forge call.
+        Ask::Wait(token) => {
+            Err(StepRefusal::new(token, "a record-only claim waits for the captain's grant"))
+        }
     }
 }
 
@@ -983,6 +997,8 @@ impl SweepRegistry {
         // #17576: no step runs under a spawn that did not happen, so nothing
         // writes its deferred lease comment.
         crate::pr_lease_reap::clear_deferred(&self.config.workspace_root, sweep_id);
+        // #18065: likewise the record-only file, once the restore below (which
+        // reads it) is done.
         if claimed && !self.config.skip_label_flip {
             match role {
                 StepRole::Builder => {
@@ -1006,6 +1022,7 @@ impl SweepRegistry {
                 }
             }
         }
+        crate::pr_lease_reap::clear_record_only(&self.config.workspace_root, sweep_id);
         let _ = if role.acts_on_pr() {
             self.release_pr_lock_owned(item, sweep_id)
         } else {

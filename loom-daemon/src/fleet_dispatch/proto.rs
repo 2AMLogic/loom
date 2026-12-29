@@ -178,6 +178,17 @@ pub struct HeldResponse {
     pub state: Option<HeldState>,
     #[serde(default)]
     pub grace: bool,
+    /// #18065: the row is the whole claim: no lease comment backs it, so a
+    /// claimant that reads only the forge cannot see it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
+    /// #18065: no row stands, and the last record-only row on the item ended
+    /// this many seconds ago, however it ended. It is to a claim with no
+    /// comment what a released or expired lease record is to one with: a
+    /// claim label applied before that end is a leftover. Absent after a
+    /// captain restart, and once a later grant of the item replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_only_ended_s: Option<u64>,
 }
 
 impl HeldResponse {
@@ -192,6 +203,8 @@ impl HeldResponse {
             assignment_id: None,
             state: None,
             grace,
+            record_only: false,
+            record_only_ended_s: None,
         }
     }
 }
@@ -312,6 +325,12 @@ pub struct LiveStep {
     /// `loom.fleet_dispatch.oldest_live_age_sec` reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
+    /// #18065: the step runs on the captain's record alone, with no lease
+    /// comment. Read from the step's own record on disk, so a restarted
+    /// daemon still says it and a restarted captain rebuilds the row as
+    /// one. Absent from an older worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
 }
 
 /// The captain's burst state, riding each of its answers (#17558): which
@@ -404,6 +423,18 @@ pub fn defers_lease(step: &str) -> bool {
     matches!(step, JUDGE | DOCTOR | MERGE)
 }
 
+/// Whether `step`'s claim may run on the captain's record alone, with no
+/// lease comment at all (#18065): a Curator's or a promotion's. Their lease
+/// comments carry no review record, and few readers follow them. Every other
+/// step keeps its comment. Disjoint from [`defers_lease`], which only delays
+/// one.
+#[must_use]
+pub fn record_only_step(step: &str) -> bool {
+    const CURATOR: &str = crate::step_role::StepRole::Curator.as_str();
+    const PROMOTE: &str = crate::step_role::StepRole::ChampionPromote.as_str();
+    matches!(step, CURATOR | PROMOTE)
+}
+
 /// `POST /v1/claim`: "may I claim this item I drew?"
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimRequest {
@@ -436,6 +467,14 @@ pub struct ClaimRequest {
     /// decided by time alone. An older captain ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
+    /// #18065: this worker runs the claim on the captain's record alone and
+    /// creates no lease comment. Sent only for a step [`record_only_step`]
+    /// names, with `fleetDispatch.recordOnlyClaims` on. The captain grants
+    /// it that way only when asked, so an older worker, which never asks,
+    /// keeps writing its comment; an older captain ignores the field and
+    /// grants as before, which the worker reads from the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_only: Option<bool>,
 }
 
 /// Why a claim was refused.
@@ -550,6 +589,12 @@ pub struct ClaimResponse {
     /// Absent on every other answer and from an older captain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lease_deferred: bool,
+    /// #18065: the grant is the whole claim: no lease comment is written for
+    /// it, ever, and it spent no write permit. Set only when the request
+    /// asked ([`ClaimRequest::record_only`]); absent from an older captain,
+    /// whose grant the worker then backs with a lease comment as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
 }
 
 impl ClaimResponse {
@@ -571,7 +616,15 @@ impl ClaimResponse {
             prev_end: None,
             burst: None,
             lease_deferred: false,
+            record_only: false,
         }
+    }
+
+    /// This grant, standing as the whole claim (#18065).
+    #[must_use]
+    pub fn with_record_only(mut self, record_only: bool) -> Self {
+        self.record_only = record_only;
+        self
     }
 
     /// This grant, having deferred its lease comment (#17576).
@@ -640,6 +693,7 @@ impl ClaimResponse {
             prev_end: None,
             burst: None,
             lease_deferred: false,
+            record_only: false,
         }
     }
 }
@@ -1058,6 +1112,11 @@ pub struct NextRequest {
     /// and ignored by an older captain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
+    /// #18065: as [`ClaimRequest::record_only`]: the captain offers this
+    /// worker each step [`record_only_step`] names on its record alone
+    /// ([`Assignment::record_only`]), through a standing write gate too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_only: Option<bool>,
 }
 
 /// One item the captain offers a host. A candidate, never a reason to skip
@@ -1076,6 +1135,10 @@ pub struct Assignment {
     /// [`ClaimResponse::lease_deferred`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lease_deferred: bool,
+    /// #18065: the offer is the whole claim, as
+    /// [`ClaimResponse::record_only`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
 }
 
 /// The answer to `next`. An empty `assignments` is an answer, not an error:
@@ -1341,6 +1404,7 @@ mod tests {
             step: "doctor".into(),
             ttl_s: 1200,
             lease_deferred: true,
+            record_only: false,
         };
         assert_eq!(serde_json::to_value(&offer).unwrap()["lease_deferred"], json!(true));
         let plain: Assignment = serde_json::from_value(json!({
@@ -1465,6 +1529,7 @@ mod tests {
                 step: "builder".into(),
                 ttl_s: 1200,
                 lease_deferred: false,
+                record_only: false,
             }],
         };
         let wire = serde_json::to_value(&resp).unwrap();
@@ -1840,6 +1905,8 @@ mod tests {
             assignment_id: Some("a-1".into()),
             state: Some(HeldState::Live),
             grace: false,
+            record_only: false,
+            record_only_ended_s: None,
         };
         let wire = serde_json::to_value(&row).unwrap();
         assert_eq!(

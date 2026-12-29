@@ -289,6 +289,10 @@ pub const REFUSAL_CAPTAIN_COOLDOWN: &str = "captain_cooldown";
 /// since the last no-progress run of its kind (#16722): a hold like
 /// [`REFUSAL_CAPTAIN_COOLDOWN`], decided by input instead of by time alone.
 pub const REFUSAL_SKIPPED_UNCHANGED: &str = "skipped_unchanged";
+/// A record-only claim (#18065) that got no usable answer from the captain,
+/// or ran in fallback: it waits rather than fall open. A cheap pass, no forge
+/// call ran.
+pub const REFUSAL_CAPTAIN_UNANSWERED: &str = crate::fleet_dispatch::worker::WAIT_UNANSWERED;
 /// A captain does not consider this worker eligible for the requested role.
 pub const REFUSAL_CAPTAIN_NOT_ELIGIBLE: &str = "captain_not_eligible";
 /// The fleet-dispatch server's refusal of a host at its cap (#12450): every
@@ -643,6 +647,7 @@ pub fn disposition_of(reason: &str) -> Qd {
         | REFUSAL_SKIPPED_UNCHANGED => Qd::LeaseHeld,
         REFUSAL_CAPTAIN_NOT_ELIGIBLE => Qd::HostConstraint,
         REFUSAL_CAPTAIN_CAP | "captain_grace" | "captain_refused" => Qd::DeferredCapacity,
+        REFUSAL_CAPTAIN_UNANSWERED => Qd::DeferredCapacity,
         // #13746: a writer rate limit is a waiting state, not an error — the
         // route holds until its reset, and the row names it.
         REFUSAL_WRITER_LIMITED => Qd::DeferredCapacity,
@@ -1482,6 +1487,8 @@ pub(crate) fn run_with_role_holds(
                             | REFUSAL_CAPTAIN_NOT_ELIGIBLE
                             | REFUSAL_CAPTAIN_WRITE_HELD
                             | REFUSAL_CAPTAIN_WRITE_QUEUED
+                            | REFUSAL_CAPTAIN_UNANSWERED
+                            | crate::fleet_dispatch::worker::WAIT_GRACE
                     );
                     let ci_pending = reason == REFUSAL_CI_PENDING;
                     // An excluded-runtime refusal (#17336) has its own too.

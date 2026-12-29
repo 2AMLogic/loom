@@ -64,6 +64,15 @@
 //! failed delete keeps the claim in discovery. If the response is lost after
 //! a successful delete there is no second label to restore on restart.
 //!
+//! ## The captain's record (#18065)
+//!
+//! In fleet mode a Curator claim may have no lease comment at all
+//! (`fleetDispatch.recordOnlyClaims`), so the pass asks the captain's record
+//! before the thread: a row keeps the claim, and so does a captain that
+//! cannot say. A record-only row that has since ended, with the label applied
+//! before that end, is to such a claim what a released record is to a
+//! commented one ([`CuratorLeaseEvidence::CaptainEnded`]).
+//!
 //! ## The re-curation record
 //!
 //! `loom:issue` on a still-`loom:curating` item is the incident's signature:
@@ -86,6 +95,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
+use crate::fleet_dispatch::worker::{self, Held};
 use crate::sweep_registry::step_lease_owner::{
     earliest_live_holder, parse_role_lease, RoleLeaseKind, RoleLeaseRow,
 };
@@ -134,6 +144,10 @@ pub(super) enum CuratorLeaseEvidence {
     /// The claimant stood down to an earlier holder and no live lease
     /// remains.
     Yielded,
+    /// The thread shows nothing for this claim, and the captain's record says
+    /// a record-only claim on the item ended after the label was applied
+    /// (#18065).
+    CaptainEnded { age_minutes: f64 },
     /// No trusted lease evidence for this claim. The attended Curator path
     /// takes no lease, and `claim-staleness.sh` arbitrates that case on the next dispatch.
     Absent,
@@ -157,6 +171,10 @@ impl std::fmt::Display for CuratorLeaseEvidence {
                 "curator_lease=expired (last renewed {age_minutes:.1}m ago, past the TTL)"
             ),
             Self::Yielded => write!(f, "curator_lease=yielded (claimant stood down)"),
+            Self::CaptainEnded { age_minutes } => write!(
+                f,
+                "curator_lease=none (the captain's record-only claim ended {age_minutes:.1}m ago)"
+            ),
             Self::Absent => write!(
                 f,
                 "curator_lease=absent (no trusted role=curator record for this claim — not evidence of \
@@ -659,6 +677,54 @@ pub(super) fn reconcile_curating_claims(gh_bin: &Path, root: &Path) {
     }
 }
 
+/// What the captain's record allows this pass to do with one claim (#18065).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptainVerdict {
+    /// A row stands, or the captain could not say: touch nothing.
+    Keep,
+    /// The thread decides, as ever; with the end of the item's last
+    /// record-only claim when the captain remembers one.
+    Forge(Option<DateTime<Utc>>),
+}
+
+/// Read the captain's answer for one claim. `fleet` is whether this host is
+/// in fleet mode: outside it there is nothing to ask, and no answer is not a
+/// reason to keep. Pure.
+fn captain_verdict(fleet: bool, held: Option<&Held>, now: DateTime<Utc>) -> CaptainVerdict {
+    if !fleet {
+        return CaptainVerdict::Forge(None);
+    }
+    match held {
+        None | Some(Held::Row { .. } | Held::Rebuilding) => CaptainVerdict::Keep,
+        Some(Held::Free) => CaptainVerdict::Forge(None),
+        Some(Held::Lapsed { ended_ago_s }) => CaptainVerdict::Forge(
+            i64::try_from(*ended_ago_s)
+                .ok()
+                .and_then(chrono::Duration::try_seconds)
+                .map(|ago| now - ago),
+        ),
+    }
+}
+
+/// The evidence of a claim the thread shows nothing for, when a record-only
+/// claim `ended` after the label was applied; any other evidence stands.
+/// Pure.
+fn with_captain_end(
+    lease: CuratorLeaseEvidence,
+    claim_labeled_at: DateTime<Utc>,
+    ended: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> CuratorLeaseEvidence {
+    match ended {
+        Some(end) if lease == CuratorLeaseEvidence::Absent && claim_labeled_at < end => {
+            CuratorLeaseEvidence::CaptainEnded {
+                age_minutes: (now - end).num_seconds() as f64 / 60.0,
+            }
+        }
+        _ => lease,
+    }
+}
+
 struct CurrentRelease {
     lease: CuratorLeaseEvidence,
     record_needed: bool,
@@ -677,6 +743,18 @@ fn read_current_release(
     stale_minutes: f64,
     ttl_minutes: f64,
 ) -> Option<CurrentRelease> {
+    // #18065: the captain's record first: a row spares every forge read.
+    let fleet = worker::host_endpoint(root).is_some();
+    let held = fleet.then(|| worker::held(root, issue)).flatten();
+    let CaptainVerdict::Forge(record_only_end) = captain_verdict(fleet, held.as_ref(), Utc::now())
+    else {
+        log::debug!(
+            "claim_reconciliation: keeping {CLAIM} on #{issue} in {} — the captain holds it or \
+             cannot say ({held:?}) (#18065)",
+            root.display(),
+        );
+        return None;
+    };
     let labels = match forge::issue_label_names(gh_bin, root, issue) {
         Ok(labels) => labels,
         Err(error) => {
@@ -710,6 +788,7 @@ fn read_current_release(
     let now = Utc::now();
     let lease =
         classify_curator_lease(&rows, expected_labeled_at, history.as_deref(), now, ttl_minutes);
+    let lease = with_captain_end(lease, expected_labeled_at, record_only_end, now);
     match decide_curating_claim(&labels, Some(expected_labeled_at), lease, now, stale_minutes) {
         CuratingAction::Keep(reason) => {
             log::debug!(

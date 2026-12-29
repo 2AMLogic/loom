@@ -636,6 +636,7 @@ fn offered_grant(url: &str, id: &str, item: u64, step: &str) -> Candidate {
             lineage: None,
             inputs: None,
             lease_deferred: false,
+            record_only: false,
         },
     }
 }
@@ -1896,6 +1897,7 @@ fn a_deferring_claim_carries_the_captains_deferral_on_its_grant() {
             step: "champion_merge".into(),
             ttl_s: 1200,
             lease_deferred: true,
+            record_only: false,
         }],
     };
     let offered = candidates_for_test(&server.url(), &resp).remove(0);
@@ -1921,6 +1923,7 @@ fn a_held_read_carries_the_captains_answer_and_nothing_else() {
             host: Some("worker-a".to_string()),
             step: "judge".to_string(),
             state: HeldState::Granted,
+            record_only: false,
         })
     );
     let sent = &server.requests_to(proto::HELD_PATH)[0];
@@ -1946,6 +1949,7 @@ fn a_held_read_carries_the_captains_answer_and_nothing_else() {
             host: None,
             step: "builder".to_string(),
             state: HeldState::Held,
+            record_only: false,
         })
     );
     assert!(!held(dir.path(), 8).unwrap().is_free());

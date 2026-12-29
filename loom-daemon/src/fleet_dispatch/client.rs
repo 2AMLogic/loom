@@ -448,6 +448,7 @@ mod tests {
             fingerprint: None,
             kind: None,
             daemon_version: None,
+            record_only: None,
         };
         let answer: ClaimResponse = post_blocking(&server.url(), CLAIM_PATH, &req).unwrap();
         assert_eq!(answer.assignment_id.as_deref(), Some("a-9"));

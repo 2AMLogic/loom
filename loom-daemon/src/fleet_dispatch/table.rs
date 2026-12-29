@@ -480,6 +480,9 @@ pub struct Row {
     /// set). A `claim_lost` on a granted row is the split-brain measure.
     pub granted: bool,
     pub deadline: Mono,
+    /// #18065: the row is the whole claim: its holder writes no lease
+    /// comment ([`super::proto::ClaimResponse::record_only`]).
+    pub record_only: bool,
 }
 
 impl Row {
@@ -499,6 +502,9 @@ pub struct Held {
     /// The captain is still in its start-up grace window: a [`None`] row
     /// may only mean a holder has not heartbeated yet.
     pub grace: bool,
+    /// #18065: with no row, how long ago the item's last record-only row
+    /// ended.
+    pub record_only_ended: Option<Duration>,
 }
 
 /// What the table last heard from a host.
@@ -816,6 +822,10 @@ pub struct Table {
     /// when. A heartbeat built before the end can still list the step; it
     /// must not bring the row back (#13009). Bounded like `lineage`.
     ended_ids: BTreeMap<String, Mono>,
+    /// #18065: when the last record-only row of each `(repo, item)` was
+    /// released or expired; dropped when a new row takes the item. Bounded
+    /// like `ended_ids`.
+    record_only_ends: BTreeMap<(String, u64), Mono>,
     expired_rows: Vec<ExpiredAssignment>,
     next_id: u64,
 }
@@ -844,6 +854,7 @@ impl Table {
             fast_fails: BTreeMap::new(),
             lineage: BTreeMap::new(),
             ended_ids: BTreeMap::new(),
+            record_only_ends: BTreeMap::new(),
             expired_rows: Vec::new(),
             next_id: 0,
         }
@@ -880,9 +891,46 @@ impl Table {
     /// here as every call drops it.
     pub fn held(&mut self, now: Mono, repo: &str, item: u64) -> Held {
         self.expire(now);
-        let row = self.rows.get(&(repo.to_string(), item)).cloned();
+        let key = (repo.to_string(), item);
+        let row = self.rows.get(&key).cloned();
         let grace = self.in_grace(now);
-        Held { row, grace }
+        let record_only_ended = self
+            .record_only_ends
+            .get(&key)
+            .map(|at| Duration::from_secs(at.secs_until(now, 0)));
+        Held {
+            row,
+            grace,
+            record_only_ended,
+        }
+    }
+
+    /// The row of `(repo, item)` is the whole claim, or (`false`) a lease
+    /// comment backs it (#18065): said of every grant, by the caller that
+    /// decided it.
+    pub fn mark_record_only(&mut self, repo: &str, item: u64, record_only: bool) {
+        if let Some(row) = self.rows.get_mut(&(repo.to_string(), item)) {
+            row.record_only = record_only;
+        }
+    }
+
+    /// Remember that the record-only row of `key` ended at `now` (#18065).
+    fn note_record_only_end(&mut self, key: &(String, u64), row: &Row, now: Mono) {
+        if !row.record_only {
+            return;
+        }
+        self.record_only_ends.insert(key.clone(), now);
+        while self.record_only_ends.len() > LINEAGE_MAX {
+            let oldest = self
+                .record_only_ends
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => self.record_only_ends.remove(&key),
+                None => break,
+            };
+        }
     }
 
     /// Every row, keyed by `(repo, item)`.
@@ -983,10 +1031,12 @@ impl Table {
                     RowState::Relaunch { .. } => {
                         expired.holds += 1;
                         self.note_ended(&key, &row, PrevEnd::Released, now);
+                        self.note_record_only_end(&key, &row, now);
                     }
                     RowState::Granted | RowState::Live => {
                         expired.assignments += 1;
                         self.note_ended(&key, &row, PrevEnd::Expired, now);
+                        self.note_record_only_end(&key, &row, now);
                         let merge_slot_holder = (row.step == StepRole::ChampionMerge.as_str())
                             .then(|| self.merge_holder(&key.0).map(str::to_string))
                             .flatten();
@@ -1105,6 +1155,7 @@ impl Table {
                     row.state = RowState::Live;
                     row.deadline = deadline;
                     row.step.clone_from(&live.step);
+                    row.record_only |= live.record_only;
                 }
                 // A held item this host now runs: it won the forge order,
                 // so the row is its own again.
@@ -1113,6 +1164,7 @@ impl Table {
                     row.state = RowState::Live;
                     row.deadline = deadline;
                     row.step.clone_from(&live.step);
+                    row.record_only = live.record_only;
                 }
                 // Another host's row: the forge decides that race; keep the
                 // first holder.
@@ -1146,6 +1198,7 @@ impl Table {
                 state: RowState::Live,
                 granted: live.assignment_id.is_some(),
                 deadline,
+                record_only: live.record_only,
             },
         );
     }
@@ -1438,6 +1491,7 @@ impl Table {
                 state: RowState::Granted,
                 granted: true,
                 deadline: now.plus(self.policy.assignment_ttl),
+                record_only: false,
             },
         );
         ClaimDecision::Granted {
@@ -1496,6 +1550,8 @@ impl Table {
                 row.host = None;
                 row.state = RowState::Held;
                 row.deadline = now.plus(hold_ttl);
+                // The winner of the forge order holds a lease comment.
+                row.record_only = false;
                 return RefuseOutcome::Held { granted };
             }
             return RefuseOutcome::Unknown;
@@ -1615,6 +1671,7 @@ impl Table {
         let Some(row) = self.remove(&key) else {
             return none;
         };
+        self.note_record_only_end(&key, &row, now);
         let park = self.note_fast_fail(&key, now, outcome);
         Released {
             known: self.finish_release(
@@ -1863,6 +1920,7 @@ impl Table {
     }
 
     fn insert(&mut self, key: (String, u64), row: Row) {
+        self.record_only_ends.remove(&key);
         self.by_id.insert(row.assignment_id.clone(), key.clone());
         self.rows.insert(key, row);
     }

@@ -27,12 +27,18 @@ use crate::auto_update::pause_manifest::{
     ItemKind, ManifestItem, RollStepLabelRelease, RollStepRelease,
 };
 use crate::cli::pr_lease::{self, Record, Role};
+use crate::fleet_dispatch::worker::{self, Held};
 use crate::forge_check_claim::{self, LeaseRow};
 use crate::step_role::StepRole;
 use crate::worktree_ops::gh::OpenPrProbe;
 
+#[derive(PartialEq, Eq)]
 enum StepLease {
-    Own { role_row: Option<u64> },
+    /// `role_row` is the role lease comment's id; `None` for a Builder's
+    /// issue lease, and for a claim on the captain's record alone (#18065).
+    Own {
+        role_row: Option<u64>,
+    },
     Gone,
     Retired,
     Peer,
@@ -241,6 +247,11 @@ impl SweepRegistry {
                 }
                 progress.lease_released = true;
             }
+            // #18065: a record-only claim has no lease to release. Its row
+            // ends when the heartbeat stops listing the step.
+            StepLease::Own { role_row: None } if role != StepRole::Builder => {
+                progress.lease_released = true;
+            }
             StepLease::Own { role_row: None } => {
                 if !self.yield_finished_builder_lease(number, lease_id, "roll-requeue") {
                     return Err("could not yield the old Builder lease".into());
@@ -339,6 +350,10 @@ impl SweepRegistry {
                 _ => StepLease::Peer,
             });
         }
+        let record = self.roll_step_record(number, role, sweep)?;
+        if record == Some(StepLease::Peer) {
+            return Ok(StepLease::Peer);
+        }
         let rows = self
             .read_roll_role_lease_rows(number)
             .ok_or("could not read step role leases")?;
@@ -351,6 +366,14 @@ impl SweepRegistry {
         };
         let live =
             pr_lease::live_leases(&rows, key, Utc::now(), super::step_lease_owner::lease_ttl());
+        if let Some(own) = record {
+            // A peer's lease comment (a by-hand claim) still comes first.
+            return Ok(if live.is_empty() {
+                own
+            } else {
+                StepLease::Peer
+            });
+        }
         match live.as_slice() {
             [] if rows.iter().any(|row| {
                 matches!(
@@ -381,6 +404,44 @@ impl SweepRegistry {
             }
             _ => Err("ambiguous old role lease ownership".into()),
         }
+    }
+
+    /// What the captain's record says of a Curator's or a promotion's roll
+    /// release (#18065): `Peer` when the item is another claimant's, `Own`
+    /// when this step's claim is the record alone, `None` when the thread
+    /// decides. A record-only claim the captain cannot answer for past a
+    /// lease's life is left as it is.
+    fn roll_step_record(
+        &self,
+        number: u32,
+        role: StepRole,
+        sweep: &str,
+    ) -> std::result::Result<Option<StepLease>, String> {
+        if !matches!(role, StepRole::Curator | StepRole::ChampionPromote) {
+            return Ok(None);
+        }
+        let root = &self.config.workspace_root;
+        let held = worker::held(root, number);
+        if held
+            .as_ref()
+            .is_some_and(|h| worker::held_by_another(h, role))
+        {
+            return Ok(Some(StepLease::Peer));
+        }
+        if !crate::pr_lease_reap::record_only_path(root, sweep).exists() {
+            return Ok(None);
+        }
+        let answered = matches!(held, Some(Held::Row { .. } | Held::Free | Held::Lapsed { .. }));
+        let young = std::fs::metadata(crate::pr_lease_reap::record_only_path(root, sweep))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .and_then(|age| chrono::Duration::from_std(age).ok())
+            .is_some_and(|age| age < super::step_lease_owner::lease_ttl());
+        if !answered && !young {
+            return Err("the captain could not say who holds the record-only claim".into());
+        }
+        Ok(Some(StepLease::Own { role_row: None }))
     }
 
     fn roll_comment_rows(

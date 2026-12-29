@@ -227,7 +227,10 @@ impl SweepRegistry {
             }
         }
         // An offered grant may carry a deferral this step cannot honour.
-        let lease_deferred = defer_lease && grant.get().is_some_and(|g| g.lease_deferred());
+        // #18065: a record-only grant writes no comment at all.
+        let record_only = grant.get().is_some_and(|g| g.record_only());
+        let lease_deferred =
+            !record_only && defer_lease && grant.get().is_some_and(|g| g.lease_deferred());
         lap(&mut timings.claim);
         // After the captain: resolving the listing target can ask the forge.
         let target = (role == StepRole::Builder)
@@ -308,7 +311,9 @@ impl SweepRegistry {
                 reg.record_pr_lock_issue(item, request.linked_issue);
             }
             (role != StepRole::Builder && !config.skip_label_flip).then(|| {
-                reg.step_claim_command(item, role, &sweep_id, launch.runtime(), lease_deferred)
+                // Both a deferred and a record-only pre-claim write nothing.
+                let unwritten = lease_deferred || record_only;
+                reg.step_claim_command(item, role, &sweep_id, launch.runtime(), unwritten)
             })
         };
         let mut claim = None;
@@ -360,6 +365,21 @@ impl SweepRegistry {
                             StepRefusal::new(
                                 "spawn_failed",
                                 format!("the deferred lease record could not be written: {e}"),
+                            )
+                        })?;
+                    }
+                    // #18065: likewise the record that no comment exists.
+                    if record_only {
+                        crate::pr_lease_reap::mark_record_only(
+                            &reg.config.workspace_root,
+                            &sweep_id,
+                            u64::from(item),
+                            role.role_name(),
+                        )
+                        .map_err(|e| {
+                            StepRefusal::new(
+                                "spawn_failed",
+                                format!("the record-only file could not be written: {e}"),
                             )
                         })?;
                     }

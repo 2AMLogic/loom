@@ -4439,3 +4439,6 @@ async fn held_is_identity_checked_and_answers_during_grace() {
         post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 6})).await;
     assert_eq!(answer, json!({"server_epoch": "epoch-test", "held": false, "grace": false}));
 }
+
+#[path = "record_only_server_tests.rs"]
+mod record_only;
