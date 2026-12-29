@@ -203,6 +203,9 @@ fn a_future_stamp_is_not_fresh_and_a_damaged_backoff_is_bounded() {
         pages: Vec::new(),
         verified_at,
         failed_until,
+        transient_failure: false,
+        refused: false,
+        superseded: false,
     };
     assert!(snap(now - 10, None).fresh(now, 3600));
     assert!(snap(now, None).fresh(now, 3600));

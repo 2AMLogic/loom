@@ -31,8 +31,9 @@
 //!
 //! A snapshot answers only while it was verified within [`ttl_secs`] (never
 //! more than [`SNAPSHOT_TTL_MAX_SECS`]). Past that it is revalidated; when
-//! that fails it answers [`Answer::Unavailable`] — a stale snapshot is never
-//! served. A snapshot stamped later than now (a clock step, a damaged file)
+//! that fails [`lookup`] answers [`Answer::Unavailable`] — a stale snapshot
+//! is never served to it (the one bounded exception is the write-scope
+//! probe's [`lookup_or_recent`], below). A snapshot stamped later than now (a clock step, a damaged file)
 //! is no snapshot at all. Visibility maps `Unavailable` and a repo absent
 //! from a fresh snapshot ([`Answer::Listed`]`(None)`) to PRIVATE, so this
 //! layer can never serve a stale "public".
@@ -40,6 +41,17 @@
 //! The price of that: while the listing cannot be had at TTL expiry (an
 //! outage, a rate limit), every repo this credential answers for — PUBLIC
 //! ones included — is stamped private until a revalidation succeeds.
+//!
+//! # A transient failure and dispatch (#18042)
+//!
+//! One slow page fails the whole revalidation. For the write-scope probe only,
+//! [`lookup_or_recent`] then answers **listed** repos from a listing this
+//! credential verified within [`SNAPSHOT_RECENT_MAX_SECS`], including one
+//! since [`forget`]ten. It never answers "not listed", so it cannot bring back
+//! a miss a re-mint was meant to clear (#9247, #13306), and only a timeout, a
+//! tick deadline, a 5xx or no response at all allows it. A refusal (401, 403,
+//! 404) makes the listing unusable at once, fresh or not. A timed-out page is
+//! retried once, and a read the tick deadline stopped sets no backoff.
 //!
 //! # User credentials
 //!
@@ -136,13 +148,41 @@ pub(crate) struct Snapshot {
     /// After a FAILED revalidation: no new read before this time.
     #[serde(default)]
     pub(crate) failed_until: Option<i64>,
+    /// The failure behind `failed_until` was transient (#18042).
+    #[serde(default)]
+    pub(crate) transient_failure: bool,
+    /// The forge refused the last read: unusable until one succeeds.
+    #[serde(default)]
+    pub(crate) refused: bool,
+    /// [`forget`]ten: never fresh and no validators; only a recent stand-in.
+    #[serde(default)]
+    pub(crate) superseded: bool,
 }
 
 impl Snapshot {
     /// Verified within `ttl` — and not in the future: a stamp later than
-    /// `now` says nothing about how old the data is.
+    /// `now` says nothing about how old the data is. Never once refused or
+    /// superseded.
     fn fresh(&self, now: i64, ttl: i64) -> bool {
-        self.verified_at > 0 && !self.stamped_ahead_of(now) && now - self.verified_at < ttl
+        !self.refused
+            && !self.superseded
+            && self.verified_at > 0
+            && !self.stamped_ahead_of(now)
+            && now - self.verified_at < ttl
+    }
+
+    /// No listing: what a first failed read records its backoff on.
+    fn unverified() -> Self {
+        Self {
+            kind: Kind::Installation,
+            total_count: 0,
+            pages: Vec::new(),
+            verified_at: 0,
+            failed_until: None,
+            transient_failure: false,
+            refused: false,
+            superseded: false,
+        }
     }
 
     /// Stamped later than `now` (the clock stepped back, or the file is
@@ -314,29 +354,47 @@ fn save(key: &str, snap: &Snapshot) {
 /// just re-minted, and the key (host + `GH_CONFIG_DIR`) is the same before
 /// and after, so the listing read under the old token would otherwise answer
 /// for the rest of its TTL. The next [`lookup`] refetches unconditionally.
+///
+/// A verified installation listing is kept, marked superseded, for
+/// [`lookup_or_recent`] alone (#18042): a restart or a re-mint must not leave
+/// the host with nothing when the refetch meets one slow page.
 pub(crate) fn forget(cred: &Credential) {
     let key = cred.key();
+    let kept = load(&key, state::now()).filter(|s| s.verified_installation() && !s.refused);
     state::with(|s| s.snapshots.remove(&key));
     if let Some(path) = snapshot_path(&key) {
         let _ = std::fs::remove_file(path);
+    }
+    if let Some(mut snap) = kept {
+        snap.superseded = true;
+        snap.failed_until = None;
+        snap.transient_failure = false;
+        save(&key, &snap);
     }
 }
 
 /// What `cred`'s snapshot says about `owner_repo`, revalidating it (through
 /// `gh`) only when it is older than [`ttl_secs`] and not backing off.
 pub(crate) fn lookup(gh: &Path, cred: &Credential, owner_repo: &str) -> Answer {
-    lookup_with_freshness(gh, cred, owner_repo, false)
+    lookup_with_freshness(gh, cred, owner_repo, false).0
 }
 
 /// Require a forge response for this decision, even when a snapshot is warm.
 /// A failed or deferred refresh cannot supply cached installation membership.
 pub(crate) fn lookup_current(gh: &Path, cred: &Credential, owner_repo: &str) -> Answer {
-    lookup_with_freshness(gh, cred, owner_repo, true)
+    lookup_with_freshness(gh, cred, owner_repo, true).0
 }
 
-fn lookup_with_freshness(gh: &Path, cred: &Credential, owner_repo: &str, live: bool) -> Answer {
+/// The answer, and whether a recently verified listing may stand in for it:
+/// only for an [`Answer::Unavailable`] whose cause was transient (#18042).
+fn lookup_with_freshness(
+    gh: &Path,
+    cred: &Credential,
+    owner_repo: &str,
+    live: bool,
+) -> (Answer, bool) {
     if !enabled() {
-        return Answer::Disabled;
+        return (Answer::Disabled, false);
     }
     let key = cred.key();
     let now = state::now();
@@ -349,7 +407,7 @@ fn lookup_with_freshness(gh: &Path, cred: &Credential, owner_repo: &str, live: b
             .map(|s| s.answer(owner_repo))
     });
     if let Some(answer) = hot.filter(|a| !refresh_on_miss(a, &key, now)) {
-        return answer;
+        return (answer, false);
     }
     let prior = load(&key, now);
     if let Some(s) = prior.as_ref().filter(|s| !live && s.fresh(now, ttl)) {
@@ -363,7 +421,7 @@ fn lookup_with_freshness(gh: &Path, cred: &Credential, owner_repo: &str, live: b
                     now - s.verified_at
                 );
             }
-            return answer;
+            return (answer, false);
         }
     }
     // A miss-triggered refresh must not send the stored validators (#13166):
@@ -390,11 +448,11 @@ fn lookup_with_freshness(gh: &Path, cred: &Credential, owner_repo: &str, live: b
             Answer::Unavailable
         }
     };
-    if prior.as_ref().is_some_and(|s| s.in_backoff(now)) {
-        return unavailable();
+    if let Some(s) = prior.as_ref().filter(|s| s.in_backoff(now)) {
+        return (unavailable(), s.transient_failure);
     }
     if crate::rate_limit_breaker::global_skip_pass(SNAPSHOT_CALLER) {
-        return unavailable();
+        return (unavailable(), false);
     }
     match revalidate(&request, prior.as_ref(), now, !live && !miss_refresh) {
         Ok(snap) => {
@@ -414,26 +472,48 @@ fn lookup_with_freshness(gh: &Path, cred: &Credential, owner_repo: &str, live: b
                     snap.total_count
                 );
             }
-            answer
+            (answer, false)
         }
-        Err(why) => {
+        Err(failed) => {
             if miss_refresh {
                 log::info!(
-                    "forge_repo_facts: miss refresh for {owner_repo} on {} failed ({why})",
+                    "forge_repo_facts: miss refresh for {owner_repo} on {} failed ({failed})",
                     label(&key, cred)
                 );
             }
-            let mut snap = prior.unwrap_or(Snapshot {
-                kind: Kind::Installation,
-                total_count: 0,
-                pages: Vec::new(),
-                verified_at: 0,
-                failed_until: None,
+            // Re-read the store: `prior` predates the fetch, and saving it
+            // would overwrite a concurrent success or undo a `forget`.
+            let later = state::now();
+            let current = load(&key, later);
+            let succeeded_meanwhile = current.as_ref().filter(|s| {
+                failed.cause != Cause::Refused
+                    && s.failed_until.is_none()
+                    && s.fresh(later, ttl)
+                    && prior.as_ref() != Some(*s)
             });
-            snap.failed_until = Some(now + SNAPSHOT_FAILURE_BACKOFF_SECS);
+            if let Some(s) = succeeded_meanwhile {
+                let answer = if live {
+                    unavailable()
+                } else {
+                    s.answer(owner_repo)
+                };
+                return (answer, false);
+            }
+            if failed.cause == Cause::Deadline {
+                // Recording nothing: the next tick reads again (#18042).
+                log::debug!(
+                    "forge_repo_facts: installation snapshot for {} not read ({failed})",
+                    label(&key, cred)
+                );
+                return (unavailable(), true);
+            }
+            let mut snap = current.unwrap_or_else(Snapshot::unverified);
+            snap.failed_until = Some(later + SNAPSHOT_FAILURE_BACKOFF_SECS);
+            snap.transient_failure = failed.cause.is_transient();
+            snap.refused |= failed.cause == Cause::Refused;
             save(&key, &snap);
-            note_failed(&key, cred, &why);
-            unavailable()
+            note_failed(&key, cred, &failed.why);
+            (unavailable(), snap.transient_failure)
         }
     }
 }
@@ -511,9 +591,6 @@ pub(crate) fn lookup_repo_with(gh: &Path, creds: &[Credential], owner_repo: &str
     }
 }
 
-/// Why a revalidation produced no snapshot.
-type Failure = String;
-
 /// One revalidation: the credential, the `gh` to run, the repo the lookup
 /// was for (the owner a refused reader is withdrawn from), and whether the
 /// forge has confirmed this credential as an installation before.
@@ -535,10 +612,10 @@ fn revalidate(
     prior: Option<&Snapshot>,
     now: i64,
     conditional: bool,
-) -> Result<Snapshot, Failure> {
+) -> Result<Snapshot, ReadFailure> {
     let prior_page = |i: usize| {
         prior
-            .filter(|p| conditional && p.verified_installation())
+            .filter(|p| conditional && !p.refused && !p.superseded && p.verified_installation())
             .and_then(|p| p.pages.get(i))
     };
     let first = fetch_page(req, 1, prior_page(0))?;
@@ -546,10 +623,8 @@ fn revalidate(
         PageOutcome::NotInstallation => {
             return Ok(Snapshot {
                 kind: Kind::NotInstallation,
-                total_count: 0,
-                pages: Vec::new(),
                 verified_at: now,
-                failed_until: None,
+                ..Snapshot::unverified()
             })
         }
         PageOutcome::Unchanged(page) => {
@@ -565,7 +640,10 @@ fn revalidate(
         match fetch_page(req, n, prior_page(i))? {
             PageOutcome::Unchanged(page) | PageOutcome::Fetched(page, _) => pages.push(page),
             PageOutcome::NotInstallation => {
-                return Err(format!("page {n} refused after page 1 was served"))
+                return Err(ReadFailure::new(
+                    Cause::Refused,
+                    format!("page {n} refused after page 1 was served"),
+                ))
             }
         }
     }
@@ -574,7 +652,7 @@ fn revalidate(
         total_count: total,
         pages,
         verified_at: now,
-        failed_until: None,
+        ..Snapshot::unverified()
     })
 }
 
@@ -591,14 +669,23 @@ fn page_url(n: u64) -> String {
     format!("installation/repositories?per_page={PER_PAGE}&page={n}")
 }
 
-fn fetch_page(req: &Request<'_>, n: u64, prior: Option<&Page>) -> Result<PageOutcome, Failure> {
+fn fetch_page(req: &Request<'_>, n: u64, prior: Option<&Page>) -> Result<PageOutcome, ReadFailure> {
     let etag = prior.and_then(|p| p.etag.as_deref());
     let url = page_url(n);
+    let read = || fetch(req.gh, req.cred, &url, etag);
+    let mut fetched = read();
+    // #18042: one slow page must not cost the whole listing. Past the tick
+    // deadline there is no read left to retry with.
+    if matches!(&fetched, Err(f) if f.cause == Cause::TimedOut)
+        && !crate::gh_invocation::read_deadline::passed()
+    {
+        fetched = read();
+    }
     let Fetched {
         response,
         stderr,
         head,
-    } = fetch(req.gh, req.cred, &url, etag)?;
+    } = fetched?;
     let fail = |why: String| {
         failure::report(
             req,
@@ -608,7 +695,7 @@ fn fetch_page(req: &Request<'_>, n: u64, prior: Option<&Page>) -> Result<PageOut
                 head: head.as_deref(),
             },
         );
-        Err(why)
+        Err(ReadFailure::new(Cause::of(response.as_ref(), &stderr), why))
     };
     let Some(r) = response.as_ref() else {
         return fail(format!("no HTTP response: {stderr}"));
@@ -696,7 +783,12 @@ struct Fetched {
 /// [`SNAPSHOT_CALLER`]. The explicit `GH_CONFIG_DIR` (or the writer pin)
 /// keeps the facade from routing it elsewhere: a snapshot measures the
 /// credential it is filed under.
-fn fetch(gh: &Path, cred: &Credential, url: &str, etag: Option<&str>) -> Result<Fetched, Failure> {
+fn fetch(
+    gh: &Path,
+    cred: &Credential,
+    url: &str,
+    etag: Option<&str>,
+) -> Result<Fetched, ReadFailure> {
     use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
     use crate::proc_exec::Completion;
     let op = crate::forge_call_stats::ops::REPO_LIST_FOR_INSTALLATION;
@@ -704,7 +796,7 @@ fn fetch(gh: &Path, cred: &Credential, url: &str, etag: Option<&str>) -> Result<
         Operation::new(SNAPSHOT_CALLER),
         AccessIntent::Read,
         GhTarget::None,
-        FETCH_TIMEOUT,
+        fetch_timeout(),
     )
     .forge_op(op)
     .program(gh)
@@ -734,9 +826,33 @@ fn fetch(gh: &Path, cred: &Credential, url: &str, etag: Option<&str>) -> Result<
                 stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
             })
         }
-        Ok(_) => Err(format!("gh api {url} timed out")),
-        Err(e) => Err(format!("failed to invoke {}: {e}", gh.display())),
+        Ok(GhCompletion::Captured(Completion::TimedOut { .. })) => {
+            Err(ReadFailure::new(Cause::TimedOut, format!("gh api {url} timed out")))
+        }
+        Ok(
+            GhCompletion::DeadlineCut { .. }
+            | GhCompletion::DeadlineReached
+            | GhCompletion::Shed { .. },
+        ) => Err(ReadFailure::new(
+            Cause::Deadline,
+            format!("gh api {url} stopped by the tick deadline or shed"),
+        )),
+        Ok(other) => Err(ReadFailure::new(Cause::Other, format!("gh api {url}: {other:?}"))),
+        Err(e) => Err(ReadFailure::new(
+            Cause::Other,
+            format!("failed to invoke {}: {e}", gh.display()),
+        )),
     }
+}
+
+/// [`FETCH_TIMEOUT`]; a test thread may shorten it.
+fn fetch_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = state::env_var("TEST_SNAPSHOT_FETCH_TIMEOUT_MS").and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    FETCH_TIMEOUT
 }
 
 /// A short, path-free label for a credential in log lines.
@@ -761,12 +877,23 @@ fn note_failed(key: &str, cred: &Credential, why: &str) {
 }
 
 fn note_recovered(key: &str, cred: &Credential) {
+    state::with(|s| s.recent_logged.remove(key));
     if state::with(|s| s.snapshot_failing.remove(key)) {
         log::info!("forge_repo_facts: installation snapshot for {} recovered", label(key, cred));
     }
 }
 
 mod failure;
+use failure::{Cause, ReadFailure};
+
+mod recent;
+pub(crate) use recent::lookup_or_recent;
+#[cfg(test)]
+pub(crate) use recent::SNAPSHOT_RECENT_MAX_SECS;
+
+#[cfg(test)]
+#[path = "installation_recent_tests.rs"]
+mod recent_tests;
 
 #[cfg(test)]
 #[path = "installation_tests.rs"]

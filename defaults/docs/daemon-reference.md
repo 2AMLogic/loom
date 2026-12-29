@@ -9656,7 +9656,14 @@ flips spend. A read never goes to it, whatever its class or cause:
   `GET repos/<o>/<r>`); otherwise the read is shed, never read as "absent".
   The installation snapshot's telemetry reads (visibility, story key) use
   the reader's snapshot only; with no reader they answer unavailable, which
-  visibility maps to private.
+  visibility maps to private. The write-scope probe's read of the writer's
+  snapshot has one bounded fallback (#18042): when a timeout, a tick deadline,
+  a 5xx or a connection error keeps the listing from being read, repos on a
+  listing verified within ten minutes stay writable (also across the forget a
+  restart or re-mint performs). It never answers "not listed", the WRITE is not
+  cached, and a 401/403 or a rate limit gets no fallback. A timed-out page is
+  retried once, and a read stopped at the tick deadline sets no backoff. The
+  daemon log says "from the old listing verified Ns ago" when it happens.
 - **Read-your-write rides the readers too (#12555, #12584).** The read-back helpers
   that pinned the writer (`gh_call::read_own_write`,
   `SweepRegistry::gh_read_own_write`) are removed. The writer bought a read

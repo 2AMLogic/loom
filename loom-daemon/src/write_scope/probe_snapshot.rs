@@ -8,6 +8,9 @@
 //! A user token has no installation listing, and leg 1 (`permissions`)
 //! decides — save an all-`false` role, which is `Unknown` (see below).
 //!
+//! A listing that could not be read for a transient reason still answers its
+//! listed repos for a bounded time (#18042), so it never reaches this.
+//!
 //! When the snapshot cannot be had, leg 1 decides what it can:
 //!
 //! - a WRITE stands;

@@ -182,6 +182,67 @@ fn failed_startup_then_refresh_body() {
     assert_eq!(process.inner.calls.get(), 1);
 }
 
+/// #18042: a restart re-binds each cross-owner root, which forgets the
+/// listing read before it. When the refetch then meets one failing page,
+/// dispatch keeps writing to every repo on the listing verified 100s ago.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_slow_page_after_a_restart_does_not_stop_dispatch_to_listed_repos() {
+    slow_page_after_restart_body();
+}
+
+#[serial_test::serial]
+fn slow_page_after_restart_body() {
+    let env = Env::new(&[]);
+    let _cache = ScratchCache::new(env.tmp.path());
+    let fake = Listing::new(env.tmp.path());
+    // What an App installation token is served by the per-repo leg.
+    fake.set("repo", "{}");
+    let (home, other) = (unique("home-"), unique("xo-"));
+    let workspace = env.repo("ws", &[("origin", &format!("https://github.com/{home}/loom.git"))]);
+    let repos = [1, 2, 3].map(|n| format!("{other}/app{n}"));
+    let roots = repos.clone().map(|repo| {
+        let name = repo.replace('/', "-");
+        let root = env.repo(&name, &[("origin", &format!("https://github.com/{repo}.git"))]);
+        std::fs::create_dir_all(root.join(".loom")).unwrap();
+        root
+    });
+    let managed: Vec<_> = roots.iter().cloned().zip(repos.clone()).collect();
+    for (n, repo) in repos.iter().enumerate() {
+        fake.set(&format!("page{}", n + 1), &page(201, &[(n as u64 + 1, repo, true)]));
+    }
+
+    // Before the restart: the owner's listing is read whole.
+    let owner_dir = github_app_gh_config_dir_for_owner(&workspace, &other);
+    let before = probe::Cached {
+        inner: probe::GhProbe::new(fake.gh.clone(), Some(owner_dir.clone())),
+        key_dir: Some(owner_dir.clone()),
+    };
+    assert_eq!(before.permission(&repos[0]), Permission::Write);
+    assert_eq!(fake.listing_calls(), 3);
+
+    // 100s later the daemon restarts, and page 3 has turned slow.
+    crate::forge_repo_facts::test_support::advance_clock(100);
+    fake.set("mode", "failpage3");
+    probe::clear_memory();
+    let minter = ScriptedMinter::new(vec![minted()]);
+    let pass = establish_cross_owner_credentials(&workspace, &home, &managed, &minter);
+    assert_eq!(pass.established, vec![other.clone()]);
+
+    for (root, repo) in roots.iter().zip(&repos) {
+        assert!(
+            crate::write_scope::gate_root_with(root, &fake.gh, "dispatch"),
+            "{repo}: {:?}",
+            fake.calls()
+        );
+    }
+    let probe = probe::GhProbe::new(fake.gh.clone(), Some(owner_dir));
+    for repo in &repos {
+        assert_eq!(probe.permission(repo), Permission::Write, "{repo}");
+    }
+    assert_eq!(fake.listing_calls(), 6, "one failed reread, then backoff: {:?}", fake.calls());
+}
+
 /// A per-owner mint that keeps failing is retried on the next good tick and
 /// then with doubling gaps capped at [`MAX_RETRY_TICKS`]; an owner already
 /// registered is not re-minted.

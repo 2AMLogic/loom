@@ -15,8 +15,12 @@ use crate::forge_repo_facts::test_support::Env;
 /// Files in its dir steer it: `mode` (`ok` / `fail` / `user` / `failpage2`
 /// — only page 2 fails / `limited` — a primary rate limit whose reset is the
 /// `reset` file / `limited_bare` — the same with no rate-limit headers /
-/// `forbidden` — a `403` that is neither), `page1` / `page2` (the listing
-/// bodies), `notmodified` (answer a conditional read `304`), `repo` (the
+/// `forbidden` — a `403` that is neither / `unauthorized` — a `401` /
+/// `suspended` — a suspended installation / `offline` — no HTTP response /
+/// `failpage3` — only page 3 fails / `hangpage3` — page 3 never answers /
+/// `hangpage3once` — only its first read hangs / `raced` — another process
+/// publishes the `winner` file as `store` while this read fails), `page1` /
+/// `page2` / `page3` (the listing bodies), `notmodified` (answer a conditional read `304`), `repo` (the
 /// per-repo body).
 pub(crate) struct Listing {
     pub(crate) dir: PathBuf,
@@ -41,9 +45,16 @@ case "$*" in
       limited) echo "gh: API rate limit exceeded for installation ID 1 (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: %s\r\n\r\n{{"message":"API rate limit exceeded for installation ID 1."}}' "$(cat "$D/reset")"; exit 1 ;;
       limited_bare) echo "gh: API rate limit exceeded for installation ID 1 (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\n\r\n{{}}'; exit 1 ;;
       forbidden) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 4000\r\n\r\n{{"message":"Resource not accessible by integration"}}'; exit 1 ;;
+      unauthorized) echo "gh: Bad credentials (HTTP 401)" >&2; printf 'HTTP/2.0 401 Unauthorized\r\n\r\n{{"message":"Bad credentials"}}'; exit 1 ;;
+      suspended) echo "gh: This installation has been suspended (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\n\r\n{{"message":"This installation has been suspended"}}'; exit 1 ;;
+      offline) echo "error connecting to api.github.com" >&2; exit 1 ;;
+      raced) cp "$D/winner" "$(cat "$D/store")"; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;;
+      failpage3) case "$*" in *"page=3"*) echo "gh: Server Error (HTTP 502)" >&2; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;; esac ;;
+      hangpage3) case "$*" in *"page=3"*) exec sleep 30 ;; esac ;;
+      hangpage3once) case "$*" in *"page=3"*) if [ ! -f "$D/hung" ]; then : > "$D/hung"; exec sleep 30; fi ;; esac ;;
       failpage2) case "$*" in *"page=2"*) echo "gh: Server Error (HTTP 502)" >&2; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;; esac ;;
     esac
-    case "$*" in *"page=2"*) p=2 ;; *) p=1 ;; esac
+    case "$*" in *"page=3"*) p=3 ;; *"page=2"*) p=2 ;; *) p=1 ;; esac
     case "$*" in
       *If-None-Match*) if [ -f "$D/notmodified" ]; then printf 'HTTP/2.0 304 Not Modified\r\nEtag: W/"p%s"\r\n\r\n' "$p"; exit 1; fi ;;
     esac

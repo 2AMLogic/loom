@@ -55,6 +55,68 @@ pub(super) fn response_head(raw: &str) -> String {
     raw[..end].to_string()
 }
 
+/// Why a page read failed (#18042): what it says about the listing already
+/// held, and whether to back off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// The read ran out of its own timeout. Retried once; then transient.
+    TimedOut,
+    /// Cut or never sent at the work-finder tick's deadline (or shed): says
+    /// nothing about the forge, so it sets no backoff.
+    Deadline,
+    /// A 5xx, or no HTTP response at all.
+    Transient,
+    /// The forge refused the credential (401, 403, 404; a suspended
+    /// installation): the listing held is no longer usable.
+    Refused,
+    /// A rate limit or anything else: no stand-in, the listing is kept.
+    Other,
+}
+
+impl Cause {
+    /// Whether a recently verified listing may stand in for this read.
+    pub(super) fn is_transient(self) -> bool {
+        matches!(self, Self::TimedOut | Self::Deadline | Self::Transient)
+    }
+
+    /// The cause of an HTTP refusal (`response` = `None`: nothing came back).
+    pub(super) fn of(response: Option<&HttpResponse>, stderr: &str) -> Self {
+        match response {
+            // `gh` with no credential at all never reaches the forge.
+            None if stderr.contains("gh auth login") => Self::Other,
+            None => Self::Transient,
+            Some(r) => match r.status {
+                500..=599 => Self::Transient,
+                401 => Self::Refused,
+                403 | 404 if !super::is_rate_limited(r, stderr) => Self::Refused,
+                _ => Self::Other,
+            },
+        }
+    }
+}
+
+/// A read that produced no page.
+#[derive(Debug)]
+pub(super) struct ReadFailure {
+    pub(super) cause: Cause,
+    pub(super) why: String,
+}
+
+impl ReadFailure {
+    pub(super) fn new(cause: Cause, why: impl Into<String>) -> Self {
+        Self {
+            cause,
+            why: why.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// One failed page read.
 pub(super) struct Refusal<'a> {
     pub(super) response: Option<&'a HttpResponse>,
