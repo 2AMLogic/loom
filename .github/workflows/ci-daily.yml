@@ -521,6 +521,31 @@ jobs:
       - uses: taiki-e/install-action@45fceba0fc176f41d2aee1ca9d6598ba628eea62 # nextest
         with:
           tool: nextest
+      # #18068: the same swap file as `full-suite`, for the same reason. In the
+      # dispatched run that verified that job's
+      # (https://github.com/2AMLogic/loom/actions/runs/52582437763, job
+      # 162702574041) this job was shut down the same way -- exit 143, no
+      # compiler diagnostic -- the moment the `loom-daemon` lib-test rustc
+      # started, with no swap and no readings to tell. Best effort, like
+      # `full-suite`: a refused file warns and the job goes on.
+      - name: Add swap headroom for the test-binary compile (#18068)
+        run: |
+          set -euo pipefail
+          swapfile=/swapfile-loom
+          before_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          if swap_err="$({
+            sudo -n fallocate -l 16G "$swapfile" &&
+              sudo -n chmod 600 "$swapfile" &&
+              sudo -n mkswap "$swapfile" > /dev/null &&
+              sudo -n swapon "$swapfile"
+          } 2>&1)"; then
+            echo "swap: $(swapon --show=NAME,SIZE --noheadings | tr -s ' ' | tr '\n' ';')"
+          else
+            echo "::warning::could not add ${swapfile} (${swap_err//$'\n'/; }) -- the test-binary compile runs on the image's swap only (#18068)"
+            sudo -n rm -f "$swapfile" || true
+          fi
+          after_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          echo "swap_total_mb: before=$((before_kb / 1024)) after=$((after_kb / 1024))"
       - name: Run the whole suite three times
         # nextest has no --stress-count; a loop is the dumber mechanism and
         # needs no new dependency (ci-principles.md rule 1). Unpartitioned, so

@@ -629,6 +629,32 @@ fn daily_full_suite_build_has_swap_headroom_and_logs_swap_and_oom_kills() {
         }),
         "the build must still start from scratch"
     );
+
+    // `Flake Detection (Rust)` compiles the same lib-test target, and was shut
+    // down the same way in the run that first verified `full-suite`.
+    let flake = at(&daily, &["jobs", "flake-rust", "steps"]).items();
+    let flake_run = |name: &str| {
+        flake
+            .iter()
+            .find(|step| step.get("name").and_then(Node::as_str) == Some(name))
+            .and_then(|step| step.get("run"))
+            .and_then(Node::as_str)
+            .unwrap_or_else(|| panic!("flake-rust: no run block for {name}"))
+    };
+    assert_eq!(flake_run(SWAP), run(SWAP), "both jobs add the same swap file");
+    assert_eq!(
+        flake
+            .iter()
+            .position(|step| step.get("name").and_then(Node::as_str) == Some(SWAP))
+            .unwrap()
+            + 1,
+        flake
+            .iter()
+            .position(|step| step.get("name").and_then(Node::as_str)
+                == Some("Run the whole suite three times"))
+            .unwrap(),
+        "the swap headroom step runs directly before the compile"
+    );
 }
 
 /// #18068. Runs the two steps' own scripts the way Actions runs them
@@ -672,11 +698,17 @@ fn daily_full_suite_scripts_keep_the_gate_and_tolerate_a_refused_swap_file() {
             .unwrap()
     };
 
+    // `sleep` counts its calls, and `cargo` waits for the sampler's third
+    // one, so at least two `during` readings are in the log before it exits.
     let build = run_with(
         &step("Build every test binary, --all-features"),
         &[
-            ("sleep", "exec /bin/sleep 0.05"),
-            ("cargo", "echo cargo-done\nexit 101"),
+            ("sleep", "echo >> sleep.calls\nexec /bin/sleep 0.05"),
+            (
+                "cargo",
+                "for _ in {1..600}; do { [ -f sleep.calls ] && (($(wc -l < sleep.calls) >= 3)); } && break; /bin/sleep 0.05; done\n\
+                 echo cargo-done\nexit 101",
+            ),
         ],
     );
     let log = String::from_utf8(build.stdout).unwrap();
