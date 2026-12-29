@@ -4,20 +4,21 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
+use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 
 use super::landing_span::{self, LandingPath};
-use super::memory::FailureKind;
+use super::memory::{FailureKind, Resynced};
 use super::supersede;
 use super::waiver::Waived;
 use super::{
-    daemon, git, record_failure, record_failure_at, refused, stamp, Alert, Candidate, Env, Memory,
-    Scan, WState, WorkspaceReport,
+    evaluate, git, record_failure, record_failure_at, stamp, Alert, Candidate, Env, Memory, Scan,
+    WState, WorkspaceReport,
 };
 use crate::fleet_store::resync_claim::{stale_after, Acquire, Claimant, ForgeUnreachable, Held};
 use crate::forge_merge_queue::gh_lifecycle::Landed;
-use crate::init::payload::{gate_metadata, resync_workspace_with, Payload, ResyncOutcome};
+use crate::init::payload::{resync_workspace_with, Payload, ResyncOutcome, ResyncRefusal};
+use crate::install_compat::{Version, INSTALL_METADATA_PATH};
 
 // ============================================================================
 // The loop bound
@@ -42,21 +43,45 @@ pub(super) enum Bound {
 /// * The branch's recent history carries a resync commit for the running
 ///   version, from any host: `Loop`.
 ///
-/// So a repo gets at most one daemon resync commit per version fleet-wide.
-/// That is the whole bound (#10987 removed a 15-minute wait between any two
-/// resync commits): a resync to another version is not a loop, and a host
-/// never installs a version older than the repo's. Local: it reads history
-/// already in the clone.
-pub(super) fn bound(env: &Env<'_>, root: &Path, commit: &str, memory: &Memory) -> Result<Bound> {
+/// So a repo gets at most one daemon resync commit per version fleet-wide,
+/// of each kind (#17974). `floor_only` marks a floor repair that leaves the
+/// version stamp in place: it loops on any resync at this version,
+/// its own kind included, so a tool that keeps rewriting the stamp gets one
+/// commit and one alert, not one per tick; a file resync after a floor-only
+/// commit at this version is still made, since that commit installed no
+/// file. That is the whole bound (#10987 removed a 15-minute wait between
+/// any two resync commits): a resync to another version is not a loop, and
+/// a host never installs a version older than the repo's. Local: it reads
+/// history already in the clone.
+pub(super) fn bound(
+    env: &Env<'_>,
+    root: &Path,
+    commit: &str,
+    memory: &Memory,
+    floor_only: bool,
+) -> Result<Bound> {
     let version = env.running.to_string();
-    if let Some((_, earlier)) = memory.resynced.get(root).filter(|(v, _)| *v == version) {
-        return Ok(Bound::Loop(format!(
-            "this host already resynced it to v{version} in {} and it is stale again",
-            short(earlier)
-        )));
+    // What makes this attempt a loop: any resync at this version, or only
+    // one that installed files.
+    let counts = |earlier: bool| floor_only || !earlier;
+    if let Some(Resynced {
+        commit: earlier,
+        floor,
+        ..
+    }) = memory.resynced.get(root).filter(|r| r.version == version)
+    {
+        if counts(*floor) {
+            return Ok(Bound::Loop(format!(
+                "this host already resynced it to v{version} in {} and it is stale again",
+                short(earlier)
+            )));
+        }
     }
     let past = git::past_resyncs(root, commit)?;
-    if let Some(p) = past.iter().find(|p| p.version == version) {
+    if let Some(p) = past
+        .iter()
+        .find(|p| p.version == version && counts(p.floor))
+    {
         return Ok(Bound::Loop(format!(
             "{} already resynced it to v{version} in {} and it is stale again",
             p.host,
@@ -105,11 +130,15 @@ fn refuse_loop(
 /// How a resync under the claim ended.
 enum Done {
     /// One commit is on the default branch.
-    Pushed(String),
+    Pushed {
+        commit: String,
+        floor: Option<Version>,
+        floor_only: bool,
+    },
     /// Nothing left to do at this commit: another host or a person did it.
     AlreadyCurrent(String),
     /// The re-read found a state this host never writes to.
-    NoWrite(WState, Option<String>),
+    NoWrite(ResyncRefusal),
     /// Stopped before the push, on purpose. Not a failure.
     Aborted(String),
     /// The loop bound refused it once the claim was held.
@@ -162,7 +191,7 @@ pub(super) fn attempt(
         return false;
     }
     // The loop bound, before any claim: a refusal costs no forge request.
-    match bound(env, &root, &candidate.commit, memory) {
+    match bound(env, &root, &candidate.commit, memory, candidate.floor.is_some()) {
         Ok(Bound::Clear) => {}
         Ok(Bound::Loop(detail)) => {
             refuse_loop(env, report, &detail, memory, &mut scan.alerts);
@@ -225,27 +254,44 @@ pub(super) fn attempt(
             clock: env.clock,
             nwo: &candidate.nwo,
         };
-        resync_under_claim(env, candidate, &root, &claimant, &held, memory)
+        resync_under_claim(env, candidate, report, &claimant, &held, memory)
     };
     match outcome {
-        Ok(Done::Pushed(commit)) => {
+        Ok(Done::Pushed {
+            commit,
+            floor,
+            floor_only,
+        }) => {
             memory.backoff.remove(&root);
-            log::info!(
-                "workspace_resync: {}: resynced installed Loom to v{version} ({commit})",
-                candidate.nwo
-            );
+            if let Some(to) = floor {
+                report.requires_daemon = Some(to.to_string());
+            }
+            if !floor_only {
+                report.installed = Some(version.clone());
+            }
             report.state = WState::W0;
-            report.installed = Some(version.clone());
+            report.floor = None;
             report.reason = None;
             settle_current(env, &root, &candidate.branch, &commit, report, memory);
-            memory
-                .resynced
-                .insert(root.clone(), (version.clone(), commit.clone()));
-            report.reason = Some(format!("resynced to v{version} in {}", short(&commit)));
+            memory.resynced.insert(
+                root.clone(),
+                Resynced {
+                    version: version.clone(),
+                    commit: commit.clone(),
+                    floor: floor_only,
+                },
+            );
+            let summary = match floor.filter(|_| floor_only) {
+                Some(to) => format!("requires_daemon raised to {to}"),
+                None => format!("resynced to v{version}"),
+            };
+            log::info!("workspace_resync: {}: {summary} ({commit})", candidate.nwo);
+            report.reason = Some(format!("{summary} in {}", short(&commit)));
         }
         Ok(Done::AlreadyCurrent(commit)) => {
             memory.backoff.remove(&root);
             report.state = WState::W0;
+            report.floor = None;
             report.reason = None;
             settle_current(env, &root, &candidate.branch, &commit, report, memory);
             if supersede::close_superseded(&claimant, env.running, None) {
@@ -254,10 +300,10 @@ pub(super) fn attempt(
             }
             report.reason = Some("already current once the claim was held; no commit".to_string());
         }
-        Ok(Done::NoWrite(state, reason)) => {
+        Ok(Done::NoWrite(refusal)) => {
             // W2's fetch read the repo (#11295).
             memory.clear_refused(&root);
-            (report.state, report.reason) = (state, reason);
+            report.refuse(refusal);
         }
         Ok(Done::Aborted(why)) => {
             memory.clear_refused(&root);
@@ -411,7 +457,7 @@ fn short(commit: &str) -> &str {
 fn resync_under_claim(
     env: &Env<'_>,
     candidate: &Candidate,
-    root: &Path,
+    report: &mut WorkspaceReport,
     claimant: &Claimant<'_>,
     held: &Held,
     memory: &Memory,
@@ -419,14 +465,22 @@ fn resync_under_claim(
     for _ in 0..2 {
         // Everything is read again now that the claim is ours: another host
         // or a person may have resynced it, or a newer host moved it ahead.
-        let commit = git::fetch(root, &candidate.branch)?;
-        let raw = git::metadata_at(root, &commit)?.ok_or_else(|| {
-            anyhow!("the install metadata is gone from origin/{}", candidate.branch)
-        })?;
-        if let Err(refusal) = gate_metadata(&raw, &daemon(env)) {
-            let (state, reason) = refused(&refusal);
-            return Ok(Done::NoWrite(state, reason));
+        let commit = git::fetch(&report.root, &candidate.branch)?;
+        if git::metadata_at(&report.root, &commit)?.is_none() {
+            bail!("the install metadata is gone from origin/{}", candidate.branch);
         }
+        // Classified afresh, not only gated: a write that is deferred (a
+        // protected branch, an abort) reports and caches this state, and the
+        // branch may have changed to one that holds dispatch.
+        let root = report.root.clone();
+        report.floor = None;
+        report.refusal = None;
+        report.reason = None;
+        evaluate(env, &root, &candidate.branch, &commit, Ok(()), report)?;
+        if let Some(refusal) = report.refusal.clone() {
+            return Ok(Done::NoWrite(refusal));
+        }
+        let root = &report.root;
         let payload = env.payload.get()?;
         git::clean_stale_worktrees(root);
         // Removed when it goes out of scope, on every path out of the block.
@@ -464,22 +518,32 @@ struct Step<'a, 'e> {
 impl Step<'_, '_> {
     fn run(&self, payload: &Payload) -> Result<Done> {
         let (env, root, worktree) = (self.env, self.root, self.worktree);
-        let written = match resync_workspace_with(payload, worktree)? {
-            ResyncOutcome::Refused(refusal) => {
-                let (state, reason) = refused(&refusal);
-                return Ok(Done::NoWrite(state, reason));
-            }
-            ResyncOutcome::Unchanged => return Ok(Done::AlreadyCurrent(self.commit.to_string())),
-            ResyncOutcome::Applied { written } => written,
+        let version = env.running.to_string();
+        let (written, floor, floor_only, metadata_alone) =
+            match resync_workspace_with(payload, worktree)? {
+                ResyncOutcome::Refused(refusal) => return Ok(Done::NoWrite(refusal)),
+                ResyncOutcome::Unchanged => {
+                    return Ok(Done::AlreadyCurrent(self.commit.to_string()))
+                }
+                ResyncOutcome::FloorRaised { to } => {
+                    (vec![INSTALL_METADATA_PATH.to_string()], Some(to), true, true)
+                }
+                ResyncOutcome::StampRecovered { floor } => {
+                    (vec![INSTALL_METADATA_PATH.to_string()], floor, false, true)
+                }
+                ResyncOutcome::Applied { written } => (written, None, false, false),
+            };
+        let message = match floor.filter(|_| floor_only) {
+            Some(to) => git::floor_message(env.host, &version, &to.to_string()),
+            None => git::resync_message(env.host, &version),
         };
-        let message = git::resync_message(env.host, &env.running.to_string());
-        let Some(new) = git::commit(worktree, root, &written, &message)? else {
+        let Some(new) = git::commit(worktree, root, &written, &message, metadata_alone)? else {
             return Ok(Done::AlreadyCurrent(self.commit.to_string()));
         };
         // There is something to push. The loop bound again, on the head that
         // was just read: another host may have resynced this version while
         // the claim was being taken.
-        if let Bound::Loop(detail) = bound(env, root, self.commit, self.memory)? {
+        if let Bound::Loop(detail) = bound(env, root, self.commit, self.memory, floor_only)? {
             return Ok(Done::Loop(detail));
         }
         // The gate (which carries `paused`, a roll and the floor) and the
@@ -493,22 +557,37 @@ impl Step<'_, '_> {
             return Ok(Done::Aborted(format!("{why}; not pushing")));
         }
         Ok(match git::push(worktree, root, &self.candidate.branch)? {
-            git::Push::Accepted => Done::Pushed(new),
+            // What was committed is the payload's floor as re-read under
+            // the claim; the candidate's is only what classification
+            // expected.
+            git::Push::Accepted => Done::Pushed {
+                commit: new,
+                floor,
+                floor_only,
+            },
             git::Push::NonFastForward => Done::Moved,
-            git::Push::Protected(rule) => self.open_pull_request(&new, rule)?,
+            git::Push::Protected(rule) => {
+                self.open_pull_request(&new, &message, floor_only, rule)?
+            }
         })
     }
 
     /// The default branch refuses a direct push (a merge queue, no bypass
-    /// actor): push the same commit to `chore/loom-resync-v<version>` (never
-    /// forced) and open a PR for it (#12572). Idempotent: an open PR from that
+    /// actor): push the same commit to `chore/loom-resync-v<version>`, or
+    /// `…-floor` for a floor repair (never forced), and open a PR for it (#12572). Idempotent: an open PR from that
     /// branch is the answer, and nothing new is made. A branch the remote
     /// already retains proposes the resync only when it was built on the base
     /// this pass read ([`Self::check_retained_head`], #16139). A closed PR
     /// for the exact commit the branch would propose adjudicated it already,
     /// so no second one is opened for that commit (#16556). `Protected` when
     /// this route fails too.
-    fn open_pull_request(&self, new: &str, rule: String) -> Result<Done> {
+    fn open_pull_request(
+        &self,
+        new: &str,
+        message: &str,
+        floor_only: bool,
+        rule: String,
+    ) -> Result<Done> {
         let failed = |why: String| Done::Protected(format!("{rule}; pull-request route: {why}"));
         let nwo = &self.candidate.nwo;
         match supersede::higher_open_resync(self.claimant, self.env.running) {
@@ -521,7 +600,13 @@ impl Step<'_, '_> {
             Err(e) => return Ok(Done::Aborted(format!("{e:#}"))),
         }
         let version = self.env.running.to_string();
-        let branch = git::resync_branch(&version);
+        // A floor repair has its own branch: a squash merge can leave it
+        // behind, never forced, and this version's file resync still needs one.
+        let branch = if floor_only {
+            git::floor_branch(&version)
+        } else {
+            git::resync_branch(&version)
+        };
         let base = &self.candidate.branch;
         let owner = nwo.split('/').next().unwrap_or_default();
         let query = format!("head={owner}:{branch}&state=open&per_page=1");
@@ -565,7 +650,16 @@ impl Step<'_, '_> {
             Ok(None) => {}
             Err(e) => return Ok(Done::Aborted(format!("{e:#}"))),
         }
-        let message = git::resync_message(self.env.host, &version);
+        // Squash merges use the PR title and body. Preserve the proposed
+        // commit's trailers so a floor repair leaves the file resync available.
+        let message = if proposed == new {
+            message.to_string()
+        } else {
+            match git::proposed_floor(self.root, &proposed)? {
+                Some(floor) => git::floor_message(self.env.host, &version, &floor),
+                None => git::resync_message(self.env.host, &version),
+            }
+        };
         let (title, body) = message.split_once("\n\n").unwrap_or((&message, ""));
         let created = self.claimant.write.write(
             "POST",
@@ -575,8 +669,8 @@ impl Step<'_, '_> {
                 "head": branch,
                 "base": self.candidate.branch,
                 "body": format!(
-                    "{body}\nThe default branch refused a direct push ({rule}), so the \
-                     resync is proposed here.\n"
+                    "The default branch refused a direct push ({rule}), so the \
+                     resync is proposed here.\n\n{body}"
                 ),
             }),
         );

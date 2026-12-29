@@ -71,7 +71,7 @@ pub fn owe(key: String, wait: Duration, post: impl FnMut() -> Attempt + Send + '
         *queued = entry;
     } else {
         queue.push_back(entry);
-        if queue.len() % BACKLOG_WARN == 0 {
+        if queue.len().is_multiple_of(BACKLOG_WARN) {
             log::warn!("owed_writes: {} comments are held (#18046)", queue.len());
         }
     }
