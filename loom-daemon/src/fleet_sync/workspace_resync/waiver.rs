@@ -1751,6 +1751,13 @@ fn base_holds_regular_file(src: &dyn Source, path: &str, base: &str) -> Result<(
 /// where the generator writes it (`site`): Loom generated it, and the consumer
 /// never detached it. A file that only quotes the marker is the consumer's,
 /// and the installer keeps it (#17962).
+///
+/// Known limit (#18024): this reads the committed blob from the forge, not the
+/// producing checkout's bytes, which are what the installer reads. It applies
+/// no attribute check at all, so it sees no `working-tree-encoding` or
+/// `filter` rule, whether committed to the repository or present only in the
+/// producing clone. A separately made deletion (by hand, or by another tool)
+/// of a file the installer would have kept under such a rule still passes.
 fn base_file_is_generated(
     src: &dyn Source,
     path: &str,

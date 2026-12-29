@@ -91,6 +91,13 @@ a pin reads `REPO_OWNED` in any spelling `is_ignored()` honours, including
 #17295). Either blocks: the bytes
 proof cannot tell that removal from a deletion of the repo's own.
 
+**Known limit (#18024).** The generated-file check reads the committed blob, not
+the producing checkout's bytes, which are what the installer reads. A
+`working-tree-encoding` or `filter` rule present only in the producing clone
+(`.git/info/attributes`, or a global or system attributes file) is not visible
+here. So a separately made deletion (by hand, or by another tool) of a file the
+installer would have kept is still accepted as `PAYLOAD`.
+
 ### File it upstream (Judge and Doctor)
 
 **Search first.** A match gets a comment with your evidence and this PR's
