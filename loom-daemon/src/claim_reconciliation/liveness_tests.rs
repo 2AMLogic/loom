@@ -147,6 +147,7 @@ fn pr_with_signals(
         most_recent_judge_activity_at: judge.map(|m| now - Duration::minutes(m)),
         most_recent_head_push_at: push.map(|m| now - Duration::minutes(m)),
         most_recent_pr_lease_at: None,
+        captain_held_at: None,
         head_ref_name: None,
     }
 }
@@ -400,4 +401,60 @@ fn released_yielded_or_other_role_lease_is_not_liveness() {
     )];
     assert_eq!(live_pr_lease_at(&doctor, "judge", now, ttl), None);
     assert_eq!(live_pr_lease_at(&doctor, "doctor", now, ttl), Some(fresh));
+}
+
+// ------------------------------------------------------------------
+// #18047: the captain's record holding the item is liveness, the evidence
+// a lease comment gives way to in fleet mode; an absent or unknown record
+// decides nothing.
+// ------------------------------------------------------------------
+
+#[test]
+fn a_captain_row_keeps_a_silent_aged_claim_with_no_lease_comment() {
+    let now = Utc::now();
+    let mut pr = pr_with_signals(now, 90, None, None);
+    // No lease comment on the forge at all: the pre-switch evidence is
+    // absent, and the claim would be reclaimed on its label's age.
+    assert!(matches!(
+        decide_pr(&pr, None, None, &|_| true, 45.0, now),
+        PrReconcileAction::Reclaim(PrReclaimReason::Aged { .. })
+    ));
+    // This pass read the captain's record and found a row for the item.
+    pr.captain_held_at = Some(now - Duration::seconds(3));
+    assert_eq!(pr_liveness(&pr).1, LivenessSignal::Captain);
+    assert_eq!(decide_pr(&pr, None, None, &|_| true, 45.0, now), PrReconcileAction::Keep);
+}
+
+#[test]
+fn the_freshest_signal_still_decides_beside_the_captain() {
+    let now = Utc::now();
+    // A renewed lease comment newer than the captain read names the signal.
+    let mut pr = pr_with_signals(now, 90, None, None);
+    pr.captain_held_at = Some(now - Duration::minutes(4));
+    pr.most_recent_pr_lease_at = Some(now - Duration::minutes(1));
+    assert_eq!(pr_liveness(&pr).1, LivenessSignal::PrLease);
+    // The captain read the newer: it names the signal.
+    pr.captain_held_at = Some(now - Duration::seconds(30));
+    assert_eq!(pr_liveness(&pr).0, Some(now - Duration::seconds(30)));
+    assert_eq!(pr_liveness(&pr).1, LivenessSignal::Captain);
+}
+
+#[test]
+fn without_a_captain_answer_the_lease_comment_decides_as_before() {
+    let now = Utc::now();
+    let ttl = Duration::minutes(15);
+    // The captain was not asked, could not answer, or said free: `None`,
+    // and a stale lease comment reclaims exactly as it did.
+    let rows = vec![lease_row(now - Duration::minutes(20), JUDGE_LEASE)];
+    let mut pr = pr_with_signals(now, 90, None, None);
+    assert_eq!(pr.captain_held_at, None);
+    pr.most_recent_pr_lease_at = live_pr_lease_at(&rows, "judge", now, ttl);
+    assert!(matches!(
+        decide_pr(&pr, None, None, &|_| true, 45.0, now),
+        PrReconcileAction::Reclaim(PrReclaimReason::Aged { .. })
+    ));
+    // A live lease comment alone still keeps it, as before the captain.
+    let rows = vec![lease_row(now - Duration::minutes(2), JUDGE_LEASE)];
+    pr.most_recent_pr_lease_at = live_pr_lease_at(&rows, "judge", now, ttl);
+    assert_eq!(decide_pr(&pr, None, None, &|_| true, 45.0, now), PrReconcileAction::Keep);
 }
