@@ -162,8 +162,8 @@ After exit 4, follow the worktree guide to
 
 If a pre-work assertion (steps 3–4) fails, stop writing and repeat [Pre-Work Validation](#pre-work-validation) from the repository root.
 
-**A denied write means the worktree path needs correction.** The Bash guard also confines common write idioms (`>`/`>>` redirection,
-`tee`, `sed -i`, `cp`/`mv`) the same way (#4178). After a denied write, repeat the assertions above and use the verified absolute path.
+**A denied write means the worktree path needs correction.** Repeat the assertions above and use the verified absolute path. Only Edit/Write are
+confined: the same target reached through Bash (`>`/`>>`, `tee`, `sed -i`, `cp`/`mv`) is logged, not denied (#17242), and is still a contaminated main.
 
 For installed-surface changes, read [the resync and upstream-fix instructions](builder-worktree.md#installed-loom-files). Mirror into your worktree explicitly. A bare resync launched inside it still targets the primary checkout.
 

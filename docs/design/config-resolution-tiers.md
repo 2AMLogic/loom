@@ -281,15 +281,9 @@ script, never by widening the path pattern itself.
   Rust: the ported `script_helpers::model_tiers` reads through
   `config_resolver::resolve_effective_config`, so the Rust/Python
   `sweep.modelAliases` divergence risk #4047 flagged no longer exists (there
-  is no Python side left to diverge from). One documented, permanent exception
-  remains on a legacy single-tier read by deliberate design, not oversight:
-  `defaults/hooks/guard-destructive-generic.sh`'s `#3687` read-only fast path
-  (analyzed in #4063, widened to the project tier in #4262) keeps its own
-  bounded (≤2-fork) direct reads of the project (`.loom-project/project.json`)
-  and legacy (`.loom/config.json`) tiers only — never `.loom-local/local.json`
-  — rather than calling `loom_resolve_config`, because the full tier-aware
-  resolver costs up to 6 forks on every guarded Bash-tool call and would
-  regress the fast path's whole reason for existing.
+  is no Python side left to diverge from). The one exception this list used to
+  carry, the bash destructive guard's `#3687` read-only fast path, was removed
+  with that script (#17242).
 - **Installer/`.loom-project/` creation** — Epic #3835 Phase 6 (per-consumer-repo
   migration runbook): actually writing `.loom-project/project.json` /
   `.loom-local/` into a repo. Nothing in this issue creates those files

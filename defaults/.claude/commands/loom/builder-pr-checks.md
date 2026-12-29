@@ -609,9 +609,9 @@ For work on the build path, measure the real input count and elapsed time, inclu
 
 ## Testing guard hooks in a dispatched session
 
-**A dispatched sweep/daemon child inherits `LOOM_FORCE_SCOPE=protected` and `LOOM_GUARD_DECISION_LOG=1`** from the dispatcher's own process environment (set in `loom-daemon-start.sh` to let a headless agent force-push/reset-hard its own branch without stalling on an unanswerable guard ASK). These are agent-wide — inherited by *every* subprocess you run, not just your own git operations.
+**A dispatched sweep/daemon child inherits `LOOM_FORCE_SCOPE=protected` and `LOOM_GUARD_DECISION_LOG=1`** from the dispatcher's own process environment (set in `loom-daemon-start.sh`). These are agent-wide — inherited by *every* subprocess you run, not just your own git operations.
 
-**Consequence**: a repo's own guard-hook suite asserting the guard's *factory-default* behavior (force-push/reset-hard `ask` tier, decision-log off — e.g. `test-guard-destructive*.sh`) can fail by the dozen where a clean shell on the same commit does **not**. A Builder once misread that as "main is broken" and closed a valid issue as a false duplicate (#5388).
+**Consequence**: a guard-hook suite asserting *factory-default* behavior can fail in your session where a clean shell on the same commit does **not**. A Builder once misread that as "main is broken" and closed a valid issue as a false duplicate (#5388).
 
 **Before drawing any conclusion from a failing test suite** (especially one where the failures don't match what the issue/PR under investigation would plausibly cause), check your own environment first:
 
@@ -625,9 +625,7 @@ If any is set and the suite exercises guard-hook / force-push / reset-hard behav
 env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG -u LOOM_SWEEP_ID -u LOOM_WORKTREE_PATH -u LOOM_WORKSPACE -u LOOM_ROLE <test-suite-command>
 ```
 
-The last four are read by the shipped guards, not as behaviour overrides. `LOOM_SWEEP_ID` and `LOOM_WORKTREE_PATH` mark an agent step and `LOOM_WORKSPACE` names the workspace (#15483): with a marker ambient the primary-checkout mutation guard denies `git commit` in a primary checkout — which is what a guard suite's fixture repository typically is — so a suite's `git commit -m <prose>` allow-assertions there are denied instead (#15496). `LOOM_ROLE` names the acting role, which the guards read too — under a Write/Edit-free role such as `judge` the write-confinement check allows a `cp` into the main checkout's `dist/` scratch directory (#6021), flipping a suite that asserts that write is denied.
-
-Full background: `.loom/docs/guard-hooks.md` → "Known consequence".
+The last four are read by the shipped guards, not as behaviour overrides. `LOOM_SWEEP_ID` and `LOOM_WORKTREE_PATH` mark an agent step and `LOOM_WORKSPACE` names the workspace (#15483); `LOOM_ROLE` names the acting role. A suite that asserts a verdict for an ordinary human shell can get a different one with them set.
 
 ## Live verification
 

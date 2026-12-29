@@ -36,11 +36,11 @@ no-new-privileges` as uid 1000. The managed Codex registration names
 `/opt/loom/private-control/hooks/guard-codex-bridge.sh`, so the copies in the
 worker's own clone are not on the enforcement path at all.
 
-`guard-destructive.sh` in the bundle is deliberately a **copy of
-`guard-destructive-generic.sh`**, not the dispatcher: the dispatcher prefers
-`$LOOM_PROJECT_ROOT/.claude/skills/repo/hooks/guard-destructive.sh`, which
-inside a private session is a worker-writable path. `seal-control` refuses to
-build an image whose two digests diverge.
+`guard-destructive.sh` in the bundle is the dispatcher, which runs only
+`loom-daemon guard bash`, the Rust command guard in the image's own daemon
+(#17242). It consults no guard file, so no worker-writable guard can replace it.
+`seal-control` refuses a bundle that still ships the retired bash engine, or a
+dispatcher that names the Repo Skills guard path.
 
 The **provisioner** is sealed for the same reason: it both writes and checks
 the readiness evidence, so running the clone's copy would let a worker certify
@@ -53,7 +53,11 @@ wins over `.loom/config.json` and every higher config tier (see
 [guard-hooks.md](guard-hooks.md)). The host sets all of them on the **Codex
 process itself**, through `docker exec --env`; the guards are children of that
 process and inherit them. A worker can still write `.loom/config.json`, invent
-a deeper config root, or add a new tier, and change nothing about the decision.
+a deeper config root, or add a new tier, and switch no category off.
+
+A forced category is not a forced deny: the Rust command guard only logs most
+rules unless they are promoted (see [guard-hooks.md](guard-hooks.md) → "What is
+only recorded"), and this policy promotes none.
 
 | Forced override | Value | Relation to the shipped default |
 |---|---|---|

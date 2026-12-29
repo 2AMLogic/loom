@@ -89,10 +89,10 @@ git init -b main && echo "# loom-consumer" > README.md && git add -A && git comm
 loom-daemon init . --defaults <loom-checkout>/defaults
 git add -A && git commit -m "Add Loom configuration"
 
-# (Seeding from an AGENT session: the primary-checkout-mutation guard denies
-#  `git commit` on a checkout's default branch during a sweep step — seed the
-#  two scaffold commits from a human terminal, or commit from a linked
-#  `git worktree` of the fresh repo, which the guard exempts.)
+# (Seeding from an AGENT session: a repo that promotes the
+#  primary-checkout-mutation rules (`guards.modes`) denies `git commit` on a
+#  checkout's default branch during a sweep step — seed the two scaffold
+#  commits from a human terminal, or from a linked `git worktree`.)
 
 # 2. Create the repo on Gitea, then push. Git-over-http auth needs a
 #    credential store OUTSIDE the repo (real secrets never live in a repo):

@@ -129,12 +129,12 @@ This is **defense in depth, not a security boundary.** A sufficiently persuasive
 injection can still talk a model into a bad *judgment* call. What keeps that from
 becoming a bad *action* is mechanical, and lives elsewhere:
 
-- **The ungated denial floor** — catastrophic commands are denied by
-  `guard-destructive-generic.sh` regardless of what any prompt or issue body
-  says, and regardless of every `guards.*` toggle. See
+- **The ungated denial floor** — catastrophic commands are denied by the Rust
+  command guard (`loom-daemon guard bash`) regardless of what any prompt or
+  issue body says, and regardless of every `guards.*` toggle. See
   [`guard-hooks.md` → "The Ungated Denial Floor"](guard-hooks.md).
-- **Worktree confinement** — `guards.worktreeIsolation` denies Edit/Write (and
-  the common Bash write idioms) targeting the main checkout.
+- **Worktree confinement** — `guards.worktreeIsolation` denies Edit/Write
+  targeting the main checkout. Bash writes there are only logged (#17242).
 - **The MCP tool-argument guard** — until #9108, `Bash` and `Edit|Write` were
   the *only* `PreToolUse` matchers, so a call to any `mcp__loom__*` tool
   (mcp-loom is registered at user scope and reachable from every agent Loom

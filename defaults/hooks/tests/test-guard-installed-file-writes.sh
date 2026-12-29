@@ -20,8 +20,8 @@
 #     - Edit/Write (guard-worktree-paths.sh): deny in a consumer repo, allow
 #       in Loom's own tree, allow when the discriminator is unreadable
 #     - Bash (guard-loom-workflow.sh): the same verdict for every write idiom
-#       guard-destructive-generic.sh already handles (`>`, `>>`, tee, sed -i,
-#       cp, mv), and no denial for a READ of the same path
+#       the hook parses (`>`, `>>`, tee, sed -i, cp, mv), and no denial for a
+#       READ of the same path
 #     - `.loom/resync-ignore` pins are honored (the pin IS a sanctioned
 #       disposition; denying it would block the remedy the guard recommends)
 #     - the deny message names BOTH dispositions (upstream / pin)

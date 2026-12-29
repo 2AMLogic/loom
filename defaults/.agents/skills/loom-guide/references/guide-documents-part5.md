@@ -59,8 +59,8 @@ update_work_plan() {
 
   # #14259: drop any receipt left by a previous tick before this tick's gates
   # run, so every path below either records a fresh receipt or leaves none.
-  # (#15219: the reset lives in the verb — an inline `rm` on the
-  # variable-built `$DOCS_WT` path is denied by the default guard.)
+  # (#15219: the reset lives in the verb, so no inline `rm` runs on the
+  # variable-built `$DOCS_WT` path.)
   loom-daemon guide work-plan-receipt reset --docs-worktree "$DOCS_WT" 2>/dev/null || true
 
   local new_body stamp spliced_region splice_result
@@ -303,9 +303,8 @@ in the same shell.
 The file itself is owned by `loom-daemon guide work-plan-receipt` (#15219): the wrapper functions call
 the verb's `record` (every outcome but `written`) / `read` / `reset`
 subcommands with the literal
-`--docs-worktree` path, because the inline `rm` and `>` shapes on the
-variable-built `$DOCS_WT` path are denied by the default guard before they
-execute. `WORK_PLAN_RECEIPT` is the
+`--docs-worktree` path, so no inline `rm` or `>` runs on the variable-built
+`$DOCS_WT` path. `WORK_PLAN_RECEIPT` is the
 outcome classification: `written`, `current`, `debounced (elapsed <X>s <
 window <Y>s)`, `provenance-refused`, `inventory-unreadable` (#14785: the
 open-PR inventory read failed, so the render's Ready filter is

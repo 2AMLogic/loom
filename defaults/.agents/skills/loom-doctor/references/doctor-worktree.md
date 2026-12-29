@@ -235,14 +235,12 @@ worktree, so there is no shared stack to collide on.
 check, then `./.loom/scripts/worktree.sh stash-pop <issue-number>` (#5217).
 It anchors your WIP to a **per-issue** ref (`refs/loom/stash-baseline/issue-<N>`),
 never `refs/stash`, so no concurrent builder's stash can land between your
-push and pop — and, unlike raw `git stash pop`, it does not trip the
-`stash-scope` ask that would stall a headless sweep.
+push and pop.
 
-**Enforced (#5754):** with a second managed worktree active, a raw stash
-*create* (`git stash`, `push`, `save`) is **denied** by the guard; the deny is
-lossless and names the exact replacement command, so rerun with it.
-`git stash pop` / `drop` / `clear` stay an *ask*, not a deny, on purpose —
-once WIP is on `refs/stash`, popping it is the only way to get it back.
+**Not enforced by default (#17242):** the guard only logs raw `git stash`,
+`push`, `save`, `pop`, `drop` and `clear` unless the repo promotes its
+`stash-scope:*` rules (#5754). The stack is shared with every worktree, so use
+the helpers above.
 
 ---
 

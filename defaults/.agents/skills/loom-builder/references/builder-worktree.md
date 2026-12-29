@@ -165,11 +165,10 @@ pop or drop each other's edits (#4821).
   `./.loom/scripts/worktree.sh stash-pop main`. This pair uses
   `refs/loom/stash-baseline/main` and leaves the shared stack alone (#6076).
 
-Inside a managed worktree with a second managed worktree active, the guard
-denies raw stash creation (`git stash`, `git stash push`, `git stash save`)
-before anything changes. Its message gives the helper commands for your issue.
-Raw `git stash pop`, `drop`, and `clear` ask for confirmation when the stack
-is at risk, including in main. A headless Builder cannot answer that prompt (#5754).
+Raw `git stash` (create, `pop`, `drop`, `clear`) is only logged by default
+(#17242), not denied or asked, unless the repo promotes the `stash-scope:*`
+rules. The stack is shared, so nothing stops a raw command from destroying
+another session's stash: use the helpers above (#5754).
 
 ### Replay quarantined edits
 

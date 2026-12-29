@@ -2443,8 +2443,8 @@ pre-existing conflict state (exit `1`).
 `./.loom/scripts/worktree.sh stash-push <N>` / `stash-pop <N>`, which anchor to
 a per-issue ref and never touch `refs/stash` at all. `check-main-clean.sh
 --quarantine` moves contamination *onto* the stash stack; `safe-stash-pop.sh` is
-the safe way back off it. `guard-destructive-generic.sh`'s
-`stash-scope:main-checkout` ask names the wrapper in its message.
+the safe way back off it. The command guard's `stash-scope:main-checkout` rule
+only logs by default (#17242), so reach for the wrapper yourself.
 
 ## Several unrelated things hang at once (macOS Gatekeeper / `syspolicyd`)
 

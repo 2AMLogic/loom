@@ -5,8 +5,8 @@
 # Verifies the worktree-scoped, per-issue clean-baseline stash:
 #   1. stash-push captures tracked-file changes and resets the worktree to a
 #      clean baseline WITHOUT touching `git stash` (stash list identical
-#      before/after — unlike raw `git stash push`, which IS gated by
-#      guard-destructive-generic.sh's stash-scope:worktree-collision ask).
+#      before/after — unlike raw `git stash push`, which the command
+#      guard's stash-scope:worktree-collision rule watches).
 #   2. stash-pop restores exactly what stash-push captured (tracked diff).
 #   3. --include-untracked moves untracked files out on push and restores
 #      them on pop; the default omits them.
