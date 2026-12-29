@@ -59,12 +59,18 @@ fn pre_claim(dir: &Path, role: Role, step: StepRole) -> Ctx {
 fn session(dir: &Path, role: Role, step: StepRole) -> Ctx {
     let me = Identity::new(role, "host-a".into(), step_sweep(step), None).unwrap();
     let mut c = ctx(dir, me);
+    c.common.step = None;
     c.lease_file = Some(crate::pr_lease_reap::path_for(dir, &step_sweep(step)));
     c
 }
 
+/// A claim made with no `--step`: the identity takes the role's default step,
+/// the arguments none, as from the command line.
 fn by_hand(dir: &Path, role: Role) -> Ctx {
-    ctx(dir, Identity::new(role, "host-b".into(), "attended".into(), None).unwrap())
+    let me = Identity::new(role, "host-b".into(), "attended".into(), None).unwrap();
+    let mut c = ctx(dir, me);
+    c.common.step = None;
+    c
 }
 
 /// The whole record-only step creates no comment: not the daemon's pre-claim,

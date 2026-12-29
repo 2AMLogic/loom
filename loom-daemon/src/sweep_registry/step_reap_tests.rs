@@ -367,3 +367,6 @@ fn releasing_a_dead_step_leaves_no_thread_sweep_identity_behind() {
     reg.release_dead_step(mine, 41, StepRole::Doctor, start, StepEnd::Exited(None));
     assert_eq!(crate::gh_invocation::telemetry::ambient_sweep(), (None, None));
 }
+
+#[path = "record_only_reader_tests.rs"]
+mod record_only;

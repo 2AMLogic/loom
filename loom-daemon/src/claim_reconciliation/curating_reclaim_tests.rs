@@ -1295,3 +1295,89 @@ fn the_staleness_floor_resolves_through_claim_liveness() {
     let minutes = crate::claim_liveness::stale_after_minutes("loom:curating");
     assert!(minutes.is_some_and(|m| m > 0.0), "no registry threshold");
 }
+
+// -----------------------------------------------------------------------
+// The captain's record (#18065)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn outside_fleet_mode_the_captain_is_not_consulted() {
+    assert_eq!(captain_verdict(false, None, now()), CaptainVerdict::Forge(None));
+}
+
+#[test]
+fn a_row_or_no_answer_keeps_the_claim() {
+    let row = Held::Row {
+        host: Some("h".into()),
+        step: "curator".into(),
+        state: crate::fleet_dispatch::proto::HeldState::Live,
+        record_only: true,
+    };
+    for held in [Some(&row), Some(&Held::Rebuilding), None] {
+        assert_eq!(captain_verdict(true, held, now()), CaptainVerdict::Keep, "{held:?}");
+    }
+}
+
+#[test]
+fn an_ended_record_only_claim_stands_in_for_a_released_record() {
+    let ended = now() - chrono::Duration::minutes(60);
+    let lapsed = Held::Lapsed { ended_ago_s: 3600 };
+    assert_eq!(captain_verdict(true, Some(&lapsed), now()), CaptainVerdict::Forge(Some(ended)));
+    let labeled_before = ended - chrono::Duration::minutes(30);
+    let got = with_captain_end(CuratorLeaseEvidence::Absent, labeled_before, Some(ended), now());
+    assert_eq!(got, CuratorLeaseEvidence::CaptainEnded { age_minutes: 60.0 });
+    // A label applied after the end is a later claim the record says nothing of.
+    let labeled_after = ended + chrono::Duration::minutes(5);
+    assert_eq!(
+        with_captain_end(CuratorLeaseEvidence::Absent, labeled_after, Some(ended), now()),
+        CuratorLeaseEvidence::Absent
+    );
+    // A live comment (a by-hand claim) is never overruled.
+    let live = CuratorLeaseEvidence::Live { age_minutes: 1.0 };
+    assert_eq!(with_captain_end(live, labeled_before, Some(ended), now()), live);
+}
+
+/// The whole pass, with a stale `loom:curating` and no lease comment at all:
+/// only an ended record-only claim frees it.
+#[test]
+#[serial]
+fn the_pass_releases_a_commentless_claim_only_on_the_captains_word() {
+    use crate::fleet_dispatch::test_server::TestServer;
+    let row = serde_json::json!({"server_epoch":"e1","held":true,"host":"h","step":"curator",
+        "assignment_id":"a-1","state":"live","grace":false,"record_only":true});
+    let free = serde_json::json!({"server_epoch":"e1","held":false,"grace":false});
+    let lapsed = serde_json::json!({"server_epoch":"e1","held":false,"grace":false,
+        "record_only_ended_s":3600});
+    for (answer, released) in [
+        (Some(row), false),
+        (Some(free), false),
+        (Some(lapsed), true),
+        (None, false),
+    ] {
+        crate::fleet_dispatch::worker::reset_for_test();
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let server = answer
+            .clone()
+            .map(|a| TestServer::start(move |_, _| (200, a.clone())));
+        let url = server
+            .as_ref()
+            .map_or_else(TestServer::dead_url, TestServer::url);
+        crate::sweep_registry::test_support::write_config(
+            &root,
+            &serde_json::json!({"fleetDispatch": {"enabled": true, "url": url}}).to_string(),
+        );
+        let labeled_at = (Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+        let fake = FakeIssue {
+            labels: &["loom:curating"],
+            comments: "[]".to_string(),
+            history: applied_once(&quoted(&labeled_at)),
+        };
+        let (gh, log) = write_fake_gh(dir.path(), &fake);
+        run_pass(&gh, &root);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.contains(RELEASE), released, "{answer:?}: {calls}");
+    }
+    crate::fleet_dispatch::worker::reset_for_test();
+}

@@ -801,6 +801,10 @@ pub(crate) fn refresh_lease_once(
 }
 
 #[cfg(test)]
+#[path = "roll_requeue_record_only_tests.rs"]
+mod record_only_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

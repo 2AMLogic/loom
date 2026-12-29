@@ -959,6 +959,32 @@ only when an App-authored record like this names its session and runtime.
   the evidence. `claim-staleness.sh`'s `forge claim-liveness` still reads
   the forge alone. The contract is §5.7 of the Loom repository's
   `docs/design/fleet-captain-dispatch.md`, which this file is not installed with.
+- **Record-only Curator and promotion claims (#18065).** The first switch of
+  that ruling: `fleetDispatch.recordOnlyClaims` (off by default, fleet mode
+  only, applies without a restart). With it on, a `curator` or
+  `champion_promote` step **creates no lease comment**: the captain's grant is
+  the claim, it takes no write permit and is never refused `write_queued` or
+  `write_held`, and the step's own `lease pr claim` posts nothing (`check`
+  says `held-self`). For everything above that reads these two roles' leases:
+  - **Another claimant** sees the claim through the captain, not the thread:
+    `lease pr claim` of the role stands down (exit 4) without writing and
+    `check` says `held-peer`. A claim made by hand or by a session outside
+    that step still posts its comment and is honoured: it asks the captain
+    before and after the post, and the daemon's own claim still reads the
+    thread for it.
+  - **An unanswered captain** (unreachable, fallback, start-up `grace`) makes
+    these claims wait; nothing is claimed locally. A by-hand claim with no
+    `--step` on a host with the switch on exits 5. Turned off, the forge
+    decides as before.
+  - **Releases and reclaim** (step end, roll, `loom:curating`) ask the captain
+    first and leave an item another claimant holds. A `loom:curating` whose
+    record-only claim ended after the label was applied is reclaimable on age,
+    as one with a released lease is; one the captain cannot speak for is kept.
+  - **Rolling upgrade:** the captain grants record-only only to a worker that
+    asks, so an older worker keeps writing comments and is refused `held`.
+    Turn the switch on once the whole fleet runs a version that has it.
+
+  Judge, Doctor, merge and Builder claims are unchanged.
 - **Renewal** is a detached `lease pr renew-loop`, one per
   `(repo, host, sweep#pr-<role>, pr)` through the issue renewer's ownership
   store (#10229). Every 300 s (`SWEEP_LEASE_RENEW_INTERVAL_SECS`) it makes one

@@ -2004,3 +2004,6 @@ fn a_held_read_the_captain_cannot_answer_is_unknown() {
     assert_eq!(held(dir.path(), 7), None);
     assert_eq!(five.requests_to(proto::HELD_PATH).len(), 0);
 }
+
+#[path = "record_only_worker_tests.rs"]
+mod record_only;
