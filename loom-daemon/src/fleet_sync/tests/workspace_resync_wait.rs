@@ -7,6 +7,7 @@
 //! host gate refused, which stays WARN.
 
 use super::*;
+use crate::alerts::Severity;
 use crate::test_log_capture::capture_logs;
 
 /// The per-workspace lines, of one pass's capture, that name a workspace as not
@@ -430,10 +431,15 @@ fn w3_refusal_recovery(
     assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
     assert!(host.resync_worktrees().is_empty());
 
+    let on_the_page =
+        |pass: &WorkspacePass| loom_ui::alerts(&host.memory.borrow(), pass, &|_, _| false).len();
+    assert_eq!(on_the_page(&pass), 0, "a new PR is waiting for its review");
+
     // Past the backoff the open PR is still the answer: neither the branch
-    // head nor the PR changes.
+    // head nor the PR changes. It is late now, so the Alerts page has it.
     host.now.set(t0() + ChronoDuration::hours(7));
     let again = host.pass_with(Mode::Write, &|| Ok(()), floor);
+    assert_eq!(on_the_page(&again), 1, "still open at the next attempt");
     assert!(reason(only(&again)).contains("resync pull request open: #1 "), "{again:?}");
     assert_eq!(fx.forge.pulls.borrow().len(), 1, "still one PR");
     assert_eq!(origin_branch(&fx, &branch).as_deref(), Some(pushed.as_str()));
@@ -725,4 +731,121 @@ fn a_host_refusal_during_an_active_backoff_still_warns_each_pass() {
         assert_eq!(network(&pass), (0, 0, 0), "a refused host asks nothing");
     }
     assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second PR");
+}
+
+/// The resync pull request merges while its repo is still in backoff. The
+/// clone's own ref shows that, so the failure ends on the next pass and not
+/// when the 6h backoff does, whether the merged version is this daemon's or a
+/// newer host's. A commit that leaves the repo stale changes nothing.
+#[test]
+fn a_merged_resync_pull_request_ends_the_backoff_at_once() {
+    for (version, script, state) in [
+        (RUNNING, None, WState::W0),
+        ("0.19.900", Some("#!/bin/sh\necho newest\n"), WState::RepoAhead),
+    ] {
+        let fx = Fixture::new(STALE);
+        refuse_main_only(&fx);
+        let host = Host::new(&fx, "host-a");
+        let first = host.pass();
+        let first_reason = reason(only(&first)).to_string();
+        assert!(first_reason.contains("resync pull request open: #1 "), "{first_reason}");
+        fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+
+        fx.push_from_seed("unrelated work", |seed| write(&seed.join("notes.txt"), "x\n"));
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+        host.now.set(t0() + ChronoDuration::minutes(1));
+        let waiting = host.pass();
+        assert_eq!(reason(only(&waiting)), first_reason, "still stale, still waiting");
+        assert_eq!(host.memory.borrow().backoff[&host.root].failures, 1);
+
+        if let Some(script) = script {
+            fx.push_from_seed("resync by a newer host", |seed| {
+                write(&seed.join(INSTALL_METADATA_PATH), &metadata(version, Some("0.19.772")));
+                write(&seed.join(".loom/scripts/a.sh"), script);
+            });
+        } else {
+            let branch = format!("refs/heads/chore/loom-resync-v{RUNNING}");
+            let head = git(&fx.origin, &["rev-parse", &branch]);
+            git(&fx.origin, &["update-ref", "refs/heads/main", &head]);
+        }
+        // Not fetched yet: the clone cannot know, and nothing is asked.
+        host.now.set(t0() + ChronoDuration::minutes(2));
+        let unfetched = host.pass();
+        assert_eq!(reason(only(&unfetched)), first_reason);
+        assert_eq!(network(&unfetched), (0, 0, 0), "a backoff asks no remote");
+
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+        host.now.set(t0() + ChronoDuration::minutes(3));
+        let merged = host.pass();
+        assert_eq!(only(&merged).state, state, "{merged:?}");
+        assert!(host.memory.borrow().backoff.is_empty(), "the failure is over ({version})");
+        assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second PR");
+    }
+}
+
+/// What the default branch holds after a stranded resync decides the alert,
+/// both inside the backoff and after it (#18014): a finished newer install
+/// ends it, also one this daemon is too old to resync; an unfinished one, or
+/// metadata that cannot be read, does not, until a later pass reads it.
+#[test]
+fn only_a_finished_install_ends_a_stranded_alert() {
+    let newer = metadata("0.19.900", Some("0.19.772"));
+    let needs_newer = metadata("0.19.900", Some("0.19.890"));
+    let pending = metadata("0.19.800", Some("0.19.772")).replacen(
+        '{',
+        "{\n  \"resync_pending\": \"0.19.900\",",
+        1,
+    );
+    let newer_pending = needs_newer.replacen('{', "{\n  \"resync_pending\": \"0.19.910\",", 1);
+    for (name, landed, expired_state, ends) in [
+        ("newer", newer.as_str(), WState::RepoAhead, true),
+        ("needs a newer daemon", needs_newer.as_str(), WState::W4, true),
+        ("pending", pending.as_str(), WState::RepoAhead, false),
+        ("newer, pending again", newer_pending.as_str(), WState::W4, false),
+        ("unreadable", "{ not json", WState::Unknown, false),
+    ] {
+        let fx = Fixture::new(STALE);
+        refuse_main_only(&fx);
+        let host = Host::new(&fx, "host-a");
+        let first = host.pass();
+        let stranded = |pass: &WorkspacePass| {
+            // As if an earlier process had raised it: what ends it is under test.
+            let held = |rule: &str, _: &str| rule == "resync.branch-protection";
+            let open = loom_ui::alerts(&host.memory.borrow(), pass, &held);
+            assert!(open.iter().all(|a| a.rule == "resync.branch-protection"), "{name}: {open:?}");
+            assert!(open.iter().all(|a| a.severity == Severity::Critical), "{name}: {open:?}");
+            !open.is_empty()
+        };
+        assert!(stranded(&first), "{name}");
+        fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+        fx.push_from_seed(name, |seed| write(&seed.join(INSTALL_METADATA_PATH), landed));
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+
+        let waiting_state = if ends {
+            expired_state
+        } else {
+            only(&first).state
+        };
+        for (at, state) in [
+            (ChronoDuration::minutes(3), waiting_state),
+            (ChronoDuration::minutes(361), expired_state),
+        ] {
+            host.now.set(t0() + at);
+            let pass = host.pass();
+            assert_eq!(only(&pass).state, state, "{name} at {at}: {pass:?}");
+            assert_eq!(stranded(&pass), !ends, "{name} at {at}: {pass:?}");
+        }
+
+        // The install finishes: the next look at it ends the alert.
+        let finished = metadata("0.19.920", Some("0.19.772"));
+        fx.push_from_seed("finished", |seed| {
+            write(&seed.join(INSTALL_METADATA_PATH), &finished);
+        });
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+        host.now.set(t0() + ChronoDuration::minutes(362));
+        let done = host.pass();
+        assert_eq!(only(&done).state, WState::RepoAhead, "{name}: {done:?}");
+        assert!(!stranded(&done), "{name}: {done:?}");
+        assert_eq!(fx.forge.pulls.borrow().len(), 1, "{name}: no second PR");
+    }
 }

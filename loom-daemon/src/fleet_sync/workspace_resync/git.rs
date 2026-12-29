@@ -360,6 +360,12 @@ pub(super) fn resync_branch(version: &str) -> String {
     format!("chore/loom-resync-v{version}")
 }
 
+/// [`resync_branch`] for a commit that only raises `requires_daemon` (#17974),
+/// so the branch it leaves behind never blocks the version's file resync.
+pub(super) fn floor_branch(version: &str) -> String {
+    format!("{}-floor", resync_branch(version))
+}
+
 /// The daemon resync commits among the last [`HISTORY_DEPTH`] commits reachable
 /// from `commit`, newest first. Local: the history is already in the clone.
 pub(super) fn past_resyncs(root: &Path, commit: &str) -> Result<Vec<PastResync>> {

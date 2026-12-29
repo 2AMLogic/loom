@@ -2016,7 +2016,10 @@ workspace's default branch (never the working tree) and classifies it:
   nothing. The repair is never a hold on this host, whose payload the files
   already are; it holds daemons *below* the floor. The one gap: a repo whose
   ignore rules exclude a payload file that differs from the payload has a
-  non-empty diff and no floor repair until that file matches again.
+  non-empty diff and no floor repair until that file matches again. Where the
+  default branch refuses a direct push, the repair is proposed from
+  `chore/loom-resync-v<version>-floor`, so a branch left behind by a squash
+  merge never blocks that version's file resync.
 - **Never a downgrade.** `W4` and `repo-ahead` are never claimed or written.
   `W4` holds dispatch and asks for a host roll; `repo-ahead` does neither,
   except that an interrupted resync to a newer release is held (and asks for
@@ -2345,7 +2348,7 @@ metadata-only commit, and nothing more at that release.
 | Surface | Rule |
 |---|---|
 | `.loom/{roles,scripts,hooks,docs,runtimes}/`, `.loom/bin/`, `.loom/README.md`, `.loom/pricing.json`, `.loom/biome.jsonc`, `.claude/commands/loom/` | the installer's own payload step: written, and removed only when `installed_files` lists the file |
-| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A marker-carrying skill the release no longer generates is removed |
+| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A skill the release no longer generates is removed only when the marker is a whole line right after its closed frontmatter (#17962) |
 | `.claude/README.md`, `.github/CONFIGURATION.md` | copied, only when the repo already has the file |
 | `.claude/biome.jsonc` | copied, created when absent |
 | `.claude/agents/<name>.md` | each shipped file copied, only when the repo has a real `.claude/agents/` directory (#11033). A symlinked one (this repo's dogfood link) is left alone; a file the release does not ship is the repo's |
@@ -2364,10 +2367,11 @@ form the shell resync accepts (`.agents/skills/loom-<name>/SKILL.md` or
 directory, is left alone. A file the repo's ignore rules exclude is never
 committed.
 
-Removing a dropped skill is something only the daemon resync does (the shell
-resync never removes one), and it goes by the marker, not by who wrote the
-file: a copy of a Loom skill kept under another `loom-<name>/` directory with
-the marker line still in it is removed on the next resync. To keep a customised
+Both the daemon resync and the shell resync remove a dropped skill, and each
+goes by the marker, not by who wrote the file: a copy of a Loom skill kept
+under another `loom-<name>/` directory with the marker line still right after
+its frontmatter is removed on the next resync. A file that only quotes the
+marker, in a fence or mid-line, is kept (#17962). To keep a customised
 skill, detach it: delete the `<!-- loom-managed-skill -->` line from its
 `SKILL.md` (or pin the path). Loom then never writes or removes it.
 
@@ -2464,7 +2468,11 @@ non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
 other outcome keeps the `loom:review-requested` lane: a differing byte, a
 rename, a removal that is not a retirement (next paragraph), an unmapped file
 or one outside the install set, or a path pinned in `.loom/resync-ignore` at
-the PR head (or an unreadable pin file). The
+the PR head or at the target branch's live tip (or an unreadable pin file or
+tip, or a tip that moves during the proof, or a PR retargeted during it). The
+landing re-reads head, destination branch and tip immediately before the merge,
+which itself enforces only the head. A changed path holding a tab or newline
+also keeps the review lane. The
 Repo Skills kind still refuses gate paths. Since operator ruling 2026-11-17
 (#13982) Champion's non-strict `forge resync-waiver` proof applies the same
 gate rule as the strict proof: byte-identical merge-gate, role and skill files
@@ -2477,15 +2485,14 @@ the non-strict proof still byte-checks only the kept set. `forge resync-waiver
 the same fields and `retired_removed`.
 
 A **removal** lands on the strict proof only as a retirement the installer
-itself makes (#16535), and only for the Loom kind. Two installer mechanisms
+itself makes (#16535), and only for the Loom kind. Every "PR base" read below
+is of the target branch's live tip, not the base SHA the PR reports. Two installer mechanisms
 retire files: `resync-installed.sh`'s `remove_retired_files`, which deletes a
 path when `defaults/.loom-retired.list` names it, and `retire_agent_skills`
 (#12507), which derives retired `.agents/skills/loom-<name>/SKILL.md` mirrors
-from the `<!-- loom-managed-skill -->` ownership marker without listing them in
-`defaults/.loom-retired.list` (#16670). Since #17871 that pass also derives a
-retired `references/` page of a skill that still ships, by the same marker;
-the proof admits only the `SKILL.md` shape below, so a PR that removes such a
-page is handed to the ordinary lane. For a listed payload path, the proof
+— and, since #17871, the pages beside them — from the
+`<!-- loom-managed-skill -->` ownership marker without listing them in
+`defaults/.loom-retired.list` (#16670). For a listed payload path, the proof
 requires an entry in `defaults/.loom-retired.list` **at the tag** that resolves to
 the exact installed destination (for example,
 `commands/loom/<f>` maps to `.claude/commands/loom/<f>`), a complete Git tree
@@ -2495,12 +2502,31 @@ from the tree — the contents API follows a symlink and calls it a file).
 For a `.agents/skills/loom-<name>/SKILL.md` removal, the proof requires a
 complete Git tree listing at the tag confirming `defaults/.agents/skills` is
 present while `defaults/.agents/skills/loom-<name>` is absent, and a regular
-file at the destination in the PR base whose content carries
-`<!-- loom-managed-skill -->` (leaving consumer-authored or detached `SKILL.md`
-files refused). The installer retires nothing unless the release ships at least
-one readable `loom-*/SKILL.md` carrying that marker, so the proof also reads
+file at the destination in the PR base with `<!-- loom-managed-skill -->` as
+the whole line right after its closed frontmatter (#17962), leaving a
+consumer-authored or detached `SKILL.md`, or one that only quotes the marker,
+refused. The installer retires nothing unless the release ships at least
+one readable `loom-*/SKILL.md` of that shape, so the proof also reads
 the tag's `defaults/.agents/skills/loom-*/SKILL.md` files (once per proof) and
-refuses when none carries it.
+refuses when none has it.
+
+Since #17871 the same pass also removes a **page** beside a `SKILL.md`
+(`.agents/skills/loom-<name>/<path>`, basename not `SKILL.md`) that the release
+no longer generates, whether or not the skill still ships, and the strict
+proof admits that removal as the installer's own (#17896) under the same
+marker and marker-bearing-release conditions, plus all of these: the tag's
+tree holds `defaults/.agents/skills` and nothing at the page's own path; the
+PR base held a regular file at the page, never a symlink, whose line 1 is
+the marker; the skill's `SKILL.md` in the PR base is a regular file
+or absent (both installers leave alone a skill whose `SKILL.md` path holds a
+directory, and the daemon's one a symlink); and
+`defaults/scripts/resync-installed.sh` **at
+the tag** defines `retire_agent_skill_file()`, the removal a page has only had
+since #17871 — a release whose installer predates it keeps the page, so the
+proof admits no page removal for one. A page whose path matches a
+merge-gate pattern is refused like any gate removal. The merge comment names
+an admitted page as a page of a generated skill `retire_agent_skills`
+removes.
 
 **Mode-only changes.** GitHub's `/pulls/{number}/files` omits `"sha"` (`null`)
 for an executable-bit-only update (`100644 -> 100755`). The proof then resolves
@@ -2524,7 +2550,8 @@ removal** (`*judge*`, `*champion*`, `merge-pr.sh`, …): a gate cannot vouch for
 its own deletion, so `scripts/experiments/judge-fanout-corpus-runner.sh`, which
 the list names, keeps the human hold, while `.loom/scripts/tests/` decides
 nothing at merge time and its retirements land like any other. A retired path
-pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`)
+pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`,
+or that spelling of a page)
 holds, as every pinned path does. A verified
 kept-set retirement can be the PR's only change. The merge comment lists
 each admitted removal as an exception to the byte-identical
@@ -5680,6 +5707,29 @@ repository is now the parallelism boundary:
   With event triggers enabled, Guide's existing backlog-change trigger and
   quiet ceiling decide its full passes. Hermit and Architect keep their idle
   trigger.
+- **One Champion and Guide pass per fleet for an unchanged queue (#18026).**
+  On a host with `fleetDispatch.enabled`, each pass (interval, full and
+  idle-edge) first asks the captain, with a fingerprint of the rows that open
+  the role's gate: number, `updated_at` (which a new head, comment or label
+  moves) and labels, plus Guide's `loom:curated` numbers. The captain refuses
+  it when a successful pass on any host saw the same fingerprint less than
+  **6 hours** ago, or another host is making one now (an unreported pass
+  expires after 35 minutes). A changed row is granted at once, and only a
+  successful pass counts, and a pass that ends late does not replace a later
+  one's. A live grant also holds against its own host, and repo names compare
+  without case. With Guide's event trigger on, the captain's answer replaces
+  the local ready/backlog gate; that gate decides when the captain cannot be
+  asked. The skip ends `QueueUnchanged`
+  (`skipped_queue_unchanged`, detail `queue-unchanged` or
+  `queue-pass-in-flight`): no agent is spent, the slot goes to a deferred
+  root, and Champion's ratification scan still runs. The 6-hour rerun covers
+  work the rows do not show (rollout checks, batch-wide repairs, a moved
+  `main`). **It fails open** to one pass per host: fleet dispatch off, the
+  host in fallback, a failed listing, an unreachable captain, or a captain
+  without `/v1/role-pass` (an older version), or a refusal with no known
+  reason. These calls never count toward
+  claim fallback. The ledger is in the captain's memory, so its restart costs
+  one more pass per queue.
 
 **Observability.** `loom-daemon status` prints the live count and its ceiling
 immediately under the in-flight sweep table, plus the total:
@@ -5841,6 +5891,9 @@ Curator had a third trigger (open `loom:triage` issues, trigger
   so a primary clone nobody fetches still gets a daily pass.
 - **A failed run advances nothing.** The SHA / set is recorded only after a
   run ends in success, so a failed audit retries on the next tick.
+- **Another host's pass counts.** A launch skipped because the fleet already
+  passed over the same queue (above, #18026) records the SHA / set and resets
+  the quiet clock; one skipped because a pass is still in flight does not.
 - **Skips are not failures.** A skipped tick ends `QueueEmpty` (no agent spent,
   `skipped_queue_empty` telemetry), never feeds the failure sentinel, and lets
   the dispatcher hand its slot to a deferred root, like the judge/doctor queue

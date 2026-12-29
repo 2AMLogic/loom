@@ -1342,12 +1342,12 @@ fn a_squashed_floor_pull_request_leaves_the_file_resync_available() {
     let host = Host::new(&fx, "host-a");
     let pass = host.pass();
     assert!(reason(only(&pass)).contains("resync pull request open: #1 "));
-    let pulls = fx.forge.pulls.borrow();
-    let (branch, pr) = &pulls[0];
+    let (branch, pr) = fx.forge.pulls.borrow_mut().remove(0);
+    assert_eq!(branch, format!("chore/loom-resync-v{RUNNING}-floor"));
     let message = format!("{}\n\n{}", pr["title"].as_str().unwrap(), pr["body"].as_str().unwrap());
 
     // Land exactly what the forge would squash from the PR title and body.
-    git(&fx.seed, &["fetch", "origin", "--", branch]);
+    git(&fx.seed, &["fetch", "origin", "--", &branch]);
     git(&fx.seed, &["merge", "--squash", "FETCH_HEAD"]);
     git(&fx.seed, &["commit", "-m", &message]);
     git(&fx.origin, &["config", "core.hooksPath", "/dev/null"]);
@@ -1357,10 +1357,32 @@ fn a_squashed_floor_pull_request_leaves_the_file_resync_available() {
         write(&seed.join(".loom/scripts/a.sh"), "#!/bin/sh\necho edited\n");
     });
 
+    // Merged, its branch retained, and the default branch protected again:
+    // the file resync gets a pull request of its own.
+    git(&fx.origin, &["config", "--unset", "core.hooksPath"]);
     let fresh = Host::new(&fx, "host-b");
     let pass = fresh.pass();
-    assert_eq!(only(&pass).state, WState::W0, "{pass:?}");
-    assert_eq!(fx.origin_file(".loom/scripts/a.sh"), "#!/bin/sh\necho new");
+    assert!(reason(only(&pass)).contains("resync pull request open: "), "{pass:?}");
+    let pulls = fx.forge.pulls.borrow();
+    assert_eq!(pulls.len(), 1, "{pass:?}");
+    assert_eq!(pulls[0].0, format!("chore/loom-resync-v{RUNNING}"));
+}
+
+#[test]
+fn a_deferred_floor_repair_reports_the_state_of_the_commit_it_read() {
+    let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+    let host = Host::new(&fx, "host-a");
+    // The branch turns into a too-old install with a changed file, and is
+    // protected, between classification and the claim.
+    *host.before_claim.borrow_mut() = Some(Box::new(|| {
+        fx.push_from_seed("restore an old install", |seed| {
+            write(&seed.join(INSTALL_METADATA_PATH), &metadata("0.19.760", None));
+            write(&seed.join(".loom/scripts/a.sh"), "#!/bin/sh\necho old\n");
+        });
+        refuse_main_only(&fx);
+    }));
+    let pass = host.pass_with(Mode::Write, &|| Ok(()), Some("0.19.850"));
+    assert_eq!(only(&pass).state, WState::W3, "{pass:?}");
 }
 
 #[test]

@@ -152,13 +152,15 @@ pub(super) fn higher_open_resync(
 /// The version a daemon resync PR proposes, or `None` when `pr` is not one.
 ///
 /// A daemon resync PR has the title [`git::resync_message`] emits, the head
-/// branch [`git::resync_branch`] names for that version, and the version
+/// branch [`git::resync_branch`] or [`git::floor_branch`] names for that
+/// version, and the version
 /// trailer in its body. The trailer stands in for the author: the daemon's
 /// login is not known here, and nobody else writes it.
 fn resync_version(pr: &Pull) -> Option<Version> {
     let text = pr.title.strip_prefix(TITLE_PREFIX)?;
     let version = Version::parse(text).filter(|v| v.to_string() == text)?;
-    if pr.head.branch != git::resync_branch(&version.to_string()) {
+    let named = version.to_string();
+    if ![git::resync_branch(&named), git::floor_branch(&named)].contains(&pr.head.branch) {
         return None;
     }
     let body = pr.body.as_deref()?;
@@ -200,11 +202,11 @@ pub(super) fn close_superseded(claimant: &Claimant<'_>, running: Version, keep: 
                  to v{version}."
             ),
         };
-        close_one(claimant, number, version, &reason);
+        close_one(claimant, number, version, &pr.head.branch, &reason);
     }
 }
 
-fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, reason: &str) {
+fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, branch: &str, reason: &str) {
     let nwo = claimant.repo;
     let ok = |r: anyhow::Result<crate::fleet_store::fetch::Reply>| {
         r.is_ok_and(|r| (200..300).contains(&r.status))
@@ -229,7 +231,6 @@ fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, reason: &st
         return;
     }
     log::info!("workspace_resync: {nwo}: closed superseded resync PR #{number} (v{version})");
-    let branch = git::resync_branch(&version.to_string());
     let deleted = claimant.write.write(
         "DELETE",
         &format!("repos/{nwo}/git/refs/heads/{branch}"),

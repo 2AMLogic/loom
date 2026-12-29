@@ -304,6 +304,39 @@ fn a_floor_above_the_payloads_is_never_lowered() {
 }
 
 #[test]
+fn a_newer_stamp_does_not_hide_a_newer_interrupted_resync() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    let mut meta = meta_json(&ws);
+    meta["loom_version"] = "0.19.900".into();
+    meta["resync_pending"] = "0.19.970".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.880"));
+    assert!(matches!(
+        resync_workspace_with(&payload, &ws).unwrap(),
+        ResyncOutcome::Refused(ResyncRefusal::PendingAheadOfDaemon { .. })
+    ));
+}
+
+#[test]
+fn a_floor_plan_over_files_since_replaced_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    let mut meta = meta_json(&ws);
+    meta["requires_daemon"] = "0.19.700".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.880"));
+    let diff = materialize_with(&payload, &ws).unwrap();
+
+    write(&ws.join(".loom/scripts/a.sh"), "#!/bin/sh\necho other\n");
+    let before = freeze(&ws);
+    assert!(apply(&ws, &diff).is_err());
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
+}
+
+#[test]
 fn overlapping_floor_repairs_keep_the_highest_floor() {
     let tmp = TempDir::new().unwrap();
     let defaults = fake_defaults(tmp.path());

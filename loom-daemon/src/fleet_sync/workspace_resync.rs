@@ -139,7 +139,7 @@ use super::Mode;
 use crate::fleet_store::resync_claim::ClaimForge;
 use crate::forge_merge_queue::gh_lifecycle::Landed;
 use crate::init::payload::linked_roots::LinkedInstall;
-use crate::init::payload::{gate_metadata, materialize_with, Payload, ResyncRefusal};
+use crate::init::payload::{gate_metadata, materialize_with, Payload, ResyncRefusal, PENDING_KEY};
 use crate::install_compat::{Compat, DaemonCompat, InstallMeta, Version, SUPPORTS_INSTALLED};
 
 use heads::{Asked, HeadAsk, Heads};
@@ -954,8 +954,19 @@ fn classify(
     // A resync that was killed leaves its worktree behind. One pass runs at a
     // time and one daemon per host, so none is in use now.
     git::clean_stale_worktrees(root);
-    if let Some(b) = memory.backoff.get(root) {
+    if let Some(b) = memory.backoff.get(root).cloned() {
         if b.next_attempt > (env.clock)() {
+            // The open resync pull request may have merged since. The checkout
+            // step keeps the clone's own ref current, so that ref shows it
+            // without asking the remote; otherwise the Critical alert would
+            // stand for the rest of the backoff, up to 6h after the merge.
+            if b.pr_open {
+                let mut seen = report.clone();
+                let read = classify_head(env, root, gate, memory, scan, Asked::No, &mut seen);
+                if read.is_ok() && !memory.backoff.contains_key(root) {
+                    return (seen, None, false);
+                }
+            }
             // The whole finding the failure interrupted, not only its state:
             // the hold's demand and detail come from these (#10719).
             report.state = b.state;
@@ -1113,12 +1124,35 @@ fn classify_head(
     if evaluate(env, root, &branch, &commit, gate, report)? {
         memory.settle(root, &branch, &commit, &version, report);
     }
-    if report.state == WState::W0 {
-        // A repo that reached W0 has nothing left to back off from.
+    // Nothing is owed, so there is nothing left to back off from. That
+    // includes a repo a newer host resynced past this daemon: counting it as
+    // still failing kept its "stranded" alert open after the merge (#18014).
+    if report.state == WState::W0
+        || (memory.backoff.contains_key(root) && newer_install_complete(env, root, &commit)?)
+    {
         memory.backoff.remove(root);
     }
     let stale = matches!(report.state, WState::W1 | WState::W3);
     Ok(stale.then_some((branch, commit)))
+}
+
+/// Whether `commit` holds a finished install of a release newer than this
+/// daemon: whatever it reports then ([`WState::RepoAhead`] or [`WState::W4`]),
+/// this host's own resync is no longer owed. `loom_version` is stamped last,
+/// so a resync still marked pending has not finished.
+fn newer_install_complete(env: &Env<'_>, root: &Path, commit: &str) -> Result<bool> {
+    let Some(raw) = git::metadata_at(root, commit)? else {
+        return Ok(false);
+    };
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    Ok(meta.get(PENDING_KEY).is_none_or(serde_json::Value::is_null)
+        && meta
+            .get("loom_version")
+            .and_then(serde_json::Value::as_str)
+            .and_then(Version::parse)
+            .is_some_and(|installed| installed > env.running))
 }
 
 /// Read `commit`'s install metadata, gate it and diff the payload against it,

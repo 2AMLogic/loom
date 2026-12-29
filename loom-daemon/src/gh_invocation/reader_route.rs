@@ -73,7 +73,15 @@ impl GhInvocation {
 
 /// What a failed gateway attempt calls for
 /// ([`crate::forge_gateway::outage::fault`]); a timeout reruns.
+///
+/// An attempt the tick deadline cut off or left unsent (#18027) is not the
+/// gateway's: no rerun (it could only be shed), and it is kept from
+/// [`crate::forge_gateway::outage::escalate`], where [`Fault::None`] would
+/// reset the consecutive count.
 pub(super) fn gateway_fault(result: &GhCompletion) -> Fault {
+    if matches!(result, GhCompletion::DeadlineCut { .. } | GhCompletion::DeadlineReached) {
+        return Fault::None;
+    }
     crate::forge_gateway::outage::escalate(classify_gateway_fault(result))
 }
 

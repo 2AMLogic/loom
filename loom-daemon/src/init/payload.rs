@@ -115,7 +115,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -282,6 +282,9 @@ pub struct PayloadDiff {
     floor: Option<Version>,
     stamp: Stamp,
     staging: TempDir,
+    /// Installed files the diff found equal to the payload's. [`apply`]
+    /// compares them again under the lock before a metadata-only write.
+    matched: Vec<String>,
     /// Surfaces left exactly as the workspace has them because their own
     /// file there is unusable. None is in the lists above. The caller that
     /// knows which repo this is reports them
@@ -603,15 +606,20 @@ pub fn gate_metadata(raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncR
             problems: linked.metadata_problems(),
         });
     }
-    let compat = resync_gate(&installed, daemon)?;
+    // A newer stamp does not show that the resync behind it finished: the
+    // marker is still read, and an interrupted newer one is refused as such.
+    let gated = resync_gate(&installed, daemon);
+    if !matches!(gated, Ok(_) | Err(ResyncRefusal::RepoAheadOfDaemon { .. })) {
+        return gated;
+    }
     match pending_resync(&metadata) {
-        None => Ok(compat),
+        None => gated,
         Some(Value::String(s)) => match Version::parse(s) {
             Some(v) if v > daemon.running => Err(ResyncRefusal::PendingAheadOfDaemon {
                 pending: v,
                 running: daemon.running,
             }),
-            Some(_) => Ok(compat),
+            Some(_) => gated,
             None => Err(ResyncRefusal::UnrecognizedVersion {
                 field: PENDING_KEY,
                 value: s.clone(),
@@ -745,6 +753,7 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
         floor: None,
         stamp: payload.stamp().clone(),
         staging,
+        matched: Vec::new(),
         skipped_surfaces,
         aliases,
         held,
@@ -774,8 +783,12 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
             // Only a file the installer itself wrote can be "changed". Its
             // `chmod +x` pass also reaches repo-owned `*.sh` in the managed
             // dirs; a resync leaves those exactly as the repo has them.
-            (Some(s), Some(i)) if shipped.contains(path) && !same_file(s, i)? => {
-                diff.changed.push(path.clone());
+            (Some(s), Some(i)) if shipped.contains(path) => {
+                if same_file(s, i)? {
+                    diff.matched.push(path.clone());
+                } else {
+                    diff.changed.push(path.clone());
+                }
             }
             _ => {}
         }
@@ -892,7 +905,12 @@ fn relocate_aliases(diff: &mut PayloadDiff) -> Result<()> {
             }
         }
     };
-    for list in [&mut diff.added, &mut diff.changed, &mut diff.removed] {
+    for list in [
+        &mut diff.added,
+        &mut diff.changed,
+        &mut diff.removed,
+        &mut diff.matched,
+    ] {
         list.iter_mut().for_each(&to_real);
         list.sort();
     }
@@ -928,6 +946,18 @@ pub fn apply(dest: &Path, diff: &PayloadDiff) -> Result<ResyncOutcome> {
     if let Err(refusal) = gate_workspace(dest, &diff.stamp) {
         log::warn!("resync: {}: refused, nothing written: {refusal}", dest.display());
         return Ok(ResyncOutcome::Refused(refusal));
+    }
+    // A diff with no file to write stamps the files it compared, without the
+    // lock. Another writer may have replaced them since.
+    if diff.matches_payload() {
+        let staged = diff.staging.path();
+        if let Some(rel) = diff
+            .matched
+            .iter()
+            .find(|rel| !same_file(&staged.join(rel), &dest.join(rel)).unwrap_or(false))
+        {
+            bail!("{rel} changed after the resync was planned; nothing written, run it again");
+        }
     }
     if diff.stamp_pending && diff.matches_payload() {
         let floor = restamp_metadata(dest, diff).context("complete the pending install stamp")?;
@@ -1263,7 +1293,7 @@ fn prune_empty_parents(dest: &Path, rel: &str) {
 
 /// Metadata key that marks a resync as started and not yet stamped. Its value
 /// is the version that resync was installing; [`gate_metadata`] reads it.
-const PENDING_KEY: &str = "resync_pending";
+pub(crate) const PENDING_KEY: &str = "resync_pending";
 
 /// A missing or null marker means the resync is complete. The gate checks
 /// every other value, including malformed ones, before allowing recovery.

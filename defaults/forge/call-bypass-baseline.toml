@@ -20,6 +20,12 @@ owner = "ci-workflows"
 removal_issue = 9799
 
 [[bypass]]
+path = ".github/workflows/codeql.yml"
+calls = 1
+owner = "ci-workflows"
+removal_issue = 9799
+
+[[bypass]]
 path = ".github/workflows/fork-drift.yml"
 calls = 4
 owner = "ci-workflows"
@@ -94,12 +100,6 @@ removal_issue = 9799
 [[bypass]]
 path = "defaults/scripts/reconcile-stack.sh"
 calls = 4
-owner = "role-scripts"
-removal_issue = 9799
-
-[[bypass]]
-path = "defaults/scripts/sweep-lease-fence.sh"
-calls = 1
 owner = "role-scripts"
 removal_issue = 9799
 

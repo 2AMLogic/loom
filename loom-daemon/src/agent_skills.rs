@@ -30,7 +30,8 @@
 //! its YAML frontmatter; `references/*.md` on line 1). Install/resync tooling
 //! MUST check for that marker before overwriting or retiring an installed
 //! file — a file without the marker is consumer-authored and must be left
-//! alone.
+//! alone. A removal MUST prove it by position ([`is_generated`]): a file that
+//! merely quotes the marker is the consumer's too (#17962).
 
 mod links;
 #[cfg(test)]
@@ -47,7 +48,66 @@ use regex::Regex;
 /// immediately after YAML frontmatter; `references/*.md` on line 1).
 /// Install/resync tooling gates overwrites and retirements on this marker's
 /// presence in the DESTINATION file — never on the source being generated.
+/// A retirement proves it by position: [`is_generated`].
 pub const MARKER: &str = "<!-- loom-managed-skill -->";
+
+/// Where the generator writes [`MARKER`] in a generated file. The line is
+/// the file's ownership signal only there ([`is_generated`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerSite {
+    /// A skill's own `SKILL.md`: the line right after its closed YAML
+    /// frontmatter (`---` on line 1, closing on the next `---` line).
+    SkillMd,
+    /// A page beside the skill (`references/*.md`): line 1.
+    Page,
+}
+
+impl MarkerSite {
+    /// The site of the file at `path` under the skills directory
+    /// `skills_root`, by its role: only `<skill>/SKILL.md` is a skill's entry
+    /// point. A `SKILL.md` deeper down (`<skill>/references/SKILL.md`) is a
+    /// page like any other.
+    #[must_use]
+    pub fn of(skills_root: &Path, path: &Path) -> Self {
+        let within_skill = path
+            .strip_prefix(skills_root)
+            .ok()
+            .map(|rel| rel.components().skip(1).collect::<PathBuf>());
+        if within_skill.is_some_and(|rest| rest == Path::new("SKILL.md")) {
+            Self::SkillMd
+        } else {
+            Self::Page
+        }
+    }
+}
+
+/// Whether `text` has the shape the generator writes: [`MARKER`] as a whole
+/// line at `site`. That position, not the marker's presence, is what lets
+/// tooling remove a file as Loom's own: a consumer's note may quote the
+/// marker in a fence or mid-line. A CRLF checkout of a generated file still
+/// qualifies, since one trailing `\r` ends the line and is not content;
+/// nothing else is trimmed, and a `SKILL.md` needs its closed frontmatter —
+/// the generator writes neither a bare marker on line 1 nor an unclosed `---`.
+#[must_use]
+pub fn is_generated(text: &str, site: MarkerSite) -> bool {
+    let mut lines = text.split('\n').map(bare_line);
+    match site {
+        MarkerSite::Page => lines.next() == Some(MARKER),
+        MarkerSite::SkillMd => {
+            if lines.next() != Some("---") {
+                return false;
+            }
+            // The frontmatter closes on the next `---` line; the marker
+            // follows it.
+            lines.any(|line| line == "---") && lines.next() == Some(MARKER)
+        }
+    }
+}
+
+/// The line without the `\r` a CRLF checkout leaves on it.
+fn bare_line(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
 
 /// Maximum byte size for a top-level `SKILL.md` (below Antigravity's 24 KB
 /// `/skill` preload limit, leaving headroom).
@@ -1134,11 +1194,18 @@ pub fn find_orphans(
         if !dir_name.starts_with("loom-") {
             continue;
         }
-        let skill_md = dir.join("SKILL.md");
-        if fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file())
-            && !expected.contains(skill_md.as_path())
-        {
-            orphans.push(skill_md);
+        // The entry's own spelling, never a composed path: on a
+        // case-insensitive filesystem `dir.join("SKILL.md")` resolves a
+        // `skill.md`, which is not a skill's entry point (#17962).
+        for file in fs::read_dir(&dir)? {
+            let file = file?;
+            let path = file.path();
+            if file.file_name() == "SKILL.md"
+                && file.file_type()?.is_file()
+                && !expected.contains(path.as_path())
+            {
+                orphans.push(path);
+            }
         }
         let refs_dir = dir.join("references");
         if fs::symlink_metadata(&refs_dir).is_ok_and(|m| m.is_dir()) {
@@ -1402,6 +1469,81 @@ claude --print '/loom:sweep 42'
     }
 
     #[test]
+    fn the_generator_writes_only_what_proves_generated() {
+        for (text, site) in [
+            (
+                render_skill_md("builder", "Implements issues", "# Development Worker\n\nBody.\n"),
+                MarkerSite::SkillMd,
+            ),
+            (
+                render_skill_md("sweep", "a `---` mid-line is not a delimiter", "---\n# Body\n"),
+                MarkerSite::SkillMd,
+            ),
+            (render_reference_md("builder", "builder-pr", "# Builder PR\n"), MarkerSite::Page),
+        ] {
+            assert!(is_generated(&text, site), "{text}");
+        }
+    }
+
+    #[test]
+    fn is_generated_goes_by_position_not_by_substring() {
+        let page = |text: &str| is_generated(text, MarkerSite::Page);
+        let skill = |text: &str| is_generated(text, MarkerSite::SkillMd);
+
+        // A page: the marker is line 1, under LF or CRLF, with or without a
+        // final newline.
+        assert!(page(&format!("{MARKER}\nbody\n")));
+        assert!(page(&format!("{MARKER}\r\nbody\r\n")));
+        assert!(page(MARKER));
+        // Quoted in a fence, mid-line, or as an indented or padded line.
+        assert!(!page(&format!("# Notes\n\n```\n{MARKER}\n```\n")));
+        assert!(!page(&format!("see {MARKER} above\n")));
+        assert!(!page(&format!("  {MARKER}\n")));
+        assert!(!page(&format!("{MARKER} \n")));
+        assert!(!page(""));
+
+        // A SKILL.md: the marker is the first line after the closed frontmatter.
+        let generated = format!("---\nname: loom-x\ndescription: \"D\"\n---\n{MARKER}\nbody\n");
+        assert!(skill(&generated));
+        assert!(skill(&generated.replace('\n', "\r\n")));
+        assert!(skill(&format!("---\n---\n{MARKER}\n")));
+        assert!(skill(&format!("---\nname: a\n---\n{MARKER}")));
+        // The marker inside the frontmatter, or a line after its close.
+        assert!(!skill(&format!("---\n{MARKER}\n---\nbody\n")));
+        assert!(!skill(&format!("---\nname: a\n---\n\n{MARKER}\n")));
+        // An unclosed frontmatter, or none at all: neither is generated.
+        assert!(!skill(&format!("---\n{MARKER}\n")));
+        assert!(!skill(&format!("{MARKER}\nbody\n")));
+        // Quoted in the body.
+        assert!(!skill(&format!("---\nname: a\n---\n# T\n\n```\n{MARKER}\n```\n")));
+        assert!(!skill(&format!("---\nname: a\n---\nsee {MARKER}\n{MARKER} x\n")));
+        assert!(!skill(""));
+        // NUL bytes are content: UTF-16LE text holds no marker line.
+        let utf16: String = generated.chars().flat_map(|c| [c, '\0']).collect();
+        assert!(!skill(&utf16));
+        assert!(!page(&format!("{MARKER}\0\n")));
+
+        // Each site is judged by its own line.
+        assert!(!page(&generated));
+    }
+
+    #[test]
+    fn marker_site_is_the_role_under_the_skills_directory() {
+        let root = Path::new("/w/.agents/skills");
+        let site = |rel: &str| MarkerSite::of(root, &root.join(rel));
+        assert_eq!(site("loom-x/SKILL.md"), MarkerSite::SkillMd);
+        for rel in [
+            "loom-x/references/a.md",
+            "loom-x/references/SKILL.md",
+            "loom-x/NOTES.md",
+            "loom-x/skill.md",
+            "SKILL.md",
+        ] {
+            assert_eq!(site(rel), MarkerSite::Page, "{rel}");
+        }
+    }
+
+    #[test]
     fn rewrite_points_sibling_skill_links_at_their_generated_path() {
         let names = vec!["reference-notes".to_string(), "driver".to_string()];
         let src = "lives in [`reference-notes.md`](reference-notes.md).\n";
@@ -1543,6 +1685,17 @@ claude --print '/loom:sweep 42'
         let gone_ref = defaults.join(".agents/skills/loom-builder/references/old-ref.md");
         write(&gone_ref, "stale reference");
         assert_eq!(find_orphans(defaults, &skills).unwrap(), vec![gone_ref, gone]);
+    }
+
+    /// Discovery takes the directory entry's spelling, so a `skill.md` is
+    /// never handed on as the `SKILL.md` a case-insensitive filesystem would
+    /// resolve it to.
+    #[test]
+    fn find_orphans_does_not_report_a_lowercase_skill_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join(".agents/skills/loom-gone/skill.md");
+        write(&lower, &format!("---\nname: a\n---\n{MARKER}\n"));
+        assert!(find_orphans(tmp.path(), &[]).unwrap().is_empty());
     }
 
     #[test]

@@ -41,6 +41,9 @@ pub(super) struct Backoff {
     /// The failure is a refused push whose resync pull request is open: the
     /// repo stays stale until someone merges it, so the alert is Critical.
     pub(super) pr_open: bool,
+    /// That pull request was already open at the attempt before this one, a
+    /// [`BACKOFF_CAP`] ago: it is late, not just waiting for its review.
+    pub(super) pr_late: bool,
 }
 
 /// What a workspace was found to be at one default-branch commit, for one
@@ -87,6 +90,9 @@ pub(super) struct Resynced {
     /// It only raised `requires_daemon` (#17974).
     pub(super) floor: bool,
 }
+
+/// Between a stranded pull request's own error and the latest one after it.
+const SINCE: &str = "; since then: ";
 
 /// How a failure counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,11 +173,14 @@ impl Memory {
         interval: Duration,
         now: DateTime<Utc>,
     ) -> (DateTime<Utc>, Option<Alert>) {
-        let failures = self
-            .backoff
-            .get(&report.root)
-            .map_or(0, |b| b.failures)
-            .saturating_add(1);
+        let prior = self.backoff.get(&report.root);
+        let failures = prior.map_or(0, |b| b.failures).saturating_add(1);
+        // A resync pull request left open is still open after a later failure
+        // of another kind: only a pass that reads the install ends it (#18014).
+        let stranded = prior.filter(|b| b.pr_open).map(|b| {
+            let first = b.last_error.split(SINCE).next().unwrap_or_default();
+            format!("{first}{SINCE}{detail}")
+        });
         let delay = match kind {
             FailureKind::Protected => BACKOFF_CAP,
             FailureKind::Unreachable | FailureKind::Refused | FailureKind::Other => {
@@ -185,12 +194,13 @@ impl Memory {
                 failures,
                 next_attempt,
                 state: report.state,
-                last_error: detail.to_string(),
+                pr_open: stranded.is_some(),
+                pr_late: stranded.is_some(),
+                last_error: stranded.unwrap_or_else(|| detail.to_string()),
                 installed: report.installed.clone(),
                 requires_daemon: report.requires_daemon.clone(),
                 refusal: report.refusal.clone(),
                 kind,
-                pr_open: false,
             },
         );
         let alerts = match kind {
@@ -328,7 +338,7 @@ impl Memory {
         if self
             .backoff
             .get(root)
-            .is_some_and(|b| b.kind == FailureKind::Refused)
+            .is_some_and(|b| b.kind == FailureKind::Refused && !b.pr_open)
         {
             self.backoff.remove(root);
         }

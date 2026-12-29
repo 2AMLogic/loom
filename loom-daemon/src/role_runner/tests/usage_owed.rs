@@ -432,6 +432,7 @@ fn every_outcome() -> Vec<RoleTickOutcome> {
             reason: "family conflict".into(),
         }),
         RoleTickOutcome::QueueEmpty,
+        RoleTickOutcome::QueueUnchanged(crate::role_runner::fleet_pass::PassSkip::Completed),
     ];
     for outcome in &outcomes {
         match outcome {
@@ -442,7 +443,8 @@ fn every_outcome() -> Vec<RoleTickOutcome> {
             | RoleTickOutcome::NoTokenPool
             | RoleTickOutcome::PoolExhausted { .. }
             | RoleTickOutcome::ModelRuntimeMismatch(_)
-            | RoleTickOutcome::QueueEmpty => {}
+            | RoleTickOutcome::QueueEmpty
+            | RoleTickOutcome::QueueUnchanged(_) => {}
         }
     }
     outcomes

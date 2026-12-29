@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
+use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 
 use super::landing_span::{self, LandingPath};
@@ -12,7 +12,7 @@ use super::memory::{FailureKind, Resynced};
 use super::supersede;
 use super::waiver::Waived;
 use super::{
-    daemon, git, record_failure, record_failure_at, stamp, Alert, Candidate, Env, Memory, Scan,
+    evaluate, git, record_failure, record_failure_at, stamp, Alert, Candidate, Env, Memory, Scan,
     WState, WorkspaceReport,
 };
 use crate::fleet_store::resync_claim::{stale_after, Acquire, Claimant, ForgeUnreachable, Held};
@@ -421,10 +421,18 @@ fn resync_under_claim(
         // Everything is read again now that the claim is ours: another host
         // or a person may have resynced it, or a newer host moved it ahead.
         let commit = git::fetch(&report.root, &candidate.branch)?;
-        let raw = git::metadata_at(&report.root, &commit)?.ok_or_else(|| {
-            anyhow!("the install metadata is gone from origin/{}", candidate.branch)
-        })?;
-        if let Err(refusal) = report.gate(&raw, &daemon(env)) {
+        if git::metadata_at(&report.root, &commit)?.is_none() {
+            bail!("the install metadata is gone from origin/{}", candidate.branch);
+        }
+        // Classified afresh, not only gated: a write that is deferred (a
+        // protected branch, an abort) reports and caches this state, and the
+        // branch may have changed to one that holds dispatch.
+        let root = report.root.clone();
+        report.floor = None;
+        report.refusal = None;
+        report.reason = None;
+        evaluate(env, &root, &candidate.branch, &commit, Ok(()), report)?;
+        if let Some(refusal) = report.refusal.clone() {
             return Ok(Done::NoWrite(refusal));
         }
         let root = &report.root;
@@ -513,20 +521,28 @@ impl Step<'_, '_> {
                 floor_only,
             },
             git::Push::NonFastForward => Done::Moved,
-            git::Push::Protected(rule) => self.open_pull_request(&new, &message, rule)?,
+            git::Push::Protected(rule) => {
+                self.open_pull_request(&new, &message, floor_only, rule)?
+            }
         })
     }
 
     /// The default branch refuses a direct push (a merge queue, no bypass
-    /// actor): push the same commit to `chore/loom-resync-v<version>` (never
-    /// forced) and open a PR for it (#12572). Idempotent: an open PR from that
+    /// actor): push the same commit to `chore/loom-resync-v<version>`, or
+    /// `…-floor` for a floor repair (never forced), and open a PR for it (#12572). Idempotent: an open PR from that
     /// branch is the answer, and nothing new is made. A branch the remote
     /// already retains proposes the resync only when it was built on the base
     /// this pass read ([`Self::check_retained_head`], #16139). A closed PR
     /// for the exact commit the branch would propose adjudicated it already,
     /// so no second one is opened for that commit (#16556). `Protected` when
     /// this route fails too.
-    fn open_pull_request(&self, new: &str, message: &str, rule: String) -> Result<Done> {
+    fn open_pull_request(
+        &self,
+        new: &str,
+        message: &str,
+        floor_only: bool,
+        rule: String,
+    ) -> Result<Done> {
         let failed = |why: String| Done::Protected(format!("{rule}; pull-request route: {why}"));
         let nwo = &self.candidate.nwo;
         match supersede::higher_open_resync(self.claimant, self.env.running) {
@@ -539,7 +555,13 @@ impl Step<'_, '_> {
             Err(e) => return Ok(Done::Aborted(format!("{e:#}"))),
         }
         let version = self.env.running.to_string();
-        let branch = git::resync_branch(&version);
+        // A floor repair has its own branch: a squash merge can leave it
+        // behind, never forced, and this version's file resync still needs one.
+        let branch = if floor_only {
+            git::floor_branch(&version)
+        } else {
+            git::resync_branch(&version)
+        };
         let base = &self.candidate.branch;
         let owner = nwo.split('/').next().unwrap_or_default();
         let query = format!("head={owner}:{branch}&state=open&per_page=1");

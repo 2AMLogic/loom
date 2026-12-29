@@ -242,4 +242,60 @@ esac
         assert!(!calls[0].starts_with("gw "), "the gateway was used: {calls:?}");
         assert_eq!(t.last_credential().unwrap().label(), "ambient gh auth");
     }
+
+    /// #18027: a store read the tick deadline cut off (or left unsent)
+    /// neither counts against the gateway nor resets the count, and is not
+    /// rerun on a direct reader; a full-length timeout still does both.
+    #[test]
+    fn a_store_read_cut_off_by_the_tick_deadline_is_not_a_gateway_fault() {
+        use crate::forge_etag_store::TickDeadlineReached;
+        use crate::forge_gateway::outage;
+        use crate::gh_invocation::read_deadline;
+        use std::time::{Duration, Instant};
+
+        let s = stub();
+        std::fs::write(
+            s.tmp.path().join("gh-stub"),
+            format!(
+                "#!/bin/sh\nwho=${{GH_CONFIG_DIR##*/}}\necho \"$who\" >> '{}'\n\
+                 [ \"$who\" = hung ] && exec sleep 5\n\
+                 printf 'HTTP/2.0 200 OK\\r\\n\\r\\n{{}}'\n",
+                s.log.display()
+            ),
+        )
+        .unwrap();
+        let short = Duration::from_millis(700);
+        let mut t = s.transport("acme/fleet-state", Some("hung"));
+        let full = |t: &mut GhTransport| {
+            t.timeout = short;
+            t.get(PATH, None, None)
+        };
+        let scoped = |t: &mut GhTransport, deadline: Option<Instant>| {
+            t.timeout = GH_TIMEOUT;
+            let _scope = deadline.map(read_deadline::enter);
+            let err = t.get(PATH, None, None).unwrap_err();
+            assert!(err.downcast_ref::<TickDeadlineReached>().is_some(), "{err:#}");
+        };
+        let clamped = |t: &mut GhTransport| scoped(t, Some(Instant::now() + short));
+        let unsent =
+            |t: &mut GhTransport| scoped(t, Instant::now().checked_sub(Duration::from_secs(1)));
+        let withdrawn = || !outage::take_test_outages().is_empty();
+        outage::note_answered();
+        let _ = outage::take_test_outages();
+
+        for _ in 0..=outage::RERUNS_BEFORE_WITHDRAW {
+            clamped(&mut t);
+        }
+        assert!(!withdrawn(), "clamped reads alone never withdraw");
+        assert!(s.calls().iter().all(|c| c == "hung"), "not rerun: {:?}", s.calls());
+
+        for _ in 1..outage::RERUNS_BEFORE_WITHDRAW {
+            assert_eq!(full(&mut t).unwrap().status, 200, "rerun on the reader");
+        }
+        clamped(&mut t);
+        unsent(&mut t);
+        assert!(!withdrawn(), "neither counts");
+        assert_eq!(full(&mut t).unwrap().status, 200);
+        assert!(withdrawn(), "nor resets: the third full-length timeout withdraws");
+    }
 }
