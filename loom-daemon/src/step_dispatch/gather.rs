@@ -1455,6 +1455,7 @@ fn take_input_read(budget: &std::cell::Cell<usize>) -> Option<()> {
     (budget.get() > 0).then(|| budget.set(budget.get() - 1))
 }
 
+mod declarations;
 mod reviews;
 mod threads;
 use reviews::{reviews_for_row, ReviewInputs};
@@ -1715,29 +1716,8 @@ pub fn list(
     let (landed, landed_reads) =
         crate::work_finder::landed_prefilter::landed_in_counted(registry, &ready, &linked_by_pr);
     // #17963: a trusted worker cannot vouch for a body somebody else opened,
-    // so on those issues the declaration is read from trusted comments.
-    let mut declarations = trusted_declarations(&rows, &policy);
-    let budget = std::cell::Cell::new(EXTERNAL_THREAD_READS);
-    for r in rows.iter().filter(|r| {
-        !r.is_pull_request
-            && has(&r.labels, ISSUE)
-            && r.comments != Some(0)
-            && !policy.trusts(&crate::comment_trust::Author::new(
-                r.author.as_deref(),
-                r.author_association.as_deref(),
-            ))
-    }) {
-        let declaration = match threads.comments(r, &budget) {
-            Ok(comments) => {
-                let trusted = policy.filter(comments);
-                step_item::declared_capability_set(&crate::capability::comment_declarations(
-                    &crate::comment_trust::records::bodies(&trusted),
-                ))
-            }
-            Err(_) => unread_declaration(),
-        };
-        declarations.insert(r.number, declaration);
-    }
+    // and a row need not carry a body at all.
+    let declarations = declarations::read(&rows, &threads);
     let facts = IssueFacts {
         landed: landed.into_iter().collect(),
         red_fix: rows

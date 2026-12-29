@@ -661,6 +661,76 @@ fn a_stale_repo_is_served_with_its_watermark_recorded() {
     assert_eq!(stats.discovery_forge_reads, 0);
 }
 
+/// #17963: a worklist row need not carry a body. The issue is read on its own
+/// and drawn; only a failed read defers it.
+#[test]
+#[serial]
+fn a_worklist_row_without_a_body_is_read_per_issue_before_deferring() {
+    use crate::env_test_support::EnvGuard;
+    use crate::gh_invocation::test_support::stub;
+    use crate::step_dispatch::{
+        gather,
+        item_draw::{weigh, WeighContext},
+        stage_entry::StageEntryProvider,
+    };
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+    use crate::work_finder::step_item::Step;
+
+    let answer =
+        r#"echo '{"number":7,"body":null,"user":{"login":"alice"},"author_association":"MEMBER"}'"#;
+    for (name, reply, drawn) in [("read", answer, 1), ("failed", "exit 1", 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let slug = format!("acme/bodyless-{name}");
+        let script =
+            format!("case \"$*\" in *repos/{slug}/issues/7*) {reply} ;; *) exit 1 ;; esac");
+        let gh = stub(dir.path(), "gh", &script);
+        let _env = EnvGuard::set("LOOM_REPO", &slug)
+            .and_set("LOOM_GH_BIN", Some(gh.as_os_str()))
+            .and_set("LOOM_FORGE_TYPE", Some("github".as_ref()));
+        let mut cfg = SweepRegistryConfig::new(dir.path().to_path_buf());
+        cfg.gh_bin = Some(gh);
+        let registry = SweepRegistry::shared(cfg);
+        let mut provider = StageEntryProvider::load(None, 0);
+        let body = json!({"repos": {slug.as_str(): {
+            "status": "ok",
+            "watermark": {"known": true, "repo": slug.as_str(), "served_at": now(),
+                "last_reconciled_at": "2026-10-16T11:55:00Z"},
+            "items": [{"number": 7, "type": "issue", "state": "open",
+                "labels": ["loom:issue"],
+                "labels_at": {"loom:issue": "2026-10-16T11:00:00Z"}}]
+        }}})
+        .to_string();
+        let (base, _) = serve(vec![(200, Some("\"w1\""), body)]);
+        let mut discovery = Discovery::unseeded(BACKSTOP);
+        let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(600));
+        let worklist = discovery.mirror.fetch_from(&active, now());
+        let snap = discovery.snapshot(wl(), State::Mirror(worklist), now());
+        let gathered = gather::gather(
+            dir.path(),
+            &registry,
+            &snap,
+            |_| false,
+            &Default::default(),
+            &mut provider,
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+        let ctx = WeighContext {
+            now: now(),
+            build_backoff_engaged: false,
+            pool_exhausted_roles: Default::default(),
+            parked_roles: Default::default(),
+            host_id: String::new(),
+            workspace_idx: 0,
+            cooldowns: Default::default(),
+        };
+        let weighing = weigh(&gathered.inputs, &ctx, &Default::default());
+        assert_eq!(weighing.pool.len(), drawn, "{name}");
+        assert!(weighing.pool.iter().all(|d| d.step == Step::Builder));
+    }
+}
+
 #[test]
 #[serial(loom_config_env)]
 fn a_shorter_worklist_bound_holds_builders_while_the_issue_remains_visible() {
