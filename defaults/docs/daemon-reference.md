@@ -9663,7 +9663,9 @@ flips spend. A read never goes to it, whatever its class or cause:
   restart or re-mint performs). It never answers "not listed", the WRITE is not
   cached, and a 401/403 or a rate limit gets no fallback. A timed-out page is
   retried once, and a read stopped at the tick deadline sets no backoff. The
-  daemon log says "from the old listing verified Ns ago" when it happens.
+  daemon log says "from the old listing verified Ns ago" when it happens. One caller per
+  credential reads the listing at a time, and while a known installation's
+  listing is unavailable the probe makes no per-repo read.
 - **Read-your-write rides the readers too (#12555, #12584).** The read-back helpers
   that pinned the writer (`gh_call::read_own_write`,
   `SweepRegistry::gh_read_own_write`) are removed. The writer bought a read

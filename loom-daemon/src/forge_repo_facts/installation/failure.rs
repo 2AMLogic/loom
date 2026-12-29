@@ -82,15 +82,38 @@ impl Cause {
     /// The cause of an HTTP refusal (`response` = `None`: nothing came back).
     pub(super) fn of(response: Option<&HttpResponse>, stderr: &str) -> Self {
         match response {
-            // `gh` with no credential at all never reaches the forge.
-            None if stderr.contains("gh auth login") => Self::Other,
-            None => Self::Transient,
+            None => Self::of_stderr(stderr),
             Some(r) => match r.status {
                 500..=599 => Self::Transient,
                 401 => Self::Refused,
                 403 | 404 if !super::is_rate_limited(r, stderr) => Self::Refused,
                 _ => Self::Other,
             },
+        }
+    }
+
+    /// With no parsed response `gh`'s stderr may still carry the forge's
+    /// refusal: only what names none is a connection error.
+    fn of_stderr(stderr: &str) -> Self {
+        if crate::rate_limit_breaker::indicates_rate_limit(stderr)
+            || crate::rate_limit_breaker::evidence::is_secondary_limit(stderr)
+        {
+            return Self::Other;
+        }
+        let lower = stderr.to_ascii_lowercase();
+        match crate::gh_invocation::accounting::stderr_status(stderr) {
+            Some(500..=599) => Self::Transient,
+            Some(401 | 403 | 404) => Self::Refused,
+            Some(_) => Self::Other,
+            None if ["bad credentials", "suspended", "not accessible by"]
+                .iter()
+                .any(|s| lower.contains(s)) =>
+            {
+                Self::Refused
+            }
+            // `gh` with no credential at all never reaches the forge.
+            None if lower.contains("gh auth login") => Self::Other,
+            None => Self::Transient,
         }
     }
 }

@@ -3,39 +3,53 @@
 
 use std::path::Path;
 
-use super::{enabled, label, load, lookup_with_freshness, state, Answer, Credential, Kind};
+use super::{enabled, label, load, lookup_with_freshness, state, Answer, Credential, Snapshot};
 
 /// How old a verified listing may be and still stand in for one that a
 /// transient failure kept from being read.
 pub(crate) const SNAPSHOT_RECENT_MAX_SECS: i64 = 600;
 
+/// What [`lookup_or_recent`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Scoped {
+    pub(crate) answer: Answer,
+    /// From an old listing: the caller must not cache it.
+    pub(crate) old: bool,
+    /// The credential has listed as an installation, so a per-repo read
+    /// cannot decide for it.
+    pub(crate) installation: bool,
+}
+
 /// [`super::lookup`] for a write-permission decision: when the listing cannot
 /// be had for a transient reason, a repo on one verified within
-/// [`SNAPSHOT_RECENT_MAX_SECS`] still answers [`Answer::Listed`]. `true`
-/// marks such an answer, which the caller must not cache.
+/// [`SNAPSHOT_RECENT_MAX_SECS`] still answers [`Answer::Listed`], marked
+/// [`Scoped::old`].
 ///
 /// Never for visibility: an old listing is no basis for "public".
-pub(crate) fn lookup_or_recent(gh: &Path, cred: &Credential, owner_repo: &str) -> (Answer, bool) {
+pub(crate) fn lookup_or_recent(gh: &Path, cred: &Credential, owner_repo: &str) -> Scoped {
+    let scoped = |answer, old, installation| Scoped {
+        answer,
+        old,
+        installation,
+    };
     if !enabled() {
-        return (Answer::Disabled, false);
+        return scoped(Answer::Disabled, false, false);
     }
     let (answer, may_stand_in) = lookup_with_freshness(gh, cred, owner_repo, false);
-    if !may_stand_in || answer != Answer::Unavailable {
-        return (answer, false);
+    if answer != Answer::Unavailable {
+        return scoped(answer, false, false);
     }
     let key = cred.key();
     let now = state::now();
     // `load` drops a future stamp, so the age is never negative.
-    let Some(snap) = load(&key, now).filter(|s| {
-        s.kind == Kind::Installation
-            && !s.refused
-            && s.verified_at > 0
-            && now - s.verified_at < SNAPSHOT_RECENT_MAX_SECS
-    }) else {
-        return (answer, false);
+    let Some(snap) = load(&key, now).filter(Snapshot::verified_installation) else {
+        return scoped(answer, false, false);
     };
+    if !may_stand_in || snap.refused || now - snap.verified_at >= SNAPSHOT_RECENT_MAX_SECS {
+        return scoped(answer, false, true);
+    }
     let Some(entry) = snap.find(owner_repo) else {
-        return (answer, false);
+        return scoped(answer, false, true);
     };
     let first = state::with(|s| s.recent_logged.insert(key.clone(), snap.verified_at))
         != Some(snap.verified_at);
@@ -48,5 +62,5 @@ pub(crate) fn lookup_or_recent(gh: &Path, cred: &Credential, owner_repo: &str) -
             now - snap.verified_at
         );
     }
-    (Answer::Listed(Some(entry)), true)
+    scoped(Answer::Listed(Some(entry)), true, true)
 }

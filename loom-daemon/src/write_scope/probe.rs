@@ -238,8 +238,10 @@ impl PermissionProbe for GhProbe {
     }
 
     fn current_permission(&self, repo: &str) -> Permission {
-        let live = |gh: &Path, cred: &installation::Credential, repo: &str| {
-            (installation::lookup_current(gh, cred, repo), false)
+        let live = |gh: &Path, cred: &installation::Credential, repo: &str| installation::Scoped {
+            answer: installation::lookup_current(gh, cred, repo),
+            old: false,
+            installation: false,
         };
         self.probe_permission(repo, live).0
     }
@@ -250,24 +252,24 @@ impl PermissionProbe for GhProbe {
 }
 
 impl GhProbe {
-    /// `lookup` answers the snapshot and whether it came from an old listing;
-    /// the second half of the result is whether the answer may be cached.
+    /// `lookup` answers the snapshot; the second half of the result is whether
+    /// the answer may be cached.
     fn probe_permission(
         &self,
         repo: &str,
-        lookup: impl Fn(&Path, &installation::Credential, &str) -> (installation::Answer, bool),
+        lookup: impl Fn(&Path, &installation::Credential, &str) -> installation::Scoped,
     ) -> (Permission, bool) {
         // W8: the writer's own installation snapshot answers the installation
         // leg; leg 1 runs only for a user token or when it cannot answer.
         let cred = installation::Credential::writer(self.config_dir.clone());
-        let (mut snapshot, mut old) = lookup(&self.gh, &cred, repo);
-        if matches!(snapshot, installation::Answer::Listed(None))
+        let mut found = lookup(&self.gh, &cred, repo);
+        if matches!(found.answer, installation::Answer::Listed(None))
             && remint_writer_token(repo, &cred)
         {
-            (snapshot, old) = lookup(&self.gh, &cred, repo);
+            found = lookup(&self.gh, &cred, repo);
         }
-        if let Some(p) = super::probe_snapshot::from_snapshot(&snapshot, || self.repo_leg(repo)) {
-            return (p, !old);
+        if let Some(p) = super::probe_snapshot::from_scoped(&found, || self.repo_leg(repo)) {
+            return (p, !found.old);
         }
         (self.legacy_permission(repo), true)
     }

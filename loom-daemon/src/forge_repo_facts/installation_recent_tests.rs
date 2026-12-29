@@ -29,6 +29,12 @@ fn verified(env: &Env) -> (Listing, Credential) {
     (fake, cred)
 }
 
+/// The answer and whether it is from an old listing.
+fn lookup_or_recent(gh: &std::path::Path, cred: &Credential, repo: &str) -> (Answer, bool) {
+    let found = super::lookup_or_recent(gh, cred, repo);
+    (found.answer, found.old)
+}
+
 fn old(n: u64) -> (Answer, bool) {
     (listed(&format!("acme/r{n}"), n, false), true)
 }
@@ -209,12 +215,7 @@ fn a_failing_read_does_not_overwrite_a_concurrent_success() {
     let store_dir = env.tmp.path().join("store");
     crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
     let (fake, cred) = verified(&env);
-    let path = std::fs::read_dir(&store_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.to_string_lossy().contains("instsnap-"))
-        .unwrap();
+    let path = snapshot_path(&cred.key()).unwrap();
     let mut winner: Snapshot =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     winner.verified_at = state::now();
@@ -228,4 +229,85 @@ fn a_failing_read_does_not_overwrite_a_concurrent_success() {
     crate::forge_etag_store::set_test_daemon_store_dir(None);
     assert_eq!(got, (listed("acme/r1", 1, false), false));
     assert_eq!(stored, winner);
+}
+
+/// A known installation whose listing is unavailable says so, which spares the
+/// probe one per-repo read per workspace.
+#[test]
+fn an_unavailable_known_installation_is_reported_as_one() {
+    let env = Env::new(&[]);
+    let (fake, cred) = verified(&env);
+    state::advance_test_clock(SNAPSHOT_RECENT_MAX_SECS);
+    forget(&cred);
+    fake.set("mode", "fail");
+    for n in 1..=3 {
+        let found = super::lookup_or_recent(&fake.gh, &cred, &format!("acme/r{n}"));
+        assert_eq!((found.answer, found.installation), (Answer::Unavailable, true));
+    }
+    assert_eq!(fake.listing_calls(), 4, "warm-up, then one failed page: {:?}", fake.calls());
+}
+
+#[test]
+fn a_refusal_or_rate_limit_said_only_on_stderr_has_no_stand_in() {
+    use super::failure::Cause;
+    for (stderr, want) in [
+        ("gh: Bad credentials (HTTP 401)", Cause::Refused),
+        ("gh: Resource not accessible by integration (HTTP 403)", Cause::Refused),
+        ("gh: API rate limit exceeded for installation ID 1 (HTTP 403)", Cause::Other),
+        ("To get started with GitHub CLI, please run: gh auth login", Cause::Other),
+        ("gh: Server Error (HTTP 502)", Cause::Transient),
+        ("error connecting to api.github.com", Cause::Transient),
+    ] {
+        assert_eq!(Cause::of(None, stderr), want, "{stderr}");
+    }
+}
+
+/// Callers overlapping a failing refresh share its one read and its outcome.
+#[test]
+fn overlapping_callers_read_the_listing_once() {
+    let env = Env::new(&[]);
+    let store_dir = env.tmp.path().join("store");
+    crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
+    let (fake, cred) = verified(&env);
+    forget(&cred);
+    fake.set("mode", "failpage3");
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                // Another process: its own memory, the same store.
+                state::set_test_enabled(true);
+                state::set_test_env(Some(&[]));
+                crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
+                state::advance_test_clock(100);
+                start.wait();
+                assert_eq!(lookup_or_recent(&fake.gh, &cred, "acme/r1"), old(1));
+            });
+        }
+    });
+    crate::forge_etag_store::set_test_daemon_store_dir(None);
+    assert_eq!(page3_reads(&fake), 2, "warm-up, then one: {:?}", fake.calls());
+}
+
+/// A refusal or `forget` reaches a process whose memory is still fresh at the
+/// default TTL, and leaves nothing a pre-#18042 binary would serve.
+#[test]
+fn an_invalidated_listing_is_not_served_from_warm_memory_or_the_legacy_file() {
+    let env = Env::new(&[]);
+    crate::forge_etag_store::set_test_daemon_store_dir(Some(env.tmp.path().join("store")));
+    let (fake, cred) = verified(&env);
+    let key = cred.key();
+    let path = snapshot_path(&key).unwrap();
+    let warm = state::with(|s| s.snapshots.get(&key).cloned()).unwrap();
+    fake.set("mode", "unauthorized");
+    assert_eq!(lookup_current(&fake.gh, &cred, "acme/r1"), Answer::Unavailable);
+    let legacy_after_refusal = path.exists();
+    // The peer's memory still holds the listing from before the refusal.
+    state::with(|s| s.snapshots.insert(key.clone(), warm));
+    let got = lookup(&fake.gh, &cred, "acme/r1");
+    forget(&cred);
+    let legacy_after_forget = path.exists();
+    crate::forge_etag_store::set_test_daemon_store_dir(None);
+    assert_eq!(got, Answer::Unavailable);
+    assert!(!legacy_after_refusal && !legacy_after_forget);
 }

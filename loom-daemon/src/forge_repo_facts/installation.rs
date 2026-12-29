@@ -26,6 +26,8 @@
 //! key is the forge host plus the credential scope the ETag store already
 //! uses ([`crate::forge_etag_store::credential_scope_with`]: the
 //! `GH_CONFIG_DIR`, plus a fingerprint of an env token — never the token).
+//! A file lock per credential lets one caller on the host read at a time, and
+//! a refused or forgotten listing is kept under a second name ([`shared`]).
 //!
 //! # Fail-private
 //!
@@ -51,7 +53,9 @@
 //! a miss a re-mint was meant to clear (#9247, #13306), and only a timeout, a
 //! tick deadline, a 5xx or no response at all allows it. A refusal (401, 403,
 //! 404) makes the listing unusable at once, fresh or not. A timed-out page is
-//! retried once, and a read the tick deadline stopped sets no backoff.
+//! retried once, and a read the tick deadline stopped sets no backoff. While
+//! the listing of a known installation is unavailable the probe answers
+//! `Unknown` without a per-repo read, which an App token cannot decide.
 //!
 //! # User credentials
 //!
@@ -312,50 +316,6 @@ pub(crate) fn ttl_secs() -> i64 {
         .map_or(SNAPSHOT_TTL_DEFAULT_SECS, |v| v.min(SNAPSHOT_TTL_MAX_SECS))
 }
 
-fn snapshot_path(key: &str) -> Option<PathBuf> {
-    let dir = store::daemon_store_dir()?;
-    Some(dir.join(format!("instsnap-{}.json", crate::short_hash::short_sha16(key))))
-}
-
-/// The newest snapshot for `key`: memory, unless the disk holds one verified
-/// later (another process on this host revalidated it), or the same one since
-/// refused to another process (#18042). One stamped later
-/// than `now` is dropped from both — it reads as no snapshot, so the caller
-/// refetches unconditionally rather than trusting it or its validators.
-fn load(key: &str, now: i64) -> Option<Snapshot> {
-    let sane = |s: &Snapshot| !s.stamped_ahead_of(now);
-    let mem = state::with(|s| {
-        if s.snapshots.get(key).is_some_and(|m| !sane(m)) {
-            s.snapshots.remove(key);
-        }
-        s.snapshots.get(key).cloned()
-    });
-    let disk: Option<Snapshot> = snapshot_path(key)
-        .and_then(|p| store::read_private_json(&p))
-        .filter(sane);
-    let newest = match (mem, disk) {
-        (Some(m), Some(d))
-            if d.verified_at > m.verified_at
-                || (d.verified_at == m.verified_at && d.refused && !m.refused) =>
-        {
-            Some(d)
-        }
-        (Some(m), _) => Some(m),
-        (None, d) => d,
-    };
-    if let Some(s) = &newest {
-        state::with(|st| st.snapshots.insert(key.to_string(), s.clone()));
-    }
-    newest
-}
-
-fn save(key: &str, snap: &Snapshot) {
-    state::with(|s| s.snapshots.insert(key.to_string(), snap.clone()));
-    if let Some(path) = snapshot_path(key) {
-        store::write_private_json(&path, snap);
-    }
-}
-
 /// Forget `cred`'s snapshot, in memory and on disk (#9247): its token was
 /// just re-minted, and the key (host + `GH_CONFIG_DIR`) is the same before
 /// and after, so the listing read under the old token would otherwise answer
@@ -366,11 +326,10 @@ fn save(key: &str, snap: &Snapshot) {
 /// the host with nothing when the refetch meets one slow page.
 pub(crate) fn forget(cred: &Credential) {
     let key = cred.key();
-    let kept = load(&key, state::now()).filter(|s| s.verified_installation() && !s.refused);
-    state::with(|s| s.snapshots.remove(&key));
-    if let Some(path) = snapshot_path(&key) {
-        let _ = std::fs::remove_file(path);
-    }
+    // After any read in flight, so it cannot publish over this.
+    let _lock = shared::lock(&key);
+    let kept = load(&key, state::now()).filter(Snapshot::verified_installation);
+    remove(&key);
     if let Some(mut snap) = kept {
         snap.superseded = true;
         snap.failed_until = None;
@@ -406,15 +365,24 @@ fn lookup_with_freshness(
     let now = state::now();
     let ttl = ttl_secs();
     // The hot path: a fresh snapshot in memory answers with no file read.
+    // A listing refused or forgotten by another process is not hot.
     let hot = state::with(|s| {
         s.snapshots
             .get(&key)
             .filter(|s| !live && s.fresh(now, ttl))
             .map(|s| s.answer(owner_repo))
-    });
+    })
+    .filter(|_| !shared::invalidated(&key));
     if let Some(answer) = hot.filter(|a| !refresh_on_miss(a, &key, now)) {
         return (answer, false);
     }
+    // One read at a time per host and credential (#18042): what follows,
+    // through publishing the outcome, sees what the previous holder recorded.
+    // A caller that cannot wait any longer records nothing.
+    let Ok(_lock) = shared::lock(&key) else {
+        return (Answer::Unavailable, true);
+    };
+    let now = state::now();
     let prior = load(&key, now);
     if let Some(s) = prior.as_ref().filter(|s| !live && s.fresh(now, ttl)) {
         let answer = s.answer(owner_repo);
@@ -889,13 +857,18 @@ fn note_recovered(key: &str, cred: &Credential) {
     }
 }
 
+mod shared;
+#[cfg(test)]
+use shared::snapshot_path;
+use shared::{load, remove, save};
+
 mod failure;
 use failure::{Cause, ReadFailure};
 
 mod recent;
-pub(crate) use recent::lookup_or_recent;
 #[cfg(test)]
 pub(crate) use recent::SNAPSHOT_RECENT_MAX_SECS;
+pub(crate) use recent::{lookup_or_recent, Scoped};
 
 #[cfg(test)]
 #[path = "installation_recent_tests.rs"]
