@@ -428,6 +428,10 @@ pub(super) fn seat_context_env() -> Vec<String> {
                 || matches!(
                     name,
                     "TRACEPARENT"
+                        // #18045: what the in-container journal writers need;
+                        // the relay repoints an unreachable context file.
+                        | "LOOM_TRACEPARENT"
+                        | "LOOM_TRACE_CONTEXT_FILE"
                         | "GH_TOKEN"
                         | "GITHUB_TOKEN"
                         | "LOOM_ROLE"
@@ -654,9 +658,9 @@ fn run_supervised(
         Ok(inspect) => preflight(&inspect, &args.workdir),
         Err(_) => Preflight::Unknown,
     };
-    // #17083: the launch's pick journal, when its container cannot reach the
-    // host's file. The same inspect says which host directories the container
-    // binds at their own paths.
+    // #17083, #18045: the launch's pick and trace journals, when its container
+    // cannot reach the host's files. The same inspect says which host
+    // directories the container binds at their own paths.
     let relay = match preflight {
         Preflight::Ready(state) => {
             if let Some(seat) = seat {
@@ -669,7 +673,7 @@ fn run_supervised(
             ) {
                 eprintln!("session-exec: {warning}");
             }
-            super::journal_relay::Relay::bind(&mut args, &state)
+            super::journal_relay::Relays::bind(&mut args, &state)
         }
         not_ready @ (Preflight::NotRunning | Preflight::Unknown) => {
             if not_ready == Preflight::NotRunning {
@@ -732,11 +736,9 @@ fn run_supervised(
         eprintln!("session-exec: refusing dispatch before start (trigger={trigger})");
         return Ok(143);
     }
-    // #17083: before anything runs, the container's copy of the pick journal
-    // has its directory, so the run's first journal write finds it.
-    if let Some(relay) = &relay {
-        relay.prepare(&args.container, parent);
-    }
+    // #17083: before anything runs, the container's copies of the journals
+    // are in place, so the run's first journal write finds them.
+    relay.prepare(&args.container, parent);
     let id = uuid::Uuid::new_v4().to_string();
     // Seat timing is only for Claude (#14371 AC7) and OpenCode (#14370 AC6).
     let timing = seat.is_some().then(seat_timing::SeatTiming::dispatch);
@@ -796,12 +798,10 @@ fn run_supervised(
                 .ok()
                 .and_then(Result::ok)
                 .flatten();
-            // #17083: the exec has ended, so the container's copy of the pick
-            // journal is drained into the host's file before this transport
+            // #17083: the exec has ended, so the container's journal copies
+            // are drained into the host's files before this transport
             // returns — whatever the acknowledgement below then says.
-            if let Some(relay) = &relay {
-                relay.drain(&args.container, parent);
-            }
+            relay.drain(&args.container, parent);
             if outcome.is_none() {
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.

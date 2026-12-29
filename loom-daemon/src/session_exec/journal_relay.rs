@@ -30,8 +30,10 @@
 //! Both execs are bounded, and a failure changes no exit code — a journal
 //! failure never changes what the caller prints or runs. Not covered: a
 //! transport killed outright (SIGKILL, no grace) drains nothing, as before.
+//!
+//! The launch's trace journal crosses the same way (#18045): [`trace`].
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,6 +44,8 @@ use serde_json::Value;
 
 use super::SIGNAL;
 use crate::observability::pick_journal::{self, PICK_JOURNAL_ENV};
+
+pub(crate) mod trace;
 
 /// Where a session container keeps its copy of a journal, whatever the
 /// host's own path is.
@@ -59,6 +63,42 @@ const PREPARE_DEADLINE: Duration = Duration::from_secs(3);
 const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: pick journal not relayed from ";
+
+/// Every journal one launch relays.
+#[derive(Default)]
+pub(super) struct Relays {
+    pick: Option<Relay>,
+    trace: Option<trace::TraceRelay>,
+}
+
+impl Relays {
+    /// Point the exec `args` describes at the container's copy of each
+    /// journal its launch names and the container cannot reach.
+    pub(super) fn bind(args: &mut super::HostArgs, state: &Value) -> Self {
+        Self {
+            pick: Relay::bind(args, state),
+            trace: trace::TraceRelay::bind(args, state),
+        }
+    }
+
+    pub(super) fn prepare(&self, container: &str, parent: i32) {
+        if let Some(relay) = &self.pick {
+            relay.prepare(container, parent);
+        }
+        if let Some(relay) = &self.trace {
+            relay.prepare(container, parent);
+        }
+    }
+
+    pub(super) fn drain(&self, container: &str, parent: i32) {
+        if let Some(relay) = &self.pick {
+            relay.drain(container, parent);
+        }
+        if let Some(relay) = &self.trace {
+            relay.drain(container, parent);
+        }
+    }
+}
 
 /// One launch's pick journal: the host's file, and the copy its container
 /// writes.
@@ -80,16 +120,7 @@ impl Relay {
     /// by-name entry copies, and the file the private-clone env builder
     /// derived its entry from.
     fn bind_with(args: &mut super::HostArgs, state: &Value, own: Option<&OsStr>) -> Option<Self> {
-        // Docker resolves a duplicated name to its last entry.
-        let mut named: Option<Option<PathBuf>> = None;
-        for entry in &args.env {
-            if entry == PICK_JOURNAL_ENV {
-                named = Some(own.map(PathBuf::from));
-            } else if let Some(value) = journal_value(entry) {
-                named = Some(Some(PathBuf::from(value)));
-            }
-        }
-        let value = named??;
+        let value = PathBuf::from(effective(&args.env, PICK_JOURNAL_ENV, own)?);
         let in_container = container_copy(&value)?;
         let own = own.map(PathBuf::from);
         // An entry already naming the copy is the private-clone env
@@ -107,21 +138,7 @@ impl Relay {
         if reaches_host_file(state, &host) {
             return None;
         }
-        let copy = in_container.display().to_string();
-        let mut by_name = false;
-        for entry in &mut args.env {
-            if *entry == PICK_JOURNAL_ENV {
-                by_name = true;
-            } else if journal_value(entry).is_some() {
-                *entry = format!("{PICK_JOURNAL_ENV}={copy}");
-            }
-        }
-        if by_name {
-            // Set on the `docker` child alone (#13916): the bare entry copies
-            // it from there, so no value rides on argv.
-            args.child_env.retain(|(key, _)| key != PICK_JOURNAL_ENV);
-            args.child_env.push((PICK_JOURNAL_ENV.to_owned(), copy));
-        }
+        repoint(args, PICK_JOURNAL_ENV, &in_container.display().to_string());
         Some(Self { host, in_container })
     }
 
@@ -154,11 +171,43 @@ impl Relay {
     }
 }
 
-/// The value of an explicit `LOOM_PICK_JOURNAL=<path>` entry.
-fn journal_value(entry: &str) -> Option<&str> {
+/// The value of an explicit `<key>=<value>` entry.
+fn entry_value<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
     entry
-        .strip_prefix(PICK_JOURNAL_ENV)
+        .strip_prefix(key)
         .and_then(|rest| rest.strip_prefix('='))
+}
+
+/// The value `key` has inside the exec `env` describes: docker resolves a
+/// duplicated name to its last entry, and a bare one copies `own`.
+fn effective(env: &[String], key: &str, own: Option<&OsStr>) -> Option<OsString> {
+    let mut value = None;
+    for entry in env {
+        if entry == key {
+            value = own.map(OsStr::to_os_string);
+        } else if let Some(given) = entry_value(entry, key) {
+            value = Some(given.into());
+        }
+    }
+    value
+}
+
+/// Make every entry naming `key` give `value` inside the container.
+fn repoint(args: &mut super::HostArgs, key: &str, value: &str) {
+    let mut by_name = false;
+    for entry in &mut args.env {
+        if entry == key {
+            by_name = true;
+        } else if entry_value(entry, key).is_some() {
+            *entry = format!("{key}={value}");
+        }
+    }
+    if by_name {
+        // Set on the `docker` child alone (#13916): the bare entry copies it
+        // from there, so no value rides on argv.
+        args.child_env.retain(|(name, _)| name != key);
+        args.child_env.push((key.to_owned(), value.to_owned()));
+    }
 }
 
 /// The `LOOM_PICK_JOURNAL=` entry a private-clone exec carries for a launch

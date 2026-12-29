@@ -18,6 +18,8 @@ pub mod role_session;
 
 /// #16653: the forge outputs a closing `loom.role_attempt` carries.
 pub mod forge_output;
+/// #18045: seeding and absorbing a session container's copy of a journal.
+pub mod relay;
 
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;

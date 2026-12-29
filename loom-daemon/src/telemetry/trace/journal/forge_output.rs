@@ -100,6 +100,31 @@ pub fn fold(attributes: &mut TraceAttributes, output: &ForgeOutput) {
     }
 }
 
+/// Fold every `loom.output.*` value of `from` into `into` (#18045), as if the
+/// writes it records had been folded there one by one.
+pub(super) fn merge(into: &mut TraceAttributes, from: &TraceAttributes) {
+    for (key, value) in from {
+        match key.as_str() {
+            ISSUES_CREATED | PRS_OPENED | COMMENTS | MERGES => {
+                for number in value.split(',').filter_map(|n| n.parse().ok()) {
+                    fold_number(into, key, number);
+                }
+            }
+            LABELS => {
+                for entry in parse_labels_attr(value) {
+                    fold_labels(into, entry.item, &entry.added, &entry.removed);
+                }
+            }
+            UNATTRIBUTED_WRITES => {
+                let count = |v: Option<&String>| v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let total = count(into.get(key)).saturating_add(count(Some(value)));
+                into.insert(key.clone(), total.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Append `number` to a comma-separated number list attribute, deduplicated
 /// and bounded to [`MAX_ATTR_BYTES`].
 fn fold_number(attributes: &mut TraceAttributes, key: &str, number: u64) {
