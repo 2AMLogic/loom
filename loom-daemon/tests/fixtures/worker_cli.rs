@@ -107,6 +107,13 @@ fn main() {
             args.next().as_deref(),
         );
     }
+    // #18035: what a `mktemp` run by the step creates.
+    if std::env::var_os("FIXTURE_MKTEMP").is_some() {
+        let made = std::process::Command::new("mktemp").output().unwrap();
+        print!("mktemp={}", String::from_utf8_lossy(&made.stdout));
+        println!("tmpdir={}", std::env::var("TMPDIR").unwrap_or_default());
+        println!("daemon_log={}", std::env::var("LOOM_DAEMON_LOG").unwrap_or_default());
+    }
     if std::env::var("FIXTURE_SIGNAL").is_ok() {
         std::process::Command::new("kill")
             .args(["-TERM", &std::process::id().to_string()])

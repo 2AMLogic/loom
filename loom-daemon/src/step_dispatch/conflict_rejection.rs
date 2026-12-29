@@ -25,7 +25,8 @@
 //! The labels are what hold a conflicting PR: every host reads them, they
 //! survive a captain restart, and neither time nor a base move ends them. The
 //! `ci_wait` hold (5 min, no inputs) only covers a host whose listing predates
-//! them. It never delays the PR's return: a routed PR gets `loom:pr` back only
+//! them. A last-good listing can be older than that, so it draws no merge step
+//! at all ([`crate::step_dispatch::tick::exclude_stale_merges`]). The hold never delays the PR's return: a routed PR gets `loom:pr` back only
 //! from a Judge, whose own verdict clears every hold on the item.
 //!
 //! An unsettled PR is asked again on each later tick for [`RETRY_FOR`]

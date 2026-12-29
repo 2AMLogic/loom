@@ -225,7 +225,7 @@ fn a_reaped_doctor_pass_counts_but_a_runtime_fault_does_not() {
         pr_at(dir.path(), HEAD, &["loom:changes-requested", "loom:treating"]);
         let doctor = doctor_on("host-a", "sweep-d");
         fs::write(dir.path().join("rows"), doctor_lease(400, &doctor, Some(HEAD))).unwrap();
-        assert_eq!(ctx(dir.path(), doctor).reap(reason), EXIT_HELD);
+        assert_eq!(ctx(dir.path(), doctor).reap(reason, None, None), EXIT_HELD);
         let patch = patched(dir.path());
         assert_eq!(
             patch.contains(&format!(
@@ -368,7 +368,7 @@ fn a_pr_claim_records_its_head_and_the_lease_head_parses_back() {
 
     // A late first review cannot charge a pass to a different known head.
     pr_at(dir.path(), OTHER, &["loom:review-requested"]);
-    assert_eq!(ctx(dir.path(), judge).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge).reap("timeout", None, None), EXIT_HELD);
     assert!(!patched(dir.path()).contains("verdict=none"));
 }
 

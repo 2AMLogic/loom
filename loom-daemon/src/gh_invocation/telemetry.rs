@@ -171,6 +171,10 @@ pub enum Outcome {
     /// to an ETag'd conditional read, not a failure (#10755). Only ever
     /// derived from the billing evidence; see [`Outcome::reconcile`].
     NotModified,
+    /// Killed at the work-finder tick's deadline, which had cut its own
+    /// timeout short (#18027): not a slow server, unlike
+    /// [`Outcome::Timeout`].
+    Deadline,
 }
 
 /// The managed launcher's exit status for "routing blocked" (EX_CONFIG).
@@ -192,6 +196,7 @@ impl Outcome {
             Outcome::RoutingBlocked => "routing_blocked",
             Outcome::AdapterUnavailable => "adapter_unavailable",
             Outcome::NotModified => "not_modified",
+            Outcome::Deadline => "deadline",
         }
     }
 
@@ -217,7 +222,7 @@ impl Outcome {
     }
 
     /// Every value, for vocabulary tests and docs.
-    pub const ALL: [Outcome; 10] = [
+    pub const ALL: [Outcome; 11] = [
         Outcome::Ok,
         Outcome::ExitNonzero,
         Outcome::Signaled,
@@ -228,6 +233,7 @@ impl Outcome {
         Outcome::RoutingBlocked,
         Outcome::AdapterUnavailable,
         Outcome::NotModified,
+        Outcome::Deadline,
     ];
 }
 

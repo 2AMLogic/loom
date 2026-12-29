@@ -27,9 +27,13 @@ use crate::fleet_dispatch::table::{
     ClaimDecision, Inputs, Mono, Policy, Table, CONFLICT_HOLD_OUTCOME,
 };
 use crate::fleet_dispatch::test_server::TestServer;
+use crate::forge_listing::RestIssue;
 use crate::stale_token_retry::set_test_refresh;
+use crate::step_dispatch::driver::{shape_pool, ListingState};
 use crate::step_dispatch::step_end;
+use crate::step_dispatch::tick::tests::workspace;
 use crate::sweep_registry::step_spawn::capture::StepEnd;
+use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
 use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
 use crate::work_finder::step_item::{decide_pr, PullInput, Step, Verdict};
 use crate::write_scope_test_support::WritableRoot;
@@ -428,6 +432,41 @@ fn a_conflict_rejection_starts_no_second_merge_session_on_any_crew() {
     assert!(flag_is_latest(&comments), "the clear path recognises it");
     // Doctor may start at once.
     assert!(fleet.crew_b("doctor", "base-2").is_ok());
+}
+
+/// Crew B listed the PR just before it was routed. Six minutes on, past the
+/// captain hold, its next listing read fails and it draws from that one: no
+/// merge step, though a fresh listing gives Doctor at once.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_cached_approval_that_outlives_the_hold_draws_no_merge_step() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    let cached = fleet.forge.drawn();
+    assert_eq!(cached, Some(Step::ChampionMerge));
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    fleet.captain.pass(6 * MINUTE);
+    // The captain no longer refuses it, so the draw has to.
+    assert!(fleet.crew_b(MERGE, "base-2").is_ok());
+
+    let row: RestIssue = serde_json::from_value(json!({
+        "number": PR, "state": "open", "body": "",
+        "labels": [{"name": "loom:pr"}], "pull_request": {}
+    }))
+    .unwrap();
+    for (stale_listing, merges) in [(false, 1), (true, 0)] {
+        let mut w = workspace(0, "acme/one", std::slice::from_ref(&row)).weighing;
+        let listing = ListingState {
+            pulls_complete: true,
+            stale_listing,
+            fixes_only: false,
+        };
+        shape_pool(&mut w, &DrawClaims::default(), listing);
+        let drawn = w.pool.iter().filter(|c| c.step == Step::ChampionMerge);
+        assert_eq!(drawn.count(), merges, "stale: {stale_listing}");
+    }
+    assert_eq!(fleet.forge.drawn(), Some(Step::Doctor));
 }
 
 /// Doctor pushes, Judge approves the new head: the merge step is drawable at

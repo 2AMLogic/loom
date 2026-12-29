@@ -84,6 +84,9 @@ pub struct ListingState {
 /// - A Builder claim is a blind label flip: no Builder step when the open-PR
 ///   listing failed (a branch-only PR is invisible) or the items are the
 ///   last good listing, not this tick's.
+/// - A last-good item listing also draws no `ChampionMerge` step (#17691):
+///   its `loom:pr` can predate the move to Doctor, and it may be older than
+///   the captain's hold on that PR.
 /// - A red repo held for its fixes keeps its red-main fixes and every step
 ///   that adds no code to a red `main`: Builder and `ChampionMerge` run only
 ///   for a red-main fix, so a fix PR can still be reviewed and repaired.
@@ -97,6 +100,9 @@ pub fn shape_pool(
     listing: ListingState,
 ) -> usize {
     tick::exclude_claimed(weighing, claims);
+    if listing.stale_listing {
+        tick::exclude_stale_merges(weighing);
+    }
     let held = if !listing.pulls_complete || listing.stale_listing {
         tick::exclude_builders(weighing)
     } else {

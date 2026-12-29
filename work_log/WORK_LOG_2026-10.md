@@ -2,6 +2,61 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-28
+
+- **PR #13260**: test: share assert_grep/assert_no_grep via tests/lib/assert.sh
+- **Issue #13258** (closed): Move duplicated assert_grep/assert_no_grep from 30 test suites into lib/assert.sh
+- **PR #13257**: fix: honor LOOM_LEASE_TTL_MINUTES in lease ensure reuse check
+- **Issue #13255** (closed): lease ensure reuse check hardcodes 15m TTL instead of honoring LOOM_LEASE_TTL_MINUTES
+- **PR #13253**: fix: reuse orchestrator's live lease in lease ensure and name released renewers
+- **Issue #13252** (closed): In-session sweep lease friction: worktree.sh double-publishes, lease release stops the sweep's renewer, backgrounded renewers die
+- **PR #13250**: docs: correct auto-unpin counter wording to match actual reset points
+- **PR #13249**: fix: bound lease and builder-outcome comment growth per issue
+- **PR #13247**: feat: pass <!-- loom:tracker --> issues silently in the step classifier
+- **Issue #13246** (closed): Auto-unpin failure counter is never reset on a successful spawn (not strictly consecutive)
+- **Issue #13245** (closed): Bound lease/outcome comment volume per issue (GitHub 2,500-comment cap)
+- **Issue #13244** (closed): Work finder draws gap-to-T1 tracker issues as work: lease-comment loops (one tracker hit GitHub's 2,500-comment cap)
+- **PR #13242**: fix(tokens): count attributed exhaustion marks toward auto-unpin
+- **PR #13241**: refactor(mcp-loom): make get_heartbeat daemon-only
+- **Issue #13195** (closed): Dead auto-unpin: failure_counts::record_failure has no production caller
+- **Issue #13198** (closed): Remove retired desktop console-log fallback from get_heartbeat
+- **PR #13224**: docs: stop in-session sweep gates misreading the sweep's own activity
+- **PR #13220**: feat(champion): narrow resync waiver to non-gate files, close superseded resyncs
+- **PR #13213**: refactor: remove forked installer sync-labels.sh in favour of installed copy
+- **Issue #13222** (closed): In-session /loom:sweep: verdict and claim gates misfire because all agents share the operator's GitHub account
+- **Issue #13148** (closed): Remove scripts/install/sync-labels.sh: installer can call the installed defaults copy instead of a 427-line fork
+- **Issue #12945** (closed): Champion: let a resync PR that is byte-identical to a released tag skip the kept-set hold; close superseded resyncs
+- **PR #13223**: chore(harness): track latest CLIs — codex 0.164.0→0.165.0 opencode 1.19.4→1.19.5
+- **PR #13236**: chore: remove stale quickstart labels.yml copies
+- **Issue #13234** (closed): Remove stale quickstart labels.yml copies (3 files, drifted from canonical)
+- **PR #12522**: fix: shed reads on failed roster load, withdraw evidence-free 404s briefly
+- **Issue #12511** (closed): Readers: a failed roster load still routes reads to the writer; evidence-free 404 withdrawal is an hour (follow-up to #12412)
+- **PR #13233**: feat: split fleet.autoApply into per-write flags
+- **Issue #13228** (closed): fleet.autoApply: gate everything beyond roster registration behind its own flag
+- **Issue #9508** (closed): forge polling: ADR-0021 amendment step 3 — cross-host dedup (one host polls a repo, the others reuse the answer)
+
+### 2026-10-27
+
+- **PR #13231**: refactor: consolidate /proc/meminfo parsers in loom-daemon
+- **Issue #13230** (closed): Consolidate four /proc/meminfo parsers in loom-daemon into one
+- **PR #13227**: feat: sample daemon-root checkout lag and dirt as checkout.freshness
+- **PR #13225**: feat: derive issue-phase claim state from lease records
+- **Issue #12186** (closed): Issue-phase claim_state from the lease: delete label-age inference (slice of #11118)
+- **Issue #8570** (closed): Guard: refuse a build/scratch dir assignment that resolves onto a tmpfs mount (upstream PR to rjwalters/repo, split from #8512)
+- **PR #12780**: refactor: stop planning automatic merge-order holds between independent PRs
+- **Issue #13021** (closed): Rollout and latency evidence for captain work requests (split from #12817)
+- **Issue #12775** (closed): Simplify merge ordering: retire automatic soft holds while preserving explicit dependencies
+- **Issue #10472** (closed): [Parent #10470] Follow-up A: Provider-side authority map, independent approval/promotion boundary, Latest-promotion protection
+- **Issue #12344** (closed): Flow-change evidence review (#11708 slice B): verdict/merge gates and merge sequencing
+- **Issue #11706** (closed): Hold: flow-changing requests pending operator ruling (2026-10-13)
+- **PR #13218**: fix: chunk pick.decision at the 16 KB ingest cap instead of exporting a summary
+- **Issue #12973** (closed): Daemon role-run records (6–116 KB) leave SigNoz: archive to S3, keep a bounded summary log
+- **PR #13215**: refactor: remove never-populated QualityMetrics fields
+- **Issue #13163** (closed): Remove never-populated QualityMetrics fields (pr_approved, rework_count, human_rating): always None
+- **Issue #12975** (closed): pick.decision payload archive: S3 sink keyed by tick_id (depends on #12974)
+- **Issue #13026** (closed): Champion: make per-repo merge concurrency a runtime tunable, and take hold re-reads out of the merge lane
+- **Issue #11113** (closed): Umbrella: guard hooks parse shell commands ad hoc — false denies and fail-open gaps (17 bugs)
+
 ### 2026-10-26
 
 - **PR #13207**: build(deps): Bump the cargo-minor-patch group across 1 directory with 4 updates

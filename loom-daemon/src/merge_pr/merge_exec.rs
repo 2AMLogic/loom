@@ -128,6 +128,8 @@ pub struct Inputs {
     pub repo: String,
     pub pr_number: String,
     pub precondition_sha: String,
+    /// Base ref and commit used by the protected-file gate.
+    pub checked_base: Option<(String, String)>,
     pub merge_method: String,
     pub max_retries: i64,
     pub initial_delay_secs: i64,
@@ -150,6 +152,7 @@ impl Inputs {
             repo: repo.into(),
             pr_number: pr_number.into(),
             precondition_sha: precondition_sha.into(),
+            checked_base: None,
             merge_method: merge_method.into(),
             max_retries: DEFAULT_MAX_RETRIES,
             initial_delay_secs: DEFAULT_INITIAL_DELAY_SECS,
@@ -176,6 +179,8 @@ pub enum Outcome {
         /// `PR #<N>: <response>` (verbatim bytes).
         message: Vec<u8>,
     },
+    /// Exit 5: re-evaluate protected files against the live comparison.
+    ComparisonChanged { warning: Vec<u8> },
     /// Exit 5: forge refused due to a required status check (#12063 slice 2).
     HeldRequiredCheck { warning: Vec<u8> },
     /// Exit 5 (#17231): a strict base refused a BEHIND head and the forge
@@ -216,6 +221,7 @@ impl ExecutionResult {
             Outcome::HeadMoved { .. } => EXIT_HEAD_MOVED,
             Outcome::HeldRequiredCheck { .. }
             | Outcome::StrictBaseUpdated { .. }
+            | Outcome::ComparisonChanged { .. }
             | Outcome::WriteDeferred { .. } => EXIT_REQUIRED_CHECK_HOLD,
         }
     }
@@ -257,6 +263,7 @@ impl ExecutionResult {
             }
             Outcome::HeldRequiredCheck { warning }
             | Outcome::StrictBaseUpdated { warning }
+            | Outcome::ComparisonChanged { warning }
             | Outcome::WriteDeferred { warning } => {
                 out.extend_from_slice(SENTINEL_HOLD.as_bytes());
                 out.push(b'\n');
@@ -506,6 +513,17 @@ fn merge_and_verify_loop(
     let mut delay = inputs.initial_delay_secs;
 
     for attempt in 1..=inputs.max_retries {
+        if let Some((base_ref, base_sha)) = &inputs.checked_base {
+            let live = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
+            let pr: Value = serde_json::from_str(&live).unwrap_or_default();
+            if pr.pointer("/base/ref").and_then(Value::as_str) != Some(base_ref)
+                || pr.pointer("/base/sha").and_then(Value::as_str) != Some(base_sha)
+            {
+                return Ok(Outcome::ComparisonChanged {
+                    warning: format!("PR #{}'s checked base changed or could not be read. Recheck protected files next pass.", inputs.pr_number).into_bytes(),
+                });
+            }
+        }
         let call = host.merge_pr(
             &inputs.repo,
             &inputs.pr_number,

@@ -1,0 +1,1 @@
+../../defaults/docs/champion-reference-rationale.md

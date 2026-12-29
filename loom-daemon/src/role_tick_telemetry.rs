@@ -491,6 +491,10 @@ pub fn classify(outcome: &RoleTickOutcome) -> (RoleTickResult, Option<String>) {
         RoleTickOutcome::QueueEmpty => {
             (RoleTickResult::SkippedQueueEmpty, Some("queue-empty".to_string()))
         }
+        // #18026: another host's pass of the same queue — never spawned.
+        RoleTickOutcome::QueueUnchanged(skip) => {
+            (RoleTickResult::SkippedQueueUnchanged, Some(skip.detail().to_string()))
+        }
     }
 }
 

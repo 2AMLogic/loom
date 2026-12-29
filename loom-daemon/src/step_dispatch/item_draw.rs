@@ -413,6 +413,9 @@ pub enum Exclusion {
     /// no lease record, no cooldown — as the retired finder's step 0b kept
     /// it out (#16248).
     HostConstraint,
+    /// A Champion merge step drawn from the last good item listing, which
+    /// cannot show that the PR is still approved (#17691).
+    StaleApproval,
 }
 
 impl Exclusion {
@@ -431,6 +434,7 @@ impl Exclusion {
             Self::RedMainOnly => "red_main_only",
             Self::ReviewLaneParked => "review_lane_parked",
             Self::HostConstraint => "host_constraint",
+            Self::StaleApproval => "stale_approval",
         }
     }
 }

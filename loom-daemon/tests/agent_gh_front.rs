@@ -142,7 +142,11 @@ impl Sandbox {
             "DEBUG",
             "LOOM_FORGE_CALL_STATS_DIR",
             "LOOM_GH_BOOKED",
+            "LOOM_GH_GUARD",
+            "LOOM_GH_SANCTIONED_SCRIPT",
+            "LOOM_GH_UNSAFE",
             "LOOM_ROLE",
+            "LOOM_SWEEP_ID",
             "GH_CONFIG_DIR",
             "GH_TOKEN",
             "GITHUB_TOKEN",
@@ -616,9 +620,11 @@ fn a_passthrough_is_one_ledger_row_under_the_sessions_role_and_bucket() {
         env
     };
     let builder = with(&[("LOOM_ROLE", "builder")]);
+    let builder_script = with(&[("LOOM_ROLE", "builder"), ("LOOM_GH_SANCTIONED_SCRIPT", "1")]);
 
-    // A GraphQL-backed write and a REST read, both passed through untouched.
-    let created = s.gh(&["pr", "create", "--title", "a private title", "-R", "o/r"], &builder);
+    // A sanctioned script's GraphQL-backed write and a REST read, both passed through untouched.
+    let created =
+        s.gh(&["pr", "create", "--title", "a private title", "-R", "o/r"], &builder_script);
     assert!(created.status.success(), "{created:?}");
     assert!(
         stdout(&created).contains("ARG:a private title"),
@@ -642,7 +648,11 @@ fn a_passthrough_is_one_ledger_row_under_the_sessions_role_and_bucket() {
     // Booked before the exec, so whatever the call's own outcome.
     let failed = s.gh(
         &["pr", "merge", "9", "-R", "o/r"],
-        &with(&[("LOOM_ROLE", "builder"), ("STUB_EXIT", "7")]),
+        &with(&[
+            ("LOOM_ROLE", "builder"),
+            ("LOOM_GH_SANCTIONED_SCRIPT", "1"),
+            ("STUB_EXIT", "7"),
+        ]),
     );
     assert_eq!(failed.status.code(), Some(7), "the exit status is the next gh's");
 
@@ -872,6 +882,7 @@ fn a_passthrough_ledger_row_carries_the_agent_role_and_via() {
     let env = [
         ("LOOM_FORGE_CALL_STATS_DIR", sink.as_str()),
         ("LOOM_ROLE", "builder"),
+        ("LOOM_GH_SANCTIONED_SCRIPT", "1"),
         ("STUB_EXIT", "3"),
     ];
     let out = s.gh(
@@ -1071,6 +1082,7 @@ fn the_daemon_ingests_a_passthrough_pr_create_and_a_served_issue_view() {
     let env = [
         ("LOOM_FORGE_CALL_STATS_DIR", host.as_str()),
         ("LOOM_ROLE", "builder"),
+        ("LOOM_GH_SANCTIONED_SCRIPT", "1"),
     ];
     assert!(s.gh(&create, &env).status.success());
     let boxed = contained.display().to_string();
@@ -1150,6 +1162,120 @@ fn a_role_ticks_passthrough_listing_is_journaled() {
     assert_eq!(numbers, [12, 9]);
     assert_eq!(rows[0]["stage"], "loom:triage");
     assert_eq!(rows[0]["labels"][0], "loom:triage");
+}
+
+/// #18048: in an agent session (`LOOM_ROLE`, `LOOM_SWEEP_ID`, or explicit
+/// `LOOM_GH_GUARD=1`), Worker-bypassing and script-bypassing `gh` calls are
+/// refused with a `lake`-style `BLOCKED` banner and exact replacement command
+/// before reaching `next_gh` or booking a ledger row; sanctioned scripts
+/// (`LOOM_GH_SANCTIONED_SCRIPT=1`), facade-booked calls (`LOOM_GH_BOOKED=1`),
+/// operator break-glass (`LOOM_GH_UNSAFE=1`), and non-agent operator shells
+/// pass through unchanged.
+#[test]
+fn agent_guard_blocks_worker_bypassing_calls_with_lake_style_guidance() {
+    let blocked_cases: &[(&[&str], &str)] = &[
+        (&["auth", "token"], "loom-daemon forge wait-checks"),
+        (&["auth", "status", "--show-token"], "gh auth status"),
+        (&["auth", "status", "-t"], "gh auth status"),
+        (
+            &["issue", "create", "--title", "t", "--body", "b"],
+            "./.loom/scripts/create-issue.sh",
+        ),
+        (&["pr", "create", "--title", "t", "--body", "b"], "./.loom/scripts/create-pr.sh"),
+        (&["pr", "merge", "42", "--merge"], "./.loom/scripts/merge-pr.sh 42"),
+        (
+            &[
+                "pr",
+                "view",
+                "42",
+                "--json",
+                "state,statusCheckRollup",
+                "-R",
+                "o/r",
+            ],
+            "loom-daemon forge wait-checks 42",
+        ),
+    ];
+
+    for trigger in [
+        ("LOOM_ROLE", "builder"),
+        ("LOOM_SWEEP_ID", "sweep-18048"),
+        ("LOOM_GH_GUARD", "1"),
+    ] {
+        let s = Sandbox::new();
+        let sink = s.p("sink").display().to_string();
+        for (args, replacement) in blocked_cases {
+            let out = s.gh(args, &[trigger, ("LOOM_FORGE_CALL_STATS_DIR", sink.as_str())]);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{trigger:?} {args:?}: expected exit 1, got {out:?}"
+            );
+            assert!(out.stdout.is_empty(), "{trigger:?} {args:?}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("BLOCKED:"), "{trigger:?} {args:?}: {err}");
+            assert!(err.contains(replacement), "{trigger:?} {args:?}: {err}");
+            assert!(err.contains("LOOM_GH_UNSAFE=1"), "{trigger:?} {args:?}: {err}");
+        }
+        assert!(
+            s.calls().is_empty(),
+            "{trigger:?}: no blocked call may reach next-gh: {:?}",
+            s.calls()
+        );
+        assert!(s.agent_rows().is_empty(), "{trigger:?}: no blocked call may book a ledger row");
+    }
+
+    // Non-agent shell, sanctioned script, booked child, and operator break-glass pass through.
+    let s = Sandbox::new();
+    for exemption in [
+        vec![],
+        vec![("LOOM_ROLE", "builder"), ("LOOM_GH_SANCTIONED_SCRIPT", "1")],
+        vec![("LOOM_ROLE", "builder"), ("LOOM_GH_BOOKED", "1")],
+        vec![("LOOM_SWEEP_ID", "sweep-1"), ("LOOM_GH_UNSAFE", "1")],
+    ] {
+        let out = s.gh(&["auth", "token"], &exemption);
+        assert!(out.status.success(), "{exemption:?}: {out:?}");
+        assert!(stdout(&out).starts_with("ARG:auth\nARG:token\n"), "{exemption:?}: {out:?}");
+    }
+}
+
+/// #18048: agents cannot disable ETag revalidation in subshells via
+/// `LOOM_GH_NO_CACHE=1`, `GH_CACHE_DISABLE=1`, or `LOOM_ETAG_LIST_DISABLE=1`
+/// unless `LOOM_GH_UNSAFE=1` (or outside an agent session).
+#[test]
+fn agent_sessions_ignore_cache_disable_env_vars_unless_unsafe() {
+    let s = Sandbox::new();
+    // Prime the ETag store.
+    let first = s.gh(VIEW, &[("LOOM_ROLE", "builder")]);
+    assert_eq!(stdout(&first), VIEW_JSON);
+
+    for opt_out in [
+        ("LOOM_GH_NO_CACHE", "1"),
+        ("GH_CACHE_DISABLE", "1"),
+        ("LOOM_ETAG_LIST_DISABLE", "1"),
+    ] {
+        let out = s.gh(VIEW, &[("LOOM_ROLE", "builder"), opt_out]);
+        assert_eq!(stdout(&out), VIEW_JSON, "{opt_out:?} must be ignored in an agent session");
+    }
+    // Every repeat went through conditional ETag revalidation (`If-None-Match`), never direct `issue view`.
+    assert!(
+        s.calls()[1..]
+            .iter()
+            .all(|c| c.contains("If-None-Match: W/\"v1\"")),
+        "{:?}",
+        s.calls()
+    );
+
+    // Operator break-glass (`LOOM_GH_UNSAFE=1`) still honors `LOOM_GH_NO_CACHE=1`.
+    let unsafe_bypass = s.gh(
+        VIEW,
+        &[
+            ("LOOM_ROLE", "builder"),
+            ("LOOM_GH_UNSAFE", "1"),
+            ("LOOM_GH_NO_CACHE", "1"),
+        ],
+    );
+    assert!(stdout(&unsafe_bypass).starts_with("ARG:issue\nARG:view\n"), "{unsafe_bypass:?}");
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

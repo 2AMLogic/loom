@@ -1,5 +1,6 @@
 //! What the reaper does with a sweep whose process just ended, beyond the
-//! registry bookkeeping: remove the run target dir it built into (#11031).
+//! registry bookkeeping: remove the run target dir it built into (#11031) and
+//! a step's scratch dir (#18035).
 //!
 //! Signalling the process group the sweep left behind is NOT done here. The
 //! reaper's death path owns that through
@@ -8,7 +9,7 @@
 use super::*;
 
 impl SweepRegistry {
-    /// Schedule the removal of an ended sweep's run target dir(s), off the
+    /// Schedule the removal of an ended sweep's run target and scratch dirs, off the
     /// registry lock. Called once per ended sweep, at its terminal transition:
     ///
     /// - from the reaper's death path, only on [`GroupDrain::Drained`]. While
@@ -25,12 +26,15 @@ impl SweepRegistry {
     /// cancel's SIGKILL may not have landed yet, so the removal thread still
     /// runs every gate itself and keeps the dir when the group has a member.
     pub(crate) fn on_sweep_process_end(&mut self, sweep_id: &str, pid: u32, pgid: Option<u32>) {
-        let _ = crate::run_target_dir::sweep_end::reclaim_at_sweep_end(
-            &self.config.workspace_root,
-            sweep_id,
-            pid,
-            pgid,
-        );
+        use crate::run_target_dir::sweep_end;
+        let root = &self.config.workspace_root;
+        let reclaim = sweep_end::reclaim_at_sweep_end(root, sweep_id, pid, pgid);
+        // #18035: a step's close records what was reclaimed.
+        if let Some(reclaim) = reclaim {
+            if crate::step_role::StepRole::parse_sweep_id(sweep_id).is_some() {
+                sweep_end::keep_for_step(root, sweep_id, reclaim);
+            }
+        }
     }
 }
 

@@ -7,17 +7,14 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-26T13:42:56Z (snapshot; compare against live labels)_
+_Generated: 2026-12-28T15:18:08Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
-- **#17200**: fix: wire pinned hooks into the resync settings.json waiver proof *(held: champion merge-risk hold)*
-- **#17683**: feat: free idle Cargo output in a seat checkout's own target/ *(held: champion merge-risk hold)*
 - **#17700**: feat(merge): enforce the protected-file rule in merge-pr.sh and the merge queue *(held: champion merge-risk hold)*
-- **#17826**: ci(daily): one --all-features build serves the Full Suite, with the full run last and headroom in the log *(held: champion critical-file hold)*
-- **#17867**: fix: restore a Doctor grant once after an interrupted daemon roll *(held: champion merge-risk hold)*
+- **#17995**: fix(resync): read dirty from a partial changed-file listing *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -25,6 +22,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 - **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it)
 - **#16587**: loom-daemon main process leaks anonymous memory, about 2.5–3.5 GB/h on 0.20.69/0.20.70 *(held)*
+- **#17951**: champion: merge approved PRs in batches, tested once *(held)*
+- **#17953**: Prepare and verify a candidate from approved PR heads *(held)*
+- **#17963**: dispatch: an item that needs a host credential should not go to a seat container that lacks it
 
 ## Important
 
@@ -48,15 +48,15 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky
-- **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/
-- **#17857**: Ratification gate: accept a market verdict of not-applicable when a PR changes nothing a buyer could see
-- **#17858**: Ratification: let each reviewer post as its own GitHub App, and accept that review at the gate *(held)*
+- **#17858**: Ratification: let each reviewer post as its own GitHub App, and accept that review at the gate
+- **#17984**: An agent killing its own orphan's parent stops the user manager and every job on the host
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#16270**: Contain every role run in a per-step scope with a memory ceiling: an uncontained OpenCode process froze two hosts (2026-12-01)
+- **#18005**: Review a pull request even when its linked issue is held for the operator; keep the merge held
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -64,7 +64,7 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge — open PR #17051 (held)
-- **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook — open PR #17200 (held)
+- **#17667**: Base-conflict pass posts the same changes-requested notice four times per conflict — open PR #17682 (held)
 
 ## In Progress
 
@@ -72,44 +72,41 @@ Issues currently being built (`loom:building`).
 
 - **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it)
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
-- **#17667**: Base-conflict pass posts the same changes-requested notice four times per conflict
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky
-- **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
 - **#17848**: Seat reclaim skips a whole seat when one checkout under work/ has no identity record
-- **#17857**: Ratification gate: accept a market verdict of not-applicable when a PR changes nothing a buyer could see
+- **#17858**: Ratification: let each reviewer post as its own GitHub App, and accept that review at the gate
 - **#17863**: Doctor cycle grant: do not spend it when a daemon roll interrupts the pass
-- **#17868**: accounts session recover: one failing clone hides every other clone's report and is not named
-- **#17872**: judge: remove judge-rebase.md and link judge.md to the judge-reference section
-- **#17874**: champion: shrink champion-pr-merge.md (1 of 19)
-- **#17896**: The resync waiver and the Doctor classifier do not vouch for a retired generated references/ page
-- **#17904**: test flake: three guard_shadow_hook tests fail together on Rust Integration Tests (3/3)
-- **#17906**: bench: Codex trials resolve loom-daemon to the host binary, not the mock, so judge_targeted_verdict/stock is a coin flip
-- **#17911**: Flaky parity test: guards status compares a live free_gb reading across two processes
-- **#17913**: ci flake: Rust Unit Tests shards killed by a runner shutdown (exit 143) in Compile unit tests (no run)
+- **#17877**: champion: shrink champion-reference.md (4 of 19)
+- **#17917**: guard-destructive-generic.sh: a write redirected through a directory symlink inside the pinned worktree lands in the main checkout and is allowed (printf x > escape-link/f allows) (worktree confinement)
+- **#17950**: Merge guard recommends merge-pr.sh for repos where merge-pr.sh always refuses
+- **#17962**: resync: a consumer file that only quotes the loom-managed-skill marker is deleted as a retired generated skill file
+- **#17963**: dispatch: an item that needs a host credential should not go to a seat container that lacks it
+- **#17974**: fleet-sync: a W0 resync leaves a stale requires_daemon on the workspace, so a too-old daemon is dispatched into it
+- **#17984**: An agent killing its own orphan's parent stops the user manager and every job on the host
+- **#17987**: resync scope recipe can report clean from a partial changed-file listing
+- **#17997**: Seat reclaim can remove the object store a bare repository under work/ borrows
+- **#18013**: A released critical-file hold never leads to a merge in repositories without a merge queue
+- **#18014**: Stranded-resync alert stays critical after the resync pull request merges
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#17900**: fix: name the clone accounts session recover could not read, and report the rest *(held)*
+- **#18002**: feat: ratification keys post as their own GitHub Apps and the gate counts those reviews (#17858)
+- **#18008**: build(deps): bump the github-actions group across 1 directory with 2 updates
+- **#18009**: ci: name the peak swap and process RSS in the unit-test compile summary (#17913)
+- **#18010**: build(deps): bump the cargo-minor-patch group across 1 directory with 6 updates
+- **#18011**: build(deps): bump rusqlite from 0.43.0 to 0.44.0
+- **#18015**: fix(fleet-sync): end a stranded-resync alert once its pull request merges
 
 ## Approved (Awaiting Merge)
 
-PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
+PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
-- **#17200**: fix: wire pinned hooks into the resync settings.json waiver proof — closes #17157 *(held: champion merge-risk hold)*
-- **#17683**: feat: free idle Cargo output in a seat checkout's own target/ — closes #17678 *(held: champion merge-risk hold)*
 - **#17700**: feat(merge): enforce the protected-file rule in merge-pr.sh and the merge queue — closes #17672 *(held: champion merge-risk hold)*
-- **#17826**: ci(daily): one --all-features build serves the Full Suite, with the full run last and headroom in the log *(held: champion critical-file hold)*
-- **#17867**: fix: restore a Doctor grant once after an interrupted daemon roll — closes #17863 *(held: champion merge-risk hold)*
-- **#17905**: test(guard): run a guard child again while the deadline ends it — closes #17904
-- **#17907**: judge: remove judge-rebase.md, a second pointer to judge-reference's conflict-only section (#17872) — closes #17872
-- **#17908**: fix(resync): vouch for a retired generated skill page in the waiver and Doctor classifier — closes #17896
-- **#17909**: champion: shrink champion-pr-merge.md, history and restated code to docs (#17874) — closes #17874
-- **#17910**: bench: keep the mock forge first on PATH in a Codex login shell — closes #17906
-- **#17912**: test(loom-tools): pin the scratch reading in the guards status parity check (#17911) — closes #17911
+- **#17995**: fix(resync): read dirty from a partial changed-file listing — closes #17987 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -193,8 +190,8 @@ Issues carrying `loom:curated`.
 - **#17130**: guard-destructive-generic.sh: a lifecycle command behind sudo with flags (sudo -n halt), a bare assignment (X=1 halt) or a prefix word (command halt) is not denied, and the same words hide the systemctl / ssh-cat / printenv asks (lifecycle) *(curated)* *(held)*
 - **#17135**: guard-destructive-generic.sh: systemctl_ask_reason reads the comment-stripped buffer, not the heredoc-masked one, so inert prose that starts with systemctl restart|stop|disable asks (the #5216 false positive, left on this one site) (systemctl ask) *(curated)* *(held)*
 - **#17149**: guard-destructive-generic.sh: the primary-checkout mutation guard still allows a commit into the primary checkout through git -C "$DIR", a cd behind a redirection, pushd, and a launcher operand it cannot place (found while building #17094) *(curated)* *(held)*
-- **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook *(curated)*
 - **#17161**: guard-destructive-generic.sh: the git / gh command word and the git subcommand are compared by their bytes in the primary-checkout mutation guard (g''it commit -m z, "git" commit -m z, git "commit" -m z allow in a primary checkout) *(curated)* *(held)*
+- **#17242**: Guard switch-over: make the Rust guard authoritative after the shadow soak, then delete the bash guard (#17177) *(curated)* *(held)*
 - **#17261**: guard-destructive-generic.sh: sed in-place is recognised only as -i or a token starting with -i, so sed --in-place and sed -si on a main-checkout file allow (worktree confinement) *(curated)* *(held)*
 - **#17287**: guard-destructive-generic.sh: a cd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) cd MAIN; echo hi > f;; esac allows) (worktree confinement) *(curated)* *(held)*
 - **#17300**: write confinement: a cp/mv inside a `case` pattern body is never judged *(curated)* *(held)*
@@ -208,22 +205,31 @@ Issues carrying `loom:curated`.
 - **#17667**: Base-conflict pass posts the same changes-requested notice four times per conflict *(curated)*
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky *(curated)*
 - **#17673**: seat-reclaim: prune the uv cache on idle seats (split from #17446) *(curated)* *(held)*
-- **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/ *(curated)*
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict *(curated)*
 - **#17786**: Role-prompt benchmark: after the Codex weekly reset, resume the full batch once to measure its 97 void trials *(curated)* *(held)*
 - **#17837**: Judge: 37 Claude steps in 24 h still exit cleanly without an outcome line *(curated)* *(held)*
 - **#17848**: Seat reclaim skips a whole seat when one checkout under work/ has no identity record *(curated)*
-- **#17857**: Ratification gate: accept a market verdict of not-applicable when a PR changes nothing a buyer could see *(curated)*
-- **#17858**: Ratification: let each reviewer post as its own GitHub App, and accept that review at the gate *(curated)* *(held)*
+- **#17858**: Ratification: let each reviewer post as its own GitHub App, and accept that review at the gate *(curated)*
 - **#17863**: Doctor cycle grant: do not spend it when a daemon roll interrupts the pass *(curated)*
-- **#17868**: accounts session recover: one failing clone hides every other clone's report and is not named *(curated)*
-- **#17872**: judge: remove judge-rebase.md and link judge.md to the judge-reference section *(curated)*
-- **#17874**: champion: shrink champion-pr-merge.md (1 of 19) *(curated)*
-- **#17896**: The resync waiver and the Doctor classifier do not vouch for a retired generated references/ page *(curated)*
-- **#17904**: test flake: three guard_shadow_hook tests fail together on Rust Integration Tests (3/3) *(curated)*
-- **#17906**: bench: Codex trials resolve loom-daemon to the host binary, not the mock, so judge_targeted_verdict/stock is a coin flip *(curated)*
-- **#17911**: Flaky parity test: guards status compares a live free_gb reading across two processes *(curated)*
-- **#17913**: ci flake: Rust Unit Tests shards killed by a runner shutdown (exit 143) in Compile unit tests (no run) *(curated)*
+- **#17877**: champion: shrink champion-reference.md (4 of 19) *(curated)*
+- **#17913**: ci flake: Rust Unit Tests shards killed by a runner shutdown (exit 143) in Compile unit tests (no run) *(curated)* *(held)*
+- **#17917**: guard-destructive-generic.sh: a write redirected through a directory symlink inside the pinned worktree lands in the main checkout and is allowed (printf x > escape-link/f allows) (worktree confinement) *(curated)*
+- **#17922**: guard-destructive-generic.sh: a symlink staged in the SAME command as the write is not seen (ln -s ../../.. esc && printf x > esc/f allows) (follow-up to #17917) *(curated)* *(held)*
+- **#17923**: Two hosts can post duplicate base-conflict flags when ref creation is denied *(curated)* *(held)*
+- **#17950**: Merge guard recommends merge-pr.sh for repos where merge-pr.sh always refuses *(curated)*
+- **#17962**: resync: a consumer file that only quotes the loom-managed-skill marker is deleted as a retired generated skill file *(curated)*
+- **#17963**: dispatch: an item that needs a host credential should not go to a seat container that lacks it *(curated)*
+- **#17964**: [ci-daily] Full Suite (clean, unpartitioned) *(curated)*
+- **#17973**: guard: fallback merge grep misses a repo flag placed before the pr subcommand *(curated)* *(held)*
+- **#17974**: fleet-sync: a W0 resync leaves a stale requires_daemon on the workspace, so a too-old daemon is dispatched into it *(curated)*
+- **#17984**: An agent killing its own orphan's parent stops the user manager and every job on the host *(curated)*
+- **#17987**: resync scope recipe can report clean from a partial changed-file listing *(curated)*
+- **#17989**: Isolate the OpenCode observer test from the invoking worker’s forge gateway *(curated)* *(held)*
+- **#17994**: Conflict pass: recheck the PR before a retried write *(curated)* *(held)*
+- **#17997**: Seat reclaim can remove the object store a bare repository under work/ borrows *(curated)*
+- **#18005**: Review a pull request even when its linked issue is held for the operator; keep the merge held *(curated)*
+- **#18013**: A released critical-file hold never leads to a merge in repositories without a merge queue *(curated)*
+- **#18014**: Stranded-resync alert stays critical after the resync pull request merges *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -243,15 +249,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 6 |
-| Very important | 2 |
-| Important | 21 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 17 |
-| Held, no other bucket | 38 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 12 |
-| Curated | 109 |
+| Operator merge-risk holds | 3 |
+| Very important | 5 |
+| Important | 20 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| In Progress (`loom:building`) | 18 |
+| Held, no other bucket | 46 |
+| PRs awaiting review | 6 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 118 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
