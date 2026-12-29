@@ -84,7 +84,7 @@ fn gateway_changes_still_demand_a_restart() {
     let after =
         json!({"forge": {"gateway": {"region": "us-west-2"}, "writeWorker": {"enabled": true}}});
     for (before, restart_path) in [
-        (json!({}), "forge.gateway"),
+        (json!({}), "forge.gateway.region"),
         (json!({"forge": {"gateway": {"region": "us-east-1"}}}), "forge.gateway.region"),
     ] {
         put(dir.path(), "defaults.json", &before);
@@ -92,6 +92,23 @@ fn gateway_changes_still_demand_a_restart() {
         put(dir.path(), "defaults.json", &after);
         let demand = compare(&boot, None, Utc::now()).unwrap();
         assert_eq!(demand.paths, [restart_path]);
+    }
+}
+
+#[test]
+fn live_keys_in_an_added_or_removed_block_do_not_demand_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    for block in [
+        json!({"fleet": {"captain": "host-x"}}),
+        json!({"forge": {"mirror": {"discovery": true}}}),
+        json!({"autonomous": {"workFinder": {"tickDeadlineSecs": 30}}}),
+    ] {
+        for (before, after) in [(&json!({}), &block), (&block, &json!({}))] {
+            put(dir.path(), "defaults.json", before);
+            let boot = BootSnapshot::take(files(dir.path()));
+            put(dir.path(), "defaults.json", after);
+            assert_eq!(compare(&boot, None, Utc::now()), None, "{before} -> {after}");
+        }
     }
 }
 
