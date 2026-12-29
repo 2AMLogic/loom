@@ -169,6 +169,9 @@ eq "complete read, only closed children: releases" \
 # The failed list reads hide open child #103, leaving open=0 closed=2.
 eq "failed list reads, only closed children seen: keeps blocking" \
     "$(classify FAIL_LIST=1)" "blocked-in-progress"
+# The weak search (d) claims no containment, so its truncation never blocks.
+eq "full weak-reference page, containment read in full: releases" \
+    "$(classify EMPTY_CONTAINMENT=1 BIG_PAGE_D=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "epic-complete-unpromoted"
 
 echo "Test 3: long task list is not truncated silently"
 read -r _ _ complete _ <<<"$(run BIG_TASKLIST=1)"
