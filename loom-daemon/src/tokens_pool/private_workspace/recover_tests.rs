@@ -6033,10 +6033,22 @@ fn prepared_seats(env: &Env) -> Vec<&'static str> {
         .collect()
 }
 
+/// [`remembering_walk`] with every seat's dirty-clone record dropped first,
+/// for the tests of what one walk does on its own.
+fn contained_walk(
+    env: &Env,
+    refusals: &[(&str, &str)],
+) -> (Result<Option<dispatch::Selection>>, Vec<&'static str>) {
+    for seat in std::fs::read_dir(env.dir.parent().unwrap()).unwrap() {
+        dirty_seats::forget_all(&seat.unwrap().path());
+    }
+    remembering_walk(env, refusals)
+}
+
 /// One contained walk in which each seat of `refusals` refuses preparation
 /// with its text. Returns the walk's result and the seats it prepared. The
 /// selector's rotation is reset first, so every walk offers one same order.
-fn contained_walk(
+fn remembering_walk(
     env: &Env,
     refusals: &[(&str, &str)],
 ) -> (Result<Option<dispatch::Selection>>, Vec<&'static str>) {
@@ -9197,4 +9209,263 @@ mod image_roll_records {
             .collect();
         assert_eq!(reasons, ["interrupted_restored", "image_roll"]);
     }
+}
+
+// ---------------------------------------------------------------------------
+// #18060: a seat that refused a repository's clone as dirty is offered it only
+// after every other seat.
+// ---------------------------------------------------------------------------
+
+const DIRTY: &str = "seat_dirty: private clone/worktree is dirty";
+const WALK_REPOSITORY: &str = "https://forge.example/a/b";
+
+/// Three idle seats in the order a walk offers them, nothing remembered.
+macro_rules! three_seat_walk {
+    ($env:ident, $dirs:ident, $order:ident) => {
+        let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+        let _runtime_env = walk_runtime_env();
+        let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+        let $env = setup();
+        let $dirs = walk_env(&$env, 3);
+        let (_tokens_dir, _tokens) = token_pool();
+        let $order = walk_order(&$env, &WALK_SEATS[..3]);
+        for dir in $dirs.values() {
+            dirty_seats::forget_all(dir);
+        }
+    };
+}
+
+/// Release a walk's winner, and wait until its lease is free again.
+fn release_winner(
+    result: Result<Option<dispatch::Selection>>,
+    dirs: &BTreeMap<&'static str, PathBuf>,
+) -> String {
+    let selection = result.unwrap().expect("a seat is selected");
+    let name = selection.name.clone();
+    drop(selection);
+    drop(super::tests::reacquire(&dirs[name.as_str()]));
+    name
+}
+
+fn remembered(dirs: &BTreeMap<&'static str, PathBuf>, seat: &str) -> bool {
+    dirty_seats::remembered(&dirs[seat], WALK_REPOSITORY)
+}
+
+fn skip_lines(logs: &[(log::Level, String)]) -> Vec<&str> {
+    logs.iter()
+        .filter(|(_, line)| line.contains("remembered dirty"))
+        .map(|(_, line)| line.as_str())
+        .collect()
+}
+
+#[test]
+#[serial]
+fn a_seat_that_was_dirty_is_not_prepared_again_while_another_can_serve() {
+    three_seat_walk!(env, dirs, order);
+    let (result, tried) = remembering_walk(&env, &[(order[0], DIRTY)]);
+    assert_eq!(release_winner(result, &dirs), order[1]);
+    assert_eq!(tried, order[..2]);
+    assert!(remembered(&dirs, order[0]));
+
+    let mut walk = None;
+    let logs = crate::test_log_capture::capture_logs(|| walk = Some(remembering_walk(&env, &[])));
+    let (result, tried) = walk.unwrap();
+    assert_eq!(release_winner(result, &dirs), order[1], "{} ranks ahead", order[0]);
+    assert_eq!(tried, [order[1]]);
+    assert_eq!(
+        skip_lines(&logs),
+        [format!(
+            "Codex seat walk for {WALK_REPOSITORY}: skipped 1 seat(s) remembered dirty: {} \
+             (#18060)",
+            order[0]
+        )]
+    );
+
+    // The memory is of one repository: for another, the seat keeps its place.
+    dirty_seats::forget_all(&dirs[order[0]]);
+    dirty_seats::remember(&dirs[order[0]], "https://forge.example/a/other");
+    let (result, tried) = remembering_walk(&env, &[]);
+    assert_eq!(release_winner(result, &dirs), order[0]);
+    assert_eq!(tried, [order[0]]);
+}
+
+#[test]
+#[serial]
+fn remembered_seats_are_still_tried_when_no_other_seat_can_be_prepared() {
+    three_seat_walk!(env, dirs, order);
+    let all: Vec<_> = order.iter().map(|name| (*name, DIRTY)).collect();
+    assert!(remembering_walk(&env, &all).0.is_err());
+    assert!(order.iter().all(|seat| remembered(&dirs, seat)));
+
+    // Every seat remembered and still dirty: each is asked and named.
+    let mut walk = None;
+    let logs = crate::test_log_capture::capture_logs(|| walk = Some(remembering_walk(&env, &all)));
+    let (result, mut tried) = walk.unwrap();
+    // The second pass offers them in whatever rotation the selector is on.
+    tried.sort_unstable();
+    let mut seats = order.clone();
+    seats.sort_unstable();
+    assert_eq!(tried, seats);
+    assert_eq!(skip_lines(&logs), Vec::<&str>::new(), "nothing went untried");
+    let error = result.err().unwrap();
+    assert!(
+        !error
+            .downcast_ref::<dispatch::NoEligibleSeat>()
+            .unwrap()
+            .all_busy
+    );
+    let text = error.to_string();
+    assert!(
+        text.starts_with("no eligible seat could be prepared (3 of 3 eligible seats idle): "),
+        "{text}"
+    );
+
+    // One of them is clean by now: it is admitted, and forgotten.
+    let (result, tried) = remembering_walk(&env, &all[..2]);
+    assert_eq!(release_winner(result, &dirs), order[2]);
+    assert_eq!(tried.last(), Some(&order[2]));
+    assert!(!remembered(&dirs, order[2]));
+    assert!(remembered(&dirs, order[0]));
+}
+
+#[test]
+#[serial]
+fn a_remembered_seat_is_reported_busy_only_when_it_is() {
+    three_seat_walk!(env, dirs, order);
+    dirty_seats::remember(&dirs[order[0]], WALK_REPOSITORY);
+    let others: Vec<_> = order[1..]
+        .iter()
+        .map(|name| lease::Lease::acquire(&dirs[name]).unwrap())
+        .collect();
+
+    // Both other seats busy: the remembered one is idle and is admitted.
+    let (result, tried) = remembering_walk(&env, &[]);
+    assert_eq!(release_winner(result, &dirs), order[0]);
+    assert_eq!(tried, [order[0]]);
+
+    // Still dirty: it is a failure of an idle seat, not a busy pool.
+    dirty_seats::remember(&dirs[order[0]], WALK_REPOSITORY);
+    let error = remembering_walk(&env, &[(order[0], DIRTY)])
+        .0
+        .err()
+        .unwrap();
+    assert!(
+        !error
+            .downcast_ref::<dispatch::NoEligibleSeat>()
+            .unwrap()
+            .all_busy
+    );
+    let text = error.to_string();
+    assert!(text.contains("1 of 3 eligible seats idle"), "{text}");
+    assert!(text.contains(&format!("{} failed: ", order[0])), "{text}");
+
+    let held_first = super::tests::reacquire(&dirs[order[0]]);
+    let error = remembering_walk(&env, &[]).0.err().unwrap();
+    assert!(
+        error
+            .downcast_ref::<dispatch::NoEligibleSeat>()
+            .unwrap()
+            .all_busy
+    );
+    drop((others, held_first));
+}
+
+#[test]
+#[serial]
+fn only_a_dirty_refusal_is_remembered() {
+    three_seat_walk!(env, dirs, order);
+    let held = lease::Lease::acquire(&dirs[order[0]]).unwrap();
+    let (result, _) = remembering_walk(&env, &[(order[1], FETCH_FAILED)]);
+    assert_eq!(release_winner(result, &dirs), order[2]);
+    drop(held);
+    assert!(order.iter().all(|seat| !remembered(&dirs, seat)));
+}
+
+#[test]
+#[serial]
+fn a_remembered_seat_returns_to_its_order_on_expiry_or_when_its_job_ends() {
+    three_seat_walk!(env, dirs, order);
+    let first = &dirs[order[0]];
+    let first_is_offered_first = || {
+        let (result, tried) = remembering_walk(&env, &[]);
+        assert_eq!(release_winner(result, &dirs), order[0]);
+        assert_eq!(tried, [order[0]]);
+        assert!(!remembered(&dirs, order[0]));
+    };
+
+    let stale = std::time::SystemTime::now() - dirty_seats::RETRY_AFTER;
+    dirty_seats::remember_at(first, WALK_REPOSITORY, stale);
+    first_is_offered_first();
+
+    // A job that ran on the seat for the repository ends.
+    dirty_seats::remember(first, WALK_REPOSITORY);
+    let lease = super::tests::reacquire(first);
+    lease.begin(&stale_job(CONTAINER_ID)).unwrap();
+    lease.finish().unwrap();
+    drop(lease);
+    assert!(!remembered(&dirs, order[0]));
+    first_is_offered_first();
+
+    // The job a refused preparation left behind never ran: retiring it, as
+    // the seat's next admission or maintenance pass does, changes nothing.
+    dirty_seats::remember(first, WALK_REPOSITORY);
+    let lease = super::tests::reacquire(first);
+    let mut unprepared = stale_job(CONTAINER_ID);
+    unprepared.base_revision = String::new();
+    lease.begin(&unprepared).unwrap();
+    lease.finish().unwrap();
+    drop(lease);
+    assert!(remembered(&dirs, order[0]));
+}
+
+/// A named or pinned account never walks, so the memory does not move it.
+#[test]
+#[serial]
+fn a_pinned_seat_is_prepared_although_remembered() {
+    three_seat_walk!(env, dirs, order);
+    dirty_seats::remember(&dirs[order[0]], WALK_REPOSITORY);
+    let _pin = crate::env_test_support::EnvGuard::set("LOOM_CODEX_PROFILE", order[0]);
+    let (result, tried) = remembering_walk(&env, &[]);
+    assert_eq!(release_winner(result, &dirs), order[0]);
+    assert_eq!(tried, [order[0]]);
+}
+
+#[test]
+#[serial]
+fn a_recovery_that_changes_the_clone_forgets_its_refusal() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let repository = env.config.repository.clone();
+    dirty_seats::remember(&env.dir, &repository);
+
+    recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert!(dirty_seats::remembered(&env.dir, &repository), "a listing changes nothing");
+
+    recover_session(env.workspace.path(), "alice", RecoverAction::Discard, Some(7), &[])
+        .unwrap_err();
+    assert!(dirty_seats::remembered(&env.dir, &repository), "nothing was discarded");
+
+    let discarded = json!({
+        "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+        "outcome": {
+            "repository": repository, "cloned": true, "branches": [], "published": [],
+            "discarded": ["feature/issue-7"], "ignored": [], "detached": []
+        }
+    });
+    env.with(|e| e.recover_response = Some(discarded.to_string()));
+    recover_session(env.workspace.path(), "alice", RecoverAction::Discard, Some(7), &[]).unwrap();
+    assert!(!dirty_seats::remembered(&env.dir, &repository));
+}
+
+#[test]
+fn a_maintenance_turn_that_removed_something_forgets_the_seats_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    dirty_seats::remember(dir.path(), WALK_REPOSITORY);
+    let mut outcome = super::seat_reclaim::SeatReclaimOutcome::default();
+    dirty_seats::maintained(dir.path(), &outcome);
+    assert!(dirty_seats::remembered(dir.path(), WALK_REPOSITORY));
+    outcome.worktrees_removed = 1;
+    dirty_seats::maintained(dir.path(), &outcome);
+    assert!(!dirty_seats::remembered(dir.path(), WALK_REPOSITORY));
 }
