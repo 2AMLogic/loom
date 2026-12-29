@@ -179,7 +179,7 @@ pub(crate) fn asker_dependent_path(path: &str) -> bool {
 
 /// `owner/repo` from a `[HOST/]OWNER/REPO` value, when the host (if any) is
 /// github.com and the value is not a URL.
-fn github_nwo(value: &str) -> Option<String> {
+pub(crate) fn github_nwo(value: &str) -> Option<String> {
     let v = value.trim();
     if v.contains("://") || v.contains(':') || v.contains(char::is_whitespace) {
         return None;

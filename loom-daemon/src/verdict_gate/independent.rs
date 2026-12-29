@@ -795,6 +795,10 @@ pub(crate) struct ProtectedSecondReview<'a> {
     pub for_runtime: Option<&'a str>,
     /// Configured `rework.reviewThrashHeads` cap (`0` disables thrash stop).
     pub thrash_heads: usize,
+    /// What the Doctor-stop check reads when App reviews count
+    /// ([`crate::role_runner::ratification_policy::stop_history`]); `None`
+    /// reads the comments.
+    pub stop_history: Option<&'a [Value]>,
 }
 
 /// Cheap pre-check from live labels alone (no head, comment or pull reads): an
@@ -911,7 +915,8 @@ pub(crate) fn protected_second_review(
     if !same_sha(&waiting_head, head) {
         return noop("stale-hold-head: the waiting protected hold recorded another head");
     }
-    if doctor_stopped(&bodies, req.thrash_heads) {
+    let stop_bodies = req.stop_history.map(crate::comment_trust::records::bodies);
+    if doctor_stopped(stop_bodies.as_ref().unwrap_or(&bodies), req.thrash_heads) {
         return noop("doctor-stopped: hold is doctor-cycle-capped or review-thrash-stopped");
     }
     let Some(wanted) = second_review_wanted(comments, head) else {

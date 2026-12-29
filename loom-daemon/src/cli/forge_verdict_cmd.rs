@@ -732,7 +732,19 @@ pub(crate) fn verdict_proof(
         }
     };
     let repo = repo.as_str();
-    let root = super::forge_identity_cmd::workspace();
+    let mut root = super::forge_identity_cmd::workspace();
+    // #17858: the proof weighs App reviews under the policy and trust of the
+    // repository that supplied the PR, never the invoking checkout's.
+    if protected_second_review {
+        root = crate::role_runner::ratification_policy::target_workspace(&root, repo)
+            .unwrap_or_else(|why| {
+                println!(
+                    "{} UNREAD pr={pr} the review policy could not be read: {why:#}",
+                    gate::independent::PROOF_SENTINEL
+                );
+                std::process::exit(1)
+            });
+    }
     // Gitea exposes the early labels on its issue row. Keep that snapshot so
     // a later count check can reuse it; other paths only fetch it on demand.
     let issue = std::cell::LazyCell::new(|| read_proof_issue(repo, pr, &root));
@@ -779,8 +791,20 @@ pub(crate) fn verdict_proof(
             && comments
                 .as_deref()
                 .is_some_and(super::pr_lease::owns_judge_lease);
+        let stop_history = comments.as_deref().map(|comments| {
+            crate::role_runner::ratification_policy::stop_history(&root, repo, pr, comments)
+        });
+        if let Some(Err(why)) = &stop_history {
+            println!(
+                "{} UNREAD pr={pr} the key review history could not be read: {why:#}",
+                gate::independent::PROOF_SENTINEL
+            );
+            std::process::exit(1)
+        }
+        let stop_history = stop_history.and_then(Result::ok).flatten();
         gate::independent::protected_second_review(
             &gate::independent::ProtectedSecondReview {
+                stop_history: stop_history.as_deref(),
                 repo,
                 pr,
                 pr_state: pull
@@ -1528,7 +1552,21 @@ pub(crate) fn doctor_handback(
             std::process::exit(hb::EXIT_FAILED)
         }
     };
-    let root = super::forge_identity_cmd::workspace();
+    let invoking = super::forge_identity_cmd::workspace();
+    let root = crate::role_runner::ratification_policy::target_workspace(&invoking, &repo)
+        .unwrap_or_else(|why| {
+            println!("{} FAILED the review workspace could not be resolved: {why:#}", hb::SENTINEL);
+            std::process::exit(hb::EXIT_FAILED)
+        });
+    if root != invoking {
+        // The target checkout can select a different writer credential.
+        if let crate::write_scope::Verdict::Deny(why) =
+            crate::write_scope::may_write_from(&root, Some(&repo))
+        {
+            println!("{} FAILED may not write from the review workspace: {why}", hb::SENTINEL);
+            std::process::exit(hb::EXIT_FAILED);
+        }
+    }
     install_termination_release();
     arm_deadline_watchdog(deadline_secs);
     let outcome = handback_under_lock(

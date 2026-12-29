@@ -62,6 +62,7 @@ impl Forge for Fixture {
             trusted: self.trusted.clone(),
             can_act: self.owner == (mode == Mode::Doctor),
             thrash_heads: champion_hold::review_thrash::DEFAULT_HEADS,
+            stop_history: None,
         })
     }
 

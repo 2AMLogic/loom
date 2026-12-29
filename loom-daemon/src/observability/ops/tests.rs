@@ -1132,6 +1132,10 @@ fn gateway_collector_keeps_every_ops_label_and_span_attribute() {
     for key in crate::role_runner::ratification_lane::DECISION_SPAN_KEYS {
         assert!(span.contains(key), "collector span keep_keys lacks {key}");
     }
+    // #17858: the form a key's review was posted in rides the key span.
+    for key in crate::role_runner::ratification_lane::KEY_SPAN_KEYS {
+        assert!(span.contains(key), "collector span keep_keys lacks {key}");
+    }
 }
 
 /// #17720: the session image signals' label keys — the two image versions

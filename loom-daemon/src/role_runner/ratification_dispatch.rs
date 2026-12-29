@@ -170,6 +170,10 @@ pub struct Dispatched {
     /// before the check ran — no class is invented for it.
     pub ee_rubric: Option<RubricFound>,
     pub market_rubric: Option<RubricFound>,
+    /// The execution identity of each key's own session, when the runner
+    /// traced it.
+    pub ee_session: Option<String>,
+    pub market_session: Option<String>,
 }
 
 impl Dispatched {
@@ -208,6 +212,15 @@ impl Dispatched {
 }
 
 impl Dispatched {
+    /// The execution identity of `key`'s session, if known.
+    #[must_use]
+    pub fn session(&self, key: Key) -> Option<&str> {
+        match key {
+            Key::Ee => self.ee_session.as_deref(),
+            Key::Market => self.market_session.as_deref(),
+        }
+    }
+
     /// The session output captured for `key`, if any.
     #[must_use]
     pub fn output(&self, key: Key) -> Option<&str> {
@@ -661,6 +674,11 @@ impl ReviewTarget<'_> {
                 crate::observability::lifecycle::usage_owed::note();
                 let outcome = runner.invoke(role_name(key), &prompt);
                 crate::observability::lifecycle::usage_owed::take();
+                let session = runner.trace_context().map(|trace| trace.execution);
+                match key {
+                    Key::Ee => result.ee_session = session,
+                    Key::Market => result.market_session = session,
+                }
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
                 // #15911: and close the session's telemetry now, for the same reason.

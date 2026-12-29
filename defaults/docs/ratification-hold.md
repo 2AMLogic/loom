@@ -106,6 +106,17 @@ also hold. An edit to the marker or a continuation that changes the effective
 EE classification wakes Champion at the same head
 ([`ratification-lane.md` § A market `not-applicable`](ratification-lane.md#a-market-not-applicable-17857)).
 
+A key's word may arrive as a **formal review from the key's own GitHub App**
+(#17858) when the workspace sets `ratificationLane.reviewApps`: the verb, the
+gather's hold stamp and the review-thrash bound read it through the same
+resolution as the gate, so an ee `request-changes` delivered as the ee App's
+review routes to Doctor exactly as a comment marker does, and a key that lands
+as an App's review where a comment's stood changes the stamp and wakes
+Champion. The verb reads the PR's formal reviews only under that setting, and
+an unreadable review history leaves both keys `unreadable` — the hold stands
+and nothing routes
+([`ratification-lane.md` § Review Apps](ratification-lane.md#review-apps-17858)).
+
 ## The ee key's rejection goes to Doctor (#16715)
 
 Two gaps in how a held ratification PR reached the operator, both in the

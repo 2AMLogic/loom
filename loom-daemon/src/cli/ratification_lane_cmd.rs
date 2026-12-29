@@ -54,8 +54,9 @@ use crate::role_runner::ratification_attempts::{
 };
 use crate::role_runner::ratification_gate::{evaluate_gate, GateVerdict, WaitingOn};
 use crate::role_runner::ratification_lane::{
-    decide_with_thread, resolve_status, Config, Decision, GhPrSource, HeadThread, Key, KeyStatus,
-    LaneStatus, MarkerComment, MarkerLink, Outcome, PrRecord, PrSource, WithheldClass,
+    decide_with_thread, resolve_status_in_forms, reviews_for, Config, Decision, Form, GhPrSource,
+    HeadThread, Key, KeyStatus, LaneStatus, MarkerComment, MarkerForm, MarkerLink, Outcome,
+    PrRecord, PrSource, ReviewApps, WithheldClass,
 };
 use crate::role_runner::ratification_settled::PrAt;
 
@@ -363,10 +364,17 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
         .marker_comments(pr)
         .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
     let path = ledger_path(root);
-    let local = workspace.is_some().then(|| LocalLane {
-        config: Config::from_effective(&crate::config_resolver::resolve_effective_config(root)),
-        ledger: crate::role_runner::ratification_attempts::load(&path),
-    });
+    let local = workspace
+        .is_some()
+        .then(|| {
+            let effective = crate::config_resolver::resolve_effective_config(root);
+            Ok::<_, anyhow::Error>(LocalLane {
+                config: Config::from_effective(&effective),
+                apps: crate::role_runner::ratification_policy::load(root)?,
+                ledger: crate::role_runner::ratification_attempts::load(&path),
+            })
+        })
+        .transpose()?;
     let view = AttemptsView {
         path: &path,
         nwo,
@@ -377,23 +385,40 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
             &crate::role_runner::ratification_kept::kept_path(&path),
         ),
     };
-    Ok(report_text(&record, &comments, local.as_ref(), &source, &view))
+    report_text(&record, &comments, local.as_ref(), &source, &view)
 }
 
 struct LocalLane {
     config: Config,
+    /// Which forms of a key's review count here (#17858), read whether or
+    /// not the lane itself is enabled in this workspace: the report shows
+    /// the gate a fleet's hold reads, wherever its lane ticks.
+    apps: ReviewApps,
     ledger: Result<Ledger, String>,
 }
 
 /// The report's text from what its reads found; `view` names the PR.
+///
+/// Under a workspace that counts App reviews (#17858) the PR's formal
+/// review history is read beside the comments — through the same
+/// [`resolve_status_in_forms`] the gate and the lane use — and the report
+/// says so; without the setting no review history is read. An unreadable
+/// one is an error, never a gate computed blind.
 fn report_text(
     record: &PrRecord,
     comments: &[MarkerComment],
     local: Option<&LocalLane>,
     source: &dyn PrSource,
     view: &AttemptsView<'_>,
-) -> String {
-    let status = resolve_status(&record.head_sha, view.nwo, view.pr, comments);
+) -> Result<String> {
+    let comments_only = ReviewApps::default();
+    let apps = local.map_or(&comments_only, |lane| &lane.apps);
+    let reviews = reviews_for(apps, source, view.pr).map_err(|why| {
+        anyhow!("{}#{}: formal reviews could not be read: {why}", view.nwo, view.pr)
+    })?;
+    let status =
+        resolve_status_in_forms(apps, &record.head_sha, view.nwo, view.pr, comments, Ok(&reviews))
+            .map_err(|why| anyhow!("{}#{}: {why}", view.nwo, view.pr))?;
     let gate = evaluate_gate(&status);
     let requests = crate::role_runner::ratification_request::read(
         comments
@@ -406,19 +431,36 @@ fn report_text(
     out.push_str(&format!("Reviewed head: {}\n", status.head_sha));
     out.push_str(&format!("PR author: {}\n", author_label(&record.author)));
     if local.is_none() {
-        out.push_str("Target workspace unavailable. Marker and gate rows use repository author associations and the default fleet Apps.\n");
+        out.push_str("Target workspace unavailable. Marker rows use repository author associations and the default fleet Apps.\n");
+    } else if apps.reads_reviews() {
+        out.push_str(&format!(
+            "Keys counted from: {}.\n",
+            match apps.form {
+                Form::Comments => unreachable!("guarded by reads_reviews"),
+                Form::Either => "comment markers or App reviews (reviewApps.counts=either)",
+                Form::Reviews =>
+                    "App reviews only (reviewApps.counts=reviews); comment markers do not count",
+            }
+        ));
     }
-    out.push_str(&key_row(&status.ee));
+    out.push_str(&key_row(&status.ee, apps.form));
     if let Some(line) = no_verdict_line(comments, &status, Key::Ee) {
         out.push_str(&line);
     }
     out.push('\n');
-    out.push_str(&key_row(&status.market));
+    out.push_str(&key_row(&status.market, apps.form));
     if let Some(line) = no_verdict_line(comments, &status, Key::Market) {
         out.push_str(&line);
     }
     out.push('\n');
-    out.push_str(&verdict_row(&gate, &status));
+    if local.is_some() {
+        out.push_str(&verdict_row(&gate, &status));
+    } else {
+        out.push_str(
+            "GATE: UNKNOWN — the repository's review policy cannot be read from here; run \
+             status in its workspace.",
+        );
+    }
     out.push('\n');
     if !gate.passes() {
         if record.state.as_deref() != Some("open") {
@@ -461,7 +503,7 @@ fn report_text(
         out.push_str("Attempts on this host: target workspace ledger unavailable.");
     }
     out.push('\n');
-    out
+    Ok(out)
 }
 
 /// The indented line under `key`'s row when a review of that key at the
@@ -840,15 +882,29 @@ fn attempts_block(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> String
 /// One key's block: the effective link (or the explicit missing-key line)
 /// with the marker's verdict and reviewer when it carries them, then one
 /// indented line per superseded duplicate.
-fn key_row(k: &KeyStatus) -> String {
+/// A key's row. The form is named when the key was read from an App review
+/// (#17858): a comment marker is the long-standing shape and reads as
+/// before. In App-only mode a missing key says why a comment marker on the
+/// thread does not count.
+fn key_row(k: &KeyStatus, form: Form) -> String {
+    let shape = |m: &MarkerLink| match m.form {
+        MarkerForm::Comment => m.format.label().to_string(),
+        MarkerForm::Review => format!("{}, {}", m.format.label(), m.form.label()),
+    };
     let mut out = match &k.effective {
         Some(m) => format!(
             "{}: effective {} {} ({}){}",
             k.key.wire(),
             stamp(m),
             m.url,
-            m.format.label(),
+            shape(m),
             marker_fields(m)
+        ),
+        None if form == Form::Reviews => format!(
+            "{}: MISSING — no qualifying {} App review names this head; comment markers do not \
+             count (reviewApps.counts=reviews)",
+            k.key.wire(),
+            k.key.wire()
         ),
         None => format!(
             "{}: MISSING — no trusted {} marker names this head",
@@ -861,7 +917,7 @@ fn key_row(k: &KeyStatus) -> String {
             "\n  superseded {} {} ({}){}",
             stamp(s),
             s.url,
-            s.format.label(),
+            shape(s),
             marker_fields(s)
         ));
     }
@@ -888,7 +944,9 @@ fn stamp(m: &crate::role_runner::ratification_lane::MarkerLink) -> String {
 mod tests {
     use super::*;
     use crate::champion_hold::ratification::{ChangedFile, Comment};
-    use crate::role_runner::ratification_lane::{Key, MarkerFormat, MarkerLink, OpenPr};
+    use crate::role_runner::ratification_lane::{
+        Key, MarkerForm, MarkerFormat, MarkerLink, OpenPr,
+    };
 
     fn link(id: u64, at: &str) -> MarkerLink {
         MarkerLink {
@@ -898,6 +956,7 @@ mod tests {
                 .and_utc(),
             url: format!("https://example/pull/7#issuecomment-{id}"),
             format: MarkerFormat::Legacy,
+            form: MarkerForm::Comment,
             verdict: None,
             reviewer: None,
             ee_classification: crate::role_runner::ratification_lane::EeClassification::Unflagged,
@@ -930,7 +989,7 @@ mod tests {
                 link(25, "2026-11-20T19:05:00"),
             ],
         };
-        let row = key_row(&k);
+        let row = key_row(&k, Form::Comments);
         assert!(row.starts_with("market: effective 2026-11-20T19:14:25Z "), "{row}");
         assert!(
             row.contains("#issuecomment-30 (RATIFY-KEY) verdict=adequate-for-catalog reviewer=ratification-market"),
@@ -950,7 +1009,7 @@ mod tests {
             effective: None,
             superseded: Vec::new(),
         };
-        let row = key_row(&k);
+        let row = key_row(&k, Form::Comments);
         assert!(row.starts_with("ee: MISSING"), "{row}");
         assert!(row.contains("no trusted ee marker"), "{row}");
     }
@@ -1080,6 +1139,7 @@ mod tests {
             head_sha: HEAD.into(),
             key: "ee".into(),
             token: "approve".into(),
+            session: None,
             text: "## EE-key review: fixture private review text".into(),
             at: at("2026-12-25T18:22:04Z"),
         });
@@ -1233,7 +1293,9 @@ mod tests {
             ),
             note(20, "loom[bot]", false, &format!("<!-- ratify:key=ee sha={HEAD} -->")),
         ];
-        let status = resolve_status(HEAD, "o/r", 7, &comments);
+        let status =
+            resolve_status_in_forms(&ReviewApps::default(), HEAD, "o/r", 7, &comments, Ok(&[]))
+                .unwrap();
         let report = request_block(&requests(&comments), &comments, &status);
         assert!(
             report.contains("already satisfied @alice https://example/pull/7#issuecomment-15 — ee")
@@ -1402,6 +1464,10 @@ mod tests {
         comments: Vec<MarkerComment>,
         /// Why a candidate file's head content could not be read.
         failure: Option<String>,
+        /// The formal review history (#17858); a test that never reads it
+        /// leaves the default, which panics if asked.
+        reviews: Option<Result<Vec<crate::role_runner::ratification_lane::Review>, String>>,
+        review_reads: std::cell::Cell<u32>,
     }
 
     impl Default for Forge {
@@ -1410,6 +1476,8 @@ mod tests {
                 files: Ok(Vec::new()),
                 comments: vec![],
                 failure: None,
+                reviews: None,
+                review_reads: std::cell::Cell::new(0),
             }
         }
     }
@@ -1430,6 +1498,15 @@ mod tests {
         }
         fn read_failure(&self, _pr: u64, _path: &str) -> Option<String> {
             self.failure.clone()
+        }
+        fn reviews(
+            &self,
+            _pr: u64,
+        ) -> Result<Vec<crate::role_runner::ratification_lane::Review>, String> {
+            self.review_reads.set(self.review_reads.get() + 1);
+            self.reviews
+                .clone()
+                .expect("the report read no review history")
         }
     }
 
@@ -1474,11 +1551,13 @@ mod tests {
             &forge.comments,
             Some(&LocalLane {
                 config: cfg.clone(),
+                apps: cfg.apps.clone(),
                 ledger: Ok(ledger),
             }),
             forge,
             &view("2026-11-22T13:00:00Z"),
         )
+        .unwrap()
     }
 
     /// #17492: a head the gate holds for both keys is one the lane's own
@@ -1729,11 +1808,13 @@ mod tests {
                 &forge.comments,
                 Some(&LocalLane {
                     config: lane(),
+                    apps: ReviewApps::default(),
                     ledger: Ok(ledger),
                 }),
                 &forge,
                 &view("2026-11-22T13:00:00Z"),
             )
+            .unwrap()
         };
 
         // Another host's notice for ee, and nothing on this host's ledger.
@@ -1771,5 +1852,230 @@ mod tests {
         assert!(!text.contains(&line("ee", 6)), "{text}");
         assert!(text.contains(&line("market", 7)), "{text}");
         assert_eq!(text.matches("no verdict at this head").count(), 1, "{text}");
+    }
+
+    // ---- #17858: App reviews in the report ---------------------------------
+
+    fn lane_counting(counts: &str) -> Config {
+        Config::from_effective(&serde_json::json!({"ratificationLane": {
+            "enabled": true,
+            "ee": {"repo": "o/ee", "path": "i.md", "commit": "abc"},
+            "market": {"repo": "o/mk", "path": "i.md", "commit": "def"},
+            "reviewApps": {
+                "counts": counts,
+                "ee": {"endpoint": "https://ratify-ee.example.internal/v1/review", "accountId": 11111},
+                "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 22222}
+            }
+        }}))
+    }
+
+    fn review(
+        id: u64,
+        account: u64,
+        key: &str,
+        verdict: &str,
+    ) -> crate::role_runner::ratification_lane::Review {
+        crate::role_runner::ratification_lane::Review::from_record(&serde_json::json!({
+            "id": id,
+            "user": {"login": format!("ratify-{key}[bot]"), "id": account, "type": "Bot"},
+            "body": format!(
+                "<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#7 sha={HEAD} \
+                 reviewer=ratification-{key} date=2026-12-18T10:00:00Z -->\nreview"
+            ),
+            "state": "APPROVED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-18T10:00:00Z",
+            "html_url": format!("https://example/pull/7#pullrequestreview-{id}")
+        }))
+        .unwrap()
+    }
+
+    fn marker_comment(id: u64, key: &str, verdict: &str) -> MarkerComment {
+        note(
+            id,
+            "loom-fleet-dispatch[bot]",
+            false,
+            &format!(
+                "<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#7 sha={HEAD} \
+                 reviewer=ratification-{key} date=2026-12-18T10:00:00Z -->\nreview"
+            ),
+        )
+    }
+
+    /// The report says which form each key was read from, and which forms
+    /// the workspace counts; under App-only mode a comment marker is named
+    /// as not counting.
+    #[test]
+    fn the_report_names_the_form_each_key_was_read_from() {
+        let forge = Forge {
+            reviews: Some(Ok(vec![
+                review(10, 11111, "ee", "approve"),
+                review(11, 22222, "market", "competitive"),
+            ])),
+            ..Forge::default()
+        };
+        let text = report_text(
+            &PrRecord {
+                state: Some("open".into()),
+                base_ref: Some("main".into()),
+                head_sha: HEAD.to_owned(),
+                author: Default::default(),
+            },
+            &[],
+            Some(&LocalLane {
+                config: lane_counting("reviews"),
+                apps: lane_counting("reviews").apps,
+                ledger: Ok(Ledger::default()),
+            }),
+            &forge,
+            &view("2026-12-22T13:00:00Z"),
+        )
+        .unwrap();
+        assert!(
+            text.contains("Keys counted from: App reviews only (reviewApps.counts=reviews); comment markers do not count.\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "ee: effective 2026-12-18T10:00:00Z https://example/pull/7#pullrequestreview-10 (RATIFY-KEY, App review) verdict=approve reviewer=ratification-ee\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("#pullrequestreview-11 (RATIFY-KEY, App review) verdict=competitive"),
+            "{text}"
+        );
+        assert!(text.contains("GATE: PASS"), "{text}");
+        assert_eq!(forge.review_reads.get(), 1, "one review history for the whole report");
+
+        // App-only mode with nothing but comment markers: the rows say why
+        // the markers on the thread do not count.
+        let forge = Forge {
+            comments: vec![
+                marker_comment(1, "ee", "approve"),
+                marker_comment(2, "market", "competitive"),
+            ],
+            reviews: Some(Ok(Vec::new())),
+            ..Forge::default()
+        };
+        let text = report_text(
+            &PrRecord {
+                state: Some("open".into()),
+                base_ref: Some("main".into()),
+                head_sha: HEAD.to_owned(),
+                author: Default::default(),
+            },
+            &forge.comments,
+            Some(&LocalLane {
+                config: lane_counting("reviews"),
+                apps: lane_counting("reviews").apps,
+                ledger: Ok(Ledger::default()),
+            }),
+            &forge,
+            &view("2026-12-22T13:00:00Z"),
+        )
+        .unwrap();
+        assert!(
+            text.contains(
+                "ee: MISSING — no qualifying ee App review names this head; comment markers do not count (reviewApps.counts=reviews)\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("GATE: HOLD"), "{text}");
+
+        // `either`: the comment marker's row reads as before, the form of
+        // the workspace is named, and an App review outranks the comment.
+        let forge = Forge {
+            comments: vec![marker_comment(1, "ee", "request-changes")],
+            reviews: Some(Ok(vec![review(10, 11111, "ee", "approve")])),
+            ..Forge::default()
+        };
+        let text = report_text(
+            &PrRecord {
+                state: Some("open".into()),
+                base_ref: Some("main".into()),
+                head_sha: HEAD.to_owned(),
+                author: Default::default(),
+            },
+            &forge.comments,
+            Some(&LocalLane {
+                config: lane_counting("either"),
+                apps: lane_counting("either").apps,
+                ledger: Ok(Ledger::default()),
+            }),
+            &forge,
+            &view("2026-12-22T13:00:00Z"),
+        )
+        .unwrap();
+        assert!(
+            text.contains(
+                "Keys counted from: comment markers or App reviews (reviewApps.counts=either).\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("(RATIFY-KEY, App review) verdict=approve"), "{text}");
+        assert!(
+            text.contains("\n  superseded 2026-12-18T10:00:00Z https://example/pull/7#issuecomment-1 (RATIFY-KEY) verdict=request-changes"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ee key (verdict approve)")
+                || !text.contains("ee key (verdict request-changes)"),
+            "{text}"
+        );
+    }
+
+    /// Without the setting the report reads no review history and prints
+    /// no form line; under the setting an unreadable history is an error,
+    /// never a gate computed blind.
+    #[test]
+    fn without_the_setting_the_report_reads_no_reviews_and_under_it_an_unread_one_is_an_error() {
+        let forge = Forge::default();
+        let text = report_text(
+            &PrRecord {
+                state: Some("open".into()),
+                base_ref: Some("main".into()),
+                head_sha: HEAD.to_owned(),
+                author: Default::default(),
+            },
+            &[],
+            Some(&LocalLane {
+                config: lane(),
+                apps: ReviewApps::default(),
+                ledger: Ok(Ledger::default()),
+            }),
+            &forge,
+            &view("2026-12-22T13:00:00Z"),
+        )
+        .unwrap();
+        assert!(!text.contains("Keys counted from"), "{text}");
+        assert_eq!(forge.review_reads.get(), 0);
+
+        let forge = Forge {
+            reviews: Some(Err("listing did not parse".into())),
+            ..Forge::default()
+        };
+        let err = report_text(
+            &PrRecord {
+                state: Some("open".into()),
+                base_ref: Some("main".into()),
+                head_sha: HEAD.to_owned(),
+                author: Default::default(),
+            },
+            &[],
+            Some(&LocalLane {
+                config: lane_counting("either"),
+                apps: lane_counting("either").apps,
+                ledger: Ok(Ledger::default()),
+            }),
+            &forge,
+            &view("2026-12-22T13:00:00Z"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("o/r#7: formal reviews could not be read: listing did not parse"),
+            "{err}"
+        );
     }
 }

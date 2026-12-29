@@ -532,8 +532,8 @@ fn pr_hold(
 
 /// [`HoldsForge`] over `gh api` (REST), scoped to one repo and checkout.
 pub(crate) struct GhHoldsForge {
-    pub repo: String,
-    pub root: PathBuf,
+    repo: String,
+    root: PathBuf,
 }
 
 /// Every `gh api` call of this pass is accounted under this operation.
@@ -577,6 +577,12 @@ impl HoldsForge for GhHoldsForge {
         let records = crate::comment_trust::TrustPolicy::for_root(&self.root)
             .trusted_listing(&out)
             .ok_or_else(|| ForgeError::Other("comment listing did not parse".to_string()))?;
+        // #17858: the same effective history the capped routing reads.
+        let records = crate::role_runner::ratification_policy::stop_history(
+            &self.root, &self.repo, number, &records,
+        )
+        .map_err(|why| ForgeError::Other(format!("review history: {why:#}")))?
+        .unwrap_or(records);
         let thread: Vec<crate::champion_hold::Record> =
             records.iter().map(crate::champion_hold::Record).collect();
         Ok(routing_stands(&thread))
@@ -618,6 +624,16 @@ impl HoldsForge for GhHoldsForge {
 }
 
 impl GhHoldsForge {
+    pub(crate) fn new(target: &Target) -> Result<Self, String> {
+        let root = super::forge_identity_cmd::workspace_of(&target.root);
+        let root = crate::role_runner::ratification_policy::target_workspace(&root, &target.repo)
+            .map_err(|why| format!("the review workspace could not be resolved: {why:#}"))?;
+        Ok(Self {
+            repo: target.repo.clone(),
+            root,
+        })
+    }
+
     /// A reason-only park record, then `loom:blocked`.
     fn park_reason_only(&self, number: u64, reason: &str, by: &str) -> Result<(), ForgeError> {
         // Two writes at most: the body record, then the label.
@@ -649,25 +665,29 @@ impl GhHoldsForge {
 
 /// Run every target, gating `--apply` on write scope first; a rate limit ends
 /// the fleet run (every repo shares the identity whose budget ran out).
-pub(crate) fn run_targets(
+pub(crate) fn run_targets<F: HoldsForge>(
     targets: &[Target],
     apply: bool,
-    forge_for: &dyn Fn(&Target) -> Box<dyn HoldsForge>,
+    forge_for: impl Fn(&Target) -> Result<F, String>,
     gate: &dyn Fn(&Target) -> Result<(), String>,
 ) -> Vec<Report> {
+    let stopped = |t: &Target, why| Report {
+        repo: t.repo.clone(),
+        apply,
+        events: vec![Event::Stopped { why }],
+        summary: Summary::default(),
+        exit: 2,
+        rate_limited: false,
+    };
     run_targets_with(
         targets,
         apply,
         gate,
-        |t, why| Report {
-            repo: t.repo.clone(),
-            apply,
-            events: vec![Event::Stopped { why }],
-            summary: Summary::default(),
-            exit: 2,
-            rate_limited: false,
+        stopped,
+        |t| match forge_for(t) {
+            Ok(forge) => run(&forge, &t.repo, apply),
+            Err(why) => stopped(t, why),
         },
-        |t| run(forge_for(t).as_ref(), &t.repo, apply),
         |r| r.rate_limited,
     )
 }

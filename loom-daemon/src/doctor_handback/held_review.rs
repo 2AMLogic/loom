@@ -61,12 +61,16 @@ fn classify(
     comments: &[Value],
     expected: &str,
     thrash_heads: usize,
+    stop_history: Option<&[Value]>,
 ) -> Option<(Intent, bool)> {
     if !same_sha(&snapshot.head_sha, expected) || !candidate(&snapshot.labels) {
         return None;
     }
     let bodies = crate::comment_trust::records::bodies(comments);
-    if bodies.len() != comments.len() || champion_hold::doctor_stopped(&bodies, thrash_heads) {
+    let stop_bodies = stop_history.map(crate::comment_trust::records::bodies);
+    if bodies.len() != comments.len()
+        || champion_hold::doctor_stopped(stop_bodies.as_ref().unwrap_or(&bodies), thrash_heads)
+    {
         return None;
     }
     let kind = standing_hold(&bodies)?;
@@ -124,6 +128,9 @@ pub(crate) struct Observation {
     pub(crate) can_act: bool,
     /// The thrash bound's streak length in force for the checkout (#17167).
     pub(crate) thrash_heads: usize,
+    /// What the Doctor-stop check reads when App reviews count; `None` reads
+    /// `trusted`.
+    pub(crate) stop_history: Option<Vec<Value>>,
 }
 
 pub(crate) trait Forge {
@@ -149,8 +156,14 @@ pub(crate) enum Outcome {
 }
 
 fn eligible(obs: Observation, mode: Mode, expected: &str) -> Option<(Intent, bool, Snapshot)> {
-    let (intent, recorded) =
-        classify(&obs.snapshot, &obs.park_body, &obs.trusted, expected, obs.thrash_heads)?;
+    let (intent, recorded) = classify(
+        &obs.snapshot,
+        &obs.park_body,
+        &obs.trusted,
+        expected,
+        obs.thrash_heads,
+        obs.stop_history.as_deref(),
+    )?;
     if !obs.can_act || (mode == Mode::Doctor && !obs.snapshot.has(CLAIM)) {
         return None;
     }
@@ -191,8 +204,15 @@ pub(crate) fn route(forge: &mut impl Forge, mode: Mode, expected: &str) -> Outco
     let not_owner = mode == Mode::Doctor
         && !obs.can_act
         && obs.snapshot.has(CLAIM)
-        && classify(&obs.snapshot, &obs.park_body, &obs.trusted, expected, obs.thrash_heads)
-            .is_some();
+        && classify(
+            &obs.snapshot,
+            &obs.park_body,
+            &obs.trusted,
+            expected,
+            obs.thrash_heads,
+            obs.stop_history.as_deref(),
+        )
+        .is_some();
     let Some((intent, recorded, _)) = eligible(obs, mode, expected) else {
         return if not_owner {
             Outcome::Interrupted

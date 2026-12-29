@@ -33,10 +33,10 @@ use crate::champion_hold::classify::{
     classify_operator, fetch_operator_adder, line_with_trusted, merge_failed_notice_due,
     needs_comments, stacked_base, stray_operator_candidate, with_stacked_base, PrClass,
 };
-use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
+use crate::champion_hold::ratification::{review_stamp, Gate, Keys};
 use crate::cmd_out::CmdOutcome;
 use crate::comment_trust::{parse_listing, records::parse_records, TrustPolicy};
-use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
+use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus, Review, ReviewApps};
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
@@ -166,13 +166,76 @@ fn trusted_comments(repo: &str, pr: u64, root: &Path, policy: &TrustPolicy) -> O
 }
 
 impl TargetArgs {
+    /// Name the repository the reads will reach when `--repo` does not: the
+    /// environment's (`LOOM_REPO`, else `GH_REPO`), else the one `gh` picks
+    /// from the checkout's remotes (a fork's upstream, a `set-default` pin).
+    /// The evidence is then read from that name, and its policy and trust are
+    /// the ones applied (#17858). Exits 3 when the environment's value names
+    /// no GitHub repository.
+    fn bind_repo(&mut self, verb: &str, root: &Path) {
+        if self.repo.is_some() {
+            return;
+        }
+        // An empty `LOOM_REPO` still wins: the facade exports it, and `gh`
+        // then resolves from the checkout.
+        let value = std::env::var_os("LOOM_REPO").or_else(|| std::env::var_os("GH_REPO"));
+        let value = value
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if value.trim().is_empty() {
+            use crate::write_scope::target::{gh_target, read_remotes};
+            self.repo = gh_target(&read_remotes(root), None).map(|t| t.nwo);
+            return;
+        }
+        self.repo = Some(
+            crate::gh_invocation::cwd_route::github_nwo(&value)
+                .unwrap_or_else(|| unreadable(verb, self.pr, "target repository")),
+        );
+    }
+
     fn repo(&self) -> &str {
         self.repo.as_deref().unwrap_or("{owner}/{repo}")
     }
 
+    /// The checkout whose review policy and trust decide this PR's keys
+    /// (#17858): the invoking one when it is the bound repository's, else
+    /// another of that repository.
+    /// Exits 3 when the host has none.
+    fn policy_root(&self, verb: &str, root: &Path) -> std::path::PathBuf {
+        match &self.repo {
+            None => root.to_path_buf(),
+            Some(nwo) => crate::role_runner::ratification_policy::target_workspace(root, nwo)
+                .unwrap_or_else(|why| {
+                    unreadable(verb, self.pr, &format!("review policy: {why:#}"))
+                }),
+        }
+    }
+
+    /// `records` as the Doctor routing reads them: with the Apps' effective
+    /// reviews spliced in when this workspace counts them. Exits 3 when the
+    /// policy or the history cannot be read.
+    fn effective_history(&self, verb: &str, root: &Path, records: Vec<Value>) -> Vec<Value> {
+        use crate::role_runner::{ratification_lane::Form, ratification_policy};
+        let fail = |why: String| -> ! { unreadable(verb, self.pr, &why) };
+        let policy_root = self.policy_root(verb, root);
+        let apps = ratification_policy::load(&policy_root)
+            .unwrap_or_else(|why| fail(format!("review policy: {why:#}")));
+        if apps.form == Form::Comments {
+            return records;
+        }
+        let nwo = resolve_repo(self.repo.clone(), || {
+            crate::forge_cmd::repo_nwo_in(&crate::forge_cmd::gh_bin(), Some(root))
+        })
+        .unwrap_or_else(|| fail("repository".into()));
+        ratification_policy::stop_history(&policy_root, &nwo, self.pr, &records)
+            .unwrap_or_else(|why| fail(format!("review history: {why:#}")))
+            .unwrap_or(records)
+    }
+
     /// The PR's trusted comment bodies, oldest first. `None` when unreadable.
     fn trusted_bodies(&self, root: &Path) -> Option<Vec<String>> {
-        let comments = trusted_comments(self.repo(), self.pr, root, &TrustPolicy::for_root(root))?;
+        let policy = TrustPolicy::for_root(&self.policy_root("trusted-comments", root));
+        let comments = trusted_comments(self.repo(), self.pr, root, &policy)?;
         Some(
             comments
                 .iter()
@@ -223,11 +286,20 @@ impl TargetArgs {
             .filter(|head| doctor_grant::full_head(head))
             .unwrap_or_else(|| unreadable(verb, self.pr, "head"))
             .to_owned();
-        let policy = TrustPolicy::for_root(root);
+        let policy_root = self.policy_root(verb, root);
+        let policy = TrustPolicy::for_root(&policy_root);
         let records = trusted_comments(repo, self.pr, root, &policy)
             .unwrap_or_else(|| unreadable(verb, self.pr, "trusted comments"));
-        let cycle = doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, self.pr));
-        (pull, head, records, cycle)
+        let nwo = pull
+            .pointer("/base/repo/full_name")
+            .and_then(Value::as_str)
+            .unwrap_or(repo);
+        let thread = crate::work_finder::step_item::TrustedComments::filtered(&policy, records)
+            .with_workspace_reviews(&policy_root, nwo, self.pr, &policy)
+            .unwrap_or_else(|why| unreadable(verb, self.pr, &why));
+        let records = thread.verdict_records();
+        let cycle = thread.grant_reading(&policy, &doctor_grant::block_id(&pull, self.pr));
+        (pull, head, records.to_vec(), cycle)
     }
 }
 
@@ -239,6 +311,17 @@ fn unreadable(verb: &str, pr: u64, what: &str) -> ! {
 impl ChampionHoldCommand {
     pub fn run(self) -> Result<()> {
         self.run_with_gate(|_| Ok(()))
+    }
+
+    /// [`TargetArgs::bind_repo`] on the verb's target, once, before any read.
+    fn bind_target(&mut self, root: &Path) {
+        match self {
+            Self::CappedRecovery(t) => t.bind_repo("capped-recovery", root),
+            Self::CappedRouting(t) => t.bind_repo("capped-routing", root),
+            Self::Classify(t) => t.bind_repo("classify", root),
+            Self::Ratification(t) => t.bind_repo("ratification", root),
+            _ => {}
+        }
     }
 
     /// Let the tools entry point configure its read route for this workspace
@@ -253,7 +336,9 @@ impl ChampionHoldCommand {
             return Ok(());
         }
         crate::forge_cmd::decline_gitea(Some(&root));
-        match self {
+        let mut command = self;
+        command.bind_target(&root);
+        match command {
             ChampionHoldCommand::CappedRecovery(t) => {
                 let (_, head, _, cycle) = t.grant_reading("capped-recovery", &root);
                 println!(
@@ -283,8 +368,12 @@ impl ChampionHoldCommand {
                 // The records, not their bodies: the stray test places the
                 // grant close's restoration by its edit time (#17616).
                 let records = if needs_comments(&labels) {
-                    trusted_comments(t.repo(), t.pr, &root, &TrustPolicy::for_root(&root))
-                        .unwrap_or_else(|| unreadable("classify", t.pr, "trusted comments"))
+                    let policy = TrustPolicy::for_root(&t.policy_root("classify", &root));
+                    let comments = trusted_comments(t.repo(), t.pr, &root, &policy)
+                        .unwrap_or_else(|| unreadable("classify", t.pr, "trusted comments"));
+                    // The history capped routing reads: an App's rejection
+                    // bounds a restored routing's episode there and here.
+                    t.effective_history("classify", &root, comments)
                 } else {
                     Vec::new()
                 };
@@ -294,7 +383,11 @@ impl ChampionHoldCommand {
                     .map(crate::champion_hold::Record)
                     .collect();
                 let adder = stray_operator_candidate(&labels, &trusted)
-                    .then(|| fetch_operator_adder(t.repo(), t.pr, &root))
+                    .then(|| {
+                        // The target's roster says who is the fleet there.
+                        let roster = t.policy_root("classify", &root);
+                        fetch_operator_adder(t.repo(), t.pr, &root, &roster)
+                    })
                     .flatten();
                 let class = classify_operator(&labels, &trusted, adder);
                 // Only a clear PR can merge, so only it pays for the base read.
@@ -379,8 +472,9 @@ fn recency_line(t: &TargetArgs, root: &Path) -> String {
     let listing = listing.ok_output().unwrap_or_else(|| fail("commits"));
     // A REST listing, so an empty one prints `[]`: no output is a failed read.
     let commits = parse_listing(&listing.stdout).unwrap_or_else(|| fail("commits"));
-    let records = trusted_comments(repo, t.pr, root, &TrustPolicy::for_root(root))
-        .unwrap_or_else(|| fail("trusted comments"));
+    let policy = TrustPolicy::for_root(&t.policy_root("recency", root));
+    let records =
+        trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     match recency::evaluate(&pull, &commits, &records, chrono::Utc::now()) {
         Ok(verdict) => verdict.line(t.pr),
         Err(what) => fail(what),
@@ -406,7 +500,9 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let listing = read("champion_hold.ratify_files", repo, &["api", &path, "--paginate"], root);
     let listing = listing.ok_output().unwrap_or_else(|| fail("file list"));
     let records = parse_records(&listing.stdout).unwrap_or_else(|| fail("file list"));
-    let cfg = Config::from_effective(&crate::config_resolver::resolve_effective_config(root));
+    let policy_root = t.policy_root("ratification", root);
+    let effective = crate::config_resolver::resolve_effective_config(&policy_root);
+    let cfg = Config::from_effective(&effective);
     let mut files = Vec::new();
     for v in records {
         let name = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
@@ -440,12 +536,24 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         Verdict::Hold(paths) => ("hold", paths.join(",")),
         Verdict::Unreadable(_) => fail("head content"),
     };
-    let policy = TrustPolicy::for_root(root);
+    let policy = TrustPolicy::for_root(&policy_root);
     let records =
         trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
+    // #17858: the formal reviews are read only when App reviews count, by
+    // the same rule the gate reads them; an unread history leaves the keys
+    // unreadable, so the hold stands.
+    let apps = crate::role_runner::ratification_policy::load(&policy_root)
+        .unwrap_or_else(|why| fail(&format!("review policy: {why:#}")));
+    let nwo = pull
+        .pointer("/base/repo/full_name")
+        .and_then(Value::as_str)
+        .unwrap_or(repo);
+    let source = crate::role_runner::ratification_lane::GhPrSource::new(&policy_root, nwo, &policy);
+    let reviews = crate::role_runner::ratification_lane::reviews_for(&apps, &source, t.pr);
+    let reviews = reviews.as_ref().map(Vec::as_slice).map_err(String::as_str);
     let action_for = |keys| decide(&verdict, &comments, &head, keys);
-    let cols = key_cols(&pull, &head, t.pr, &records, |status| {
+    let cols = key_cols_in_forms(&pull, &head, t.pr, &records, &apps, reviews, |status| {
         // Check authors only if this rejection would otherwise route to Doctor.
         let rejected = Keys {
             pass: false,
@@ -576,6 +684,7 @@ struct KeyCols {
 /// `request-changes` at this head and `gate` — consulted only then, since
 /// only then does the author set bear on the decision — withheld nothing
 /// (#16715). The market key's verdict alone never routes.
+#[cfg(test)]
 fn key_cols(
     pull: &Value,
     head: &str,
@@ -583,11 +692,33 @@ fn key_cols(
     trusted: &[Value],
     gate: impl FnOnce(&LaneStatus) -> Option<Gate>,
 ) -> KeyCols {
+    key_cols_in_forms(pull, head, pr, trusted, &ReviewApps::default(), Ok(&[]), gate)
+}
+
+/// [`key_cols`] under the forms that count in `apps` (#17858): the keys are
+/// resolved by [`trusted_key_status_in_forms`], the one resolution the gate
+/// and the lane read, with `reviews` the PR's formal review history as the
+/// verb read it — an unread one leaves the keys unreadable.
+#[allow(clippy::too_many_arguments)]
+fn key_cols_in_forms(
+    pull: &Value,
+    head: &str,
+    pr: u64,
+    trusted: &[Value],
+    apps: &ReviewApps,
+    reviews: Result<&[Review], &str>,
+    gate: impl FnOnce(&LaneStatus) -> Option<Gate>,
+) -> KeyCols {
+    use crate::champion_hold::ratification::trusted_key_status_in_forms;
     use crate::role_runner::ratification_gate::evaluate_gate;
     let status = pull
         .pointer("/base/repo/full_name")
         .and_then(Value::as_str)
-        .and_then(|nwo| trusted_key_status(nwo, pr, head, trusted));
+        .and_then(|nwo| {
+            trusted_key_status_in_forms(apps, nwo, pr, head, trusted, reviews)
+                .ok()
+                .flatten()
+        });
     let reviews = review_stamp(status.as_ref());
     let Some(status) = status else {
         // An unreadable trusted record leaves the effective verdict unknown
@@ -975,7 +1106,7 @@ mod calibration_io_tests {
 mod key_cols_tests {
     use super::{key_cols, KeyCols};
     use crate::champion_hold::ratification::Gate;
-    use crate::role_runner::ratification_lane::LaneStatus;
+    use crate::role_runner::ratification_lane::{LaneStatus, Review, ReviewApps};
     use serde_json::{json, Value};
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1075,6 +1206,127 @@ mod key_cols_tests {
         let c = cols(&records, NO_GATE);
         assert!(!c.keys.pass && !c.keys.request_changes);
         assert_eq!((c.ee.as_str(), c.market.as_str()), ("unreadable", "unreadable"));
+    }
+
+    /// A formal review as the REST listing reports it, submitted by the
+    /// App whose account id is `account`.
+    fn review_row(id: u64, account: u64, key: &str, verdict: &str, sha: &str) -> Value {
+        json!({
+            "id": id,
+            "user": {"login": format!("ratify-{key}[bot]"), "id": account, "type": "Bot"},
+            "body": format!(
+                "<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#7 sha={sha} \
+                 reviewer=ratification-{key} date=2026-12-03T12:00:00Z -->\nreview"
+            ),
+            "state": if verdict == "request-changes" { "CHANGES_REQUESTED" } else { "APPROVED" },
+            "commit_id": sha,
+            "submitted_at": "2026-12-03T12:00:00Z",
+            "html_url": format!("https://example/o/r/pull/7#pullrequestreview-{id}")
+        })
+    }
+
+    fn apps(counts: &str) -> ReviewApps {
+        crate::role_runner::ratification_lane::ReviewApps::from_effective(&json!({
+            "ratificationLane": {"reviewApps": {
+                "counts": counts,
+                "ee": {"endpoint": "https://ratify-ee.example.internal/v1/review", "accountId": 11111},
+                "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 22222}
+            }}
+        })).unwrap()
+    }
+
+    fn reviews(rows: &[Value]) -> Result<Vec<Review>, String> {
+        rows.iter()
+            .map(|row| Review::from_record(row).ok_or_else(|| "malformed".to_string()))
+            .collect()
+    }
+
+    /// #17858: under a workspace that counts App reviews, the verb reads the
+    /// keys through the same resolution as the gate — an ee `request-changes`
+    /// delivered as the ee App's review routes to Doctor exactly as a
+    /// comment marker does — and without the setting the reviews are not
+    /// looked at. An unread history under the setting leaves the keys
+    /// unreadable: the hold stands and nothing routes.
+    #[test]
+    fn the_verb_reads_app_reviews_through_the_gate_under_the_setting_only() {
+        let approved = vec![
+            review_row(10, 11111, "ee", "approve", HEAD),
+            review_row(11, 22222, "market", "competitive", HEAD),
+        ];
+        let comments = [
+            rec(1, "ee", "approve", HEAD, "o/r#7"),
+            rec(2, "market", "competitive", HEAD, "o/r#7"),
+        ];
+        let approved_reviews = reviews(&approved).unwrap();
+        for counts in ["either", "reviews"] {
+            let c = super::key_cols_in_forms(
+                &pull(),
+                HEAD,
+                7,
+                &[],
+                &apps(counts),
+                Ok(&approved_reviews),
+                NO_GATE,
+            );
+            assert!(c.keys.pass, "{counts}: {c:?}");
+            assert_eq!((c.ee.as_str(), c.market.as_str()), ("approve", "competitive"), "{counts}");
+        }
+        let rejected = reviews(&[
+            review_row(10, 11111, "ee", "request-changes", HEAD),
+            review_row(11, 22222, "market", "competitive", HEAD),
+        ])
+        .unwrap();
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &[],
+            &apps("reviews"),
+            Ok(&rejected),
+            NO_GATE,
+        );
+        assert!(!c.keys.pass && c.keys.request_changes, "{c:?}");
+        // Without the setting: the same reviews are not looked at, and an
+        // unreadable review history changes nothing.
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &comments,
+            &ReviewApps::default(),
+            Err("unread"),
+            NO_GATE,
+        );
+        assert!(c.keys.pass, "{c:?}");
+        // Under the setting an unread history holds and routes nothing.
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &comments,
+            &apps("either"),
+            Err("unread"),
+            NO_GATE,
+        );
+        assert!(!c.keys.pass && !c.keys.request_changes, "{c:?}");
+        assert_eq!((c.ee.as_str(), c.market.as_str()), ("unreadable", "unreadable"));
+        // In `reviews` a review by the other key's App counts for neither.
+        let swapped = reviews(&[
+            review_row(10, 22222, "ee", "approve", HEAD),
+            review_row(11, 11111, "market", "competitive", HEAD),
+        ])
+        .unwrap();
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &comments,
+            &apps("reviews"),
+            Ok(&swapped),
+            NO_GATE,
+        );
+        assert!(!c.keys.pass, "{c:?}");
+        assert_eq!((c.ee.as_str(), c.market.as_str()), ("-", "-"));
     }
 
     /// #16715: only the ee key's effective, trusted `request-changes` at this

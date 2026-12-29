@@ -275,6 +275,18 @@ pub fn read(
     policy: &crate::comment_trust::TrustPolicy,
     block_id: &str,
 ) -> Reading {
+    read_with_verdicts(records, policy, block_id, None)
+}
+
+/// Grants, receipts and cancellation proofs are always read from the original
+/// comments. Only the position of a blocking verdict and the cap that follows
+/// it use the combined comment and App review history.
+pub(crate) fn read_with_verdicts(
+    records: &[Value],
+    policy: &crate::comment_trust::TrustPolicy,
+    block_id: &str,
+    verdicts: Option<&[Value]>,
+) -> Reading {
     let mut latest = None;
     let mut unspent = std::collections::BTreeMap::new();
     let mut receipt: Option<Consumed> = None;
@@ -349,6 +361,18 @@ pub fn read(
             .as_deref()
             .is_none_or(|result| result.eq_ignore_ascii_case(&cycle.head))
             && no_fix_after(records, cycle.at, &cycle.head);
+        let (start, after) = match verdicts {
+            Some(history) => {
+                // The same receipt can occur later in the merged history
+                // because earlier App reviews have their own positions.
+                let start = history
+                    .iter()
+                    .position(|row| row["id"].as_u64() == Some(cycle.comment))
+                    .map_or(history.len(), |at| at + 1);
+                (start, crate::comment_trust::records::bodies(&history[start..]))
+            }
+            None => (start, after),
+        };
         cycle.blocked_at = super::review_thrash::per_head_for(
             &after,
             Some(super::review_thrash::KeyScope::Handback {

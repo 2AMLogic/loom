@@ -430,7 +430,7 @@ pub struct LaneMemory {
     /// `(repo, pr, head)` -> the listing's `updated_at` the PR's comments were last
     /// read under (#17493): a PR the predicate passed over is read for an
     /// operator's request again once the listing shows a later one.
-    pub(super) thread_read_at: HashMap<(String, u64, String), String>,
+    pub(super) thread_read_at: HashMap<(String, u64, String), (String, String)>,
     /// Idempotent terminal records the forge has not acknowledged yet.
     pub(super) request_receipts: HashMap<(String, u64, String), Vec<String>>,
 }

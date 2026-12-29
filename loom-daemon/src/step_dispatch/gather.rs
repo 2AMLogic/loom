@@ -1233,9 +1233,20 @@ pub(crate) fn needs_pull_markers(row: &RestIssue, pull: Option<&RestPull>) -> bo
     step_item::needs_orphan_stack_markers(labels, pull.and_then(|pr| pr.base_ref.as_deref()))
 }
 
+fn marker_policy_key(
+    trust: &str,
+    thrash_heads: usize,
+    apps: &Result<crate::role_runner::ratification_lane::ReviewApps, String>,
+) -> String {
+    let reviews = apps
+        .as_ref()
+        .map_or_else(|_| "invalid".into(), |apps| apps.policy_key());
+    format!("{trust}/{thrash_heads}/{reviews}")
+}
+
 /// The hold and orphan-stack markers of qualifying PRs among `rows`, from their
-/// trusted comments, cached per update time, comment count and trust policy
-/// digest (`trust`), and how many reads that
+/// trusted comments, cached per update time, comment count and the policies
+/// that determine the markers, and how many reads that
 /// took (`loom.discovery.live_reads.markers`, #12317). `thrash_heads` is the
 /// multi-reviewer thrash bound's streak length (#17167).
 fn pull_markers(
@@ -1243,7 +1254,7 @@ fn pull_markers(
     rows: &[RestIssue],
     full: &HashMap<u32, RestPull>,
     thrash_heads: usize,
-    trust: &str,
+    marker_policy: &str,
     policy: &crate::comment_trust::TrustPolicy,
     mut read_thread: impl FnMut(&RestIssue, &Cell<usize>) -> Option<TrustedComments>,
 ) -> (HashMap<u32, PullMarkers>, u64) {
@@ -1267,14 +1278,17 @@ fn pull_markers(
         // the comment read: several repos are gathered at once (#12256).
         let cached = cache()
             .get(&key)
-            .filter(|entry| entry.matches(row, trust))
-            .map(|entry| entry.value.clone());
+            .filter(|entry| entry.matches(row, marker_policy))
+            .map(|entry| {
+                let current = !entry.value.app_reviewed || entry.read_at.elapsed() < THREAD_TTL;
+                (entry.value.clone(), current)
+            });
         // Where the row revision does not cover a comment edit, the markers
         // are derived again from the thread, which is itself re-read once
         // per [`THREAD_TTL`]: an edit to an earlier comment is seen within
         // that bound. The stored markers only stand in for a failed refresh.
         let covered = repo.revision_covers_edits();
-        if let Some(markers) = cached.clone().filter(|_| covered) {
+        if let Some((markers, _)) = cached.clone().filter(|(_, current)| covered && *current) {
             out.insert(row.number, markers);
             continue;
         }
@@ -1286,7 +1300,7 @@ fn pull_markers(
             // its timed retry. Nothing else the old thread said is carried:
             // the failed read cannot establish a release, a pending second
             // review, or whether a stacked PR has been replaced.
-            if let Some(last) = cached.filter(|m| m.champion_hold) {
+            if let Some(last) = cached.map(|(m, _)| m).filter(|m| m.champion_hold) {
                 out.insert(
                     row.number,
                     PullMarkers {
@@ -1316,7 +1330,7 @@ fn pull_markers(
         } else {
             markers.second_review = None;
         }
-        cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));
+        cache().insert(key, ThreadEntry::new(row, marker_policy, markers.clone()));
         out.insert(row.number, markers);
     }
     (out, (MAX_MARKER_READS - budget.get()) as u64)
@@ -1609,10 +1623,37 @@ pub fn list(
         trust: &trust,
         tick: gather_start,
     };
+    // #17858: under a workspace that counts App reviews, a held PR's
+    // thread is read with its formal reviews — once more per held PR whose
+    // listing row changed — so the hold's key stamp and the thrash bound
+    // weigh them. Without the setting no review is read.
+    // A tier that cannot be read leaves the policy, and so a held PR's key
+    // evidence, unknown: never the comment-only default.
+    let review_apps =
+        crate::role_runner::ratification_policy::from_tiers(root).map_err(|why| format!("{why:#}"));
+    let marker_policy = marker_policy_key(&trust, thrash_heads, &review_apps);
     let (markers, marker_reads) =
-        pull_markers(&repo, &rows, &full, thrash_heads, &trust, &policy, |row, budget| {
+        pull_markers(&repo, &rows, &full, thrash_heads, &marker_policy, &policy, |row, budget| {
             let comments = threads.comments(row, budget).ok()?;
-            Some(TrustedComments::filtered(&policy, comments))
+            let trusted = TrustedComments::filtered(&policy, comments);
+            if !crate::work_finder::is_blocked_hold(
+                full.get(&row.number)
+                    .map_or(row.labels.as_slice(), |p| &p.labels),
+            ) {
+                return Some(trusted);
+            }
+            let review_apps = review_apps.as_ref().ok()?;
+            let source =
+                crate::role_runner::ratification_lane::GhPrSource::new(root, &slug, &policy)
+                    .with_page_budget(budget)
+                    .with_revision(row.updated_at.clone());
+            let app = crate::role_runner::ratification_lane::AppReviews::read(
+                review_apps,
+                &source,
+                row.number.into(),
+            )
+            .ok()?;
+            Some(trusted.with_app_reviews(app, &format!("{}#{}", repo.slug, row.number)))
         });
     let mut pulls: Vec<PullInput> = rows
         .iter()

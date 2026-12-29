@@ -237,10 +237,17 @@ pub fn operator_adder(events: &[Value], is_fleet: impl Fn(&str) -> bool) -> Opti
 /// REST issue events through the `gh` facade (every page; counted per page
 /// when the page walk is on), with the fleet's logins
 /// ([`crate::forge_identity::FleetLogins`]) as [`OperatorAdder::Fleet`].
-/// `repo` is `owner/repo` or the `{owner}/{repo}` placeholder. `None` when the
+/// `repo` is `owner/repo` or the `{owner}/{repo}` placeholder. The read is
+/// made from `root`; the fleet logins are those of `roster_root`, a checkout
+/// of `repo`. `None` when the
 /// read failed or no event names an actor.
 #[must_use]
-pub fn fetch_operator_adder(repo: &str, pr: u64, root: &std::path::Path) -> Option<OperatorAdder> {
+pub fn fetch_operator_adder(
+    repo: &str,
+    pr: u64,
+    root: &std::path::Path,
+    roster_root: &std::path::Path,
+) -> Option<OperatorAdder> {
     use crate::claim_reconciliation::gh_call;
     let path = format!("repos/{repo}/issues/{pr}/events?per_page=100");
     let gh = std::path::Path::new("gh");
@@ -250,7 +257,7 @@ pub fn fetch_operator_adder(repo: &str, pr: u64, root: &std::path::Path) -> Opti
         "--paginate",
     ]))?;
     let events = crate::comment_trust::parse_listing(&out)?;
-    let fleet = crate::forge_identity::FleetLogins::for_root(root);
+    let fleet = crate::forge_identity::FleetLogins::for_root(roster_root);
     operator_adder(&events, |login| fleet.contains(login))
 }
 

@@ -60,6 +60,251 @@ esac"#,
     assert!(stdout.contains("not-protected-hold-stage"), "{stdout}");
 }
 
+/// #17858: an explicit proof against another repository reads that
+/// repository's review policy, and an unmanaged one is unread.
+#[test]
+fn protected_second_review_uses_the_target_repositorys_review_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let target = home.join("gadgets");
+    fs::create_dir_all(target.join(".loom")).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/gadgets.git",
+        ],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&target)
+            .args(args)
+            .status();
+        assert!(status.unwrap().success());
+    }
+    // App-only with one App is refused, so reaching it reads as unread.
+    let invalid = json!({"ratificationLane": {"reviewApps": {
+        "counts": "reviews",
+        "ee": {"accountId": 1, "endpoint": "https://app.example/reviews"},
+    }}});
+    fs::write(target.join(".loom/config.json"), invalid.to_string()).unwrap();
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/gadgets/issues/7/labels?per_page=100') echo '[{"name":"loom:pr"},{"name":"loom:blocked"}]'; exit 0 ;;
+    'api repos/acme/gadgets/pulls/7') echo '{"number":7,"state":"open","comments":0,"labels":[]}'; exit 0 ;;
+    'api repos/acme/gadgets/issues/7/comments') echo '[]'; exit 0 ;;
+esac"#,
+    );
+    let registry = home.join("workspaces.json");
+    for (roots, reason) in [
+        (json!([]), "not a repository this installation manages"),
+        (json!([{"root": target}]), "the key review history could not be read"),
+    ] {
+        fs::write(&registry, json!({"version": 1, "workspaces": roots}).to_string()).unwrap();
+        let mut cmd = base(DAEMON, home, &repo);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
+            .env("LOOM_WORKSPACES_PATH", &registry)
+            .args([
+                "forge",
+                "verdict-proof",
+                "7",
+                "--repo",
+                "acme/gadgets",
+                "--protected-second-review",
+                "--for-runtime",
+                "codex",
+            ]);
+        let out = run(cmd, None);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(reason), "{out:?}");
+    }
+}
+
+#[test]
+fn explicit_doctor_recovery_honors_the_target_app_review_cap() {
+    const APPROVED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PUSHED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let target = managed_checkout(&home.join("target"), "https://github.com/acme/gadgets.git");
+    let registry = home.join("workspaces.json");
+    fs::write(
+        &registry,
+        json!({"version": 1, "workspaces": [{"root": repo}, {"root": target}]}).to_string(),
+    )
+    .unwrap();
+    let target_config = target.join(".loom/config.json");
+    fs::write(
+        &target_config,
+        json!({"ratificationLane":{"reviewApps":{
+            "counts": "reviews",
+            "ee": {"accountId": 1, "endpoint": "https://ee.example/reviews"},
+            "market": {"accountId": 2, "endpoint": "https://market.example/reviews"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let comment = |id, body: String| {
+        json!({
+            "id": id, "body": body, "created_at": "2026-12-25T00:00:00Z",
+            "user": {"login":"maintainer", "type":"User"}, "author_association":"MEMBER"
+        })
+    };
+    let comments = [
+        comment(1, format!("<!-- loom:verdict-sha sha={APPROVED} verdict=approved -->")),
+        comment(
+            2,
+            format!(
+                "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={APPROVED} -->"
+            ),
+        ),
+        comment(
+            3,
+            format!("<!-- loom:held-doctor-review from={APPROVED} to={PUSHED} hold=2 -->"),
+        ),
+    ];
+    fs::write(home.join("comments.json"), json!(comments).to_string()).unwrap();
+    let reviews: Vec<_> = (1..=5)
+        .map(|id| {
+            let head = format!("{id:040x}");
+            json!({
+                "id": id, "state": "CHANGES_REQUESTED", "commit_id": head,
+                "submitted_at": format!("2026-12-26T00:0{id}:00Z"),
+                "user": {"id": 1, "login": "ee[bot]"}, "html_url": format!("https://example/r/{id}"),
+                "body": format!("<!-- RATIFY-KEY: ee verdict=request-changes block=acme/gadgets#7 sha={head} reviewer=ratification-ee date=2026-12-26T00:00:00Z -->")
+            })
+        })
+        .collect();
+    fs::write(home.join("reviews.json"), json!(reviews).to_string()).unwrap();
+    fs::write(
+        home.join("pull.json"),
+        json!({
+            "head": {"sha": PUSHED}, "state": "open", "body": "",
+            "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = with_gh_stub(
+        home,
+        r#"
+case " $* " in
+    *' repos/acme/gadgets/pulls/7/reviews?'*)
+        touch "$HOME/read-reviews"
+        printf 'HTTP/2 200 OK\r\n\r\n'
+        cat "$HOME/reviews.json"
+        exit 0 ;;
+    *' repos/acme/gadgets/pulls/7 '*) cat "$HOME/pull.json"; exit 0 ;;
+    *' repos/acme/gadgets/issues/7/comments?'*) cat "$HOME/comments.json"; exit 0 ;;
+esac"#,
+    );
+    let recover = |passed_policy: &str| {
+        let mut cmd = base(DAEMON, home, &repo);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LOOM_GH_BIN", bin.join("gh"))
+            .env("LOOM_WORKSPACES_PATH", &registry)
+            .env("LOOM_PRIVATE_CLONE", &target)
+            .env("LOOM_DISPATCHED_REVIEW_APPS", passed_policy)
+            .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
+            .env("LOOM_VERDICT_LOCK_DIR", home.join("locks"))
+            .args([
+                "forge",
+                "doctor-handback",
+                "7",
+                "--repo",
+                "acme/gadgets",
+                "--expected-head-sha",
+                PUSHED,
+                "--recover-held",
+                "--deadline-secs",
+                "10",
+            ]);
+        run(cmd, None)
+    };
+    let out = recover(r#"{"counts":"reviews","ee":1,"market":2}"#);
+    assert_eq!(out.status.code(), Some(10), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("NO-HELD-REVIEW"), "{out:?}");
+    assert!(home.join("read-reviews").exists());
+
+    // With comments-only policy the intent reaches the merge-idle guard.
+    // This fixture omits auto_merge, so the guard stops before label writes.
+    fs::write(&target_config, "{}").unwrap();
+    let out = recover(r#"{"counts":"comments"}"#);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("held repair remains pending"),
+        "{out:?}"
+    );
+    assert!(!fs::read_to_string(home.join("gh.log"))
+        .unwrap()
+        .contains("api -X "));
+}
+
+#[test]
+fn hold_migration_uses_target_comment_trust_and_fleet_roster() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let target = managed_checkout(&home.join("target"), "https://github.com/acme/gadgets.git");
+    let registry = home.join("workspaces.json");
+    fs::write(
+        &registry,
+        json!({"version": 1, "workspaces": [{"root": repo}, {"root": target}]}).to_string(),
+    )
+    .unwrap();
+    for (root, login) in [(&repo, "invoking-bot"), (&target, "target-bot")] {
+        let config = json!({"forge":{"identities":{"legacyLogins":[login]}}});
+        fs::write(root.join(".loom/config.json"), config.to_string()).unwrap();
+    }
+    let bin = with_gh_stub(
+        home,
+        r#"
+case " $* " in
+    *' repos/acme/gadgets/issues?state=open&labels=loom%3Aoperator&'*)
+        printf '%s\n' '[7,["loom:operator"],true]' '[8,["loom:operator"],true]' '[9,["loom:operator"],true]'
+        exit 0 ;;
+    *' repos/acme/gadgets/issues?state=open&'*) exit 0 ;;
+    *' repos/acme/gadgets/issues/7/comments?'*|*' repos/acme/gadgets/issues/8/comments?'*) bot=target-bot ;;
+    *' repos/acme/gadgets/issues/9/comments?'*) bot=invoking-bot ;;
+    *' repos/acme/gadgets/issues/7/events?'*|*' repos/acme/gadgets/issues/9/events?'*) actor=target-bot ;;
+    *' repos/acme/gadgets/issues/8/events?'*) actor=invoking-bot ;;
+    *) exit 64 ;;
+esac
+if [ -n "${bot:-}" ]; then
+    printf '[{"id":1,"body":"<!-- champion:merge-risk-hold -->","user":{"login":"%s[bot]","type":"Bot"},"author_association":"NONE"}]\n' "$bot"
+elif [ -n "${actor:-}" ]; then
+    printf '[{"event":"labeled","label":{"name":"loom:operator"},"actor":{"login":"%s[bot]"}}]\n' "$actor"
+fi
+exit 0"#,
+    );
+    let mut cmd = base(DAEMON, home, &repo);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("LOOM_GH_BIN", bin.join("gh"))
+        .env("LOOM_WORKSPACES_PATH", &registry)
+        .env("LOOM_PRIVATE_CLONE", &target)
+        .env("LOOM_DISPATCHED_REVIEW_APPS", r#"{"counts":"comments"}"#)
+        .args([
+            "labels",
+            "migrate",
+            "--holds",
+            "--repo",
+            "acme/gadgets",
+            "--json",
+        ]);
+    let out = run(cmd, None);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["repos"][0]["summary"]["holds"], 1, "{report}");
+    assert_eq!(report["repos"][0]["summary"]["untouched"], 2, "{report}");
+    assert_eq!(report["repos"][0]["events"][0]["item"], 7, "{report}");
+}
+
 #[test]
 fn verdict_proof_requires_every_distinct_github_comment() {
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";

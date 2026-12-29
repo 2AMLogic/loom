@@ -502,5 +502,32 @@ pub(crate) fn read_for_pr<C: AsRef<str>>(
     }
 }
 
+/// The thread this bound reads when App reviews count (#17858): the trusted
+/// comment bodies, oldest first, with the review Apps' effective reviews
+/// ([`crate::role_runner::ratification_lane::app_review_bodies`]) spliced
+/// in by when they were submitted — after every comment created at or before
+/// that time, before the first created after it. In time order, so a cap
+/// record posted after a review stands after it ([`record_stands`]), and a
+/// review's verdict outranks an earlier comment's for the same key and head
+/// exactly as the forge shows them. A comment whose creation time is
+/// unknown keeps its place, and reviews wait behind it.
+pub(crate) fn splice_by_time<C>(
+    trusted: Vec<C>,
+    created: &[Option<chrono::DateTime<chrono::Utc>>],
+    mut reviews: Vec<(chrono::DateTime<chrono::Utc>, C)>,
+) -> Vec<C> {
+    reviews.sort_by_key(|(at, _)| *at);
+    let mut reviews = reviews.into_iter().peekable();
+    let mut out = Vec::with_capacity(trusted.len() + reviews.len());
+    for (body, created) in trusted.into_iter().zip(created) {
+        while let Some((_, item)) = reviews.next_if(|(at, _)| created.is_some_and(|c| c > *at)) {
+            out.push(item);
+        }
+        out.push(body);
+    }
+    out.extend(reviews.map(|(_, body)| body));
+    out
+}
+
 #[cfg(test)]
 mod tests;

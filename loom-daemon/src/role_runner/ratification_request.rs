@@ -37,7 +37,9 @@
 //! or consumption naming that reservation can change its state.
 
 use super::ratification_attempts::{lock, LaneMemory};
-use super::ratification_lane::{reread_class, CommentSink, Key, KeyPost, PrSource};
+use super::ratification_lane::{
+    key_marked_with, reread_class, reviews_for, CommentSink, Key, KeyPost, PrSource, ReviewApps,
+};
 use std::sync::Mutex;
 
 /// The request marker's opening (`<!-- loom:ratification-key-request
@@ -215,6 +217,9 @@ pub(super) struct Journal<'a> {
     pub repo: &'a str,
     pub sink: &'a dyn CommentSink,
     pub memory: &'a Mutex<LaneMemory>,
+    /// Which forms of a key's review count (#17858): a reservation finds
+    /// the requested key already satisfied by the same rule as selection.
+    pub apps: &'a ReviewApps,
 }
 
 impl Journal<'_> {
@@ -262,7 +267,6 @@ impl Reservation {
         prs: &dyn PrSource,
         journal: &Journal<'_>,
     ) -> Result<(), KeyPost> {
-        use super::ratification_lane::keys_marked;
         // A read the router shed is not the forge's refusal (#17855): it
         // withholds the key as `read_shed` and counts no attempt.
         let failed = |why: String| KeyPost::Withheld(reread_class(&why), why);
@@ -287,12 +291,13 @@ impl Reservation {
                 .post(pr, &self.record(Event::Reserved, head))
                 .map_err(failed)?;
             let comments = prs.trusted_comments(pr).map_err(failed)?;
+            let reviews = reviews_for(journal.apps, prs, pr).map_err(failed)?;
             if !on_thread(&comments, head).reserved.contains(self) {
                 return Err(KeyPost::Superseded(
                     "this reservation did not win the requested key".into(),
                 ));
             }
-            if keys_marked(&comments, head, block).contains(&self.key) {
+            if key_marked_with(journal.apps, &comments, &reviews, self.key, head, block).is_some() {
                 return Err(KeyPost::Superseded(
                     "the requested key already has a current-head marker".into(),
                 ));

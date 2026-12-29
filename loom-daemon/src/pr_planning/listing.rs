@@ -140,12 +140,19 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
         if shape {
             let number = row["number"].as_u64().context("PR number missing")?;
             let records = trusted_comments(root, gh, number, &policy)?;
-            let bodies = crate::comment_trust::records::bodies(&records);
+            let repo = row
+                .pointer("/base/repo/full_name")
+                .and_then(Value::as_str)
+                .unwrap_or("{owner}/{repo}");
+            let thread = crate::work_finder::step_item::TrustedComments::filtered(&policy, records)
+                .with_workspace_reviews(root, repo, number, &policy)
+                .map_err(anyhow::Error::msg)?;
+            let records = thread.records();
+            let bodies = thread.verdict_bodies();
             let block_id = crate::champion_hold::doctor_grant::block_id(row, number);
-            let cycle =
-                crate::champion_hold::doctor_grant::read(&records, &policy, &block_id).consumed;
+            let cycle = thread.grant_reading(&policy, &block_id).consumed;
             let head = row.pointer("/head/sha").and_then(Value::as_str);
-            let released = crate::champion_hold::blocked_release_at(&records);
+            let released = crate::champion_hold::blocked_release_at(records);
             row[super::CHAMPION_HOLD_FIELD] = Value::Bool(match role {
                 PrRole::Doctor => {
                     !cycle.as_ref().is_some_and(|c| c.stops_doctor_at(head))
@@ -164,7 +171,7 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
                                 row["body"].as_str().unwrap_or_default(),
                                 false,
                                 released,
-                                &crate::champion_hold::hold_releases(&records),
+                                &crate::champion_hold::hold_releases(records),
                             ))
                 }
             });
@@ -223,13 +230,24 @@ pub fn fetch_queue(root: &Path, gh: &Path, role: PrRole) -> Result<Vec<Value>> {
             match trusted_comments(root, gh, number, &trust) {
                 Ok(records) => {
                     let bodies = crate::comment_trust::records::bodies(&records);
-                    let held = crate::work_finder::is_blocked_hold(&row_labels(row));
-                    crate::orphan_replace::replaced_by(&bodies).is_none()
-                        && if held {
-                            !crate::champion_hold::doctor_stopped(&bodies, thrash_heads)
-                        } else {
-                            !crate::champion_hold::doctor_cycle_capped(&bodies)
-                        }
+                    if crate::orphan_replace::replaced_by(&bodies).is_some() {
+                        return false;
+                    }
+                    if !crate::work_finder::is_blocked_hold(&row_labels(row)) {
+                        return !crate::champion_hold::doctor_cycle_capped(&bodies);
+                    }
+                    let repo = row
+                        .pointer("/base/repo/full_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{owner}/{repo}");
+                    crate::work_finder::step_item::TrustedComments::filtered(&trust, records)
+                        .with_workspace_reviews(root, repo, number, &trust)
+                        .is_ok_and(|thread| {
+                            !crate::champion_hold::doctor_stopped(
+                                &thread.verdict_bodies(),
+                                thrash_heads,
+                            )
+                        })
                 }
                 Err(error) => {
                     log::warn!("pr-queue: deferring stacked conflict PR #{number}: {error}");

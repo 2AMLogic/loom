@@ -4054,11 +4054,13 @@ pub mod champion_mode;
 // run the keys at a head is `role_runner/ratification_request.rs` (#17493),
 // and the reviews the lane keeps until the forge can be read again are
 // `role_runner/ratification_kept.rs` (#17855).
+pub mod ratification_app;
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
 pub mod ratification_gate;
 pub mod ratification_kept;
 pub mod ratification_lane;
+pub mod ratification_policy;
 pub mod ratification_request;
 pub mod ratification_settled;
 

@@ -347,6 +347,10 @@ pub struct PullInput {
 /// Facts from a PR's **trusted** comments ([`PullMarkers::from_trusted`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullMarkers {
+    /// Derived from formal reviews, whose arrival the row revision may not
+    /// show: two can share one `updated_at` second (#17858).
+    #[serde(default)]
+    pub app_reviewed: bool,
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
@@ -1472,8 +1476,15 @@ pub fn declared_capabilities(body: &str) -> Vec<String> {
 /// which applies [`crate::comment_trust`]'s rules (#9548). The marker
 /// constructors take this type, so a marker from an untrusted author (prose,
 /// not state) cannot reach the classifier by accident.
+///
+/// The original comment records retain their authority. Cap and grant readers
+/// also get a chronological view of the verdicts that count here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TrustedComments(Vec<String>, Vec<serde_json::Value>);
+pub struct TrustedComments(
+    Vec<String>,
+    Vec<serde_json::Value>,
+    Option<(crate::role_runner::ratification_lane::AppReviews, Vec<serde_json::Value>)>,
+);
 
 impl TrustedComments {
     /// The bodies of the comments in `comments` (REST or GraphQL comment
@@ -1484,7 +1495,67 @@ impl TrustedComments {
         comments: Vec<serde_json::Value>,
     ) -> Self {
         let records = policy.filter(comments);
-        Self(crate::comment_trust::records::bodies(&records), records)
+        Self(crate::comment_trust::records::bodies(&records), records, None)
+    }
+
+    /// Include the form-aware verdict history alongside the original comments.
+    #[must_use]
+    pub(crate) fn with_app_reviews(
+        mut self,
+        app: Option<crate::role_runner::ratification_lane::AppReviews>,
+        block: &str,
+    ) -> Self {
+        self.2 = app.map(|app| {
+            let verdicts = app.verdict_records(&self.1, block);
+            (app, verdicts)
+        });
+        self
+    }
+
+    /// Re-read a cap or cycle grant at the action boundary using the same
+    /// review policy and listing as discovery.
+    pub(crate) fn with_workspace_reviews(
+        self,
+        root: &std::path::Path,
+        repo: &str,
+        pr: u64,
+        policy: &crate::comment_trust::TrustPolicy,
+    ) -> Result<Self, String> {
+        use crate::role_runner::ratification_lane::{AppReviews, GhPrSource};
+        let apps = crate::role_runner::ratification_policy::load(root)
+            .map_err(|why| format!("{why:#}"))?;
+        let source = GhPrSource::new(root, repo, policy);
+        Ok(self.with_app_reviews(AppReviews::read(&apps, &source, pr)?, &format!("{repo}#{pr}")))
+    }
+
+    pub(crate) fn app_reviews(&self) -> Option<&crate::role_runner::ratification_lane::AppReviews> {
+        self.2.as_ref().map(|(app, _)| app)
+    }
+
+    pub(crate) fn verdict_records(&self) -> &[serde_json::Value] {
+        self.2
+            .as_ref()
+            .map_or(self.records(), |(_, records)| records)
+    }
+
+    pub(crate) fn grant_reading(
+        &self,
+        policy: &crate::comment_trust::TrustPolicy,
+        block: &str,
+    ) -> crate::champion_hold::doctor_grant::Reading {
+        crate::champion_hold::doctor_grant::read_with_verdicts(
+            self.records(),
+            policy,
+            block,
+            self.2.as_ref().map(|(_, verdicts)| verdicts.as_slice()),
+        )
+    }
+
+    pub(crate) fn verdict_bodies(&self) -> std::borrow::Cow<'_, [String]> {
+        match &self.2 {
+            Some((_, records)) => crate::comment_trust::records::bodies(records).into(),
+            None => self.bodies().into(),
+        }
     }
 
     /// The trusted comment objects themselves (ids and authors kept), oldest
@@ -1595,11 +1666,18 @@ impl PullMarkers {
             standing.map_or(ProtectedHold::Bound(None), |kind| protected_hold(bodies, kind));
         let (hold_head, hold_auth) = champion_hold::unreleased_hold(bodies).unzip();
         let reviews = hold_head.as_deref().and_then(|head| {
-            champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
+            champion_hold::ratification_reviews(
+                bodies,
+                trusted.records(),
+                trusted.app_reviews(),
+                nwo,
+                pr,
+                head,
+            )
         });
         let (hold_at, newer_hold_input) = champion_hold::hold_inputs(trusted.records());
         let thrash = champion_hold::review_thrash::read_for_pr(
-            bodies,
+            &trusted.verdict_bodies(),
             thrash_heads,
             Some(&format!("{nwo}#{pr}")),
         );
@@ -1609,6 +1687,7 @@ impl PullMarkers {
         let doctor_cycle_capped = explicit_cycle_cap || stopped;
         Self {
             champion_hold: standing.is_some(),
+            app_reviewed: trusted.app_reviews().is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             hold_releases: champion_hold::hold_releases(trusted.records()),
             retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,
@@ -1662,7 +1741,7 @@ impl PullMarkers {
         policy: &crate::comment_trust::TrustPolicy,
         block_id: &str,
     ) -> Self {
-        let reading = crate::champion_hold::doctor_grant::read(trusted.records(), policy, block_id);
+        let reading = trusted.grant_reading(policy, block_id);
         // The close or a cancelled launch can reapply inbox routing after
         // the original recommendation. Its edit is the routing acknowledgement.
         self.capped_routed |= trusted.records().iter().any(|r| {

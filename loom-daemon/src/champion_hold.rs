@@ -406,9 +406,13 @@ pub(crate) struct RatificationReviews {
 
 /// A pending Doctor handoff needs a timed retry, but its notice still records
 /// which keys Champion evaluated. Compare those keys on every held draw.
+/// `app` is the thread's review-App reviews (#17858): with them the keys are
+/// read by the forms that count, so a key that lands as an App's review
+/// changes the stamp and wakes Champion as a comment marker would.
 pub(crate) fn ratification_reviews(
     bodies: &[String],
     records: &[serde_json::Value],
+    app: Option<&crate::role_runner::ratification_lane::AppReviews>,
     nwo: &str,
     pr: u32,
     recorded_head: &str,
@@ -419,7 +423,19 @@ pub(crate) fn ratification_reviews(
         Episode::Held { head, .. } | Episode::KeysReleased { head } => head.as_deref(),
         _ => return None,
     };
-    let keys = ratification::trusted_key_status(nwo, u64::from(pr), recorded_head, records);
+    let keys = match app {
+        Some(app) => ratification::trusted_key_status_in_forms(
+            &app.apps,
+            nwo,
+            u64::from(pr),
+            recorded_head,
+            records,
+            Ok(&app.reviews),
+        )
+        .ok()
+        .flatten(),
+        None => ratification::trusted_key_status(nwo, u64::from(pr), recorded_head, records),
+    };
     // A failed status read cannot lift an active handoff timer.
     if keys.is_none()
         && matches!(
