@@ -58,7 +58,8 @@ For multiple issues in one session, pass them all to sweep:
 /loom:sweep all               # the whole open backlog
 ```
 
-For continuous multi-account batches, run the `loom-daemon` (Tier 2) and enqueue with `mcp__loom__dispatch_sweep` — one detached, token-rotated sweep per issue.
+For continuous multi-account operation, run `loom-daemon` and enable its
+work finder. It dispatches individual lifecycle steps from the forge queue.
 
 ## How It Works
 
@@ -70,7 +71,7 @@ For continuous multi-account batches, run the `loom-daemon` (Tier 2) and enqueue
                               │
 ┌─────────────────────────────────────────────────────────────────┐
 │        Tier 2: loom-daemon + GitHub Actions cron                │
-│  loom-daemon dispatches per-issue sweeps (mcp__loom__*)         │
+│  loom-daemon dispatches individual lifecycle steps             │
 │  .github/workflows/loom-*.yml runs support roles on cron        │
 └─────────────────────────────────────────────────────────────────┘
                               │
@@ -336,17 +337,24 @@ Sweep is self-contained — there is no separate daemon to start. Checkpoints un
 
 ### Multi-Issue Mode (loom-daemon, Tier 2)
 
-For autonomous multi-account batches, run the Rust `loom-daemon` and enqueue sweeps against it from any Claude Code session:
+For autonomous operation, enable `autonomous.workFinder.enabled`. The work
+finder dispatches individual lifecycle steps for eligible issues and PRs. Enable
+`autonomous.roleRunner.enabled` to run periodic support roles through the daemon.
+The work finder and role runner share the host limit set by
+`autonomous.workFinder.maxConcurrent`. The
+[GitHub Actions cron workflows](.github/workflows/) also provide opt-in periodic
+support roles. See the [daemon reference](.loom/docs/daemon-reference.md) for
+configuration and capacity settings.
+
+For an operator-directed detached sweep, use the daemon's MCP tools:
 
 ```text
-mcp__loom__dispatch_sweep    # dispatch one sweep per issue
+mcp__loom__dispatch_sweep    # dispatch a sweep for a specific issue
 mcp__loom__list_sweeps       # inspect running sweeps
 mcp__loom__cancel_sweep      # cancel a running sweep
 ```
 
-Each dispatched sweep runs in its own detached process. A native worker runs the lifecycle phases in sequence. Claude sweeps use `spawn-claude.sh` for multi-account OAuth rotation. By default the daemon is **not** a work generator — work arrives only via `dispatch_sweep` and the cron workflows. Three opt-in, default-off subsystems let it generate its own work when enabled: the autonomous work finder, the epic supervisor, and the role runner. Periodic support roles run either through that daemon-native role runner (`autonomous.roleRunner.enabled=true`, preferred — same rotated token pool as sweeps) or through the [GitHub Actions cron workflows](.github/workflows/) for Champion / Curator / Judge / Auditor / Guide (opt-in per workflow, single static key, no rotation). See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) for the full MCP surface and the `autonomous` config block.
-
-> The legacy `spawn-loop.sh` was **removed in v0.11.0** — use `loom-daemon` + `mcp__loom__dispatch_sweep` instead. See the [migration guide](docs/migration/v0.10.0-shepherd-deprecation.md).
+The daemon runs each explicitly requested sweep in a detached process.
 
 ### Individual Agent Commands
 
@@ -404,7 +412,8 @@ gh pr create --label "loom:review-requested"
 | Role | Purpose | Mode |
 |------|---------|------|
 | `/loom:sweep` | Single-issue lifecycle orchestration (Curator → Merge) | Per-issue |
-| `loom-daemon` + `mcp__loom__dispatch_sweep` | Multi-issue detached dispatch (Tier 2) | Continuous, opt-in |
+| `loom-daemon` work finder | Dispatch individual lifecycle steps (Tier 2) | Continuous, opt-in |
+| `mcp__loom__dispatch_sweep` | Request a detached sweep for an issue | Operator-directed |
 | `/loom:builder` | Implement features and fixes | Manual |
 | `/loom:judge` | Review pull requests | Daemon role runner (preferred, opt-in) or GH Actions cron |
 | `/loom:curator` | Enhance and organize issues | Daemon role runner (preferred, opt-in) or GH Actions cron |
