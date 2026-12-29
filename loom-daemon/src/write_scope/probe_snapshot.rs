@@ -8,7 +8,13 @@
 //! A user token has no installation listing, and leg 1 (`permissions`)
 //! decides — save an all-`false` role, which is `Unknown` (see below).
 //!
-//! When the snapshot cannot be had, leg 1 decides what it can:
+//! A listing that could not be read for a transient reason still answers its
+//! listed repos for a bounded time (#18042), so it never reaches this.
+//!
+//! A known installation whose listing is unavailable is `Unknown` with no
+//! read: its token gets all-`false` from leg 1 for every repo.
+//!
+//! Otherwise, when the snapshot cannot be had, leg 1 decides what it can:
 //!
 //! - a WRITE stands;
 //! - a named lesser role (`pull`, `triage`) stands as `Insufficient`. Only a
@@ -26,11 +32,23 @@
 //! added repo is answered within about a minute, see [`super::probe`].
 
 use super::probe::{names_a_lesser_role, Permission, NO_REPOSITORY_ROLE};
-use crate::forge_repo_facts::installation::Answer;
+use crate::forge_repo_facts::installation::{Answer, Scoped};
 
 /// Leg 1's outcome: `Ok(Some)` classified, `Ok(None)` unparseable, `Err`
 /// the read failed.
 pub(crate) type RepoLeg = Result<Option<Permission>, String>;
+
+/// [`from_snapshot`], spending no leg 1 on a known installation whose listing
+/// is unavailable (#18042).
+pub(crate) fn from_scoped(
+    found: &Scoped,
+    repo_leg: impl FnOnce() -> RepoLeg,
+) -> Option<Permission> {
+    if found.installation && found.answer == Answer::Unavailable {
+        return Some(Permission::Unknown("installation snapshot unavailable".into()));
+    }
+    from_snapshot(&found.answer, repo_leg)
+}
 
 /// The permission `answer` settles, running leg 1 (`repo_leg`) only when it
 /// must; `None` = the snapshot is switched off and the probe keeps both of

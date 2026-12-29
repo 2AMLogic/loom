@@ -15,8 +15,15 @@ use crate::forge_repo_facts::test_support::Env;
 /// Files in its dir steer it: `mode` (`ok` / `fail` / `user` / `failpage2`
 /// — only page 2 fails / `limited` — a primary rate limit whose reset is the
 /// `reset` file / `limited_bare` — the same with no rate-limit headers /
-/// `forbidden` — a `403` that is neither), `page1` / `page2` (the listing
-/// bodies), `notmodified` (answer a conditional read `304`), `repo` (the
+/// `forbidden` — a `403` that is neither / `unauthorized` — a `401` /
+/// `suspended` — a suspended installation / `logged_out` — CLI login prompt /
+/// `offline` — no HTTP response / `stderr` — diagnostic and status from
+/// the `stderr` and `exit-code` files / `pausepage1` — hold the page-one
+/// response until the `release` file appears /
+/// `failpage3` — only page 3 fails / `hangpage3` — page 3 never answers /
+/// `hangpage3once` — only its first read hangs / `raced` — another process
+/// publishes the `winner` file as `store` while this read fails), `page1` /
+/// `page2` / `page3` (the listing bodies), `notmodified` (answer a conditional read `304`), `repo` (the
 /// per-repo body).
 pub(crate) struct Listing {
     pub(crate) dir: PathBuf,
@@ -31,7 +38,8 @@ impl Listing {
         let script = format!(
             r#"#!/bin/sh
 D='{d}'
-echo "$* | CFG=${{GH_CONFIG_DIR-unset}} | TOKEN=${{GH_TOKEN-unset}}" >> "$D/log"
+token=${{GH_TOKEN+set}}
+echo "$* | CFG=${{GH_CONFIG_DIR-unset}} | TOKEN=${{token:-unset}}" >> "$D/log"
 mode=$(cat "$D/mode" 2>/dev/null || echo ok)
 case "$*" in
   *"installation/repositories"*)
@@ -41,9 +49,28 @@ case "$*" in
       limited) echo "gh: API rate limit exceeded for installation ID 1 (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: %s\r\n\r\n{{"message":"API rate limit exceeded for installation ID 1."}}' "$(cat "$D/reset")"; exit 1 ;;
       limited_bare) echo "gh: API rate limit exceeded for installation ID 1 (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\n\r\n{{}}'; exit 1 ;;
       forbidden) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 4000\r\n\r\n{{"message":"Resource not accessible by integration"}}'; exit 1 ;;
+      unauthorized) echo "gh: Bad credentials (HTTP 401)" >&2; printf 'HTTP/2.0 401 Unauthorized\r\n\r\n{{"message":"Bad credentials"}}'; exit 1 ;;
+      suspended) echo "gh: This installation has been suspended (HTTP 403)" >&2; printf 'HTTP/2.0 403 Forbidden\r\n\r\n{{"message":"This installation has been suspended"}}'; exit 1 ;;
+      offline) echo "error connecting to api.github.com" >&2; exit 1 ;;
+      logged_out) echo "To get started with GitHub CLI, please run: gh auth login" >&2; exit 1 ;;
+      stderr) cat "$D/stderr" >&2; exit "$(cat "$D/exit-code")" ;;
+      raced) cp "$D/winner" "$(cat "$D/store")"; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;;
+      pausepage1)
+        case "$*" in
+          *"page=1"*)
+            cp "$D/page1" "$D/paused-response" || exit 1
+            : > "$D/paused"
+            while [ ! -e "$D/release" ]; do sleep 0.02; done
+            printf 'HTTP/2.0 200 OK\r\n\r\n'
+            cat "$D/paused-response"
+            exit 0 ;;
+        esac ;;
+      failpage3) case "$*" in *"page=3"*) echo "gh: Server Error (HTTP 502)" >&2; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;; esac ;;
+      hangpage3) case "$*" in *"page=3"*) exec sleep 30 ;; esac ;;
+      hangpage3once) case "$*" in *"page=3"*) if [ ! -f "$D/hung" ]; then : > "$D/hung"; exec sleep 30; fi ;; esac ;;
       failpage2) case "$*" in *"page=2"*) echo "gh: Server Error (HTTP 502)" >&2; printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{{}}'; exit 1 ;; esac ;;
     esac
-    case "$*" in *"page=2"*) p=2 ;; *) p=1 ;; esac
+    case "$*" in *"page=3"*) p=3 ;; *"page=2"*) p=2 ;; *) p=1 ;; esac
     case "$*" in
       *If-None-Match*) if [ -f "$D/notmodified" ]; then printf 'HTTP/2.0 304 Not Modified\r\nEtag: W/"p%s"\r\n\r\n' "$p"; exit 1; fi ;;
     esac
@@ -312,7 +339,7 @@ fn a_rate_limited_refusal_is_not_mistaken_for_a_user_token() {
 fn the_snapshot_is_shared_through_the_store_by_every_process() {
     let env = Env::new(&[]);
     let store_dir = env.tmp.path().join("store");
-    crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir.clone()));
+    crate::forge_etag_store::set_test_daemon_store_dir(Some(store_dir));
     let fake = Listing::new(env.tmp.path());
     fake.set("page1", &page(1, &[(1, "acme/pub", false)]));
     let cred = writer(&env);
@@ -321,12 +348,8 @@ fn the_snapshot_is_shared_through_the_store_by_every_process() {
     state::set_test_enabled(true);
     assert_eq!(lookup(&fake.gh, &cred, "acme/pub"), listed("acme/pub", 1, false));
     assert_eq!(fake.listing_calls(), 1, "served from the shared store");
-    let file = std::fs::read_dir(&store_dir)
-        .unwrap()
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().starts_with("instsnap-"))
-        .expect("an instsnap- entry");
-    let mode = std::fs::metadata(file.path()).unwrap().permissions().mode() & 0o777;
+    let path = snapshot_path(&cred.key()).unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     crate::forge_etag_store::set_test_daemon_store_dir(None);
 }
@@ -345,6 +368,19 @@ fn credentials_never_share_a_snapshot() {
     // A reader's listing never runs under an env token.
     let reader_call = &fake.calls()[1];
     assert!(reader_call.contains("TOKEN=unset"), "{reader_call}");
+}
+
+#[test]
+fn the_fixture_trace_records_token_presence_without_its_value() {
+    let env = Env::new(&[]);
+    let fake = Listing::new(env.tmp.path());
+    let status = std::process::Command::new(&fake.gh)
+        .env("GH_TOKEN", "fake-fixture-token")
+        .args(["api", "repos/acme/r1"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(fake.calls()[0].ends_with("TOKEN=set"));
 }
 
 #[test]

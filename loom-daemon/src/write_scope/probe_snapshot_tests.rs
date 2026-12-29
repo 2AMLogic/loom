@@ -169,6 +169,37 @@ fn live_permission_rechecks_the_writers_warm_installation_snapshot() {
     assert!(fake.calls().iter().all(|call| call.contains("cfg-writer")));
 }
 
+/// #18042: a WRITE from an old listing is not cached and starts no grace, so
+/// it ends with the listing's own bound.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_write_from_an_old_listing_is_never_cached() {
+    use crate::forge_repo_facts::installation::{forget, Credential, SNAPSHOT_RECENT_MAX_SECS};
+    use crate::write_scope::probe::Cached;
+
+    let env = Env::new(&[]);
+    let fake = Listing::new(env.tmp.path());
+    fake.set("repo", "{}");
+    fake.set("page1", &page(1, &[(1, "acme/app", true)]));
+    std::env::set_var("LOOM_WRITE_SCOPE_CACHE_DIR", env.tmp.path().join("c"));
+    crate::write_scope::probe::clear_memory();
+    let cfg = env.tmp.path().join("cfg-writer");
+    let cached = Cached {
+        inner: GhProbe::new(fake.gh.clone(), Some(cfg.clone())),
+        key_dir: Some(cfg.clone()),
+    };
+    // Warm the listing alone, so no WRITE verdict exists yet.
+    assert_eq!(cached.inner.permission("acme/app"), Permission::Write);
+    forget(&Credential::writer(Some(cfg)));
+    fake.set("mode", "fail");
+    assert_eq!(cached.permission("acme/app"), Permission::Write);
+    crate::forge_repo_facts::test_support::advance_clock(SNAPSHOT_RECENT_MAX_SECS + 1);
+    let past = cached.permission("acme/app");
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+    crate::write_scope::probe::clear_memory();
+    assert!(matches!(past, Permission::Unknown(_)), "{past:?}");
+}
+
 /// A user credential keeps its per-repo read (leg 1).
 #[test]
 fn a_user_credential_probe_falls_back_to_leg_one() {

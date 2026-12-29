@@ -235,13 +235,15 @@ fn status_then(s: &str, end: char) -> Option<u16> {
 }
 
 /// The HTTP status `gh` printed on stderr (#10343), if any: its formatted
-/// API error `… (HTTP 404)`, or a bare `HTTP 403: …` line. Anything else —
+/// API error `… (HTTP 404)`, or an `HTTP 403: …` line with an optional CLI
+/// prefix. Anything else —
 /// a GraphQL error, a network failure, a local refusal — is `None`: the
 /// status is unknown, never guessed.
 #[must_use]
 pub fn stderr_status(stderr: &str) -> Option<u16> {
     stderr.lines().find_map(|line| {
         let line = line.trim();
+        let line = line.strip_prefix("gh:").map_or(line, str::trim_start);
         line.match_indices("(HTTP ")
             .find_map(|(i, m)| status_then(&line[i + m.len()..], ')'))
             .or_else(|| line.strip_prefix("HTTP ").and_then(|r| status_then(r, ':')))
