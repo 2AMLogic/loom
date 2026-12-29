@@ -255,9 +255,8 @@ fn a_checkout_with_resync_pending_is_held_whatever_its_versions_say() {
 }
 
 /// The same interrupted checkout, but its stamp is already above this
-/// daemon: `RepoAheadOfDaemon` is refused before the pending key is read, and
-/// that refusal alone would clear it. It is held too, with no roll demand
-/// (#11109).
+/// daemon. `RepoAheadOfDaemon` alone would clear it; the newer marker is
+/// still read, so it is held, with no roll demand (#11109, #17974).
 #[test]
 fn a_repo_ahead_checkout_with_resync_pending_is_held() {
     let fx = Fixture::new(Seed {
@@ -277,6 +276,9 @@ fn a_repo_ahead_checkout_with_resync_pending_is_held() {
     let seen = hold_pass(&host, None, &mut holds);
     assert_eq!(verdicts(&seen).1, Verdict::Hold(HoldKind::InstallIncompatible));
     assert_eq!(seen[0].checkout.demand, None);
+    let hold = holds.holds().into_values().next().expect("held");
+    assert!(hold.detail.contains("a resync to 0.19.901 was interrupted"), "{}", hold.detail);
+    assert!(hold.detail.contains("mix of two releases"), "{}", hold.detail);
 }
 
 /// A newer daemon started a resync on the default branch and did not finish

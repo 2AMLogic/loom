@@ -421,9 +421,10 @@ fn checkout(
     // A half-applied resync is held whatever its versions say: the stamp is
     // written last, so it still names the old release (#11109).
     if let Some(pending) = pending_version(&raw) {
-        // A newer stamp (`RepoAheadOfDaemon`) is held too: `gate_metadata`
-        // returns it before it looks at the pending key, and the refusal
-        // alone maps to Clear. Other refusals keep their own verdicts.
+        // A newer stamp (`RepoAheadOfDaemon`, returned here only for a
+        // marker this daemon is at or above) is held too: that refusal alone
+        // maps to Clear. Other refusals keep their own verdicts, among them
+        // `PendingAheadOfDaemon` for a newer marker, whatever the stamp says.
         if matches!(
             gate_metadata(&raw, &daemon),
             Ok(_) | Err(ResyncRefusal::RepoAheadOfDaemon { .. })

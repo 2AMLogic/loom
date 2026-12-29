@@ -1128,13 +1128,26 @@ fn the_pending_marker_is_gated_like_a_version() {
             "{unordered}"
         );
     }
-    // The existing refusals still come first.
+    // Unreadable metadata is still refused first.
     assert!(matches!(
         gate_metadata("[]", &daemon),
         Err(ResyncRefusal::UnreadableMetadata(_))
     ));
+    // A newer `loom_version` does not hide an interrupted newer resync
+    // (#17974): that stamp alone clears dispatch, over half-applied files.
+    let stamped_ahead = |pending: &str| {
+        gate_metadata(
+            &format!(r#"{{"loom_version":"0.19.900","resync_pending":"{pending}"}}"#),
+            &daemon,
+        )
+    };
     assert!(matches!(
-        gate_metadata(r#"{"loom_version":"0.19.900","resync_pending":"0.19.901"}"#, &daemon),
+        stamped_ahead("0.19.901"),
+        Err(ResyncRefusal::PendingAheadOfDaemon { .. })
+    ));
+    // A marker this daemon is at or above leaves the stamp's refusal.
+    assert!(matches!(
+        stamped_ahead("0.19.880"),
         Err(ResyncRefusal::RepoAheadOfDaemon { .. })
     ));
 }
