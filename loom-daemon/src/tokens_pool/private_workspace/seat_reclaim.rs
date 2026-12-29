@@ -3336,6 +3336,9 @@ pub(super) fn admission_turn(
     }
     let turn = run_turn(workspace, maintenance, config, deadline);
     let elapsed = started.elapsed();
+    if let MaintenanceTurn::Ran(outcome) = &turn {
+        super::dirty_seats::maintained(dir, outcome);
+    }
     let _ = record_turn(dir, Utc::now());
     report_turn(&config.account, &turn, elapsed, before["Config"]["Image"].as_str());
 
