@@ -3187,6 +3187,12 @@ fn break_gh_arm(ws: &Path, arm: &str) {
 
 const COMMENT_READ_ARM: &str = "if [[ \"$1\" == \"api\" && \"$*\" == *\"/comments\"* ]]; then\n";
 const COMMENT_WRITE_ARM: &str = "if [[ \"$1\" == \"issue\" && \"$2\" == \"comment\" ]]; then\n";
+const COMMENT_EDIT_ARM: &str =
+    "if [[ \"$1 $2 $3\" == \"api -X PATCH\" && \"$4\" == */issues/comments/* ]]; then\n";
+
+// #18064: a Builder step releases its lease by editing it.
+#[path = "builder_release_tests.rs"]
+mod builder_release;
 
 /// The one claimant, with no peer lease anywhere, spawns.
 #[test]
@@ -3382,8 +3388,8 @@ fn an_unwritable_builder_lease_keeps_the_label_behind_a_peer() {
     assert!(!gh_edit_calls(dir.path()).contains("--remove-label loom:building"));
 }
 
-/// A yield that cannot be posted is recorded `failed`; the refusal is still
-/// the original one.
+/// A release that can neither edit the lease nor post the yield is recorded
+/// `failed`; the refusal is still the original one.
 #[test]
 #[serial]
 fn a_failed_rollback_still_returns_the_original_refusal() {
@@ -3392,7 +3398,8 @@ fn a_failed_rollback_still_returns_the_original_refusal() {
         dir.path(),
         &[PEER_LEASE],
     );
-    // The lease write succeeds; the yield (the next comment write) fails.
+    // The lease write succeeds; the edit and the fallback yield both fail.
+    break_gh_arm(dir.path(), COMMENT_EDIT_ARM);
     let fake = dir.path().join("fake-gh.sh");
     let script = std::fs::read_to_string(&fake).unwrap();
     std::fs::write(
@@ -3417,11 +3424,11 @@ mod builder_terminal_cleanup {
     use crate::forge_check_claim::{self as guard, BranchLeg, ClaimEvidence};
     use crate::worktree_ops::gh::MergedBranchPrProbe;
 
-    const MINE: &str = "step-builder-12133-terminal";
+    pub(super) const MINE: &str = "step-builder-12133-terminal";
 
     /// Extend the existing claim fixture with persisted labels and yield reads.
     /// The cleanup and admission readers consume the same forge state.
-    fn fixture(ws: &Path) -> (SweepRegistry, PathBuf) {
+    pub(super) fn fixture(ws: &Path) -> (SweepRegistry, PathBuf) {
         let (reg, _, _, store) =
             crate::sweep_registry::test_support::lease_order_dispatch_registry(ws, &[]);
         std::fs::write(ws.join("labels.json"), r#"["loom:issue"]"#).unwrap();
@@ -3465,7 +3472,7 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
 
     /// The public check-claim verdict, using its real label/lease readers and
     /// the registry's linked-PR probe. This fixture has no merged PR or branch.
-    fn admission(reg: &SweepRegistry) -> guard::Verdict {
+    pub(super) fn admission(reg: &SweepRegistry) -> guard::Verdict {
         let root = &reg.config.workspace_root;
         let gh = reg.resolved_gh();
         guard::decide(
@@ -3487,7 +3494,7 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
         )
     }
 
-    fn finish(reg: &mut SweepRegistry) {
+    pub(super) fn finish(reg: &mut SweepRegistry) {
         reg.release_dead_step(
             MINE,
             BUILDER_ITEM,
@@ -3781,7 +3788,8 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
             .next()
             .unwrap()
             .replace(MINE, "new-peer")
-            .replace(&reg.published_host_id(), "peer-host");
+            .replace(&reg.published_host_id(), "peer-host")
+            .replace("\"id\":1,", "\"id\":2,");
         std::fs::write(&store, format!("{original}{peer}\n")).unwrap();
         finish(&mut reg);
         let verdict = admission(&reg);
@@ -3796,6 +3804,7 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
         let dir = tempdir().unwrap();
         let (mut reg, store) = fixture(dir.path());
         builder_claim(&mut reg, MINE).unwrap();
+        break_gh_arm(dir.path(), COMMENT_EDIT_ARM);
         break_gh_arm(dir.path(), COMMENT_WRITE_ARM);
         finish(&mut reg);
         let verdict = admission(&reg);
@@ -3837,6 +3846,7 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
         let original = stored_comments(&store);
         let mut forged: serde_json::Value =
             serde_json::from_str(original.lines().next().unwrap()).unwrap();
+        forged["id"] = 2.into();
         forged["user"] = serde_json::json!({"login":"outsider", "type":"User"});
         forged["body"] =
             format!("<!-- loom:lease-yield host={} sweep={MINE} -->", reg.published_host_id())

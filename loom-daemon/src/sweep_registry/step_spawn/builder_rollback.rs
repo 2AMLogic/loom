@@ -9,9 +9,12 @@
 //!
 //! The rollback undoes only what this step wrote, and never a peer's:
 //!
-//! - **Lease**: a `loom:lease-yield` for this step's own `host`/`sweep` pair.
-//!   A yield rather than a delete keeps the audit trail, and `check-claim`
-//!   already excludes a lease its owner has yielded.
+//! - **Lease**: this step's own lease comment is edited into a
+//!   `loom:lease-yield` record for its `host`/`sweep` pair (#18064), so the
+//!   release creates no second comment. A yield rather than a delete keeps the
+//!   audit trail, and every reader, older daemons included, already excludes a
+//!   yielded pair. A lease that cannot be found or edited gets the yield posted
+//!   as a new comment instead.
 //! - **Label**: restored `loom:building` -> `loom:issue` only when a fresh read
 //!   shows no peer lease live. Behind a peer's lease (`claim_lost`) the label
 //!   is the winner's claim and stays. If the order cannot be read, the label
@@ -30,6 +33,7 @@
 
 use super::*;
 use crate::gh_invocation::AccessIntent;
+use crate::sweep_registry::guards::LeaseComment;
 
 /// Why a Builder claim was refused after its lease write.
 pub(super) enum Loss {
@@ -98,9 +102,11 @@ impl SweepRegistry {
         if !live_leases_by_freshness(&rows, Utc::now(), ttl_minutes).contains(&own) {
             return true;
         }
-        self.post_builder_lease_yield(
+        let comments = Self::parse_lease_comments_json(&policy.trusted_ndjson(&output.stdout));
+        self.release_builder_lease(
             item,
             sweep_id,
+            Some(&comments),
             "terminal",
             "terminal",
             &format!("the Builder step is confirmed finished ({reason})."),
@@ -119,7 +125,7 @@ impl SweepRegistry {
         episode_start: DateTime<Utc>,
         mut refusal: StepRefusal,
     ) -> StepRefusal {
-        let yielded = wrote_lease.then(|| self.post_own_lease_yield(item, sweep_id, loss));
+        let yielded = wrote_lease.then(|| self.release_refused_lease(item, sweep_id, loss));
         let restored = match loss {
             Loss::Peer { .. } => None,
             Loss::Unverified => self
@@ -163,9 +169,9 @@ impl SweepRegistry {
             .all(|c| c.host == host && c.sweep_id == sweep_id)
     }
 
-    /// Post a `loom:lease-yield` for this step's own lease. `true` when the
-    /// forge took it. The peer's lease is never touched.
-    fn post_own_lease_yield(&self, item: u32, sweep_id: &str, loss: &Loss) -> bool {
+    /// Release this step's own lease behind a refused claim. `true` when the
+    /// forge took the yield record. The peer's lease is never touched.
+    fn release_refused_lease(&self, item: u32, sweep_id: &str, loss: &Loss) -> bool {
         let (earliest_host, earliest_sweep, why) = match loss {
             Loss::Peer { host, sweep } => (
                 host.as_str(),
@@ -182,13 +188,26 @@ impl SweepRegistry {
                 "its claim could not be verified, so no Builder was launched.".to_string(),
             ),
         };
-        self.post_builder_lease_yield(item, sweep_id, earliest_host, earliest_sweep, &why)
+        // Unread (`None`) posts the yield: the release must not depend on it.
+        let comments = self.read_lease_comments(item);
+        self.release_builder_lease(
+            item,
+            sweep_id,
+            comments.as_deref(),
+            earliest_host,
+            earliest_sweep,
+            &why,
+        )
     }
 
-    fn post_builder_lease_yield(
+    /// Turn this step's lease into a `loom:lease-yield` record: edit its own
+    /// comment among `comments`, or post the record when there is none to edit
+    /// or the edit fails, so a lease is never left looking live (#18064).
+    fn release_builder_lease(
         &self,
         item: u32,
         sweep_id: &str,
+        comments: Option<&[LeaseComment]>,
         earliest_host: &str,
         earliest_sweep: &str,
         why: &str,
@@ -200,6 +219,11 @@ impl SweepRegistry {
              This Builder step's lease (sweep `{sweep_id}` on host `{host}`) is released and no \
              Builder runs for it: {why} (#12822)",
         );
+        let body = self.dashboard_comment_body(item, &body);
+        self.stop_builder_lease_renewer(item, sweep_id);
+        if self.edit_own_lease_comment(item, sweep_id, comments.unwrap_or_default(), &body) {
+            return true;
+        }
         let gh = self.resolved_gh();
         let comment = self
             .gh_inv("guard.step_lease_yield", AccessIntent::Write, &gh)
@@ -208,7 +232,7 @@ impl SweepRegistry {
             .arg(item.to_string())
             .args(crate::claim_reconciliation::gh_call::loom_repo_flag())
             .arg("--body")
-            .arg(self.dashboard_comment_body(item, &body));
+            .arg(body);
         match self.run_counted(comment) {
             Ok(Some(output)) if output.status.success() => true,
             Ok(Some(output)) => {
@@ -225,6 +249,90 @@ impl SweepRegistry {
             }
             Err(e) => {
                 log::warn!("step lease-yield for #{item} failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Stop this step's own renewal loop before its lease comment is edited: a
+    /// loop mid-cycle would otherwise PATCH the old lease body back over the
+    /// release. Local only, and best effort.
+    fn stop_builder_lease_renewer(&self, item: u32, sweep_id: &str) {
+        use crate::cli::lease_renewer::{self, Store};
+
+        let store = Store::from_env();
+        if !store.dir.is_dir() {
+            return;
+        }
+        let root = &self.config.workspace_root;
+        let repo = lease_renewer::repo_identity(
+            std::env::var("LOOM_REPO").ok().as_deref(),
+            &std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()),
+        );
+        // The sweep id names this step alone, whichever host id it published.
+        if let Err(e) = lease_renewer::end_owners(
+            &store,
+            &repo,
+            u64::from(item),
+            None,
+            Some(sweep_id),
+            &lease_renewer::owner_is_live,
+            &lease_renewer::terminate,
+        ) {
+            log::warn!("Builder step {sweep_id} on #{item}: could not stop its renewer: {e:#}");
+        }
+    }
+
+    /// Replace this step's own lease comment with `body`. Only a lease naming
+    /// this host and this sweep is a candidate. `false` when none is listed or
+    /// the forge does not take the edit.
+    fn edit_own_lease_comment(
+        &self,
+        item: u32,
+        sweep_id: &str,
+        comments: &[LeaseComment],
+        body: &str,
+    ) -> bool {
+        let host = self.published_host_id();
+        let Some(id) = comments
+            .iter()
+            .filter(|c| c.host == host && c.sweep_id == sweep_id)
+            .map(|c| c.id)
+            .max()
+        else {
+            return false;
+        };
+        let Some((owner, repo)) = self.resolve_owner_repo() else {
+            return false;
+        };
+        let path = format!("repos/{owner}/{repo}/issues/comments/{id}");
+        let field = format!("body={body}");
+        let patch = [
+            "api",
+            "-X",
+            "PATCH",
+            path.as_str(),
+            "-f",
+            field.as_str(),
+            "--silent",
+        ];
+        let gh = self.resolved_gh();
+        let edit = self
+            .gh_inv("guard.step_lease_release", AccessIntent::Write, &gh)
+            .args(patch);
+        match self.run_counted(edit) {
+            Ok(Some(output)) if output.status.success() => true,
+            other => {
+                log::warn!(
+                    "Builder step {sweep_id} on #{item}: lease comment {id} not edited ({}); \
+                     posting the yield instead",
+                    match other {
+                        Ok(Some(output)) =>
+                            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                        Ok(None) => "timed out".to_string(),
+                        Err(e) => e.to_string(),
+                    }
+                );
                 false
             }
         }

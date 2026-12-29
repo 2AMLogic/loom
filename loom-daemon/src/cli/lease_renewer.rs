@@ -389,6 +389,15 @@ pub(crate) fn release(
     end_owners(store, repo, issue, host, Some(sweep), is_live, signal)
 }
 
+/// SIGTERM a pid the caller has just re-verified by identity: the `signal` of
+/// [`release`] and [`end_owners`] outside tests.
+pub(crate) fn terminate(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: plain kill(2) on a pid just re-verified by identity.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+}
+
 /// Like [`release`], but `sweep: None` matches every sweep's owner of
 /// `(repo, issue)` (#11086). A different issue's owner never matches.
 pub(crate) fn end_owners(
@@ -759,12 +768,6 @@ impl RenewerAction {
                         .and_then(|t| t.strip_prefix("daemon-").map(str::to_string))
                         .unwrap_or_default()
                 });
-                let signal = |pid: u32| {
-                    if let Ok(pid) = i32::try_from(pid) {
-                        // SAFETY: plain kill(2) on a pid just re-verified by identity.
-                        unsafe { libc::kill(pid, libc::SIGTERM) };
-                    }
-                };
                 let n = release(
                     &store,
                     &repo,
@@ -772,7 +775,7 @@ impl RenewerAction {
                     key.host.as_deref(),
                     &sweep,
                     &owner_is_live,
-                    &signal,
+                    &terminate,
                 )?;
                 eprintln!("released renewal for issue #{} ({n} renewer(s))", key.issue);
                 Ok(())

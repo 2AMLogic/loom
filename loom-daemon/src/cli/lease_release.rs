@@ -220,12 +220,6 @@ impl LeaseReleaseArgs {
             std::env::var("LOOM_REPO").ok().as_deref(),
             &std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()),
         );
-        let signal = |pid: u32| {
-            if let Ok(pid) = i32::try_from(pid) {
-                // SAFETY: plain kill(2) on a pid just re-verified by identity.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
-        };
         let outcome = release_lease(
             &Store::from_env(),
             &repo,
@@ -233,7 +227,7 @@ impl LeaseReleaseArgs {
             &plan,
             &mine,
             &lease_renewer::owner_is_live,
-            &signal,
+            &lease_renewer::terminate,
             &|body| post_comment(&gh_bin, root, self.issue, body),
         )?;
         match outcome {

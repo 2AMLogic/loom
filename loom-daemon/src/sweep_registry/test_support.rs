@@ -2030,6 +2030,14 @@ pub(crate) fn lease_order_dispatch_registry(
              printf '{{\"user\":{{\"login\":\"loom-fleet-dispatch[bot]\",\"type\":\"Bot\"}},\"id\":%d,\"created_at\":\"%s\",\"updated_at\":\"%s\",\"body\":\"%s\"}}\\n' \"$id\" \"$now\" \"$now\" \"$esc\" >> \"{store}\"\n\
              exit 0\n\
              fi\n\
+             if [[ \"$1 $2 $3\" == \"api -X PATCH\" && \"$4\" == */issues/comments/* ]]; then\n\
+             id=\"${{4##*/}}\"; body=\"${{6#body=}}\"\n\
+             first_line=$(printf '%s' \"$body\" | head -n1)\n\
+             now=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+             jq -es --argjson id \"$id\" 'any(.id == $id)' < \"{store}\" >/dev/null || exit 1\n\
+             jq -c --argjson id \"$id\" --arg body \"$first_line\" --arg now \"$now\" 'if .id == $id then .body = $body | .updated_at = $now else . end' < \"{store}\" > \"{store}.next\" && mv \"{store}.next\" \"{store}\"\n\
+             exit 0\n\
+             fi\n\
              if [[ \"$1\" == \"api\" && \"$*\" == *\"/comments\"* ]]; then\n\
              if [[ -f \"{store}\" ]]; then\n\
              jq -cs \"${{@: -1}}\" < \"{store}\" || exit $?\n\

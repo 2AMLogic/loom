@@ -166,6 +166,8 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "yield_finished_builder_lease",
         "policy.trusted_ndjson(",
     ),
+    // #18064: the PATCH of the step's own lease; its id comes from a trusted read.
+    ("sweep_registry/step_spawn/builder_rollback.rs", "edit_own_lease_comment", ""),
     // #11898: a dead step's role-keyed lease holder.
     (
         "sweep_registry/step_lease_owner.rs",
