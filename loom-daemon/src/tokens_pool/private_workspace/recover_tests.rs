@@ -4024,7 +4024,7 @@ fn legacy_sweep_prepares_one_target_and_hands_its_selection_to_launch() {
                    \"author_association\":\"OWNER\"}';; *) exit 1;; esac";
     crate::exec_test_support::write_executable(
         &inner,
-        &format!(
+        format!(
             "#!/bin/sh\nif [ \"$1 $2\" = 'repo view' ]; then git -C '{}' remote get-url origin \
              | sed -e 's#^https://github.com/##' -e 's#\\.git$##'; exit; fi\n{answers}\n",
             root.display()
