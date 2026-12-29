@@ -31,7 +31,7 @@
 /// space (newlines kept). Byte length and every offset outside code are
 /// unchanged, so a match found in the result indexes the original text.
 #[must_use]
-pub(super) fn blank(text: &str) -> String {
+pub(crate) fn blank(text: &str) -> String {
     blank_regions(text, Scope::ParkRecord)
 }
 

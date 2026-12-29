@@ -177,7 +177,9 @@ fn fake_gh(dir: &Path, log: &Path, rr_json: &str, mc_json: &str, comments: &str)
             };
             mergeable_arms.push_str(&format!(
                 "case \"$*\" in api*'/pulls/{number}') printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'; \
-                 echo '{{\"mergeable\":{m},\"head\":{{\"sha\":\"{sha}\"}}}}'; exit 0 ;; esac\n"
+                 echo '{{\"mergeable\":{m},\"state\":\"open\",\"labels\":{labels},\
+                 \"head\":{{\"sha\":\"{sha}\"}}}}'; exit 0 ;; esac\n",
+                labels = r["labels"]
             ));
             serde_json::json!({
                 "number": number,

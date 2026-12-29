@@ -54,7 +54,11 @@ const MARKER_FILES: &[(&str, &str)] = &[
     ),
     (
         "claim_reconciliation/review_conflict.rs",
-        "writer; reader via fetch_comment_bodies",
+        "writer; reader via notice::read (filtered by landing::fetch_thread_as)",
+    ),
+    (
+        "claim_reconciliation/review_conflict_notice.rs",
+        "reader via landing::fetch_thread_as, which filters with TrustPolicy::trusted_listing (#17667)",
     ),
     (
         "claim_reconciliation/orphan_stack.rs",
@@ -426,12 +430,34 @@ fn every_comment_fetch_in_a_reviewed_file_is_a_filtered_call_site() {
 }
 
 /// The review-conflict pass has no fetch of its own: its "is this flag
-/// ours?" read is `fetch_comment_bodies`, which is filtered (H9).
+/// ours?" read goes through `notice::read` to the filtered `fetch_thread_as` (H9).
 #[test]
 fn the_base_conflict_reader_uses_the_filtered_fetch() {
     let text =
         std::fs::read_to_string(src().join("claim_reconciliation/review_conflict.rs")).unwrap();
     let code = production(&text).join("\n");
-    assert!(code.contains("forge::fetch_comment_bodies(gh_bin, root, pr.number)"));
+    assert!(code.contains("notice::read(gh_bin, root, pr.number)"));
+    assert!(code.contains("notice::read(gh_bin, root, number)"));
     assert!(!code.lines().any(is_fetch), "a second, unfiltered comment fetch appeared");
+
+    // #17667: its "is there a notice already?" read keeps the comment ids, so
+    // it goes through the landing module's fetch, filtered the same way.
+    let read = |file: &str| {
+        let text = std::fs::read_to_string(src().join("claim_reconciliation").join(file)).unwrap();
+        production(&text)
+    };
+    let notice = read("review_conflict_notice.rs");
+    let notice_reader = functions(&notice);
+    let (_, reader) = notice_reader.iter().find(|(n, _)| n == "read").unwrap();
+    assert!(reader.contains("fetch_thread_as(\"review_conflict.notices\", gh_bin, root, number)"));
+    assert!(
+        !notice.iter().any(|line| is_fetch(line)),
+        "an unfiltered comment fetch appeared"
+    );
+    let landing = functions(&read("merge_sequence_landing.rs"));
+    let (_, fetch) = landing
+        .iter()
+        .find(|(n, _)| n == "fetch_thread_as")
+        .unwrap();
+    assert!(fetch.contains(".trusted_listing("), "{fetch}");
 }

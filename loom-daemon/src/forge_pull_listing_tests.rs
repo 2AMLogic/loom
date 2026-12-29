@@ -68,16 +68,26 @@ fn mergeable_maps_true_false_null_and_absent() {
 
 #[test]
 fn pull_state_pairs_mergeable_with_the_same_responses_head() {
-    let rest = r#"{"number": 4, "mergeable": false, "head": {"ref": "b", "sha": "h1"}}"#;
+    let rest = r#"{"number": 4, "mergeable": false, "state": "open",
+        "labels": [{"name": "loom:pr", "color": "fff"}], "head": {"ref": "b", "sha": "h1"}}"#;
     let want = PullState {
         mergeable: Some(false),
         head_sha: Some("h1".to_string()),
+        state: Some("open".to_string()),
+        labels: vec!["loom:pr".to_string()],
     };
     assert_eq!(parse_pull_state(rest).unwrap(), want);
-    let reduced = r#"{"mergeable": false, "head_sha": "h1"}"#;
+    let reduced = r#"{"mergeable": false, "head_sha": "h1", "state": "open",
+        "labels": ["loom:pr"]}"#;
     assert_eq!(parse_pull_state(reduced).unwrap(), want, "the cached shape round-trips");
-    assert!(is_current_pull_entry(r#"{"mergeable":null,"head_sha":null}"#));
+    assert!(is_current_pull_entry(
+        r#"{"mergeable":null,"head_sha":null,"state":null,"labels":[]}"#
+    ));
     assert!(!is_current_pull_entry(r#"{"mergeable":true}"#), "pre-#10382 shape");
+    assert!(
+        !is_current_pull_entry(r#"{"mergeable":true,"head_sha":"h1"}"#),
+        "pre-#17667 shape: it would read as a PR with no labels"
+    );
 }
 
 #[test]
@@ -222,7 +232,7 @@ impl Drop for StoreGuard {
 
 #[cfg(unix)]
 #[test]
-fn a_per_pr_entry_stores_only_mergeable_and_head_and_stale_ones_are_pruned() {
+fn a_per_pr_entry_stores_only_the_pull_state_and_stale_ones_are_pruned() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("store");
     // 0700 regardless of umask: the store purges a dir others could write
@@ -280,7 +290,7 @@ fn a_per_pr_entry_stores_only_mergeable_and_head_and_stale_ones_are_pruned() {
     assert!(guard.contains_key(&listing_key), "a hot listing entry is not");
     drop(guard);
 
-    // The new entry holds only mergeable + head, never the full PR body.
+    // The new entry holds only the `PullState` fields, never the full PR body.
     let written: Vec<_> = std::fs::read_dir(&store_dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -289,7 +299,7 @@ fn a_per_pr_entry_stores_only_mergeable_and_head_and_stale_ones_are_pruned() {
         .collect();
     assert_eq!(written.len(), 1, "{written:?}");
     let entry = store::read_disk_entry(&written[0]).unwrap();
-    assert_eq!(entry.body, r#"{"mergeable":false,"head_sha":"h"}"#);
+    assert_eq!(entry.body, r#"{"mergeable":false,"head_sha":"h","state":null,"labels":[]}"#);
     cache().lock().unwrap().remove(&hot_key);
     cache().lock().unwrap().remove(&listing_key);
 }

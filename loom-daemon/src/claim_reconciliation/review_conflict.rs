@@ -22,7 +22,8 @@
 //!   `loom:verdict-sha … verdict=changes-requested` marker for the current head,
 //!   so the stale-verdict pass reads the new `loom:changes-requested` as
 //!   `Fresh` (never anchors it) and clears it on its own the moment a Doctor
-//!   rebase moves the head.
+//!   rebase moves the head. Several hosts flag the same conflict at once; the
+//!   thread keeps one notice ([`notice`], #17667).
 //! - **Clear.** A PR carrying `loom:merge-conflict` (and not
 //!   `loom:review-requested`) that GitHub now reports `MERGEABLE` is returned to
 //!   `loom:review-requested` — but **only when this pass is the one that put it
@@ -52,6 +53,9 @@
 //!
 //! # What it never does
 //!
+//! - Act from the listing alone. The PR is re-read before each transition
+//!   ([`still_due`]). Flagging also checks separately before posting and
+//!   before relabeling, since the PR can move on between those writes.
 //! - `mergeable=UNKNOWN` (GitHub computes mergeability lazily and reports
 //!   `UNKNOWN` while recomputing) is **no information**: no label changes in
 //!   either direction; the next tick re-reads it. Same rule as
@@ -72,8 +76,14 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 
 use super::open_pr_listing::{self, RestPull};
-use super::{forge, gh_call, VERDICT_HOLD_LABELS, VERDICT_MARKER_PREFIX};
+use super::{
+    body_carries_verdict_marker, gh_call, VerdictKind, VERDICT_HOLD_LABELS, VERDICT_MARKER_PREFIX,
+};
 use crate::rate_limit_breaker::report::{BreakerHandle, ProbeMode};
+
+// One notice per conflict across hosts (#17667).
+#[path = "review_conflict_notice.rs"]
+mod notice;
 
 /// Kill switch for this pass (`0`/`false`/`no`/`off` disables). Defaults ON.
 pub const REVIEW_CONFLICT_ENABLED_ENV: &str = "LOOM_REVIEW_CONFLICT_RECONCILE";
@@ -184,7 +194,7 @@ pub enum ConflictAction {
     /// label and change nothing else — the review state is already right.
     RereviewLabelClear,
     /// Mergeable again and carrying `loom:merge-conflict`: return it to review
-    /// **if** [`flag_is_latest`] confirms this pass flagged it.
+    /// **if** [`notice::our_flag`] confirms this pass flagged it.
     ClearIfOurs,
     Keep(ConflictKeepReason),
 }
@@ -256,22 +266,82 @@ pub fn decide_review_conflict(pr: &ConflictPr) -> ConflictAction {
     }
 }
 
+enum ConflictComment<'a> {
+    /// A flag without a usable head can still establish ownership for clearing.
+    Flagged(Option<&'a str>),
+    /// This pass cleared a conflict: the notice it resolved, when it says.
+    Cleared(Option<u64>),
+    /// A review verdict.
+    Ended,
+}
+
+/// Second line of a cleared comment: the notice it resolved.
+const RESOLVES_PREFIX: &str = "<!-- loom:base-conflict-resolves flag=";
+
+fn flag_head(line: &str) -> Option<&str> {
+    line.strip_prefix(VERDICT_MARKER_PREFIX)?
+        .strip_suffix(" verdict=changes-requested -->")
+        .filter(|head| crate::merge_pr::sequence::is_full_sha(head))
+}
+
+/// Read a state transition from a trusted comment. Conflict notices have a
+/// leading marker. A later review verdict can also end the conflict, but a
+/// quoted flag (including its paired verdict line) is ordinary discussion.
+fn conflict_comment(body: &str) -> Option<ConflictComment<'_>> {
+    let mut lines = body.trim_start_matches(['\r', '\n']).lines();
+    match lines.next()?.trim_end() {
+        BASE_CONFLICT_MARKER => {
+            return Some(ConflictComment::Flagged(lines.next().and_then(flag_head)));
+        }
+        BASE_CONFLICT_CLEARED_MARKER => {
+            let flag = lines.next().and_then(|line| {
+                line.trim_end()
+                    .strip_prefix(RESOLVES_PREFIX)?
+                    .strip_suffix(" -->")?
+                    .parse()
+                    .ok()
+            });
+            return Some(ConflictComment::Cleared(flag));
+        }
+        _ => {}
+    }
+    if !body.contains(VERDICT_MARKER_PREFIX) {
+        return None;
+    }
+
+    let visible = crate::park_record::blank_code_and_quotes(body);
+    let mut previous_was_flag = false;
+    for line in visible.lines() {
+        let paired_verdict = previous_was_flag && flag_head(line.trim()).is_some();
+        previous_was_flag = line.trim() == BASE_CONFLICT_MARKER;
+        if !paired_verdict
+            && line.contains(VERDICT_MARKER_PREFIX)
+            && [VerdictKind::Approved, VerdictKind::ChangesRequested]
+                .into_iter()
+                .any(|kind| body_carries_verdict_marker(line, kind))
+        {
+            return Some(ConflictComment::Ended);
+        }
+    }
+    None
+}
+
 /// Did THIS pass put the PR in its current conflict state? Scans `bodies`
 /// (oldest first) newest-first for the first comment carrying any
 /// state-changing marker; `true` only if that comment is our flag. A Judge
 /// verdict (verdict-sha marker without our flag), or our own cleared marker,
 /// means the current labels are not ours to undo.
-#[must_use]
-pub fn flag_is_latest(bodies: &[String]) -> bool {
-    bodies
+#[cfg(test)]
+fn flag_is_latest(bodies: &[String]) -> bool {
+    let thread: Vec<_> = bodies
         .iter()
-        .rev()
-        .find(|b| {
-            b.contains(BASE_CONFLICT_MARKER)
-                || b.contains(BASE_CONFLICT_CLEARED_MARKER)
-                || b.contains(VERDICT_MARKER_PREFIX)
+        .map(|body| crate::claim_reconciliation::merge_sequence::landing::ThreadComment {
+            id: None,
+            author: None,
+            body: body.clone(),
         })
-        .is_some_and(|b| b.contains(BASE_CONFLICT_MARKER))
+        .collect();
+    notice::our_flag(&thread).is_some()
 }
 
 /// The flag comment. Carries a changes-requested verdict-sha marker so the
@@ -376,12 +446,12 @@ fn gh_pr(gh_bin: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 /// [`gh_pr`], re-run once after a forced per-owner re-mint when the write is
 /// refused as not accessible by the integration (#9247).
-fn gh_pr_retrying(gh_bin: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let op = match args.first().copied() {
-        Some("comment") => "review_conflict.pr_comment",
+fn gh_pr_retrying<T>(root: &Path, verb: &str, attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let op = match verb {
+        "comment" => "review_conflict.pr_comment",
         _ => "review_conflict.pr_edit",
     };
-    crate::stale_token_retry::run(op, root, || gh_pr(gh_bin, root, args))
+    crate::stale_token_retry::run(op, root, attempt)
 }
 
 /// The PRs this pass decides on: those carrying `loom:review-requested`,
@@ -427,31 +497,129 @@ pub fn conflict_candidates(
         .collect()
 }
 
-/// Comment first, then relabel — a failed comment aborts before any label is
-/// touched, so the transition never happens without its audit trail.
-fn flag(gh_bin: &Path, root: &Path, number: u32, head_sha: &str, removed: &[&str]) -> Result<()> {
-    let n = number.to_string();
-    let body = flag_comment_body_removing(head_sha, removed);
-    // Each write is its own retry (#9247): one refresh, one re-run, each.
-    gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body])?;
-    let mut args = vec!["edit", n.as_str()];
-    for label in removed {
-        args.extend(["--remove-label", label]);
+/// Re-read `pr` right before acting on `action`, which was decided from the
+/// pass's listing (#17667): the PR as it is now, or `None` when it could not be
+/// read, its head is not the one listed (`listed_head`), or `action` is no
+/// longer what it needs. Then nothing is written; a PR that still needs
+/// something is met again by the next pass.
+fn still_due(
+    gh_bin: &Path,
+    root: &Path,
+    pr: &ConflictPr,
+    listed_head: Option<&str>,
+    action: &ConflictAction,
+    breaker: Option<&BreakerHandle>,
+) -> Option<ConflictPr> {
+    let live = open_pr_listing::live_pull(gh_bin, root, pr.number, breaker)?;
+    let same_pr = live.state.as_deref() == Some("open")
+        && live.head_sha == pr.head_sha
+        && (listed_head.is_none() || live.head_sha.as_deref() == listed_head);
+    let now = ConflictPr {
+        number: pr.number,
+        head_sha: live.head_sha,
+        mergeable: Mergeable::from_rest(live.mergeable),
+        labels: live.labels,
+        updated_at: pr.updated_at.clone(),
+    };
+    if same_pr && decide_review_conflict(&now) == *action {
+        return Some(now);
     }
-    args.extend([
-        "--add-label",
-        CHANGES_REQUESTED,
-        "--add-label",
-        MERGE_CONFLICT,
-    ]);
-    gh_pr_retrying(gh_bin, root, &args)?;
-    Ok(())
+    log::info!(
+        "claim_reconciliation: PR #{} in {} moved on since it was listed — {action:?} skipped \
+         (#17667)",
+        pr.number,
+        root.display()
+    );
+    None
+}
+
+/// Comment first, then relabel — a failed comment aborts before any label is
+/// touched, so the transition never happens without its audit trail. A notice
+/// that already stands for this conflict is that audit trail, so only the
+/// labels are written; an unreadable thread aborts, since it may hold one.
+fn flag(
+    gh_bin: &Path,
+    root: &Path,
+    number: u32,
+    head_sha: &str,
+    mut recheck: impl FnMut() -> Option<ConflictPr>,
+    writable: impl FnMut() -> Option<bool>,
+) -> Result<Option<Vec<&'static str>>> {
+    let n = number.to_string();
+    let thread = notice::read(gh_bin, root, number)
+        .ok_or_else(|| anyhow!("its comments could not be read; nothing written"))?;
+    let mut standing = notice::standing(&thread, head_sha);
+    if !standing.notices.is_empty() {
+        let spent = notice::spent_through(gh_bin, root, number, &standing.notices, None)
+            .ok_or_else(|| anyhow!("its timeline could not be read; nothing written"))?;
+        standing.notices.retain(|c| c.id > spent);
+    }
+    let posted = if standing.notices.is_empty() {
+        let out = gh_pr_retrying(root, "comment", || {
+            let Some(live) = recheck() else {
+                return Ok(None);
+            };
+            let body = flag_comment_body_removing(head_sha, &queue_labels(&live));
+            gh_pr(gh_bin, root, &["comment", &n, "--body", &body]).map(Some)
+        })?;
+        let Some(out) = out else { return Ok(None) };
+        Some(out)
+    } else {
+        None
+    };
+    let own = posted.as_deref().and_then(notice::posted_id);
+    let relied_on = own.or_else(|| standing.notices.last().and_then(|c| c.id));
+
+    let relabelled = gh_pr_retrying(root, "edit", || {
+        let Some(live) = recheck() else {
+            return Ok(None);
+        };
+        // A verdict may have ended this conflict since the notice was read.
+        let now = notice::read(gh_bin, root, number)
+            .ok_or_else(|| anyhow!("its comments could not be re-read; labels left alone"))?;
+        if relied_on.is_some_and(|id| notice::ended_after(&now, head_sha, id)) {
+            return Ok(None);
+        }
+        let removed = queue_labels(&live);
+        let mut args = vec!["edit", n.as_str()];
+        for label in &removed {
+            args.extend(["--remove-label", label]);
+        }
+        args.extend([
+            "--add-label",
+            CHANGES_REQUESTED,
+            "--add-label",
+            MERGE_CONFLICT,
+        ]);
+        gh_pr(gh_bin, root, &args)?;
+        Ok(Some(removed))
+    });
+    // Settle concurrent posts even if another host relabeled first.
+    if posted.is_some() {
+        notice::settle(gh_bin, root, number, head_sha, standing.boundary, own, writable);
+    }
+    relabelled
+}
+
+fn queue_labels(pr: &ConflictPr) -> Vec<&'static str> {
+    [REVIEW_REQUESTED, APPROVED]
+        .into_iter()
+        .filter(|label| pr.has(label))
+        .collect()
 }
 
 /// Relabel first, then comment — the cleared marker must not land unless the
 /// labels actually moved, or the next tick would read it as "not ours" and
 /// strand the PR.
 fn clear(gh_bin: &Path, root: &Path, number: u32) -> Result<()> {
+    // Read before relabeling: the comment names this notice, so it cannot end
+    // a conflict flagged while it was on its way.
+    let thread = notice::read(gh_bin, root, number)
+        .ok_or_else(|| anyhow!("its comments could not be read; nothing written"))?;
+    let resolves = notice::our_flag(&thread)
+        .and_then(|c| c.id)
+        .map(|id| format!("{RESOLVES_PREFIX}{id} -->\n"))
+        .unwrap_or_default();
     let n = number.to_string();
     gh_pr(
         gh_bin,
@@ -469,6 +637,7 @@ fn clear(gh_bin: &Path, root: &Path, number: u32) -> Result<()> {
     )?;
     let body = format!(
         "{BASE_CONFLICT_CLEARED_MARKER}\n\
+         {resolves}\
          **Base conflict resolved — returned to the review queue**\n\n\
          GitHub now reports this PR as `mergeable=MERGEABLE`. The `{MERGE_CONFLICT}` / \
          `{CHANGES_REQUESTED}` labels this pass applied are removed and `{REVIEW_REQUESTED}` is \
@@ -508,7 +677,8 @@ pub fn reconcile_review_conflicts(gh_bin: &Path, root: &Path) -> ReviewConflictS
 
 /// [`reconcile_review_conflicts`], also handing back the open-PR listing
 /// it read — but only when this pass **attempted no write** on the
-/// workspace, so the listing still describes the forge as it is now. The
+/// workspace and met no PR that had moved on, so the listing still describes
+/// the forge as it is now. The
 /// caller passes it to [`super::merge_sequence::reconcile_merge_sequences_with`],
 /// which runs next on the same root and would otherwise list every open PR
 /// again. Any attempted flag / clear / deferral (successful or not — a
@@ -540,11 +710,21 @@ pub(super) fn reconcile_review_conflicts_sharing(
         open_pr_listing::mergeable_of(gh_bin, root, n, breaker.as_ref())
     });
     stats.checked = prs.len();
-    let mut attempted_write = false;
+    let mut listing_spent = false;
 
     for pr in prs.values() {
-        match decide_review_conflict(pr) {
+        let action = decide_review_conflict(pr);
+        // Revalidate each transition from the live PR. Whatever the read
+        // finds, we no longer share the original listing with the next pass.
+        let mut recheck = || {
+            listing_spent = true;
+            let listed = raw.iter().find(|r| r.number == pr.number);
+            let listed_head = listed.and_then(|r| r.head_sha.as_deref());
+            still_due(gh_bin, root, pr, listed_head, &action, breaker.as_ref())
+        };
+        match &action {
             ConflictAction::Flag { head_sha } => {
+                let Some(pr) = recheck() else { continue };
                 // #9686 deferral: a PR sequenced behind an OPEN predecessor
                 // would have its base repaired redundantly — the predecessor
                 // landing moves the base again. Skip the flag; record the
@@ -552,14 +732,18 @@ pub(super) fn reconcile_review_conflicts_sharing(
                 // pass's automated routing defers: a Judge verdict never
                 // reaches this branch, and once the predecessor lands (or
                 // the hold voids/releases) the ordinary flag fires.
-                if pr.has(super::merge_sequence::SEQUENCE_LABEL) {
+                let sequenced = pr.has(super::merge_sequence::SEQUENCE_LABEL);
+                if sequenced {
                     match super::merge_sequence::defer_flag_decision(
-                        gh_bin, root, pr.number, &head_sha,
+                        gh_bin, root, pr.number, head_sha,
                     ) {
                         Ok(Some(marker)) => {
-                            attempted_write = true;
                             match super::merge_sequence::defer_repair(
-                                gh_bin, root, pr.number, &marker,
+                                gh_bin,
+                                root,
+                                pr.number,
+                                &marker,
+                                || recheck().is_some(),
                             ) {
                                 Ok(()) => {
                                     stats.deferred += 1;
@@ -592,13 +776,21 @@ pub(super) fn reconcile_review_conflicts_sharing(
                         }
                     }
                 }
-                attempted_write = true;
-                let removed: Vec<&str> = [REVIEW_REQUESTED, APPROVED]
-                    .into_iter()
-                    .filter(|l| pr.has(l))
-                    .collect();
-                match flag(gh_bin, root, pr.number, &head_sha, &removed) {
-                    Ok(()) => {
+                let current = || {
+                    recheck()
+                        .filter(|live| live.has(super::merge_sequence::SEQUENCE_LABEL) == sequenced)
+                };
+                let writable = || {
+                    let live =
+                        open_pr_listing::live_pull(gh_bin, root, pr.number, breaker.as_ref())?;
+                    let held = live
+                        .labels
+                        .iter()
+                        .any(|l| VERDICT_HOLD_LABELS.contains(&l.as_str()));
+                    Some(live.state.as_deref() == Some("open") && !held)
+                };
+                match flag(gh_bin, root, pr.number, head_sha, current, writable) {
+                    Ok(Some(removed)) => {
                         stats.flagged += 1;
                         log::warn!(
                             "claim_reconciliation: PR #{} in {} is CONFLICTING with its base at \
@@ -609,6 +801,7 @@ pub(super) fn reconcile_review_conflicts_sharing(
                             removed.join(" + ")
                         );
                     }
+                    Ok(None) => {}
                     Err(e) => log::warn!(
                         "claim_reconciliation: failed to flag base conflict on PR #{} in {}: {e}",
                         pr.number,
@@ -617,18 +810,24 @@ pub(super) fn reconcile_review_conflicts_sharing(
                 }
             }
             ConflictAction::LabelOnly => {
-                attempted_write = true;
-                match gh_pr_retrying(
-                    gh_bin,
-                    root,
-                    &[
-                        "edit",
-                        &pr.number.to_string(),
-                        "--add-label",
-                        MERGE_CONFLICT,
-                    ],
-                ) {
-                    Ok(_) => {
+                match gh_pr_retrying(root, "edit", || {
+                    if recheck().is_none() {
+                        return Ok(None);
+                    }
+                    gh_pr(
+                        gh_bin,
+                        root,
+                        &[
+                            "edit",
+                            &pr.number.to_string(),
+                            "--add-label",
+                            MERGE_CONFLICT,
+                        ],
+                    )
+                    .map(Some)
+                }) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
                         stats.labeled += 1;
                         log::info!(
                             "claim_reconciliation: PR #{} in {} is CONFLICTING and held/sequenced \
@@ -645,18 +844,24 @@ pub(super) fn reconcile_review_conflicts_sharing(
                 }
             }
             ConflictAction::LabelClear => {
-                attempted_write = true;
-                match gh_pr_retrying(
-                    gh_bin,
-                    root,
-                    &[
-                        "edit",
-                        &pr.number.to_string(),
-                        "--remove-label",
-                        MERGE_CONFLICT,
-                    ],
-                ) {
-                    Ok(_) => {
+                match gh_pr_retrying(root, "edit", || {
+                    if recheck().is_none() {
+                        return Ok(None);
+                    }
+                    gh_pr(
+                        gh_bin,
+                        root,
+                        &[
+                            "edit",
+                            &pr.number.to_string(),
+                            "--remove-label",
+                            MERGE_CONFLICT,
+                        ],
+                    )
+                    .map(Some)
+                }) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
                         stats.label_cleared += 1;
                         log::info!(
                             "claim_reconciliation: PR #{} in {} is MERGEABLE again and \
@@ -684,14 +889,13 @@ pub(super) fn reconcile_review_conflicts_sharing(
                 );
                 let ours = super::read_cache::CONFLICT_FLAG_OURS
                     .get_or(key, || {
-                        forge::fetch_comment_bodies(gh_bin, root, pr.number)
-                            .map(|bodies| flag_is_latest(&bodies))
+                        notice::read(gh_bin, root, pr.number)
+                            .map(|thread| notice::our_flag(&thread).is_some())
                     })
                     .unwrap_or(false);
-                if !ours {
+                if !ours || recheck().is_none() {
                     continue;
                 }
-                attempted_write = true;
                 match clear(gh_bin, root, pr.number) {
                     Ok(()) => {
                         stats.cleared += 1;
@@ -721,15 +925,20 @@ pub(super) fn reconcile_review_conflicts_sharing(
                     );
                     continue;
                 }
-                attempted_write = true;
                 let edit = [
                     "edit",
                     &pr.number.to_string(),
                     "--remove-label",
                     MERGE_CONFLICT,
                 ];
-                match gh_pr_retrying(gh_bin, root, &edit) {
-                    Ok(_) => {
+                match gh_pr_retrying(root, "edit", || {
+                    if recheck().is_none() {
+                        return Ok(None);
+                    }
+                    gh_pr(gh_bin, root, &edit).map(Some)
+                }) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
                         stats.rereview_cleared += 1;
                         log::info!(
                             "claim_reconciliation: PR #{} in {} is MERGEABLE at {} with \
@@ -751,7 +960,7 @@ pub(super) fn reconcile_review_conflicts_sharing(
             ConflictAction::Keep(_) => {}
         }
     }
-    (stats, (!attempted_write).then_some(raw))
+    (stats, (!listing_spent).then_some(raw))
 }
 
 #[cfg(test)]

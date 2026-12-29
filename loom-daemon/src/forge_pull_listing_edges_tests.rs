@@ -193,7 +193,7 @@ fn a_legacy_mergeable_only_entry_is_a_miss_and_is_rewritten_with_the_head() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(!lines[0].contains("If-None-Match"), "the legacy ETag is not sent: {lines:?}");
     let entry = store::read_disk_entry(&path).unwrap();
-    assert_eq!(entry.body, r#"{"mergeable":false,"head_sha":"h"}"#);
+    assert_eq!(entry.body, r#"{"mergeable":false,"head_sha":"h","state":null,"labels":[]}"#);
 
     // Now current: the next read revalidates and the 304 serves the head.
     let again = pull_state_cached_as("test", &gh, Some(dir.path()), None, 42).unwrap();
