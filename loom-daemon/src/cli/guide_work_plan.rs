@@ -15,9 +15,9 @@
 //! path it already holds, and the verb owns the receipt file, the marker
 //! check, the scratch file and the atomic replace.
 //!
-//! Receipt contract (#14204/#14259): `<docs-worktree>/.loom-work-plan-receipt`
+//! Receipt contract (#14204/#14259): `<worktree-git-dir>/info/.loom-work-plan-receipt`
 //! holds `key=value` lines (`receipt=`, `render_hash=`), one per line, first
-//! match per key wins. The file is never staged (staging is by exact path)
+//! match per key wins. The file is local to this worktree, outside the checkout,
 //! and the docs-worktree reset removes it.
 //!
 //! Splice contract (#13923): replace ONLY the text between the
@@ -73,7 +73,7 @@ pub(crate) enum GuideCommand {
     /// Guide's WORK_PLAN receipt file (#14204/#14259): `record` writes the
     /// outcome classification and render hash, `reset` clears a stale file,
     /// `read` prints one key's value (nothing when the file or key is
-    /// absent). Owns `<docs-worktree>/.loom-work-plan-receipt` so the role
+    /// absent). Lives in the worktree’s Git directory so the role
     /// prompt's Step 3 block performs no inline file write (#15219).
     /// `record` refuses `written`: only `work-plan-splice` records it, with
     /// a hash it derives from the plan body it wrote (#17358).
@@ -249,8 +249,22 @@ impl WorkPlanReceiptCommand {
     }
 }
 
-fn receipt_path(docs_worktree: &Path) -> PathBuf {
-    docs_worktree.join(RECEIPT_FILE)
+fn receipt_path(docs_worktree: &Path) -> Result<PathBuf> {
+    // Resolve this checkout's .git explicitly. A linked worktree has its own
+    // admin directory, while "git rev-parse --git-path info/..." is shared.
+    let output =
+        crate::git_utils::git_run(docs_worktree, &["rev-parse", "--resolve-git-dir", ".git"])?;
+    if !output.status.success() {
+        bail!("cannot resolve the Git directory for docs worktree {}", docs_worktree.display());
+    }
+    let dir = output
+        .stdout
+        .strip_suffix(b"\n")
+        .context("missing docs worktree Git directory")?;
+    Ok(docs_worktree
+        .join(OsStr::from_bytes(dir))
+        .join("info")
+        .join(RECEIPT_FILE))
 }
 
 /// Write the two-line receipt for an outcome the caller classified,
@@ -280,24 +294,23 @@ pub(crate) fn record_written_receipt(docs_worktree: &Path, render_hash: &str) ->
 
 fn write_receipt(docs_worktree: &Path, outcome: &str, render_hash: &str) -> Result<()> {
     let text = format!("receipt={outcome}\nrender_hash={render_hash}\n");
-    atomic_write(&receipt_path(docs_worktree), &text)
+    atomic_write(&receipt_path(docs_worktree)?, &text)
 }
 
 /// Remove the receipt file; a missing file is success (idempotent `rm -f`).
 pub(crate) fn reset_receipt(docs_worktree: &Path) -> Result<()> {
-    match fs::remove_file(receipt_path(docs_worktree)) {
+    let path = receipt_path(docs_worktree)?;
+    match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => {
-            Err(e).with_context(|| format!("remove {}", receipt_path(docs_worktree).display()))
-        }
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
     }
 }
 
 /// First `<field>=` value in the receipt file; `None` when file or key is
 /// absent. Line-based literal prefix match (the file is data, never code).
 pub(crate) fn read_field(docs_worktree: &Path, field: &str) -> Result<Option<String>> {
-    let Some(text) = read_regular(&receipt_path(docs_worktree))? else {
+    let Some(text) = read_regular(&receipt_path(docs_worktree)?)? else {
         return Ok(None);
     };
     let prefix = format!("{field}=");

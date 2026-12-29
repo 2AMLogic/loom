@@ -17,10 +17,9 @@ plan_stamp_line() {
 # #14259 FILE-BACKED RECEIPT: the two WORK_PLAN_* globals below are process-local
 # shell state, so a tick that runs Step 3 and Step 5 as two separate shell
 # invocations would lose them and render `NOT RUN` on a tick that DID run the
-# check. Mirror them into `$DOCS_WT/.loom-work-plan-receipt` (`key=value`, one
-# per line) so Step 5's verb can read it. The file is never staged:
-# Step 5 stages by EXACT path, and
-# docs-worktree.sh's `clean -fd` removes it on the next reset.
+# check. The receipt in the worktree’s Git directory carries these values
+# (`key=value`, one per line) across shell calls. docs-worktree.sh resets it
+# when reusing the slot, including when the next tick skips Step 3.
 #
 # #15219: every write to and read of that file goes through
 # `loom-daemon guide work-plan-receipt` — never an inline `rm` or `>`
@@ -297,7 +296,7 @@ comparison mismatches until the file catches up). Adding a section means editing
 `render_plan_body` **and** the committed file in the same change.
 
 **Receipt (#14204, file-backed by #14259).** `update_work_plan()` records its
-outcome and render hash in `$DOCS_WT/.loom-work-plan-receipt`. Step 5 reads
+outcome and render hash in the worktree-local receipt. Step 5 reads
 the file’s `receipt=` and `render_hash=` lines, including when both steps run
 in the same shell.
 The file itself is owned by `loom-daemon guide work-plan-receipt` (#15219): the wrapper functions call
@@ -529,7 +528,7 @@ sitting on the default branch.
 claim.** `update_work_plan()` (Step 3) machine-records its outcome into
 `WORK_PLAN_RECEIPT` and its render hash into `WORK_PLAN_RENDER_HASH` — for a
 written plan both come from the splice verb, which derives the hash from the
-body it wrote (#17358) — mirrored into `$DOCS_WT/.loom-work-plan-receipt`,
+body it wrote (#17358) — mirrored into the worktree-local receipt,
 #14259, which is where the verb reads it; the verb renders them verbatim as
 `- **WORK_PLAN check**: <receipt> (render-hash <hash>, <UTC time>)`. A tick
 that never ran Step 3's check renders `NOT RUN` — visible, not silent — and

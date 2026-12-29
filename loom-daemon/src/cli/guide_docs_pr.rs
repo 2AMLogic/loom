@@ -418,7 +418,7 @@ pub(crate) struct WorkPlanReceipt {
     pub(crate) render_hash: Option<String>,
 }
 
-/// Read the receipt from `<docs-worktree>/.loom-work-plan-receipt`. `None`
+/// Read the receipt from the docs worktree’s Git directory. `None`
 /// when there is no file, no `receipt=` line, or an empty one: the body then
 /// says `NOT RUN`, visible rather than silent. An unreadable receipt never
 /// fails the tick.

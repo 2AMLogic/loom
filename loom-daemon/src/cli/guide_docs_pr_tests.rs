@@ -595,6 +595,8 @@ fn the_utc_stamp_is_the_shape_the_gates_accept() {
 #[test]
 fn the_receipt_is_read_from_the_file_and_is_always_one_line() {
     let tmp = tempfile::tempdir().unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    let path = tmp.path().join(".git/info").join(RECEIPT_FILE);
     assert_eq!(read_work_plan_receipt(tmp.path()), None, "no file: NOT RUN");
 
     record_written_receipt(tmp.path(), "6c47a827e98f").unwrap();
@@ -607,16 +609,12 @@ fn the_receipt_is_read_from_the_file_and_is_always_one_line() {
     );
 
     // An empty outcome is no outcome (the shell's `[ -n "$wp_file_val" ]`).
-    fs::write(tmp.path().join(RECEIPT_FILE), "receipt=\nrender_hash=x\n").unwrap();
+    fs::write(&path, "receipt=\nrender_hash=x\n").unwrap();
     assert_eq!(read_work_plan_receipt(tmp.path()), None);
 
     // Values are line-based, so neither a CRLF file nor a repeated key can
     // put a second `WORK_PLAN check` line into the body.
-    fs::write(
-        tmp.path().join(RECEIPT_FILE),
-        "receipt=written\r\nreceipt=again\nrender_hash=6c47a827e98f\n",
-    )
-    .unwrap();
+    fs::write(&path, "receipt=written\r\nreceipt=again\nrender_hash=6c47a827e98f\n").unwrap();
     let receipt = read_work_plan_receipt(tmp.path()).unwrap();
     assert_eq!(
         (receipt.outcome.as_str(), receipt.render_hash.as_deref()),
@@ -625,8 +623,8 @@ fn the_receipt_is_read_from_the_file_and_is_always_one_line() {
     assert_eq!(receipt_lines(&render_pr_body(Some(&receipt), "2027-01-15T08:00:00Z")).len(), 1);
 
     // A receipt that is not a regular file never fails the tick.
-    fs::remove_file(tmp.path().join(RECEIPT_FILE)).unwrap();
-    fs::create_dir(tmp.path().join(RECEIPT_FILE)).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
     assert_eq!(read_work_plan_receipt(tmp.path()), None);
 }
 
@@ -636,14 +634,16 @@ fn an_absent_or_empty_render_hash_renders_none() {
     // (the_port_matches_the_frozen_shell_oracle) is what caught the port
     // printing an empty hash where the shell printed `none`.
     let tmp = tempfile::tempdir().unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    let path = tmp.path().join(".git/info").join(RECEIPT_FILE);
     record_receipt(tmp.path(), "write-failed", "").unwrap();
     let receipt = read_work_plan_receipt(tmp.path()).unwrap();
     assert_eq!(receipt.render_hash, None);
     assert!(render_pr_body(Some(&receipt), "t")
         .contains("- **WORK_PLAN check**: write-failed (render-hash none, t)"));
-    fs::write(tmp.path().join(RECEIPT_FILE), "receipt=current\n").unwrap();
+    fs::write(&path, "receipt=current\n").unwrap();
     assert_eq!(read_work_plan_receipt(tmp.path()).unwrap().render_hash, None);
-    fs::write(tmp.path().join(RECEIPT_FILE), "receipt=current\nrender_hash= \n").unwrap();
+    fs::write(&path, "receipt=current\nrender_hash= \n").unwrap();
     assert_eq!(
         read_work_plan_receipt(tmp.path())
             .unwrap()
@@ -1690,6 +1690,9 @@ fn elide_verdict_divergences(message: &str) -> String {
 #[test]
 fn the_port_matches_the_frozen_shell_oracle() {
     let tmp = tempfile::tempdir().unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
+    let path = tmp.path().join(".git/info").join(RECEIPT_FILE);
     let mut bodies = 0usize;
     let mut verdicts = 0usize;
     let mut distinct_shell_bodies = std::collections::BTreeSet::new();
@@ -1706,7 +1709,6 @@ fn the_port_matches_the_frozen_shell_oracle() {
             "body" => {
                 bodies += 1;
                 let receipt = record["receipt"].as_str();
-                let path = tmp.path().join(RECEIPT_FILE);
                 let _ = fs::remove_file(&path);
                 if let Some(content) = receipt {
                     fs::write(&path, content).unwrap();

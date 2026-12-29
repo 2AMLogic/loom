@@ -181,6 +181,9 @@ if [[ -d "$WORKTREE_PATH" ]]; then
         && grep -qxF "worktree $WORKTREE_PATH" <<< "$WORKTREE_LISTING"; then
         print_info "Reusing docs worktree at $WORKTREE_PATH"
         write_sentinel
+        # Step 5 may run without Step 3. Clear the prior run’s receipt even then.
+        worktree_git_dir="$(git -C "$WORKTREE_PATH" --git-dir=.git rev-parse --absolute-git-dir)"
+        rm -f -- "$worktree_git_dir/info/.loom-work-plan-receipt"
         # Discard whatever a previous tick left behind: this slot is scratch
         # space owned solely by the Guide, never a user's working tree.
         git -C "$WORKTREE_PATH" reset --hard --quiet HEAD 2>/dev/null || true

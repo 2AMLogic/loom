@@ -80,9 +80,10 @@ trap 'rm -rf "$WORK"' EXIT
 body_oracle() {
     local dir="$WORK/body"
     rm -rf "$dir"
-    mkdir -p "$dir"
+    git init -q "$dir"
     if [[ "$1" != "-" ]]; then
-        cp "$1" "$dir/.loom-work-plan-receipt"
+        mkdir -p "$dir/.git/info"
+        cp "$1" "$dir/.git/info/.loom-work-plan-receipt"
     fi
     {
         printf '%s\n' "$READ_FN"

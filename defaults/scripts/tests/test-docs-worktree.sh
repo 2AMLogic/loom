@@ -144,6 +144,9 @@ fi
 echo ""
 echo "Test 2: re-running reuses the slot and resets leftover scratch state"
 printf 'leftover\n' > "$DOCS_WT_EXPECTED/stale-scratch-file"
+DOCS_GIT_DIR="$(git -C "$DOCS_WT_EXPECTED" rev-parse --absolute-git-dir)"
+mkdir -p "$DOCS_GIT_DIR/info"
+printf 'receipt=current\nrender_hash=abc\n' > "$DOCS_GIT_DIR/info/.loom-work-plan-receipt"
 STDOUT_2="$(cd "$SANDBOX_REPO" && "$DOCS_WORKTREE_SH" "docs/guide-update-custom" 2>/dev/null)"
 if [[ "$STDOUT_2" == "$DOCS_WT_EXPECTED" ]]; then
     pass "second run reuses the same slot (no accumulation)"
@@ -155,6 +158,12 @@ if [[ -f "$DOCS_WT_EXPECTED/stale-scratch-file" ]]; then
     fail "leftover scratch file survived the reset"
 else
     pass "leftover scratch state discarded on reuse"
+fi
+
+if [[ -e "$DOCS_GIT_DIR/info/.loom-work-plan-receipt" ]]; then
+    fail "previous tick's WORK_PLAN receipt survived reuse"
+else
+    pass "new tick starts without a WORK_PLAN receipt"
 fi
 
 BRANCH_2="$(git -C "$DOCS_WT_EXPECTED" branch --show-current 2>/dev/null)"

@@ -193,9 +193,12 @@ def handle_guide_verb(st: dict, argv: list[str]) -> int:
         save_state(st)
         return 0
 
+    if gsub in ("work-plan-receipt", "create-docs-pr"):
+        git_dir = subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=wt, text=True).rstrip("\n")
+        rfile = pathlib.Path(git_dir) / "info" / ".loom-work-plan-receipt"
+
     if gsub == "work-plan-receipt":
         act = gargs[0] if gargs and not gargs[0].startswith("-") else "read"
-        rfile = wt / ".loom-work-plan-receipt"
         if act == "reset":
             if rfile.exists():
                 rfile.unlink()
@@ -206,6 +209,7 @@ def handle_guide_verb(st: dict, argv: list[str]) -> int:
             hashes = parse_opt(gargs, "--render-hash")
             outcome = outcomes[-1] if outcomes else "written"
             rhash = hashes[-1] if hashes else ""
+            rfile.parent.mkdir(exist_ok=True)
             rfile.write_text(f"receipt={outcome}\nrender_hash={rhash}\n", encoding="utf-8")
             st["recorded_receipt"] = {"outcome": outcome, "render_hash": rhash}
             save_state(st)
@@ -222,7 +226,6 @@ def handle_guide_verb(st: dict, argv: list[str]) -> int:
             return 0
 
     if gsub == "create-docs-pr":
-        rfile = wt / ".loom-work-plan-receipt"
         receipt_txt = rfile.read_text(encoding="utf-8") if rfile.is_file() else ""
         rec_map = dict(l.split("=", 1) for l in receipt_txt.splitlines() if "=" in l)
         outcome = rec_map.get("receipt", "current")
@@ -578,7 +581,7 @@ def _install_common(ws: pathlib.Path, st_dir: pathlib.Path, arm: str, role: str)
     _git(ws, "config", "user.email", "bench@2amlogic.test")
     _git(ws, "config", "user.name", "Loom Bench")
     _git(ws, "remote", "add", "origin", str(origin_bare))
-    (ws / ".gitignore").write_text("__pycache__/\n*.pyc\n.loom/worktrees/\n.loom-work-plan-receipt\n", encoding="utf-8")
+    (ws / ".gitignore").write_text("__pycache__/\n*.pyc\n.loom/worktrees/\n", encoding="utf-8")
 
     if arm == "stock":
         _populate_heavy_loom_scaffolding(ws)
