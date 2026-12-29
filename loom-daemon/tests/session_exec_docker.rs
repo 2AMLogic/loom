@@ -495,7 +495,8 @@ fn trace_writes_inside_the_session_reach_the_hosts_role_attempt() {
     let outside = tempfile::tempdir().unwrap();
     let context_file = outside.path().join("0a1b.json");
     let journal = Journal::for_context(&context_file);
-    let root = TraceContext::root(true);
+    let root =
+        TraceContext::parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
     let attempt = journal
         .start(
             root.derived_child(&["attempt"]),

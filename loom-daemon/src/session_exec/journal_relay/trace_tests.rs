@@ -370,7 +370,7 @@ fn spans_completed_inside_the_container_are_relayed() {
         );
         // A forge call, through the `gh` facade.
         let stub = host.dir.path().join("gh-stub");
-        crate::exec_test_support::write_executable(&stub, "#!/bin/sh\necho ok\n".to_owned());
+        crate::exec_test_support::write_executable(&stub, "#!/bin/sh\necho ok\n");
         crate::gh_invocation::GhInvocation::new(
             crate::gh_invocation::Operation::new("issue.list"),
             crate::gh_invocation::AccessIntent::Read,
