@@ -447,6 +447,30 @@ for _pin in "$SYM_PIN" ""; do
 done
 
 echo ""
+echo -e "${YELLOW}--- repeat an archive copy of a shared link alongside a source glob ---${NC}"
+mkdir -p "$SYM_WT1/configs" "$SYM_WT1/stage"
+_stage_cmd='cp -a .mcp.json configs/*.json stage/'
+for _pass in first second; do
+    printf '{"pass":"%s"}\n' "$_pass" > "$SYM_WT1/configs/one.json"
+    for _pin in "$SYM_PIN" ""; do
+        _tag="$(sym_pin_state "$_pin")"
+        assert_allow_env "$_tag: $_pass archive copy preserves the staged .mcp.json link" \
+            "$_pin" "$_stage_cmd" "$SYM_WT1"
+    done
+    (cd "$SYM_WT1" && bash -c "$_stage_cmd")
+    [[ "$(readlink "$SYM_WT1/stage/.mcp.json")" == "$SYM_REPO/.mcp.fixture" ]]
+    cmp "$SYM_WT1/configs/one.json" "$SYM_WT1/stage/one.json"
+    printf 'shared\n' | cmp - "$SYM_REPO/.mcp.fixture"
+done
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'cp -a .mcp.json * stage/' 'cp -a .mcp.json configs/$files stage/'; do
+        assert_deny_tag_env "$_tag: $_cmd can expand to a separate option" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+done
+
+echo ""
 echo -e "${YELLOW}--- cp -R and --parents preserve a source link ---${NC}"
 # =========================================================================
 mkdir -p "$SYM_WT1/lsrc" "$SYM_WT1/rout" "$SYM_WT1/pout/lsrc"

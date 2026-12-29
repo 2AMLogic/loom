@@ -15746,10 +15746,17 @@ function has_source_pattern(tok, whole,   i, n, c, q, all, last) {
     }
     return last ~ /[*?]|\[.+\]/ || all ~ /\{.*(,|\.\.).*\}/
 }
+# A parameter or command expansion can add a separate option field even
+# after a literal path prefix. Filename and brace expansions keep that
+# prefix on every result: configs/*.json can only supply operands.
+function cp_may_expand_option(raw, unquoted) {
+    if (raw !~ /[][\\$`*?{}~]/) return 0
+    return raw ~ /[$`]/ || unquoted !~ /^[[:alnum:]_.\/]/
+}
 # Emit targets for a write idiom using operand indexes in the original segment.
 # Return whether the verb was recognized so the legacy match stops at one.
 function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, sed_how,
-                         arg, suffix_at, opts_done, into_dir, no_tdir, cp_remove_dest, cp_backup, cp_noderef, cp_uncertain,
+                         arg, suffix_at, opts_done, into_dir, no_tdir, cp_remove_dest, cp_backup, cp_noderef, cp_options_uncertain,
                          cp_source_uncertain, cp_recursive, short_flags, dest_how, how, emitted, src_name, src_link,
                          tdir, tdir_at, raw_opt, cp_parents, nsrc, dest) {
     if (verb == "tee") {
@@ -15953,7 +15960,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
             }
             arg = strip_cd_quoting(toks[j])
             if (!opts_done && arg == "--") { opts_done = 1; continue }
-            if (!opts_done && verb == "cp" && toks[j] ~ /[][\\$`*?{}~]/) cp_uncertain = 1
+            if (!opts_done && verb == "cp" && cp_may_expand_option(toks[j], arg)) cp_options_uncertain = 1
             if (!opts_done && arg ~ /^-/ && arg != "-") {
                 # A separate suffix is data, including when it begins with "-".
                 if (arg ~ /^(--su[a-z]*|-[^St-]*S)$/) suffix_at = j + 1
@@ -16000,7 +16007,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         if (tdir != "") { nsrc = nf; dest = tdir }
         else { nsrc = nf - 1; dest = nfargs[nf] }
         if (tdir != "" || nf >= 2) {
-            dest_how = (verb == "mv" || cp_remove_dest || (cp_backup && !cp_uncertain && !cp_parents)) ? (no_tdir ? "s" : "d") : ""
+            dest_how = (verb == "mv" || cp_remove_dest || (cp_backup && !cp_options_uncertain && !cp_parents)) ? (no_tdir ? "s" : "d") : ""
             # Into a directory, each source lands at dest/basename, or at
             # dest/<source path> under `cp --parents`.
             for (j = 1; j <= nsrc; j++) {
@@ -16017,7 +16024,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 }
                 how = dest_how
                 src_link = ""
-                if (how == "" && cp_noderef && !cp_uncertain && !cp_source_uncertain) {
+                if (how == "" && cp_noderef && !cp_options_uncertain && !cp_source_uncertain) {
                     arg = strip_cd_quoting(nfargs[j])
                     # Probe only a literal source. A trailing slash
                     # dereferences the source even in no-dereference mode.
