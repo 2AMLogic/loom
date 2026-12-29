@@ -191,7 +191,8 @@ use crate::merge_pr::partial_reset::{self, IssueView, PreMerge};
 use crate::merge_pr::post_merge_bookkeeping::{self as bookkeeping, Host};
 use crate::merge_pr::post_merge_cleanup as cleanup;
 use crate::merge_pr::refs::{
-    closing_ref_negation_status, closing_refs, partial_increment_refs, ClosingRefNegationStatus,
+    closing_ref_negation_status, closing_refs, has_real_close, partial_increment_refs,
+    ClosingRefNegationStatus,
 };
 
 /// How many recently-updated closed PRs the discovery listing reads. The
@@ -1152,7 +1153,12 @@ fn partial_reset_observed(
     let commits = f.commit_messages(&rec.repo, &pr_s);
     let body_refs = closing_refs(&rec.body);
     let commit_refs = closing_refs(&commits);
-    for n in partial_increment_refs(&rec.body) {
+    let mut declared = partial_increment_refs(&rec.body);
+    declared.extend(
+        bookkeeping::branch_refs_declaration(&rec.body, &rec.branch)
+            .filter(|&n| !has_real_close(n, &rec.body, &commits, targets)),
+    );
+    for n in declared {
         let n_s = n.to_string();
         let issue_json = f.read_issue(&rec.repo, &n_s);
         let view = IssueView::from_json(&issue_json);

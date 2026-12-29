@@ -35,7 +35,7 @@ pub(crate) struct PostMergeBookkeepingArgs {
     #[arg(long, value_name = "N")]
     pr: String,
 
-    /// The merged PR's head branch (`branch-close`).
+    /// The merged PR's head branch (`partial-reset`, `branch-close`).
     #[arg(long, value_name = "BRANCH", default_value = "")]
     branch: String,
 

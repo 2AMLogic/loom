@@ -54,16 +54,25 @@ that *look* like a trailer but will not parse — a backticked one, or one
 missing the `owner/repo` slug. Both live in
 [`loom-daemon/src/merge_pr/refs.rs`](https://github.com/2AMLogic/loom/blob/main/loom-daemon/src/merge_pr/refs.rs).
 
-## Why not `Refs #N`
+## `Refs #N` on the issue's own branch (#18055)
 
-Issue #9465 asked for `Refs #N` as the non-closing reference. It is **not**
-adopted: nothing in Loom parses it. `merge-pr.sh`'s partial-increment guard
-matches only `Part of` / `Contributes to`, and that match is what fires the
-#3667 label reset on merge. A PR that wrote `Refs #N` instead would look
-correct to a reviewer while the reset silently no-opped and the issue sat at
-`loom:building` — the exact failure shape of the #5686/#5240 incident below.
-One non-closing keyword set, already parsed, plus the new trailer for the
-machine-readable half.
+Write `Part of #N` for a partial increment. It is the convention, it works for
+any issue, and it survives a stray closing keyword (#4569 reopens the issue).
+
+A line-leading `Refs #N` is also read as a partial increment, but **only** for
+the issue whose branch the PR is on (`feature/issue-N`): on merge it is not
+closed as delivered, it gets the same #3667 reset as `Part of #N`, and the
+merged PR does not block the next claim (trusted authors only). Elsewhere
+`Refs` is a see-also and changes nothing.
+
+Unlike `Part of`, `Refs` yields to a real close of the same issue: a closing
+keyword in the body or a commit message, or a forge closing link, closes it.
+
+Prose such as "does not close the issue" is not a declaration. A PR with no
+closing keyword and neither line still closes its branch issue (#12615).
+
+Issue #9465 asked for `Refs #N` as the general non-closing reference. That is
+still **not** adopted: the machine-readable link is the trailer above.
 
 ## The backtick pitfall (#5234, #8796)
 

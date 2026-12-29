@@ -381,6 +381,40 @@ fn an_issue_curator_kept_after_this_landing_is_dispatchable() {
     assert!(forge.writes.is_empty(), "{:?}", forge.writes);
 }
 
+/// #18055: a `Refs #N` merge from `feature/issue-N` leaves the issue open with
+/// work left. The branch landing (which reads no body) routes it once; draws
+/// repeated while Curator has it write nothing, and once Curator keeps it the
+/// same landing is dispatchable, on this host and on a peer.
+#[test]
+fn a_kept_refs_landing_is_routed_once_and_then_draws_freely() {
+    let open = alias("OPEN", None, &[], None);
+    let prs = branch_prs(&[branch_pr(40, T1, "main", REPO)]);
+    let landing = branch_landing(&open, &prs, "main", REPO);
+    assert_eq!(landing, Some(40));
+
+    let mut forge = FakeForge::default().with_labels(42, &["loom:issue"]);
+    forge.graph.insert(42, landing);
+    let mut cache = LandedCache::default();
+    let now = Instant::now();
+    assert_eq!(spawn_check(&mut forge, &mut cache, 42, now), Some(40), "routed");
+    let routed_writes = forge.writes.len();
+    forge.labels.insert(42, vec!["loom:triage".into()]);
+    forge.marked.insert((42, 40));
+    for _ in 0..3 {
+        assert_eq!(spawn_check(&mut forge, &mut cache, 42, now), Some(40));
+    }
+
+    // Curator keeps it: triage cleared, back in the queue.
+    forge.labels.insert(42, vec!["loom:issue".into()]);
+    for _ in 0..3 {
+        assert_eq!(spawn_check(&mut forge, &mut cache, 42, now), None, "kept");
+        assert!(detect(&mut forge, &mut cache, &[42], &[], now).is_empty());
+        let mut peer = LandedCache::default();
+        assert_eq!(spawn_check(&mut forge, &mut peer, 42, now), None, "kept on a peer");
+    }
+    assert_eq!(forge.writes.len(), routed_writes, "{:?}", forge.writes);
+}
+
 /// #12713: the router's own marker is not a Curator decision. While
 /// `loom:triage` is still on the issue (a no-op Builder put `loom:issue`
 /// back beside it) the landing stays landed, on this host (handed) and on a

@@ -479,6 +479,27 @@ assert_contains "$OUT" "NOT reopening automatically" "R2: the operator is told w
 restore_issues
 
 echo ""
+echo "Testing 'Refs #N' for the branch issue through the one-shot (#18055)..."
+refs_case() { # <body> [close-targets] -> PR on feature/issue-123, #123 building
+    reset_case 123 123 "${2:-}"
+    PR_JSON="$(jq -n --arg body "$1" '{body: $body}')"
+    _check_partial_increment_close_conflict 2>/dev/null || true
+    run_follow_up
+    LOG="$(read_log)"
+}
+refs_case "Refs #123 (does not close it: one check remains)"
+assert_contains "$LOG" "issue edit 123 --repo owner/repo --remove-label loom:building --add-label loom:issue" \
+    "F1: a 'Refs #N' branch issue goes back to the ready queue"
+assert_not_contains "$LOG" "issue close 123" "F1: ...and is not closed as delivered"
+refs_case "Refs #420"
+assert_contains "$LOG" "issue close 123 --repo owner/repo --reason completed" \
+    "F2: a 'Refs' line for another issue keeps the branch-derived close"
+assert_not_contains "$LOG" "issue edit 123" "F2: ...and resets nothing"
+refs_case "Refs #123" "123"
+assert_not_contains "$LOG" "issue edit 123" "F3: a real close beats the 'Refs' line (no ready swap)"
+assert_not_contains "$LOG" "issue reopen 123" "F3: ...and nothing is reopened"
+
+echo ""
 echo "Testing idempotence: a follow-up that already ran changes nothing..."
 # What a daemon's tick (earlier or later) leaves behind: every pass re-reads
 # the issue and skips what is already done, so script-then-tick converges.

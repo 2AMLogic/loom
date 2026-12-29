@@ -72,7 +72,7 @@ use super::partial_comment::{
     now_timestamp, partial_merged_comment, partial_merged_held_comment, premature_close_comment,
 };
 use super::partial_reset::{self, hold_from_json, IssueView, PreMerge, Step};
-use super::refs::partial_increment_refs;
+use super::refs::{declares_refs, has_real_close, partial_increment_refs};
 use crate::claim_reconciliation::gh_call;
 use crate::claim_reconciliation::pass_loop::merge_observation::reopened_after_merge;
 use crate::gh_invocation::{AccessIntent, GhInvocation};
@@ -199,7 +199,7 @@ fn member(set: &str, n: &str) -> bool {
 /// Run one pass.
 pub fn run(pass: Pass, inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome {
     match pass {
-        Pass::PartialReset => Outcome::Done(partial_reset_pass(inputs, host)),
+        Pass::PartialReset => partial_reset_pass(inputs, facts, host),
         Pass::BranchClose => branch_close_pass(inputs, facts, host),
         Pass::Strip => strip_pass(inputs, facts, host),
     }
@@ -209,15 +209,33 @@ pub fn run(pass: Pass, inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outco
 // _reset_partial_increment_labels / _reset_one_partial_issue
 // ---------------------------------------------------------------------------
 
-fn partial_reset_pass(inputs: &Inputs, host: &dyn Host) -> Vec<Record> {
+/// The branch issue `body` declares with `Refs #N` alone (#18055). It is a
+/// partial increment only if nothing really closes it ([`has_real_close`]).
+pub(crate) fn branch_refs_declaration(body: &str, branch: &str) -> Option<u64> {
+    let n: u64 = branch_issue(branch)?.parse().ok()?;
+    (declares_refs(body, n) && !partial_increment_refs(body).contains(&n)).then_some(n)
+}
+
+fn partial_reset_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome {
     let mut out = Vec::new();
     if inputs.pr_body.is_empty() {
-        return out;
+        return Outcome::Done(out);
     }
-    for n in partial_increment_refs(&inputs.pr_body) {
+    let mut issues = partial_increment_refs(&inputs.pr_body);
+    // Decided before the first write, so the `LOOM-NEED` replay stays safe.
+    if let Some(n) = branch_refs_declaration(&inputs.pr_body, &inputs.pr_branch) {
+        let Some(targets) = facts.close_targets.as_deref() else {
+            return Outcome::Need(Need::CloseTargets);
+        };
+        let commits = host.commit_messages(&inputs.repo, &inputs.pr_number);
+        if !has_real_close(n, &inputs.pr_body, &commits, targets) {
+            issues.push(n);
+        }
+    }
+    for n in issues {
         reset_one(&n.to_string(), inputs, host, &mut out);
     }
-    out
+    Outcome::Done(out)
 }
 
 fn post_comment(
@@ -360,10 +378,13 @@ fn branch_close_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome
         return Outcome::Done(Vec::new());
     };
     let done = |recs: Vec<Record>| Outcome::Done(recs);
-    // A partial-increment declaration for this issue: never close it.
+    // A partial-increment declaration for this issue: never close it. A `Refs`
+    // line counts too (#18055); where something really closes the issue, there
+    // is nothing left for this pass to close either.
     if partial_increment_refs(&inputs.pr_body)
         .iter()
         .any(|n| n.to_string() == issue)
+        || branch_refs_declaration(&inputs.pr_body, &inputs.pr_branch).is_some()
     {
         return done(Vec::new());
     }
@@ -416,7 +437,7 @@ fn branch_close_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome
     }
     let (pr, branch, repo) = (&inputs.pr_number, &inputs.pr_branch, &inputs.repo);
     let comment = format!(
-        "Closing: PR #{pr} merged from `{branch}` without a closing keyword or a `Part of #{issue}` partial-increment reference, so this issue's work is delivered (#12615). If more work remains, reopen it and have the follow-up PR declare `Part of #{issue}`."
+        "Closing: PR #{pr} merged from `{branch}` without a closing keyword or a `Part of #{issue}` / `Refs #{issue}` partial-increment reference, so this issue's work is delivered (#12615). If more work remains, reopen it and have the follow-up PR declare `Part of #{issue}`."
     );
     let rec_ = match host.close_issue(repo, issue, &comment) {
         Close::Closed => rec(

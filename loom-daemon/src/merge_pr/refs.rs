@@ -122,6 +122,11 @@ fn blank_inline_code(text: &str) -> String {
     .into_owned()
 }
 
+/// The line anchor of a non-closing declaration: an optional list or
+/// blockquote marker and optional emphasis, then the keyword group.
+const DECLARATION_HEAD: &str =
+    r"(?im)^[[:blank:]\x0B\x0C\r]*([-*+>]|[0-9]+\.)?[[:blank:]\x0B\x0C\r]*(?:\*\*|__|\*|_)?";
+
 /// Issue numbers declared with a NON-closing partial-increment keyword
 /// (`Part of #N` / `Contributes to #N`), deduped and ascending.
 ///
@@ -132,9 +137,44 @@ fn blank_inline_code(text: &str) -> String {
 pub fn partial_increment_refs(text: &str) -> Vec<u64> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?im)^[[:blank:]\x0B\x0C\r]*([-*+>]|[0-9]+\.)?[[:blank:]\x0B\x0C\r]*(?:\*\*|__|\*|_)?(Part of|Contributes to)[[:blank:]\x0B\x0C\r]+#([0-9]+)")
-            .expect("static partial-increment pattern")
+        Regex::new(&format!(
+            r"{DECLARATION_HEAD}(Part of|Contributes to)[[:blank:]\x0B\x0C\r]+#([0-9]+)"
+        ))
+        .expect("static partial-increment pattern")
     });
+    declared_numbers(re, text)
+}
+
+/// Whether `text` declares `Refs #issue` outside code, anchored like
+/// [`partial_increment_refs`] (#18055).
+///
+/// Unlike those keywords, `Refs` is also how a PR cites a neighbouring issue,
+/// so callers ask only about the PR's own `feature/issue-N` issue, and a real
+/// close of it ([`has_real_close`]) wins over the line.
+#[must_use]
+pub fn declares_refs(text: &str, issue: u64) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(&format!(r"{DECLARATION_HEAD}(Refs)[[:blank:]\x0B\x0C\r]+#([0-9]+)"))
+            .expect("static refs-declaration pattern")
+    });
+    declared_numbers(re, text).contains(&issue)
+}
+
+/// Whether something really closes `issue` on merge: the forge's closing
+/// targets (one number per line), or a closing keyword in a commit message or
+/// in the body outside code (GitHub ignores code in a body, #15058).
+#[must_use]
+pub fn has_real_close(issue: u64, body: &str, commits: &str, close_targets: &str) -> bool {
+    let n = issue.to_string();
+    close_targets.lines().any(|l| l.trim() == n)
+        || closing_refs(&blank_inline_code(&strip_fenced_code_blocks(body))).contains(&issue)
+        || closing_refs(commits).contains(&issue)
+}
+
+/// The numbers `re`'s third group captures in `text` outside code, deduped and
+/// ascending.
+fn declared_numbers(re: &Regex, text: &str) -> Vec<u64> {
     let cleaned = blank_inline_code(&strip_fenced_code_blocks(text));
 
     // Capture group 3 only — NOT a digit scan over the whole match, which would

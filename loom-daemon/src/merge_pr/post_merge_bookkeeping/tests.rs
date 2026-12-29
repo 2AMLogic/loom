@@ -595,3 +595,120 @@ fn helper_runs_from_the_workspace_only_for_the_observation_binding() {
         ]
     );
 }
+
+// --- `Refs #N` for the branch issue (#18055) --------------------------------
+
+/// The attended path: the reset pass then the branch close, each answering
+/// its `close-targets` ask the way the shell does. PR #9 is on
+/// `feature/issue-42`; #42 and #7 are open and `loom:building`.
+fn attended(body: &str, targets: &str, commits: &str, issue_42: &str) -> Vec<String> {
+    let mut f = Fake {
+        commits: commits.into(),
+        ..Fake::default()
+    };
+    f.issues.insert("42".into(), issue_42.into());
+    f.issues.insert("7".into(), OPEN_BUILDING.into());
+    f.kinds.insert("42".into(), "open".into());
+    for pass in [Pass::PartialReset, Pass::BranchClose] {
+        let first = run(pass, &inputs(body), &Facts::default(), &f);
+        if first == Outcome::Need(Need::CloseTargets) {
+            done(run(pass, &inputs(body), &facts(targets), &f));
+        } else {
+            done(first);
+        }
+    }
+    f.calls()
+        .into_iter()
+        .filter(|c| !c.starts_with("read "))
+        .collect()
+}
+
+/// The writes a `Part of #42` merge makes: the swap and its comment.
+fn partial_of_42(calls: &[String], label: &str) -> bool {
+    calls.len() == 2
+        && calls[0] == format!("forge_gh_swap_label_rl_safe o/r 42 loom:building {label}")
+        && calls[1].starts_with("forge_gh_comment_rl_safe o/r 42 ## Partial Increment Merged")
+}
+
+/// The wordings that carry no `Refs` line and no closing signal.
+const PROSE_ONLY: [&str; 3] = [
+    "#42 stays open: one acceptance criterion is not met",
+    "Partial: does not close the issue",
+    "Not `Closes`: one check is only partly met",
+];
+
+#[test]
+fn refs_for_the_branch_issue_is_a_partial_increment() {
+    let mut bodies: Vec<String> = [
+        "Part of #42",
+        "Refs #42",
+        "Refs #42 (does not close it: one check remains)",
+        "Summary.\n\n- **Refs #42**",
+    ]
+    .map(String::from)
+    .to_vec();
+    bodies.extend(PROSE_ONLY.map(|p| format!("{p}\n\nRefs #42")));
+    // A closing keyword in a code example closes nothing.
+    bodies.push("Refs #42\n\n```\nCloses #42\n```".into());
+    for body in bodies {
+        let calls = attended(&body, "", "", OPEN_BUILDING);
+        assert!(partial_of_42(&calls, "loom:issue"), "{body:?}: {calls:?}");
+    }
+    let held = r#"{"state":"open","labels":[{"name":"loom:building"}],
+        "body":"<!-- loom:remainder-hold reason=\"x\" -->"}"#;
+    for body in ["Part of #42", "Refs #42"] {
+        let calls = attended(body, "", "", held);
+        assert!(partial_of_42(&calls, "loom:operator"), "{body:?}: {calls:?}");
+    }
+}
+
+#[test]
+fn without_a_refs_line_for_it_the_branch_issue_is_still_closed() {
+    let mut bodies = vec![
+        "Summary.",
+        "Refs #420",
+        "Refs #7",
+        "```\nRefs #42\n```",
+        "Write `Refs #42` to leave it open.",
+        "This one Refs #42 in passing.",
+    ];
+    bodies.extend(PROSE_ONLY);
+    for body in bodies {
+        // Nothing is reset, neither #42's claim nor the cited #7's.
+        assert_eq!(attended(body, "", "", OPEN_BUILDING), ["close 42"], "{body:?}");
+    }
+}
+
+#[test]
+fn a_real_close_of_the_branch_issue_beats_its_refs_line() {
+    // (body, forge closing targets, commit messages)
+    let cases = [
+        ("Closes #42", "42", ""),
+        ("Closes #42\nRefs #42", "", ""),
+        ("Refs #42\nCloses #42", "42", ""),
+        ("Refs #42", "42", ""),
+        ("Refs #42", "", "fix: thing\n\nCloses #42"),
+    ];
+    for (body, targets, commits) in cases {
+        // Open (GitHub closes asynchronously) or already closed by the merge:
+        // no reset, no reopen, no close of our own.
+        for issue in [OPEN_BUILDING, CLOSED_BUILDING] {
+            let calls = attended(body, targets, commits, issue);
+            assert!(calls.is_empty(), "{body:?} {targets:?} {commits:?}: {calls:?}");
+        }
+    }
+}
+
+/// The reset pass asks for the close targets before its first write, and only
+/// when a `Refs` line needs them.
+#[test]
+fn partial_reset_asks_for_close_targets_only_for_a_refs_line() {
+    let mut f = Fake::default();
+    f.issues.insert("5".into(), OPEN_BUILDING.into());
+    assert_eq!(
+        run(Pass::PartialReset, &inputs("Part of #5\nRefs #42"), &Facts::default(), &f),
+        Outcome::Need(Need::CloseTargets)
+    );
+    assert!(f.calls().is_empty());
+    done(run(Pass::PartialReset, &inputs("Part of #5\nRefs #7"), &Facts::default(), &f));
+}
