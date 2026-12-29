@@ -1693,10 +1693,10 @@ echo ""
 echo -e "${YELLOW}--- Decision telemetry log (#3898) ---${NC}"
 # =========================================================================
 #
-# guard-loom-workflow.sh appends one JSONL record per DENY to the SAME decision
-# log guard-destructive.sh writes (.loom/logs/guard-decisions.log by default),
-# gated by guards.decisionLog / LOOM_GUARD_DECISION_LOG (default OFF). The record
-# schema is the STABLE contract shared with guard-destructive.sh:
+# guard-loom-workflow.sh appends one JSONL record per DENY to the decision log
+# (.loom/logs/guard-decisions.log by default), gated by guards.decisionLog /
+# LOOM_GUARD_DECISION_LOG (default OFF). The record schema is the STABLE
+# contract (the Rust command guard records guard.verdict spans instead, #17242):
 #   {"ts","decision":"deny","pattern":"<tag>","tier":"catastrophic","command"}.
 # The LOOM_GUARD_DECISION_LOG_FILE test seam overrides the write path.
 
@@ -1819,8 +1819,7 @@ fi
 # read-only host install (linked install mode, where a write under the hook's
 # own tree would be a write into the link root). The consumer root is named by
 # LOOM_PROJECT_ROOT (hook-wiring.sh / the settings.json launcher), then
-# CLAUDE_PROJECT_DIR. Resolution is kept in lockstep with
-# guard-destructive-generic.sh, so this mirrors that suite's (k)/(l)/(m)/(o).
+# CLAUDE_PROJECT_DIR.
 _dlw_nonrepo="$(mktemp -d)"
 _dlw_resolver="$REPO_ROOT/defaults/scripts/lib/config-resolver.sh"
 _dlw_home="$(mktemp -d)"
@@ -1952,7 +1951,7 @@ done
 # cannot see that by timing (its substr is O(1)), so what CI on gawk CAN see is
 # the shape: each walker indexes an array from split(s, C, "") and holds no
 # per-character substr(x, i, 1). Comment lines are skipped so prose may name
-# the idiom. Sister rows live in test-guard-destructive-primary-checkout.sh.
+# the idiom.
 _wf_walk_pat='substr\([A-Za-z_0-9]+, *[a-z]( *\+ *1)?, *1\)'
 for _wf_fn in mask_command_positional_args mask_for_loop_list_items strip_literal_text mask_data_flag_values; do
     _wf_body=$(awk -v f="$_wf_fn() {" '$0 == f { p = 1 } p { print } p && /^}/ { exit }' "$GUARD")
@@ -2034,18 +2033,18 @@ assert_allow "find under a substituted root" 'find "$(git rev-parse --show-tople
 assert_allow "echo only mentioning a disk-wide find" 'echo "find / -name x"'
 assert_allow "commit message only mentioning a disk-wide find" 'git commit -m "do not run find ~ -name x"'
 
-# The generic guard's read-only fast path (on by default) admits a plain find
-# before any of its deny rules, which is why the rule lives in this hook: pin
-# that the fast path still admits it there while this hook denies it (above).
+# The Rust command guard (guard-destructive.sh, #17242) has no disk-wide find
+# rule, which is why the rule lives in this hook: pin that it admits the find
+# alone, so the deny above is this hook's and nothing else's.
 TOTAL=$((TOTAL + 1))
-_dwf_generic=$(make_input 'find / -name x' | env -u LOOM_GUARD_READONLY_FASTPATH LOOM_GUARD_ENGINE=bash "$REPO_ROOT/defaults/hooks/guard-destructive.sh" 2>&1) || true
-if [[ -z "$_dwf_generic" ]]; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the generic guard alone admits find / (fast path)"
+_dwf_rust=$(make_input 'find / -name x' | "$REPO_ROOT/defaults/hooks/guard-destructive.sh" 2>&1) || true
+if [[ -z "$_dwf_rust" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the Rust command guard alone admits find /"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the generic guard alone admits find / (fast path)"
-    echo -e "       Got: $_dwf_generic"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the Rust command guard alone admits find /"
+    echo -e "       Got: $_dwf_rust"
 fi
-unset _dwf_generic
+unset _dwf_rust
 
 echo ""
 

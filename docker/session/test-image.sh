@@ -417,14 +417,13 @@ else
     fail "the control bundle is writable by the session user — the boundary proves nothing"
 fi
 
-# `guard-destructive.sh` in the bundle must BE the vendored generic guard. The
-# dispatcher form prefers $LOOM_PROJECT_ROOT/.claude/skills/repo/hooks/…, a
-# worker-writable path — "switch to another guard" is one of the routes this
-# boundary exists to close.
-if docker exec "$CONTAINER_NAME" bash -lc "cmp -s $CONTROL_ROOT/hooks/guard-destructive.sh $CONTROL_ROOT/hooks/guard-destructive-generic.sh"; then
-    pass "bundled guard-destructive.sh is the vendored generic guard, not the dispatcher"
+# The bundle's guard-destructive.sh must be the dispatcher for the Rust
+# command guard, with no bash engine beside it: the bash engine decides
+# without asking the daemon, so no pinned policy reaches it (#17242).
+if docker exec "$CONTAINER_NAME" bash -lc "! -e $CONTROL_ROOT/hooks/guard-destructive-generic.sh && grep -q 'guard bash' $CONTROL_ROOT/hooks/guard-destructive.sh && ! grep -q 'skills/repo' $CONTROL_ROOT/hooks/guard-destructive.sh"; then
+    pass "bundled guard-destructive.sh is the Rust guard's dispatcher, with no bash engine beside it"
 else
-    fail "bundled guard-destructive.sh differs from guard-destructive-generic.sh"
+    fail "bundled guard-destructive.sh is not the Rust guard's dispatcher, or the bash engine is still staged"
 fi
 
 # 10. The #8839 regression itself, against the real guard code in this image and

@@ -1,10 +1,11 @@
-//! End-to-end: the Rust guard in shadow (epic #17177) — this build's
-//! `loom-daemon guard bash`, on its own and driven by the real
-//! `defaults/hooks/guard-destructive-generic.sh`. Pins what the unit tests in
+//! End-to-end: the Rust guard (epic #17177) — this build's `loom-daemon guard
+//! bash`, enforcing and in shadow. Pins what the unit tests in
 //! `guard_shadow/tests.rs` cannot: the subcommand is dispatched before the
 //! runtime, enforcement signals a decision with its exit code, and
 //! `--shadow` prints nothing. Both modes exercise the real journal without
-//! storing commands and stop at their deadlines.
+//! storing commands and stop at their deadlines. (The bash guard that once
+//! spawned `--shadow` is gone, #17242; the dispatcher's own end-to-end
+//! coverage is `guard_dispatcher_telemetry.rs`.)
 //!
 //! On a loaded runner the watchdog can end a child before it produces the
 //! expected decision or record (#17904). Retry a missing result only when
@@ -27,8 +28,6 @@ use loom_daemon::guard_verdict::command_sha;
 use serde_json::{json, Value};
 
 const BIN: &str = env!("CARGO_BIN_EXE_loom-daemon");
-const HOOK: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-destructive-generic.sh");
 const TRACEPARENT: &str = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
 /// Limit on attempts for a result the watchdog may have interrupted.
 const ATTEMPTS: usize = 5;
@@ -319,60 +318,6 @@ impl Fixture {
                 Err(run)
             }
         });
-    }
-
-    /// The real hook, with this build as its daemon; checks its decision.
-    fn hook(&self, command: &str, expected: &str, extra: &[(&str, &str)]) {
-        let run = Running::spawn(self.hook_cmd(extra), &self.input(command)).output();
-        assert_eq!(Self::decision(&run), expected, "hook run: {run}");
-    }
-
-    /// Check the Bash decision and both journal spans from one invocation.
-    fn hook_recording(&self, command: &str, expected: &str) {
-        retry_on_deadline("completed shadow record from the hook", DEADLINE, || {
-            let before = lines(self).len();
-            let run = Running::spawn(self.hook_cmd(&[]), &self.input(command)).output();
-            assert_eq!(Self::decision(&run), expected, "hook run: {run}");
-            let journal = lines(self);
-            let entries = &journal[before..];
-            if completed_shadow(entries, &run) {
-                assert!(
-                    entries
-                        .iter()
-                        .any(|entry| span_named(entry, "guard.verdict")),
-                    "missing guard.verdict from the hook invocation: {run}: {entries:?}"
-                );
-                Ok(())
-            } else {
-                Err(run)
-            }
-        });
-    }
-
-    /// The real hook's command, with this build as its daemon.
-    fn hook_cmd(&self, extra: &[(&str, &str)]) -> Command {
-        let mut cmd = self.base("bash", true);
-        cmd.arg(HOOK).env("LOOM_DAEMON_SELF_BIN", BIN);
-        for (k, v) in extra {
-            cmd.env(k, v);
-        }
-        cmd
-    }
-
-    /// The hook's decision: it exits 0, and its stdout is empty (allow) or
-    /// one JSON object.
-    fn decision(run: &Run) -> String {
-        assert!(run.out.status.success(), "hook run: {run}");
-        let stdout = String::from_utf8_lossy(&run.out.stdout);
-        if stdout.trim().is_empty() {
-            return "allow".into();
-        }
-        let v: Value = serde_json::from_str(stdout.trim())
-            .unwrap_or_else(|e| panic!("hook output is not one JSON object ({e}): {run}"));
-        v["hookSpecificOutput"]["permissionDecision"]
-            .as_str()
-            .unwrap_or_else(|| panic!("missing Bash permissionDecision: {run}"))
-            .to_string()
     }
 
     /// Every `guard.shadow` span, completed or deadline.
@@ -1101,28 +1046,4 @@ fn a_malformed_env_deadline_still_evaluates() {
         };
         run.decided(Some("deny")).then_some(()).ok_or(run)
     });
-}
-
-#[test]
-fn hook_keeps_the_bash_verdict_and_records_beside_it() {
-    let f = Fixture::new();
-    // Bash denies; the shadow records with bash's verdict, beside bash's own
-    // guard.verdict span.
-    f.hook_recording(&force_push_main(), "deny");
-    let recs = f.records();
-    assert_eq!(recs.len(), 1, "{recs:?}");
-    let a = attrs(&recs[0]);
-    assert_eq!(a["loom.guard.bash_verdict"], "deny");
-    assert_eq!(a["loom.role"], "builder");
-
-    // A clean allow both agree on: the verdict is unchanged and nothing lands.
-    std::fs::remove_file(f.journal()).unwrap();
-    f.hook("git status", "allow", &[]);
-    assert!(f.records().is_empty());
-
-    // The env opt-out stops the spawn. The call above may have left a
-    // deadline span, so only what this one adds counts.
-    let before = f.spans();
-    f.hook(&force_push_main(), "deny", &[("LOOM_GUARD_RUST_SHADOW", "0")]);
-    assert_eq!(f.spans(), before);
 }

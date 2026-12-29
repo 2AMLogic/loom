@@ -2026,20 +2026,6 @@ dst_last_touch_is_install_baseline() {
     return 0
 }
 
-# vendored_guard_has_uncommitted_edit <dst> <src>
-#   True (0) when $dst is the vendored generic guard, tracked, with a staged or
-#   unstaged edit. The local-divergence check in sync_one reads commits and
-#   counts added lines, so it cannot see such an edit, or one that only deletes.
-#   A linked Repo Skills guard used to keep resync away from this file, so
-#   refreshing it there (#17668) must not cost the edit. An empty file is damage
-#   to repair, and bytes Loom shipped are an uncommitted resync: neither counts.
-vendored_guard_has_uncommitted_edit() {
-    local dst="$1" src="$2"
-    [[ "${dst##*/}" == guard-destructive-generic.sh && -s "$dst" ]] || return 1
-    [[ -n "$(consumer_checkout_git "$WRITE_ROOT" diff --name-only HEAD -- "$dst" 2>/dev/null)" ]] || return 1
-    ! dst_matches_installed_version "$src" "$dst"
-}
-
 # dst_diverged_from_resync_lineage <dst> [src]
 #   True (0 / success) when this installed copy has diverged from pure upstream
 #   lineage and needs protecting. False (1) when it has not.
@@ -2329,17 +2315,7 @@ sync_one() {
     if [[ "$verb_past" == "updated" ]]; then
         local removed=0
         removed="$(removed_line_count "$src" "$dst")"
-        if vendored_guard_has_uncommitted_edit "$dst" "$src"; then
-            if [[ "$FORCE" -eq 1 ]]; then
-                warn "$rel: overwriting an uncommitted edit (--force)."
-            else
-                warn "$rel: the installed copy has an uncommitted edit, which this sync would overwrite."
-                warn "  Review it: git diff HEAD -- '$dst'. Commit or discard it, or re-run with --force to overwrite it."
-                record_blocked "$rel"
-                printf '%b\n' "  ${RED}${BOLD}blocked${NC}   $rel ${RED}(uncommitted edit would be lost — rerun with --force to override)${NC}"
-                return 0
-            fi
-        elif [[ "${removed:-0}" -gt 0 ]] && dst_diverged_from_resync_lineage "$dst" "$src"; then
+        if [[ "${removed:-0}" -gt 0 ]] && dst_diverged_from_resync_lineage "$dst" "$src"; then
             if [[ "$FORCE" -eq 1 ]]; then
                 warn "$rel: forcing past local-divergence protection — this overwrite removes $removed line(s) present only in the installed copy (--force)."
             else
@@ -2927,55 +2903,6 @@ remove_retired_files() {
     done < "$list"
 }
 
-# ---------- canonical Repo Skills guard detection (#17473) ----------
-#
-# Either dispatcher can be active during the sync. Keep the vendored engine
-# across dispatcher changes, then check compatibility once the release settles.
-
-# Guard against #4403: the canonical Repo Skills guard is a LOCAL, typically
-# gitignored, per-host install (`.claude/skills/repo/`), but the vendored guard
-# it defers to (`.loom/hooks/guard-destructive-generic.sh`) can be git-tracked in
-# a repo that commits `.loom/` (this repo dogfoods that layout). Removing a
-# tracked file based purely on one contributor's local skill install deletes a
-# repo-shared file for everyone else. So below, before removing the vendored
-# guard, we check whether the target is git-tracked and skip the removal if so —
-# only untracked (the normal consumer-repo) targets are removed.
-#
-# #4566: that skip is reported as an informational `note`, NOT a `warn`. The
-# condition is a *steady state*, not an anomaly: it can only arise where a
-# maintainer deliberately committed the vendored fallback (posture (a) — keep the
-# tracked copy so contributors/CI without Repo Skills still get full generic-guard
-# coverage; see defaults/docs/guard-hooks.md). Resync already takes the only
-# correct action automatically, every run, forever — so an alarm-level line that
-# reprints on every resync with no way to acknowledge it is pure noise. A repo
-# that genuinely wants posture (b) drops the vendored copy deliberately with
-# `git rm .loom/hooks/guard-destructive-generic.sh`, after which this branch stops
-# firing entirely.
-
-# #17668: only a COPIED canonical guard counts. Behind a linked
-# `.claude/skills/repo` the guard is whatever this machine's channel holds, so the
-# vendored one is synced like any other hook: installed, refreshed, never removed.
-# With --output the staged commit can add that link while the primary checkout
-# still holds a copy, so a link in either tree counts.
-
-# Read the two hooks as data, including during --dry-run. Only load code
-# shipped alongside the running resync, just like its other script libraries.
-_incoming_dispatcher="$DEFAULTS_DIR/hooks/guard-destructive.sh"
-_canonical_guard="$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"
-CANONICAL_GUARD_PRESENT=0
-if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
-    && [[ -f "$INSTALLED_HOOKS/guard-destructive.sh" && -f "$_incoming_dispatcher" ]] \
-    && cmp -s "$INSTALLED_HOOKS/guard-destructive.sh" "$_incoming_dispatcher" \
-    && (
-        # shellcheck source=lib/guard-probes.sh
-        source "$(dirname "${BASH_SOURCE[0]}")/lib/guard-probes.sh" &&
-            _guard_dispatcher_matches_probes "$_incoming_dispatcher" &&
-            _canonical_guard_replaces_vendored "$REPO_ROOT" &&
-            ! _canonical_guard_linked "$WRITE_ROOT"
-    ); then
-    CANONICAL_GUARD_PRESENT=1
-fi
-
 # Finish source discovery and checked Git reads before the first surface write.
 # The shared inventory is required: without it nothing can say which files
 # a Git source ships, and walking everything on disk is the #17583 defect.
@@ -3061,35 +2988,6 @@ if [[ -d "$DEFAULTS_DIR/hooks" ]] && ! skip_linked_dir "$INSTALLED_HOOKS" && [[ 
     info "Resyncing .loom/hooks/ from ${DEFAULTS_DIR#"$REPO_ROOT/"}/hooks/ ..."
     while IFS= read -r -d '' src; do
         name="${src##*/}"
-        # The vendored generic guard is conditional on the canonical guard (#4041).
-        if [[ "$name" == "guard-destructive-generic.sh" && "$CANONICAL_GUARD_PRESENT" -eq 1 ]]; then
-            # #13680: this branch skips sync_one (the only other is_ignored caller),
-            # so a valid pin on this hook would be reported dead. Record the hit
-            # and seen path; output is unchanged.
-            is_ignored "hooks/$name" >/dev/null || true
-            if [[ -f "$INSTALLED_HOOKS/$name" ]]; then
-                if consumer_checkout_git "$WRITE_ROOT" ls-files --error-unmatch -- ".loom/hooks/$name" >/dev/null 2>&1; then
-                    # #4403: this target is git-tracked in the consuming repo, so it's
-                    # repo-shared state, not this host's local install. Removing it
-                    # would delete a committed file for every other contributor based
-                    # solely on this host's local, typically-gitignored Repo Skills
-                    # install. Leave it alone.
-                    #
-                    # #4566: report this as a `note`, not a `warn` — a committed
-                    # vendored fallback is a deliberate, documented posture, so this
-                    # is the expected steady state on every run, not an anomaly.
-                    note "  ${GREEN}unchanged${NC} hooks/$name ${YELLOW}(git-tracked vendored fallback kept — canonical Repo Skills guard present; see defaults/docs/guard-hooks.md)${NC}"
-                elif [[ "$DRY_RUN" -eq 1 ]]; then
-                    printf '%b\n' "  ${BOLD}would remove${NC} hooks/$name ${YELLOW}(canonical Repo Skills guard present)${NC}"
-                else
-                    rm -f "$INSTALLED_HOOKS/$name" 2>/dev/null || true
-                    printf '%b\n' "  ${GREEN}removed${NC}   hooks/$name ${YELLOW}(canonical Repo Skills guard present)${NC}"
-                fi
-            else
-                note "  ${GREEN}unchanged${NC} hooks/$name ${YELLOW}(canonical Repo Skills guard present — not installed)${NC}"
-            fi
-            continue
-        fi
         sync_one "$src" "$INSTALLED_HOOKS/$name" "hooks/$name"
     done < <(surface_files "$DEFAULTS_DIR/hooks" hooks)
 fi

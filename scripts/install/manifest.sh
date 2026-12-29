@@ -115,10 +115,6 @@ _has_symlink_ancestor_under() {
 # located relative to this file, so it resolves however this file is sourced.
 # shellcheck source=../../defaults/scripts/lib/install-metadata-json.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/install-metadata-json.sh"
-# Read the compatibility predicate from the dispatcher we ship (#17473).
-# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/guard-probes.sh"
-
 # _parse_installed_files <metadata_path>
 #   Prints the "installed_files" entries of an install-metadata.json as a
 #   NUL-delimited stream, one exact path per record -- read it with
@@ -212,14 +208,6 @@ _emit_installed_files_manifest() {
   local internal_skip_paths
   internal_skip_paths="$(_read_loom_internal_skip_list "$defaults_dir")"
 
-  # The manifest skips the vendored guard when a copied canonical guard replaces
-  # it, by the installers' own rule (#4041, #17473, #17668). This keeps metadata
-  # reconciliation and uninstall aligned with the installed files (#3287).
-  local _canonical_guard_present=false
-  if [[ -n "${TARGET_PATH:-}" ]] && _canonical_guard_replaces_vendored "$TARGET_PATH"; then
-    _canonical_guard_present=true
-  fi
-
   local json="["
   local first=true
   local rel_path target_path
@@ -243,12 +231,6 @@ _emit_installed_files_manifest() {
     # The skip list itself is metadata about Loom's install boundary; it
     # is not a shipped file.
     if [[ "$rel_path" == ".loom-internal.list" ]]; then
-      continue
-    fi
-
-    # Issue #4041: skip the vendored generic guard when the canonical Repo
-    # Skills guard is present (it is intentionally not installed there).
-    if [[ "$rel_path" == "hooks/guard-destructive-generic.sh" && "$_canonical_guard_present" == "true" ]]; then
       continue
     fi
 

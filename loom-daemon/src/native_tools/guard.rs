@@ -65,7 +65,6 @@ pub fn ready(root: &Path) -> Result<()> {
     for name in [
         "guard-codex-bridge.sh",
         "guard-destructive.sh",
-        "guard-destructive-generic.sh",
         "guard-worktree-paths.sh",
         "guard-loom-workflow.sh",
     ] {

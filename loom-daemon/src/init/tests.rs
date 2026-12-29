@@ -1911,7 +1911,7 @@ fn test_settings_json_co_owner_merge_excluded_from_verification_failures_end_to_
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": ".loom/hooks/guard-destructive-generic.sh" }
+          { "type": "command", "command": ".loom/hooks/guard-destructive.sh" }
         ]
       }
     ]
@@ -1996,7 +1996,7 @@ fn test_settings_json_co_owner_merge_excluded_from_verification_failures_end_to_
         "Repo Skills' PreToolUse hook must survive: {installed}"
     );
     assert!(
-        installed.contains("guard-destructive-generic.sh"),
+        installed.contains("guard-destructive.sh"),
         "Loom's own PreToolUse hook must survive: {installed}"
     );
 

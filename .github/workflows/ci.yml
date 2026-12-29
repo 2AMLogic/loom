@@ -1149,37 +1149,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash defaults/scripts/check-config-no-host-paths.sh
 
-      # component: Guard Scan-String Tier Contracts
-      # Cheap structural check; always runs. guard-destructive-generic.sh decides
-      # "is this executable code or inert data?" by building a chain of LOSSY
-      # derived copies of $COMMAND (regex/awk masking passes); each derivation's
-      # masking was only ever proven safe for ONE consumer tier (ask-only <
-      # deny-safe < catastrophic-safe), a claim that used to be prose only. It was
-      # violated once already (#6252, see ADR-0016): an ask-justified masking pass
-      # was routed into a deny-emitting write-confinement check, silently
-      # converting an accepted-risk tradeoff (a missed ask) into a security bypass
-      # (a missed deny). Nobody changed the masking — they added a reader.
-      # check-guard-scan-contracts.sh (#7755) makes the reservation
-      # machine-checkable: every derived scan copy carries a
-      # `# scan-contract: <VAR>=<TIER> from=<PARENT>` marker, every deny()/ask()
-      # call carries a `# scan-reads: <VAR>[,...]` marker, each site's own tier is
-      # derived mechanically from the line, and the job fails when a site decides
-      # at a stricter tier than the copy it reads was declared for (or when a copy
-      # is declared safer than the copy it was derived from). Inventory:
-      # defaults/docs/guard-scan-contracts.md. The self-test step
-      # regression-tests the checker itself against synthetic fixtures
-      # reproducing that exact bypass shape.
-      - name: Self-test the checker against synthetic fixtures
-        if: ${{ !cancelled() }}
-        run: bash scripts/check-guard-scan-contracts.sh --self-test
-      - name: Check guard-destructive-generic.sh's scan-string tier contracts
-        if: ${{ !cancelled() }}
-        run: bash scripts/check-guard-scan-contracts.sh
-
       # component: Hooks/Scripts Defaults Parity Check
       # Cheap structural check; always runs. .loom/hooks/ and .loom/scripts/ are
       # the surfaces actually EXECUTED (this repo's own PreToolUse guard hook
-      # runs .loom/hooks/guard-destructive-generic.sh, not the defaults/ copy),
+      # runs .loom/hooks/guard-destructive.sh, not the defaults/ copy),
       # populated FROM defaults/hooks/ and defaults/scripts/ by
       # resync-installed.sh — a defaults/-only fix silently never reaches the
       # installed copy otherwise. This happened live: PR #7378's qsplit()
@@ -1726,11 +1699,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: cd "$FIXTURE" && bash .loom/scripts/verify-install.sh check-links
 
-      # component: Compatibility Contract
-      - name: Check guard dispatch during the upgrade from v0.20.146
-        if: ${{ !cancelled() }}
-        run: bash tests/install/test-guard-first-resync.sh
-
       # #10716 (tracker #10698 D3/D4): prove the two claims across adjacent
       # releases. A: the previous release's installed files against this
       # daemon (skipped when SUPPORTS_INSTALLED declares the break). B: this
@@ -1812,11 +1780,6 @@ jobs:
         # (BSD userland, brew bash) asserts the runtime behaviour. All its
         # inputs are `.sh`, inside this job's `**/*.sh` scanned set. ~4s.
         run: bash defaults/hooks/tests/test-guard-installed-file-writes.sh
-      - name: Run the double-quoted substitution guard suite on macOS
-        if: ${{ !cancelled() }}
-        # #17386. Keep the nightly macOS awk regression visible on PRs.
-        run: bash tests/hooks/test-guard-destructive-dq-subst.sh
-
   native-suites:
     name: Native Port Suites
     needs: [changes, build-daemon]
@@ -1899,6 +1862,19 @@ jobs:
           rc=0; "$LOOM_DAEMON_SELF_BIN" command-analysis gh-pr-merge --command 'ls' || rc=$?
           [ "$rc" -eq 1 ] || { echo "daemon did not answer 'ls' with exit 1 (got $rc)"; exit 1; }
           bash tests/hooks/test-guard-loom-workflow.sh
+      # #17242: the destructive guard is the Rust command guard behind the
+      # guard-destructive.sh dispatcher, so the two bridge suites and the
+      # dispatcher suite run here with the built daemon pinned. Each refuses a
+      # binary that does not decide (older than v0.20.192) rather than
+      # measuring the fail-closed deny instead of the guard.
+      - name: guard bridges + dispatcher with the Rust command guard (#17242)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        env:
+          LOOM_DAEMON_SELF_BIN: ${{ github.workspace }}/target/debug/loom-daemon
+        run: |
+          bash defaults/scripts/tests/test-guard-codex-bridge.sh
+          bash defaults/hooks/tests/test-guard-agy-bridge.sh
+          bash tests/hooks/test-guard-destructive-dispatcher.sh
       - name: detect-dependency-cycle (#5671)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-detect-dependency-cycle.sh
@@ -2749,9 +2725,8 @@ jobs:
     #
     # Since #4769 ci-wired.txt also covers the tests/hooks/ Claude-path guard
     # suites (repo root, not defaults/scripts/tests/ — previously unwired
-    # entirely). tests/hooks/test-guard-destructive.sh alone adds several
-    # minutes (531 assertions); run-ci-suites.sh's per-suite timeout was
-    # raised accordingly (see its header comment).
+    # entirely; the bash guard suites there were removed with it in #17242,
+    # which is why run-ci-suites.sh's per-suite timeout is generous).
     #
     # Since #4451 ci-wired.txt also covers defaults/hooks/tests/ — the last
     # unwired guard-hook location (background-subagents, loom-workspace,
@@ -2791,35 +2766,6 @@ jobs:
           git config --global user.name "Loom CI"
       - name: Assert the wired/excluded manifest invariant (#4455)
         run: bash defaults/scripts/tests/check-ci-suite-manifest.sh
-      - name: Fetch pinned Repo Skills guard (#13269)
-        # tests/hooks/test-guard-cross-tool-champion.sh replays the Champion's
-        # pin/facts commands through Repo Skills' canonical guard too. The guard
-        # is fetched from a PINNED rjwalters/repo tag and sha256-checked; a fetch
-        # failure or hash mismatch fails the job (never a skip). To bump: change
-        # both values below to the new tag and the sha256 of
-        # hooks/repo/guard-destructive.sh at that tag.
-        #
-        # Retry budget (#17902): --retry-max-time 240 is the bound. --retry-delay 10
-        # is only the default spacing: a Retry-After header on a 503/429 overrides
-        # it, shorter or longer. So --retry 100 is deliberately high (8 retries at
-        # Retry-After: 6 gave up at 48 s), leaving the time window to end the loop.
-        # Plain 503s are retried every 10 s, absorbing the outage that the old
-        # --retry 3 did not (~7 s, #17897). --retry-all-errors also retries an empty
-        # reply or a reset. Each try is bounded by --max-time 20, so a source that
-        # stays down fails within 240 + 10 + 20 = 270 s.
-        # Same flags as the #13324 copy in ci-daily.yml -- change both.
-        env:
-          REPO_SKILLS_TAG: v0.24.9
-          REPO_SKILLS_GUARD_SHA256: d2108860006844a4fb4dddf6aadfe68af10d84eb346a1ffc214bcbcd40d11f3b
-        run: |
-          set -euo pipefail
-          dest="${RUNNER_TEMP}/repo-skills-guard/guard-destructive.sh"
-          mkdir -p "$(dirname "$dest")"
-          curl -fsSL --retry 100 --retry-delay 10 --retry-max-time 240 --retry-all-errors \
-            --connect-timeout 10 --max-time 20 -o "$dest" \
-            "https://raw.githubusercontent.com/rjwalters/repo/${REPO_SKILLS_TAG}/hooks/repo/guard-destructive.sh"
-          echo "${REPO_SKILLS_GUARD_SHA256}  ${dest}" | sha256sum -c -
-          echo "LOOM_GUARD_CANONICAL=${dest}" >> "$GITHUB_ENV"
       # Retry-once-and-record (#7791): a suite that fails its first attempt is
       # re-run exactly once; a suite failing BOTH attempts still fails this
       # step exactly as before. Every retry is recorded twice — a distinct

@@ -185,7 +185,7 @@ fi
 is_consumer_hook() {
     case "$1" in
         */*|gh-front-env.sh|guard-agy-bridge.sh|guard-background-subagents.sh|\
-        guard-codex-bridge.sh|guard-destructive-generic.sh|guard-destructive.sh|\
+        guard-codex-bridge.sh|guard-destructive.sh|\
         guard-freehand-bridge.sh|guard-loom-workflow.sh|guard-mcp-tools.sh|\
         guard-uncommitted-work.sh|guard-worktree-paths.sh|hook-wiring.sh|\
         methodology-inject.sh|roll-pause.sh|skill-router.sh) return 1 ;;

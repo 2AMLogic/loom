@@ -182,12 +182,11 @@ RUN set -euo pipefail; \
 # write here; `loom-daemon private-workspace control` additionally PROVES
 # non-writability at every admission rather than trusting any of them.
 #
-# guard-destructive.sh is deliberately a COPY OF THE GENERIC GUARD, not the
-# dispatcher: the dispatcher prefers
-# $LOOM_PROJECT_ROOT/.claude/skills/repo/hooks/guard-destructive.sh, which
-# inside a private session is a worker-writable path — "switch to another
-# guard" is exactly one of the routes this boundary has to close. The seal step
-# refuses to build if those two digests ever diverge.
+# guard-destructive.sh is the dispatcher, which runs only `loom-daemon guard
+# bash` — the Rust command guard linked into this image's own daemon (#17242).
+# It consults no guard file, so there is no worker-writable canonical guard to
+# "switch to another guard" through. The seal step refuses to build if the
+# bash engine is staged beside it, or if the dispatcher names that path.
 #
 # THIS IMAGE IS ONLY HALF THE BOUNDARY. Control v2 additionally requires the
 # account profile's hook registration ($CODEX_HOME/hooks.json), Codex's own
@@ -199,11 +198,10 @@ RUN set -euo pipefail; \
 # docker/session/test-image.sh asserts both shapes.
 USER root
 COPY defaults/hooks/guard-codex-bridge.sh \
-     defaults/hooks/guard-destructive-generic.sh \
+     defaults/hooks/guard-destructive.sh \
      defaults/hooks/guard-loom-workflow.sh \
      defaults/hooks/guard-worktree-paths.sh \
      /opt/loom/private-control/hooks/
-COPY defaults/hooks/guard-destructive-generic.sh /opt/loom/private-control/hooks/guard-destructive.sh
 COPY defaults/scripts/lib/canonical-path.sh \
      defaults/scripts/lib/config-resolver.sh \
      defaults/scripts/lib/default-branch.sh \

@@ -1,7 +1,7 @@
 //! End-to-end (#16718): `loom-daemon scratch dir`, the Cargo target-dir hook
 //! and the rm-scope deletion hook, **together** — the three checks that
-//! `tests/hooks/test-guard-destructive-session-scratch.sh` (deletion) and
-//! `cargo_target_guard_hook.rs` (Cargo) each cover on their own.
+//! `cargo_target_guard_hook.rs` (Cargo) covers on its own; the deletion
+//! half is the Rust command guard's rm scope, run through its dispatcher.
 //!
 //! What is pinned is the agreement between them: a directory the helper
 //! prints is one the Cargo hook lets a real build into and the deletion hook
@@ -36,8 +36,9 @@ mod common;
 const DAEMON: &str = env!("CARGO_BIN_EXE_loom-daemon");
 const WORKFLOW_HOOK: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-loom-workflow.sh");
+/// The dispatcher, which runs the Rust command guard's rm scope (#17242).
 const DESTRUCTIVE_HOOK: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-destructive-generic.sh");
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-destructive.sh");
 const MARKER: &str = ".loom-session-scratch";
 const SID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
 const PEER: &str = "bbbbbbbb-5555-6666-7777-888888888888";

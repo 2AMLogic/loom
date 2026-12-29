@@ -4,7 +4,7 @@
 #
 # Why (#7416): .loom/hooks/ and .loom/scripts/ are the surfaces the harness
 # ACTUALLY executes (this repo's own PreToolUse guard hook runs
-# .loom/hooks/guard-destructive-generic.sh, not defaults/hooks/...). They are
+# .loom/hooks/guard-destructive.sh, not defaults/hooks/...). They are
 # populated FROM defaults/hooks/ and defaults/scripts/ by resync-installed.sh,
 # but that propagation is not automatic — a PR that edits only the defaults/
 # copy (the source of truth) leaves the INSTALLED copy silently stale
@@ -12,9 +12,8 @@
 # guards against for defaults/docs/ vs .loom/docs/.
 #
 # The concrete incident this fixes: PR #7378 (commit c67b6cc3) fixed a
-# false-positive in defaults/hooks/guard-destructive-generic.sh's qsplit()
-# quote-tracking (the embedded-apostrophe idiom, #6968) but never touched
-# .loom/hooks/guard-destructive-generic.sh. A later commit (fc469d82, #6207)
+# false-positive in a guard hook's quote-tracking (the embedded-apostrophe
+# idiom, #6968) but never touched its .loom/hooks/ copy. A later commit (fc469d82, #6207)
 # touched BOTH copies for an unrelated fix, computed against each copy's own
 # already-divergent baseline, so it silently carried the drift forward
 # instead of surfacing it. No CI check caught either step.

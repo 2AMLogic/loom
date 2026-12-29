@@ -31,11 +31,11 @@
 #      checkout (`${LOOM_HOME:-$HOME/.local/share/loom}/defaults/hooks/`) is
 #      reported as DEGRADED, not BROKEN — it still runs, from the machine copy,
 #      exactly as `hook-wiring.sh`'s rung 4 arranges.
-#   4. When `guard-destructive.sh` is wired, its sibling engine
-#      `guard-destructive-generic.sh` is readable (the dispatcher `exec bash`es
-#      it). Missing is BROKEN (#8570) unless the repo's own Repo Skills guard
-#      passes the dispatcher's probes (lib/guard-probes.sh, #17668). One reached
-#      through a link covers this machine only: reported as LINK ONLY, exit 0.
+#   4. When `guard-destructive.sh` is wired, the loom-daemon binary it runs
+#      decides (#17242). The dispatcher has no bash engine: a missing binary,
+#      or one older than v0.20.192 that never exits 10, makes it deny every
+#      command, so that is BROKEN. The probe is a catastrophic deny, which no
+#      configuration weakens; the binary only evaluates, nothing is deleted.
 #
 # A repo that is NOT a Loom workspace (no `.loom/` directory and no
 # `.loom-project/project.json`) is a clean no-op: reported as "not a Loom
@@ -181,41 +181,20 @@ run_check() {
         rc=2
     done <<< "$names"
 
-    # The generic engine is a sibling the guard-destructive.sh dispatcher
-    # `exec bash`es, not a wired hook, so the loop above never sees it (#8570).
-    # Without it (and without a Repo Skills guard it accepts) the dispatcher
-    # denies every command.
+    # The dispatcher runs only the Rust command guard, so the binary it
+    # resolves must decide (#17242). A build older than v0.20.192 exits 0 for
+    # every call without deciding, and the dispatcher then denies everything.
     if grep -qx 'guard-destructive.sh' <<< "$names"; then
-        local hooks_dir="$root/.loom/hooks"
-        [[ -f "$hooks_dir/guard-destructive.sh" ]] || hooks_dir="$machine_hooks"
-        local engine="$hooks_dir/guard-destructive-generic.sh"
-        # An empty file is no engine: it exits 0, which allows everything.
-        if [[ ! -f "$engine" || ! -r "$engine" || ! -s "$engine" ]]; then
-            local skills_guard=".claude/skills/repo/hooks/guard-destructive.sh" why
-            local repair="Repair: run .loom/scripts/resync-installed.sh (or re-run scripts/install-loom.sh), then commit the restored file if this repo tracks .loom/hooks/"
-            # The dispatcher's own probes decide what it would run (#17668).
-            # Without the library nothing is proven, so that is NO ENGINE too.
-            # shellcheck source=lib/guard-probes.sh
-            source "$(dirname "${BASH_SOURCE[0]}")/lib/guard-probes.sh" 2>/dev/null || true
-            if ! declare -F _canonical_guard_replaces_vendored >/dev/null; then
-                why="lib/guard-probes.sh is missing or outdated, so the Repo Skills guard cannot be checked"
-            elif _canonical_guard_replaces_vendored "$root"; then
-                why=""
-                say "  ${YELLOW}degraded${NC}  guard-destructive-generic.sh — no bundled fallback engine at $hooks_dir; only the Repo Skills guard decides"
-            elif _canonical_guard_compatible "$root/$skills_guard"; then
-                why=""
-                problem "  ${YELLOW}LINK ONLY${NC} guard-destructive-generic.sh — missing, empty or unreadable at $hooks_dir, and the Repo Skills guard is reached through a link. It works on this machine, but another machine's version may be missing or rejected, leaving no generic guard there. $repair"
-            elif [[ -e "$root/$skills_guard" ]]; then
-                why="the Repo Skills guard at $root/$skills_guard is unreadable or lacks a check guard-destructive.sh requires"
-            elif _canonical_guard_linked "$root"; then
-                why="the Repo Skills link under $root/.claude/skills leads to no guard on this machine"
-            elif [[ -f "$HOME/$skills_guard" ]]; then
-                why="guard-destructive.sh does not use the Repo Skills guard under $HOME, only one in the repo"
-            else
-                why="no Repo Skills guard found"
-            fi
-            if [[ -n "$why" ]]; then
-                problem "  ${RED}NO ENGINE${NC}  guard-destructive-generic.sh — missing, empty or unreadable at $hooks_dir, and $why. guard-destructive.sh denies every command. $repair"
+        local daemon="${LOOM_DAEMON_SELF_BIN:-loom-daemon}" probe_rc=0
+        local repair="Repair: on an installed host run .loom/scripts/cli/loom-daemon-update.sh (from the Loom source, install.sh --host), then restart the session. Until then guard-destructive.sh denies every command."
+        if ! command -v "$daemon" >/dev/null 2>&1; then
+            problem "  ${RED}NO GUARD BINARY${NC}  loom-daemon ($daemon) is not installed or not on PATH. $repair"
+            rc=2
+        else
+            printf '%s' '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"},"cwd":"/"}' \
+                | "$daemon" guard bash >/dev/null 2>&1 || probe_rc=$?
+            if [[ "$probe_rc" -ne 10 ]]; then
+                problem "  ${RED}OLD GUARD BINARY${NC}  $daemon guard bash does not decide (exit $probe_rc): a build older than v0.20.192. $repair"
                 rc=2
             fi
         fi
@@ -260,8 +239,19 @@ self_test() {
   }
 }
 JSON
-        printf '#!/bin/sh\nexit 0\n' > "$1/.loom/hooks/guard-destructive-generic.sh"
     }
+
+    # A daemon stub: exit 10 decides (v0.20.192 and later), exit 0 does not.
+    _daemon() { # <file> <exit>
+        printf '#!/bin/sh\ncat >/dev/null\nexit %s\n' "$2" > "$1"
+        chmod +x "$1"
+    }
+
+    # Every check below runs against a daemon stub that decides (exit 10, as
+    # v0.20.192 and later do), never the host's own binary.
+    _daemon "$tmp/decides" 10
+    _daemon "$tmp/old" 0
+    export LOOM_DAEMON_SELF_BIN="$tmp/decides"
 
     # 1. Not a Loom workspace -> clean no-op.
     mkdir -p "$tmp/plain"
@@ -295,22 +285,24 @@ JSON
     # 6. Missing per-repo copy but present machine-level -> degraded, passes.
     mkdir -p "$tmp/machine/defaults/hooks"
     printf '#!/bin/sh\nexit 0\n' > "$tmp/machine/defaults/hooks/guard-destructive.sh"
-    printf '#!/bin/sh\nexit 0\n' > "$tmp/machine/defaults/hooks/guard-destructive-generic.sh"
     ( QUIET=1; LOOM_HOME="$tmp/machine"; run_check "$tmp/missing" >/dev/null 2>&1 )
     _expect "machine-level fallback is degraded, not broken" 0 $?
 
-    # 7. Dispatcher wired and present, but its generic engine is gone -> fail.
+    # 7. Dispatcher wired and present, with no daemon it can run -> fail.
     _fixture "$tmp/noengine"
     printf '#!/bin/sh\nexit 0\n' > "$tmp/noengine/.loom/hooks/guard-destructive.sh"
     chmod +x "$tmp/noengine/.loom/hooks/guard-destructive.sh"
-    rm -f "$tmp/noengine/.loom/hooks/guard-destructive-generic.sh"
-    ( QUIET=1; HOME="$tmp/nohome"; LOOM_HOME="$tmp/no-such-checkout"; run_check "$tmp/noengine" >/dev/null 2>&1 )
-    _expect "missing generic engine fails" 2 $?
+    ( QUIET=1; HOME="$tmp/nohome"; LOOM_HOME="$tmp/no-such-checkout"; LOOM_DAEMON_SELF_BIN="$tmp/no-such-bin"; run_check "$tmp/noengine" >/dev/null 2>&1 )
+    _expect "missing guard binary fails" 2 $?
 
-    # 8. ...with the engine present it passes again.
-    printf '#!/bin/sh\nexit 0\n' > "$tmp/noengine/.loom/hooks/guard-destructive-generic.sh"
-    ( QUIET=1; HOME="$tmp/nohome"; LOOM_HOME="$tmp/no-such-checkout"; run_check "$tmp/noengine" >/dev/null 2>&1 )
-    _expect "present generic engine passes" 0 $?
+    # 8. ...with a binary that never decides (older than v0.20.192) -> fail.
+    ( QUIET=1; HOME="$tmp/nohome"; LOOM_HOME="$tmp/no-such-checkout"; LOOM_DAEMON_SELF_BIN="$tmp/old"; run_check "$tmp/noengine" >/dev/null 2>&1 )
+    _expect "a guard binary that does not decide fails" 2 $?
+
+    # 9. ...with one that decides it passes again.
+    ( QUIET=1; HOME="$tmp/nohome"; LOOM_HOME="$tmp/no-such-checkout"; LOOM_DAEMON_SELF_BIN="$tmp/decides"; run_check "$tmp/noengine" >/dev/null 2>&1 )
+    _expect "a deciding guard binary passes" 0 $?
+
 
     printf 'check-guards-installed --self-test: %d passed, %d failed\n' "$pass" "$fail"
     [[ "$fail" -eq 0 ]]

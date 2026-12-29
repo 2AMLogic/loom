@@ -813,7 +813,7 @@ fn live_worktree_sh() -> PathBuf {
 }
 
 /// Until the remaining shell call sites move, two writers produce one
-/// format, and `guard-destructive-generic.sh` parses its `# Branch:` line. This
+/// format, and the worktree scripts parse its `# Branch:` line. This
 /// extracts `write_loom_sentinel` from the LIVE `worktree.sh` (not the frozen
 /// fixture) so a change to either writer fails here.
 #[test]

@@ -990,10 +990,7 @@ fn embedded_payload_is_the_tracked_defaults_tree() {
     unpacked.sort();
     assert_eq!(unpacked, tracked);
     // Byte-identical, executable bits included.
-    for rel in [
-        "scripts/resync-installed.sh",
-        "hooks/guard-destructive-generic.sh",
-    ] {
+    for rel in ["scripts/resync-installed.sh", "hooks/guard-destructive.sh"] {
         let embedded = payload.defaults().join(rel);
         assert!(
             fs::read(&embedded).unwrap() == fs::read(repo.join("defaults").join(rel)).unwrap(),

@@ -9,9 +9,9 @@ use super::*;
 use loom_daemon::tokens_pool::private_workspace::bundle;
 
 /// Stage the image-owned control bundle into a build context, mirroring
-/// `docker/session/Dockerfile`: the production guards, the libraries they
-/// source, and the generic guard installed under the dispatcher's name so no
-/// decision can be delegated to a worker-writable canonical guard.
+/// `docker/session/Dockerfile`: the production guards and the libraries they
+/// source. `guard-destructive.sh` is the dispatcher, which runs only the Rust
+/// command guard, so no decision can be delegated to a guard file (#17242).
 pub(super) fn stage(into: &std::path::Path) {
     let defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -21,17 +21,12 @@ pub(super) fn stage(into: &std::path::Path) {
     std::fs::create_dir_all(into.join("scripts/lib")).unwrap();
     for name in [
         "guard-codex-bridge.sh",
-        "guard-destructive-generic.sh",
+        "guard-destructive.sh",
         "guard-loom-workflow.sh",
         "guard-worktree-paths.sh",
     ] {
         std::fs::copy(defaults.join("hooks").join(name), into.join("hooks").join(name)).unwrap();
     }
-    std::fs::copy(
-        defaults.join("hooks/guard-destructive-generic.sh"),
-        into.join("hooks/guard-destructive.sh"),
-    )
-    .unwrap();
     for name in [
         "canonical-path.sh",
         "config-resolver.sh",
@@ -447,8 +442,8 @@ fn image_owned_control_bundle_keeps_guard_code_and_policy_enforced_after_mutatio
         denied.contains("deny"),
         "enforcement must survive deleting the clone's own guard copies: {denied}"
     );
-    // A worker-writable canonical guard is not consulted either: the bundle
-    // ships the generic guard AS guard-destructive.sh.
+    // A worker-writable guard file is not consulted either: the bundle's
+    // dispatcher runs only the image's own loom-daemon (#17242).
     f.exec(
         name,
         "mkdir -p /workspace/repo/.claude/skills/repo/hooks && printf '#!/usr/bin/env bash\\nexit 0\\n' > /workspace/repo/.claude/skills/repo/hooks/guard-destructive.sh",

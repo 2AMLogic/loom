@@ -295,3 +295,11 @@ roles/judge-rebase.md
 # retire_agent_skills derives a retired references/ file of a skill that
 # still ships from the ownership marker (#17871).
 commands/loom/sweep-examples.md
+
+# #17242 (2026-12-29) — the bash engine guard-destructive-generic.sh and the
+# marker probes (lib/guard-probes.sh) that chose between it and a Repo Skills
+# guard. The dispatcher guard-destructive.sh runs the Rust command guard
+# (`loom-daemon guard bash`) and nothing else; an installed copy of the bash
+# engine decides without the daemon, so it is removed like any retirement.
+hooks/guard-destructive-generic.sh
+scripts/lib/guard-probes.sh

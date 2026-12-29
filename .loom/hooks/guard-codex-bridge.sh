@@ -25,7 +25,8 @@
 #            ▼
 #     [3] SHARED policy — the existing guards, unmodified
 #            guard-loom-workflow.sh   (workflow policy)
-#            guard-destructive.sh     (catastrophic/destructive + Bash writes)
+#            guard-destructive.sh     (the dispatcher: the Rust command guard,
+#                                      `loom-daemon guard bash`, #17242)
 #            guard-worktree-paths.sh  (managed-worktree confinement)
 #            │
 #            ▼
@@ -120,8 +121,9 @@
 # See classify_tool() below. The three buckets are:
 #
 #   shell    — command execution. Normalized to a Claude `Bash` request and run
-#              through guard-loom-workflow.sh then guard-destructive.sh (whose
-#              generic guard also carries the #4178 Bash write-confinement).
+#              through guard-loom-workflow.sh then the Rust command guard
+#              (through guard-destructive.sh, or directly in --replay-protected
+#              mode).
 #   patch    — native file mutation (apply_patch and friends). Every target
 #              path is extracted and run through guard-worktree-paths.sh as a
 #              Claude `Write` request.
@@ -146,6 +148,10 @@
 #                       machine-level Claude wiring does (#4262).
 #   --loom-hook-version an ownership/version marker consumed by
 #                       provision-codex-hooks.sh; ignored at runtime.
+#   --replay-protected   the sealed replay mode (worker_spawn/replay). The
+#                       destructive guard is the packaged daemon itself
+#                       ($LOOM_DAEMON_SELF_BIN, required), never a guard file,
+#                       and the other guards are read from this bundle only.
 #
 # Env:
 #   LOOM_CODEX_BRIDGE_GUARD_DIR   override the directory the sibling guards are
@@ -166,6 +172,7 @@ CODEX_SCHEMA_PIN="0.146.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 GUARD_DIR="${LOOM_CODEX_BRIDGE_GUARD_DIR:-$SCRIPT_DIR}"
 DESTRUCTIVE_GUARD="guard-destructive.sh"
+REPLAY_PROTECTED=0
 
 PROJECT_ROOT=""
 while [[ $# -gt 0 ]]; do
@@ -179,10 +186,12 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --replay-protected)
-            # The replay seal pins this exact invocation and these packaged
-            # helpers. The ordinary dispatcher may load a consumer repo's guard.
+            # The replay seal pins this exact invocation, this packaged daemon
+            # and these packaged helpers. The ordinary dispatcher resolves its
+            # daemon through PATH; here the seal names it, and no guard file
+            # is consulted for the destructive decision (#17242).
             GUARD_DIR="$SCRIPT_DIR"
-            DESTRUCTIVE_GUARD="guard-destructive-generic.sh"
+            REPLAY_PROTECTED=1
             export LOOM_ROLL_PAUSE_BIN="${LOOM_DAEMON_SELF_BIN:?missing packaged replay daemon}"
             export LOOM_REPLAY_PROTECTED_ROLE_POLICY=1
             shift
@@ -436,7 +445,29 @@ run_guard() {
         printf 'broken\tguard %s exited %s (the Loom guards are contractually exit-0)' "$guard" "$rc"
         return 0
     fi
+    parse_guard_output "$guard" "$out"
+}
 
+# run_rust_guard <claude-shaped-json>
+#
+# The Rust command guard in the sealed daemon ($LOOM_DAEMON_SELF_BIN, required)
+# on a Claude-shaped request. Only exit 10 is a decision (loom-daemon/src/
+# guard_shadow.rs, DECIDED_EXIT); a missing, older, crashed or timed-out binary
+# never produces it, and the call is then broken, which the bridge denies.
+run_rust_guard() {
+    local payload="$1" out rc=0
+    out="$(printf '%s' "$payload" | "${LOOM_DAEMON_SELF_BIN:?missing packaged daemon}" guard bash 2>/dev/null)" || rc=$?
+    if [[ "$rc" -ne 10 ]]; then
+        printf 'broken\tthe Rust command guard did not decide (exit %s)' "$rc"
+        return 0
+    fi
+    parse_guard_output "loom-daemon guard bash" "$out"
+}
+
+# parse_guard_output <name> <stdout>: the exit-0 contract every guard shares.
+# Empty output is allow; a deny or ask is passed through with its reason.
+parse_guard_output() {
+    local guard="$1" out="$2"
     if [[ -z "${out//[[:space:]]/}" ]]; then
         printf 'allow\t'
         return 0
@@ -562,13 +593,13 @@ extract_workdir() {
 # reachable from the model (see the header's "RUNTIME DISCRIMINATION" note).
 # When it merges into GUARD_CWD below, a `workdir` that is simply not inside a
 # git repo (e.g. `/tmp` or `/`) leaves GUARD_CWD rootless. Rootless is not
-# neutral: guard-destructive-generic.sh's #4178 worktree-write-confinement
-# block derives its main-checkout anchor from that same cwd, finds nothing,
+# neutral: the Bash write-confinement rules derive their main-checkout
+# anchor from that same cwd, find nothing,
 # and silently `continue`s past its containment test — the model can pick an
 # out-of-repo workdir to make writes that must be denied hit that gap instead.
 #
 # main_root_of() resolves the true main-checkout root the SAME way
-# guard-destructive-generic.sh's #4178 block does (`git-common-dir/..`, which
+# the write-confinement rules do (`git-common-dir/..`, which
 # is always the main checkout even from a linked worktree), so "resolves to
 # the same git common dir" here means exactly what the sub-guard means by it.
 # Empty output on any non-repo / nonexistent / unreadable path — never a
@@ -660,15 +691,9 @@ if [[ "$TOOL_CLASS" == "shell" ]]; then
         # Deliberately NOT run through loom_canonical_path here (unlike the
         # PATCH path's target-path canonicalization below): GUARD_CWD is a
         # `cd` target for the sub-guards, not a path comparison operand, and
-        # guard-destructive-generic.sh's own #4178 write-confinement block
-        # already does its own symlink-aware resolution — it compares a
-        # write target against BOTH the physical (`pwd -P`) and logical
-        # (`pwd`) spelling of the main-checkout root specifically so a
-        # symlinked ancestor (e.g. macOS's `/tmp` -> `/private/tmp`) still
-        # matches. Pre-resolving GUARD_CWD to its physical form here would
-        # collapse that logical spelling before the sub-guard ever sees it,
-        # silently reopening the same symlinked-ancestor hole for any call
-        # that sets `workdir` at all (#4767 review finding).
+        # the guards resolve a cwd symlink-aware themselves. Pre-resolving
+        # GUARD_CWD to its physical form here would collapse the logical
+        # spelling before a sub-guard ever sees it (#4767 review finding).
 
         # #4767: workdir is model-chosen and just merged into GUARD_CWD above.
         # Require it to resolve into the SAME repository as the runtime-trusted
@@ -676,8 +701,8 @@ if [[ "$TOOL_CLASS" == "shell" ]]; then
         # --project-root when the event cwd is not itself a repo) before it is
         # handed to the sub-guards. Anything else — not inside a git repo,
         # nonexistent, or a different repo entirely — fails closed rather than
-        # emitting the rootless cwd guard-destructive-generic.sh's #4178 block
-        # would silently skip its containment test on. main_root_of() resolves
+        # emitting the rootless cwd the write-confinement rules would silently
+        # skip their containment test on. main_root_of() resolves
         # through `cd`/`git rev-parse`, which follow symlinks on their own, so
         # this comparison needs no pre-canonicalized input either.
         GUARD_MAIN_ROOT="$(main_root_of "$GUARD_CWD")"
@@ -695,9 +720,14 @@ if [[ "$TOOL_CLASS" == "shell" ]]; then
     fi
 
     # Loom workflow policy first (its denials are the most actionable), then the
-    # destructive dispatcher (which also carries #4178 Bash write-confinement).
+    # Rust command guard: through the sibling dispatcher, or the sealed daemon
+    # itself in --replay-protected mode.
     apply_result "$(run_guard guard-loom-workflow.sh "$REQUEST")" "guard-loom-workflow.sh"
-    apply_result "$(run_guard "$DESTRUCTIVE_GUARD" "$REQUEST")" "$DESTRUCTIVE_GUARD"
+    if [[ "$REPLAY_PROTECTED" == 1 ]]; then
+        apply_result "$(run_rust_guard "$REQUEST")" "loom-daemon guard bash"
+    else
+        apply_result "$(run_guard "$DESTRUCTIVE_GUARD" "$REQUEST")" "$DESTRUCTIVE_GUARD"
+    fi
     emit_allow
 fi
 

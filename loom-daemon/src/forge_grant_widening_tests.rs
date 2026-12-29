@@ -403,7 +403,7 @@ fn a_grant_moved_between_files_is_not_a_widening() {
 
 // ---- a patch the forge omitted is recovered from the complete diff (#17429)
 
-const HOOK: &str = "defaults/hooks/guard-destructive-generic.sh";
+const HOOK: &str = "defaults/hooks/guard-loom-workflow.sh";
 
 #[test]
 fn an_omitted_patch_decides_like_the_same_patch_inline() {
@@ -1067,7 +1067,7 @@ fn verb(dir: &Path, files: &str, diff: Option<&str>, later: Option<(&str, &str)>
 /// The forge's entry for the consumer resync's hook (sg13g2-vco#606): 4,090 additions and
 /// 636 deletions, no patch.
 #[cfg(unix)]
-const HOOK_ENTRY: &str = r#"[{"filename":"defaults/hooks/guard-destructive-generic.sh","status":"modified","additions":4090,"deletions":636}]"#;
+const HOOK_ENTRY: &str = r#"[{"filename":"defaults/hooks/guard-loom-workflow.sh","status":"modified","additions":4090,"deletions":636}]"#;
 
 #[cfg(unix)]
 fn hook_diff(last_line: &str) -> String {

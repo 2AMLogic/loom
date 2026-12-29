@@ -147,7 +147,6 @@ cp "$DEFAULTS/hooks/guard-background-subagents.sh" \
    "$DEFAULTS/hooks/guard-loom-workflow.sh" \
    "$DEFAULTS/hooks/guard-worktree-paths.sh" \
    "$DEFAULTS/hooks/guard-destructive.sh" \
-   "$DEFAULTS/hooks/guard-destructive-generic.sh" \
    "$INSTALL/defaults/hooks/"
 cp -R "$DEFAULTS/roles" "$INSTALL/defaults/roles"
 printf 'name: loom:install-only\n  color: "000000"\n' | tee "$INSTALL/defaults/.github/labels.yml" > "$INSTALL/.github/labels.yml"

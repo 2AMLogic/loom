@@ -14,10 +14,11 @@
 //!    source lives under [`CONTROL_ROOT`] on the session image's read-only
 //!    rootfs. The registered Codex hook names that absolute path, so the
 //!    worker-writable copies in its clone are not on the enforcement path at
-//!    all. The bundle ships the generic guard under BOTH names the bridge may
-//!    invoke, which also removes `guard-destructive.sh`'s canonical-guard
-//!    indirection through `$LOOM_PROJECT_ROOT/.claude/skills/...` — a
-//!    worker-writable path it would otherwise prefer.
+//!    at all. The bundle's `guard-destructive.sh` is the dispatcher, which
+//!    runs only `loom-daemon guard bash` (#17242): it consults no guard file,
+//!    so there is no canonical-guard indirection into the worker's clone to
+//!    close. [`seal`] refuses a bundle that still ships the bash engine, or a
+//!    dispatcher that would prefer a worker-writable guard.
 //! 2. **Effective policy is forced through a channel the worker cannot
 //!    reach.** Every guard category toggle has a documented `LOOM_*` override
 //!    that wins over every config tier; [`POLICY`] pins the protective value
@@ -73,12 +74,11 @@ pub const HOOK_VERSION: u32 = 1;
 /// tested combinations.
 pub const CODEX_FLOOR: &str = "0.146.0";
 
-/// Guard code the bundle must carry. `guard-destructive.sh` is a copy of the
-/// generic guard on purpose (see the module docs).
-const GUARDS: [&str; 5] = [
+/// Guard code the bundle must carry. `guard-destructive.sh` is the dispatcher
+/// for the Rust command guard (see the module docs).
+const GUARDS: [&str; 4] = [
     "hooks/guard-codex-bridge.sh",
     "hooks/guard-destructive.sh",
-    "hooks/guard-destructive-generic.sh",
     "hooks/guard-loom-workflow.sh",
     "hooks/guard-worktree-paths.sh",
 ];
@@ -425,11 +425,17 @@ pub fn seal(root: &Path) -> Result<Manifest> {
     for relative in sealed_assets() {
         assets.insert(relative.to_owned(), file_digest(&root.join(relative))?);
     }
-    // The bridge dispatches `guard-destructive.sh`; in this bundle that name
-    // must BE the vendored generic guard, so no decision can be delegated to a
-    // canonical guard inside the worker's clone.
-    if assets["hooks/guard-destructive.sh"] != assets["hooks/guard-destructive-generic.sh"] {
-        bail!("control bundle must ship the generic guard as guard-destructive.sh; a dispatcher would prefer a worker-writable canonical guard");
+    // The bridge dispatches `guard-destructive.sh`. In this bundle that name
+    // must be the dispatcher that runs only the Rust command guard: no bash
+    // engine beside it, and no canonical-guard indirection into the worker's
+    // clone (the path the pre-#17242 dispatcher preferred).
+    if root.join("hooks/guard-destructive-generic.sh").exists() {
+        bail!("control bundle must not ship the bash engine (guard-destructive-generic.sh); it decides without the Rust guard and cannot be pinned by policy");
+    }
+    let dispatcher = std::fs::read_to_string(root.join("hooks/guard-destructive.sh"))
+        .context("control bundle's guard-destructive.sh is unreadable")?;
+    if dispatcher.contains(".claude/skills/repo") {
+        bail!("control bundle must ship the dispatcher, not a guard that would prefer a worker-writable canonical guard");
     }
     let output = std::process::Command::new("codex")
         .arg("--version")
@@ -674,11 +680,7 @@ mod tests {
         for relative in sealed_assets() {
             let path = root.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let body = if relative.starts_with("hooks/guard-destructive") {
-                "#!/usr/bin/env bash\n# shared generic guard\n"
-            } else {
-                "#!/usr/bin/env bash\n"
-            };
+            let body = "#!/usr/bin/env bash\n";
             std::fs::write(&path, body).unwrap();
         }
         let mut assets = BTreeMap::new();
@@ -960,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn sealing_refuses_a_dispatcher_that_would_prefer_a_worker_writable_guard() {
+    fn sealing_refuses_a_guard_that_would_prefer_a_worker_writable_canonical_one() {
         let (dir, _) = staged();
         let root = dir.path().join("bundle");
         std::fs::write(
@@ -972,6 +974,35 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("worker-writable canonical guard"));
+    }
+
+    /// #17242: the bash engine decides without asking the Rust guard, so a
+    /// bundle that still carries it has a decision path no pinned policy
+    /// reaches.
+    #[test]
+    fn sealing_refuses_a_bundle_that_still_ships_the_bash_engine() {
+        let (dir, _) = staged();
+        let root = dir.path().join("bundle");
+        std::fs::write(root.join("hooks/guard-destructive-generic.sh"), "#!/usr/bin/env bash\n")
+            .unwrap();
+        assert!(seal(&root)
+            .unwrap_err()
+            .to_string()
+            .contains("must not ship the bash engine"));
+    }
+
+    /// The shipped dispatcher is what the bundle is built for: it names no
+    /// guard file, so the sealed copy of it passes the seal.
+    #[test]
+    fn the_shipped_dispatcher_seals() {
+        let (dir, _) = staged();
+        let root = dir.path().join("bundle");
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../defaults/hooks/guard-destructive.sh");
+        let body = std::fs::read_to_string(shipped).unwrap();
+        assert!(!body.contains(".claude/skills/repo"));
+        std::fs::write(root.join("hooks/guard-destructive.sh"), body).unwrap();
+        assert!(seal(&root).is_ok());
     }
 
     #[test]

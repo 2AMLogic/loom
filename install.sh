@@ -328,21 +328,19 @@ run_dry_run_preview() {
   fi
 }
 
-# Whether Quick Install leaves the vendored generic guard out of the target. The
-# shared rule decides (#17473): only a compatible, copied Repo Skills guard can
-# replace it, never a linked one. A copy the target tracks in git also stays: it
-# is shared with every other checkout, as in resync-installed.sh (#4403, #17668).
-# Git's repository variables are cleared first: a spawned agent's GIT_DIR would
-# otherwise answer for its own worktree instead of the target.
-omit_vendored_guard() {
+# Whether an install may remove the target's stale bash engine (#17242): only
+# a copy no checkout shares. One tracked in git stays, as in
+# resync-installed.sh (#4403). Git's repository variables are cleared first: a
+# spawned agent's GIT_DIR would otherwise answer for its own worktree instead
+# of the target.
+stale_bash_guard_is_untracked() {
   local target="$1"
-  _canonical_guard_replaces_vendored "$target" &&
-    ! (
-      # shellcheck disable=SC2046  # one variable name per line
-      unset $(git rev-parse --local-env-vars)
-      git -C "$target" ls-files --error-unmatch -- \
-        .loom/hooks/guard-destructive-generic.sh
-    ) >/dev/null 2>&1
+  ! (
+    # shellcheck disable=SC2046  # one variable name per line
+    unset $(git rev-parse --local-env-vars)
+    git -C "$target" ls-files --error-unmatch -- \
+      .loom/hooks/guard-destructive-generic.sh
+  ) >/dev/null 2>&1
 }
 
 # Install hooks and CLI wrapper that loom-daemon init doesn't handle.
@@ -355,14 +353,9 @@ omit_vendored_guard() {
 # preserve-unless-force behavior already in scripts/install-loom.sh:1099-1116,
 # which the quick path previously diverged from with an unconditional cp.
 #
-# Issue #4041: guard-destructive-generic.sh is the vendored copy of Repo Skills'
-# canonical generic guard. When omit_vendored_guard (above) says a copied
-# canonical guard replaces it, Loom does NOT install its own generic copy — the
-# guard-destructive.sh dispatcher defers to the canonical guard at runtime — and
-# an untracked vendored copy from a prior install is removed. Otherwise (no
-# canonical guard, an incompatible or linked one, or a git-tracked vendored
-# copy) the vendored guard is installed or preserved like any other hook, so
-# destructive-command coverage is never lost.
+# Issue #17242: the bash engine (guard-destructive-generic.sh) is gone. The
+# dispatcher runs the Rust command guard only, so an untracked copy from a
+# prior install is removed; nothing runs it, and a tracked one is left alone.
 install_hooks_and_cli() {
   local loom_root="$1"
   local target="$2"
@@ -379,9 +372,10 @@ install_hooks_and_cli() {
     preexisting_hooks="$4"
   fi
 
-  local omit_vendored=false
-  if omit_vendored_guard "$target"; then
-    omit_vendored=true
+  if [[ -f "$target/.loom/hooks/guard-destructive-generic.sh" ]] &&
+    stale_bash_guard_is_untracked "$target"; then
+    rm -f "$target/.loom/hooks/guard-destructive-generic.sh"
+    info "Removed the bash engine guard-destructive-generic.sh: the dispatcher runs the Rust command guard (#17242)"
   fi
 
   # Install hooks
@@ -390,16 +384,6 @@ install_hooks_and_cli() {
     for hook_file in "$loom_root/defaults/hooks/"*.sh; do
       [[ -f "$hook_file" ]] || continue
       hook_name=$(basename "$hook_file")
-      # The vendored generic guard is conditional on the canonical guard (#4041).
-      if [[ "$hook_name" == "guard-destructive-generic.sh" ]] && [[ "$omit_vendored" == "true" ]]; then
-        if [[ -f "$target/.loom/hooks/$hook_name" ]]; then
-          rm -f "$target/.loom/hooks/$hook_name"
-          info "Canonical Repo Skills guard present — removed stale vendored $hook_name (dispatcher defers to canonical)"
-        else
-          info "Canonical Repo Skills guard present — skipping vendored $hook_name (dispatcher defers to canonical)"
-        fi
-        continue
-      fi
       if [[ -f "$target/.loom/hooks/$hook_name" ]] && [[ "$force" != "true" ]]; then
         if [[ "$have_snapshot" != "true" ]] || grep -qxF -- "$hook_name" <<<"$preexisting_hooks"; then
           warning "Preserving existing hook: $hook_name (use --confirm-reinstall to overwrite)"
@@ -1182,10 +1166,6 @@ if [[ -f "$LOOM_ROOT/scripts/install/manifest.sh" ]]; then
   # shellcheck source=scripts/install/manifest.sh
   source "$LOOM_ROOT/scripts/install/manifest.sh"
 fi
-
-# Load the predicate used by the dispatcher we install (#17473).
-# shellcheck source=defaults/scripts/lib/guard-probes.sh
-source "$LOOM_ROOT/defaults/scripts/lib/guard-probes.sh"
 
 # Machine-level loom-daemon provisioning helper (#3922). Sourced so the Quick
 # Install path (which runs `loom-daemon init` directly, without delegating to

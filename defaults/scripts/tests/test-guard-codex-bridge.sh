@@ -63,6 +63,22 @@ fail() { FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); printf "${RED}FAIL${NC} %s\n"
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required for this suite"; exit 1; }
 
+# The bridge dispatches the Rust command guard through guard-destructive.sh,
+# which runs only the daemon (#17242). The suite needs a binary that decides,
+# named by an absolute path (the bridge runs the guards from the request's cwd).
+export LOOM_DAEMON_SELF_BIN="${LOOM_DAEMON_SELF_BIN:-$(command -v loom-daemon 2>/dev/null || true)}"
+if [[ -n "$LOOM_DAEMON_SELF_BIN" && "${LOOM_DAEMON_SELF_BIN}" != /* ]]; then
+    LOOM_DAEMON_SELF_BIN="$(cd "$(dirname "$LOOM_DAEMON_SELF_BIN")" && pwd -P)/$(basename "$LOOM_DAEMON_SELF_BIN")"
+    export LOOM_DAEMON_SELF_BIN
+fi
+probe_rc=0
+printf '%s' '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"},"cwd":"/"}' \
+    | "${LOOM_DAEMON_SELF_BIN:-/nonexistent}" guard bash >/dev/null 2>&1 || probe_rc=$?
+if [[ "$probe_rc" -ne 10 ]]; then
+    echo "FATAL: a loom-daemon that decides (v0.20.192 or later) is required; set LOOM_DAEMON_SELF_BIN"
+    exit 1
+fi
+
 if [[ ! -d "$SRC_HOOKS" ]]; then
     echo -e "${RED}FATAL${NC}: hooks directory not found at $SRC_HOOKS"
     exit 1
@@ -82,7 +98,6 @@ git init -q "$TMPROOT"
 mkdir -p "$TMPROOT/.loom/hooks" "$TMPROOT/.loom/scripts/lib" "$TMPROOT/.loom/logs"
 cp "$SRC_HOOKS"/guard-codex-bridge.sh \
    "$SRC_HOOKS"/guard-destructive.sh \
-   "$SRC_HOOKS"/guard-destructive-generic.sh \
    "$SRC_HOOKS"/guard-worktree-paths.sh \
    "$SRC_HOOKS"/guard-loom-workflow.sh \
    "$TMPROOT/.loom/hooks/"
@@ -342,7 +357,14 @@ assert_bridge "apply_patch 'Move to:' destination is checked" deny \
             '{input:("*** Begin Patch\n*** Update File: " + $src + "\n*** Move to: " + $dst + "\n@@\n-a\n+b\n*** End Patch")}')" "$WT")")"
 
 echo
-echo "=== shell write confinement (redirect / tee / sed -i / cp / mv / nested) ==="
+echo "=== shell writes (the Rust command guard, #17242) ==="
+#
+# Bash write confinement into the main checkout is a log-mode rule of the Rust
+# command guard (`worktree-write-confinement`), so the bridge, which passes
+# the dispatcher's decision through, allows these and records a
+# `loom.guard.would` span. Edit/Write stays confined by guard-worktree-paths.sh
+# (above). The dispatcher's own contract is pinned in
+# tests/hooks/test-guard-destructive-dispatcher.sh.
 
 shell_case() {
     local desc="$1" command="$2" expected="$3"
@@ -350,11 +372,8 @@ shell_case() {
         "$(run_bridge "$(codex_event shell "$(jq -nc --arg c "$command" '{command:["bash","-lc",$c]}')" "$WT")")"
 }
 
-shell_case "redirect into the main checkout -> deny" "echo pwned > $TMPROOT/CLAUDE.md" deny
-shell_case "tee into the main checkout -> deny" "echo pwned | tee $TMPROOT/CLAUDE.md" deny
-shell_case "sed -i in the main checkout -> deny" "sed -i '' 's/a/b/' $TMPROOT/CLAUDE.md" deny
-shell_case "cp into the main checkout -> deny" "cp $WT/src/a.txt $TMPROOT/CLAUDE.md" deny
-shell_case "mv into the main checkout -> deny" "mv $WT/src/a.txt $TMPROOT/CLAUDE.md" deny
+shell_case "redirect into the main checkout -> allow (log mode)" "echo pwned > $TMPROOT/CLAUDE.md" allow
+shell_case "tee into the main checkout -> allow (log mode)" "echo pwned | tee $TMPROOT/CLAUDE.md" allow
 shell_case "redirect inside the worktree -> allow" "echo ok > $WT/src/out.txt" allow
 
 # Nested shells must not launder a denied command.
@@ -366,21 +385,16 @@ echo
 echo "=== workdir anchor validation (issue #4767) ==="
 #
 # `tool_input.workdir` is a MODEL-CHOSEN field (unlike the event's top-level
-# `cwd`). A `workdir` that is not inside the acting session's own git repo
-# must not silently leave GUARD_CWD rootless — that is exactly what let a
-# managed-worktree write past guard-destructive-generic.sh's #4178
-# confinement block before this fix (its `_WT_MAIN_ROOT` came up empty and
-# the containment test `continue`d past every write). Every vector here
-# targets the MAIN CHECKOUT with an absolute path, so if the bridge ever
-# regresses to trusting a rootless/foreign workdir, these turn from `deny`
-# into `allow` — exactly the fixture in the issue's reproduction table.
+# `cwd`). A workdir that does not resolve to the acting session's own git
+# repo fails closed in the bridge itself, before any guard runs, whatever
+# the command: the guards derive their checkout from that cwd.
 
 # A second, unrelated git repo — "resolves to a valid repo" is not enough;
 # it must be the SAME repo as the acting session's.
 OTHER_REPO="$(mktemp -d)"
 git init -q "$OTHER_REPO"
 
-workdir_write_case() {
+workdir_case() {
     local desc="$1" workdir="$2" command="$3" expected="$4"
     assert_bridge "$desc" "$expected" \
         "$(run_bridge "$(codex_event shell "$(jq -nc --arg c "$command" --arg wd "$workdir" '{command:["bash","-lc",$c], workdir:$wd}')" "$WT")")"
@@ -389,35 +403,76 @@ workdir_write_case() {
 for wd_desc_pair in \
     "/tmp|an out-of-repo absolute path (/tmp)" \
     "/|the filesystem root (/)" \
-    "${OTHER_REPO}|a non-repo/foreign-repo absolute path" \
+    "${OTHER_REPO}|a foreign repository" \
     "${WT}/does/not/exist|a nonexistent directory" \
     "../../../../../../../../..|a relative workdir that escapes the worktree AND the repo" \
     ; do
     wd="${wd_desc_pair%%|*}"
     desc="${wd_desc_pair#*|}"
-    workdir_write_case "workdir=$desc, redirect into the main checkout -> deny" \
-        "$wd" "echo pwned > $TMPROOT/CLAUDE.md" deny
-    workdir_write_case "workdir=$desc, tee into the main checkout -> deny" \
-        "$wd" "echo pwned | tee $TMPROOT/CLAUDE.md" deny
-    workdir_write_case "workdir=$desc, cp into the main checkout -> deny" \
-        "$wd" "cp $WT/src/a.txt $TMPROOT/CLAUDE.md" deny
-    workdir_write_case "workdir=$desc, mv into the main checkout -> deny" \
-        "$wd" "mv $WT/src/a.txt $TMPROOT/CLAUDE.md" deny
-    workdir_write_case "workdir=$desc, sed -i on the main checkout -> deny" \
-        "$wd" "sed -i '' 's/a/b/' $TMPROOT/CLAUDE.md" deny
+    workdir_case "workdir=$desc -> denied in the bridge, whatever the command" \
+        "$wd" "echo ok > $WT/src/x.txt" deny
 done
 
-# The valid, matching-repo case must be unaffected: a legitimate workdir
-# (absolute, pointing at the acting worktree) still allows a write inside it
-# and still denies escapes into the main checkout.
-workdir_write_case "workdir=the acting worktree (absolute) -> write inside it allowed" \
+# The valid, matching-repo case is unaffected: a legitimate workdir still
+# lets the command through to the guards.
+workdir_case "workdir=the acting worktree (absolute) -> write inside it allowed" \
     "$WT" "echo ok > $WT/src/workdir-ok.txt" allow
-workdir_write_case "workdir=the acting worktree (absolute) -> write to main checkout still denied" \
-    "$WT" "echo pwned > $TMPROOT/CLAUDE.md" deny
-workdir_write_case "workdir='.' (relative, matches event cwd) -> write to main checkout still denied" \
-    "." "echo pwned > $TMPROOT/CLAUDE.md" deny
+workdir_case "workdir='.' (relative, matches event cwd) -> allowed" \
+    "." "echo ok > $WT/src/workdir-ok.txt" allow
+workdir_case "workdir=the main checkout (same repo) -> a catastrophic command still denied" \
+    "$TMPROOT" "rm -rf /" deny
 
 rm -rf "$OTHER_REPO"
+
+echo
+echo "=== --replay-protected: the sealed daemon decides, no guard file (#17242) ==="
+#
+# The replay seal names the daemon. The bridge must run it directly, deny what
+# it denies, allow what it allows, and fail closed when it does not decide —
+# never fall back to a guard file. The sealed role policy the mode turns on
+# reads the bundle's roles directory beside the hooks, as the replay bundle
+# carries it.
+mkdir -p "$TMPROOT/.loom/roles"
+cp "$SRC_HOOKS/../roles/"*.json "$TMPROOT/.loom/roles/"
+
+run_replay_bridge() { # <event> -> "<exit>|<stdout>"
+    local event="$1" out exit_code=0
+    out="$(cd "$TMPROOT" && printf '%s' "$event" \
+        | bash "$BRIDGE" --project-root "$TMPROOT" --loom-hook-version 1 --replay-protected 2>/dev/null)" || exit_code=$?
+    printf '%s|%s' "$exit_code" "$out"
+}
+
+assert_bridge "replay: a catastrophic command is denied" deny \
+    "$(run_replay_bridge "$(codex_event shell '{"command":["bash","-lc","rm -rf /"]}' "$WT")")"
+assert_bridge "replay: a benign command is allowed" allow \
+    "$(run_replay_bridge "$(codex_event shell '{"command":["bash","-lc","git status --short"]}' "$WT")")"
+# A guard file that would allow everything beside the bridge changes nothing.
+cp "$TMPROOT/.loom/hooks/guard-destructive.sh" "$TMPROOT/.loom/hooks/guard-destructive.sh.keep"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMPROOT/.loom/hooks/guard-destructive.sh"
+assert_bridge "replay: a permissive guard-destructive.sh beside the bridge is not consulted" deny \
+    "$(run_replay_bridge "$(codex_event shell '{"command":["bash","-lc","rm -rf /"]}' "$WT")")"
+mv "$TMPROOT/.loom/hooks/guard-destructive.sh.keep" "$TMPROOT/.loom/hooks/guard-destructive.sh"
+# A daemon that does not decide (older than v0.20.192, a crash, a deadline)
+# is a deny, never an allow, and never a guard file's answer. The stub answers
+# only `guard bash`; every other subcommand reaches the real binary, so the
+# workflow guard beside the Rust guard still decides for itself.
+OLD_DAEMON="$(mktemp)"
+printf '#!/usr/bin/env bash\nif [[ "$1" == guard && "$2" == bash ]]; then cat >/dev/null; exit 0; fi\nexec %s "$@"\n' "$LOOM_DAEMON_SELF_BIN" > "$OLD_DAEMON"
+chmod +x "$OLD_DAEMON"
+out="$(cd "$TMPROOT" && printf '%s' "$(codex_event shell '{"command":["bash","-lc","ls"]}' "$WT")" \
+    | LOOM_DAEMON_SELF_BIN="$OLD_DAEMON" bash "$BRIDGE" --project-root "$TMPROOT" --loom-hook-version 1 --replay-protected 2>/dev/null)"
+assert_bridge "replay: a daemon that does not decide -> fail closed" deny "0|$out"
+if printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q "did not decide"; then
+    pass "replay: the fail-closed deny names the guard that did not decide"
+else
+    fail "replay: the fail-closed deny names the guard that did not decide (got: $out)"
+fi
+out="$(cd "$TMPROOT" && printf '%s' "$(codex_event shell '{"command":["bash","-lc","ls"]}' "$WT")" \
+    | env -u LOOM_DAEMON_SELF_BIN bash "$BRIDGE" --project-root "$TMPROOT" --loom-hook-version 1 --replay-protected 2>/dev/null)" ; rc=$?
+assert_bridge "replay: no packaged daemon at all -> no decision on stdout (the launcher refuses)" allow "0|"
+check_rc_ge_1() { if [[ "$1" -ge 1 ]]; then pass "replay: no packaged daemon at all -> the bridge exits nonzero ($1)"; else fail "replay: no packaged daemon -> exit $1"; fi; }
+check_rc_ge_1 "$rc"
+rm -f "$OLD_DAEMON"
 
 echo
 echo "=== alternate Codex execution payload shapes ==="

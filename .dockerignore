@@ -30,7 +30,7 @@
 # a guard without the library it sources.
 !defaults/
 !defaults/hooks/guard-codex-bridge.sh
-!defaults/hooks/guard-destructive-generic.sh
+!defaults/hooks/guard-destructive.sh
 !defaults/hooks/guard-loom-workflow.sh
 !defaults/hooks/guard-worktree-paths.sh
 !defaults/scripts/provision-codex-hooks.sh

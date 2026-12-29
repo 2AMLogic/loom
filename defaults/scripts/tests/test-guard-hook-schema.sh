@@ -2,12 +2,10 @@
 # test-guard-hook-schema.sh - Regression tests for the PreToolUse hook schema
 # emitted by guard-destructive.sh and guard-readonly-dirs.sh.template (issue #3550).
 #
-# Note (#4041): guard-destructive.sh is now a thin DISPATCHER that defers to
-# either the canonical Repo Skills guard or the vendored generic guard
-# (guard-destructive-generic.sh). The generic guard is the file that actually
-# emits the deny/ask decision schema, so the functional tests exercise the wired
-# dispatcher (which execs the generic) while the raw jq-fallback source-inspection
-# targets guard-destructive-generic.sh directly.
+# Note (#17242): guard-destructive.sh runs the Rust command guard
+# (`loom-daemon guard bash`) and passes its decision JSON through; its own
+# no-decision deny is the one schema it emits itself. Both are exercised here
+# with a stub daemon, so the suite stays hermetic.
 #
 # Claude Code's PreToolUse hook schema REQUIRES a `hookEventName: "PreToolUse"`
 # field inside the `hookSpecificOutput` object. Without it, Claude Code silently
@@ -35,8 +33,17 @@ unset REPO_GUARD_ENGINE
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULTS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 GUARD_DESTRUCTIVE="$DEFAULTS_DIR/hooks/guard-destructive.sh"
-# The vendored generic guard owns the deny/ask/fallback schema emission (#4041).
-GUARD_DESTRUCTIVE_GENERIC="$DEFAULTS_DIR/hooks/guard-destructive-generic.sh"
+# A stub daemon: the deny the Rust guard prints, with exit 10 (#17242).
+STUB_DAEMON="$(mktemp)"
+trap 'rm -f "$STUB_DAEMON"' EXIT
+cat > "$STUB_DAEMON" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED by loom-guard rule catastrophic:rm-root (deny)"}}'
+exit 10
+STUB
+chmod +x "$STUB_DAEMON"
+export LOOM_DAEMON_SELF_BIN="$STUB_DAEMON"
 GUARD_LOOM_WORKFLOW="$DEFAULTS_DIR/hooks/guard-loom-workflow.sh"
 
 # Force the ask-tier force-op policy to a deterministic value so the ask test
@@ -89,7 +96,7 @@ fi
 # resolves to .loom/ in an installed consumer repo, where none of these files
 # exist, so a missing subject here means "wrong environment for this suite",
 # not "broken install" — skip loudly rather than error.
-for _f in "$GUARD_DESTRUCTIVE" "$GUARD_DESTRUCTIVE_GENERIC" "$GUARD_LOOM_WORKFLOW" "$GUARD_READONLY_TEMPLATE"; do
+for _f in "$GUARD_DESTRUCTIVE" "$GUARD_LOOM_WORKFLOW" "$GUARD_READONLY_TEMPLATE"; do
     if [[ ! -f "$_f" ]]; then
         echo "SKIP: source-tree-only test, $_f not found (hooks/ is not shipped into an installed repo's .loom/hooks/, #4262)" >&2
         exit 0
@@ -111,32 +118,16 @@ assert_jq_true "$DENY_OUT" '.hookSpecificOutput.permissionDecision == "deny"' \
 echo ""
 
 # ---------------------------------------------------------------------------
-# guard-destructive.sh — functional ask path
+# guard-destructive.sh — its own no-decision deny carries the field (#17242)
 # ---------------------------------------------------------------------------
-echo "guard-destructive.sh: ask decision carries hookEventName"
-ASK_INPUT=$(jq -n --arg cmd "git reset --hard HEAD~1" --arg cwd "$DEFAULTS_DIR" \
-    '{tool_input: {command: $cmd}, cwd: $cwd}')
-ASK_OUT=$(printf '%s' "$ASK_INPUT" | bash "$GUARD_DESTRUCTIVE" 2>/dev/null)
+echo "guard-destructive.sh: the no-decision deny carries hookEventName"
+UNDECIDED_OUT=$(printf '%s' "$DENY_INPUT" \
+    | LOOM_DAEMON_SELF_BIN=/nonexistent bash "$GUARD_DESTRUCTIVE" 2>/dev/null)
 
-assert_jq_true "$ASK_OUT" '.hookSpecificOutput.hookEventName == "PreToolUse"' \
-    "ask: hookEventName == PreToolUse"
-assert_jq_true "$ASK_OUT" '.hookSpecificOutput.permissionDecision == "ask"' \
-    "ask: permissionDecision == ask"
-echo ""
-
-# ---------------------------------------------------------------------------
-# guard-destructive.sh — raw jq-fallback echo strings carry the field
-# ---------------------------------------------------------------------------
-echo "guard-destructive-generic.sh: raw jq-fallback echoes carry hookEventName"
-FALLBACK_LINES=$(grep -c 'echo "{\\"hookSpecificOutput\\":{\\"hookEventName\\":\\"PreToolUse\\"' "$GUARD_DESTRUCTIVE_GENERIC")
-TESTS_RUN=$((TESTS_RUN + 1))
-if [[ "$FALLBACK_LINES" -eq 2 ]]; then
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-    echo -e "  ${GREEN}PASS${NC}: both raw fallback echoes (deny + ask) include hookEventName"
-else
-    TESTS_FAILED=$((TESTS_FAILED + 1))
-    echo -e "  ${RED}FAIL${NC}: expected 2 raw fallback echoes with hookEventName, found $FALLBACK_LINES"
-fi
+assert_jq_true "$UNDECIDED_OUT" '.hookSpecificOutput.hookEventName == "PreToolUse"' \
+    "undecided: hookEventName == PreToolUse"
+assert_jq_true "$UNDECIDED_OUT" '.hookSpecificOutput.permissionDecision == "deny"' \
+    "undecided: permissionDecision == deny"
 echo ""
 
 # ---------------------------------------------------------------------------

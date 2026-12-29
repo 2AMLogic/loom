@@ -59,6 +59,24 @@ command -v jq >/dev/null 2>&1 || { echo "FATAL: jq is required"; exit 1; }
 TMPROOT="$(mktemp -d)"
 trap 'rm -rf "$TMPROOT"' EXIT
 
+command -v jq >/dev/null 2>&1 || { echo "jq is required for this suite"; exit 1; }
+
+# The bridge dispatches the Rust command guard through guard-destructive.sh,
+# which runs only the daemon (#17242). The suite needs a binary that decides,
+# named by an absolute path (the bridge runs the guards from the request's cwd).
+export LOOM_DAEMON_SELF_BIN="${LOOM_DAEMON_SELF_BIN:-$(command -v loom-daemon 2>/dev/null || true)}"
+if [[ -n "$LOOM_DAEMON_SELF_BIN" && "${LOOM_DAEMON_SELF_BIN}" != /* ]]; then
+    LOOM_DAEMON_SELF_BIN="$(cd "$(dirname "$LOOM_DAEMON_SELF_BIN")" && pwd -P)/$(basename "$LOOM_DAEMON_SELF_BIN")"
+    export LOOM_DAEMON_SELF_BIN
+fi
+probe_rc=0
+printf '%s' '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"},"cwd":"/"}' \
+    | "${LOOM_DAEMON_SELF_BIN:-/nonexistent}" guard bash >/dev/null 2>&1 || probe_rc=$?
+if [[ "$probe_rc" -ne 10 ]]; then
+    echo "FATAL: a loom-daemon that decides (v0.20.192 or later) is required; set LOOM_DAEMON_SELF_BIN"
+    exit 1
+fi
+
 # Syntax & permissions checks on tracked source when present.
 if bash -n "$SRC_HOOKS/guard-agy-bridge.sh" 2>/dev/null; then
     pass "guard-agy-bridge.sh passes bash -n"
@@ -77,7 +95,6 @@ git init -q "$WS"
 mkdir -p "$WS/.loom/hooks" "$WS/.loom/scripts/lib" "$WS/.loom/logs"
 cp "$SRC_HOOKS"/guard-agy-bridge.sh \
    "$SRC_HOOKS"/guard-destructive.sh \
-   "$SRC_HOOKS"/guard-destructive-generic.sh \
    "$SRC_HOOKS"/guard-worktree-paths.sh \
    "$SRC_HOOKS"/guard-loom-workflow.sh \
    "$WS/.loom/hooks/"
@@ -172,9 +189,10 @@ run_bridge "$(agy_tool_call run_command '{"CommandLine":"gh pr merge 12"}' "$WT"
 assert_eq "workflow gh pr merge exits 0" "0" "$RC"
 assert_eq "workflow gh pr merge denied" "deny" "$(printf '%s' "$OUT" | jq -r '.decision')"
 
-# Worktree bash write containment: writing in main checkout denied, writing in worktree allowed.
+# Bash write confinement is a log-mode rule of the Rust command guard
+# (#17242): the bridge passes its allow through. Edit/Write stays confined.
 run_bridge "$(agy_tool_call run_command "{\"CommandLine\":\"echo hi > '$WS/main-escape.txt'\"}" "$WT")"
-assert_eq "bash write to main checkout denied" "deny" "$(printf '%s' "$OUT" | jq -r '.decision')"
+assert_eq "bash write to main checkout allowed (log mode)" "allow" "$(printf '%s' "$OUT" | jq -r '.decision')"
 
 run_bridge "$(agy_tool_call run_command "{\"CommandLine\":\"echo hi > '$WT/src/ok.txt'\"}" "$WT")"
 assert_eq "bash write inside worktree allowed" "allow" "$(printf '%s' "$OUT" | jq -r '.decision')"
