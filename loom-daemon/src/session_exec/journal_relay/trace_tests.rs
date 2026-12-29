@@ -329,7 +329,7 @@ fn only_an_unreachable_journal_is_relayed_and_each_launch_has_its_own_copy() {
         .collect();
     assert_ne!(copies[0], copies[1]);
 
-    let _untraced = EnvGuard::remove(TRACEPARENT_ENV);
+    let _untraced = EnvGuard::clear(&[TRACEPARENT_ENV]);
     let mut args = launch(LaunchPath::Seat);
     let before = args.env.clone();
     assert!(TraceRelay::bind(&mut args, &unmounted).is_none());
@@ -377,7 +377,8 @@ fn spans_completed_inside_the_container_are_relayed() {
             crate::gh_invocation::GhTarget::repo("acme/widgets").unwrap(),
             std::time::Duration::from_secs(10),
         )
-        .execute_with(&stub.display().to_string(), crate::gh_invocation::GhBinSource::EnvOverride)
+        .program(&stub)
+        .execute()
         .unwrap();
         // Cargo-target denial, which reads the real environment.
         let _trace = [
@@ -416,7 +417,10 @@ fn spans_completed_inside_the_container_are_relayed() {
     ));
     Journal::for_context(&inside)
         .append_completed(crate::guard_shadow::enforced_span(
-            &crate::guard_shadow::Verdict::Allow,
+            &loom_guard::evaluate(&loom_guard::Request {
+                command: "ls".into(),
+                ..Default::default()
+            }),
             "ls",
             7,
             &Identity::default(),
