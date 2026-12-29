@@ -59,7 +59,7 @@ release (`--reason <gate>`), from this closed list, so the lease comment and
 | `broker_unavailable` | This session cannot resolve or probe the status broker the repository requires (#16588): Step 3 printed `CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE` (`forge merge-queue step` refused with `reason=broker_unavailable`), or the active checkout has no `forge.mergeQueue.statusCommand` while `LOOM_MERGE_QUEUE_BROKER_REQUIRED` names its repository. A placement miss, not the PR's: nothing was granted, posted or enqueued. Say exactly this token; it routes the retry to a session that can, and charges the item nothing |
 | `host_checkout_required` | This private seat met a protected merge (#16710): the evaluation printed `CHAMPION-HOST-CHECKOUT-REQUIRED` because `main-ci-watch register` exited 3. Every other safeguard passed, and only a host checkout can register the revert watch. Write the `state=waiting` hold record as `champion-protected-merge.md` says, then end `requeued` with exactly this token, even though `loom:blocked` stands. The dispatcher places the next step on a host checkout, and the item is charged nothing |
 | `sequenced_hold` | Step 3 exited 7 and `merge-pr.sh` printed `LOOM-SEQUENCED-HOLD pr=<this PR> after=<predecessor number>` |
-| `merge_rc<N>` | Step 3 exited `N` (3, 4, 5, 7 or 9) without a more specific gate above. This includes exit 7 from an indeterminate merge-queue read or a sequence hold with `after=unknown` |
+| `merge_rc<N>` | Step 3 exited `N` (3, 4, 5, 7 or 9) without a more specific gate above. Exit 5 covers queue `reason=kept_set_unavailable`. This includes exit 7 from an indeterminate merge-queue read or a sequence hold with `after=unknown` |
 
 Anything else is recorded as `unspecified`; never write `ci_pending` as a
 default.
@@ -134,11 +134,11 @@ default.
 | Outcome | When |
 |---|---|
 | `merged` | Step 3 printed `CHAMPION-MERGE-OUTCOME pr=N rc=0` |
-| `held` | Champion's hold (`loom:blocked`) binds (Health Pass ran) and the pass did not print `CHAMPION-HOST-CHECKOUT-REQUIRED`, or Janitor Part 1 / Step 3 exit 10 (`CHAMPION-HOLD-SKIP`) skipped a park |
+| `held` | Champion's hold (`loom:blocked`) binds (Health Pass ran) and the pass did not print `CHAMPION-HOST-CHECKOUT-REQUIRED`, or Janitor Part 1 / Step 3 exit 10 skipped a park (`CHAMPION-HOLD-SKIP`) or reported a protected-file hold |
 | `rejected` | A criterion failed and the PR Rejection Workflow ran (Janitor, stale route, CI) |
 | `skipped` | A stop **before Step 2** (facts unread, Janitor exit 3 / 11, `mergeable` UNKNOWN): nothing evaluated far enough to merge, no writes. Carries `reason=`. Also the ratification tick's `CHAMPION-RATIFICATION-UNREAD` (#17032), with `reason=facts_unread` **even where `loom:blocked` stands**: a daemon older than the handoff cannot read the keys, and `held` there would climb the ladder at a head no capable host has read |
 | `requeued` | A Step 3 exit 3, 4, 5, 7, 9 (`CHAMPION-PIN-MISSING`): not merged, still approved, no "Merge Failed". Carries `reason=` from the gate table above. Also a protected merge met in a private seat (`CHAMPION-HOST-CHECKOUT-REQUIRED`), with `reason=host_checkout_required` |
-| `head-moved` | `merge-pr.sh` exit **8**: the head is no longer `EVALUATED_SHA`. Not a failure: post no "Merge Failed", leave the labels; the next step evaluates the new head |
+| `head-moved` | `merge-pr.sh` exit **8**: the head is no longer `EVALUATED_SHA`, including queue `reason=head_moved`. Not a failure: post no "Merge Failed", leave the labels; the next step evaluates the new head |
 | `failed` | Exit 1 (Error Handling's "Merge Failed" comment), or no `CHAMPION-MERGE-OUTCOME` line (its "No exit code at all") |
 | `not-eligible` | Step 1 |
 

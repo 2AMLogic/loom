@@ -1133,8 +1133,14 @@ protected (or had already advanced) — land-resync-commit.sh never rebases or
 force/bypass-pushes to reconcile. See \`.loom/docs/troubleshooting.md\` ->
 \"Landing a resync commit on the primary clone (#6646)\"."
 
+# The waiver checks this version against the metadata and upstream blobs. Read
+# the pushed commit: the checkout has already been reset to the base branch.
+PR_TITLE="$RESYNC_COMMIT_SUBJECT"
+if version="$(git -C "$REPO_ROOT" show "$LAND_SHA:.loom/install-metadata.json" 2>/dev/null | jq -er '.loom_version | strings')" && [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    PR_TITLE="chore(loom): resync installed Loom to v$version"
+fi
 if PR_URL="$("$SCRIPT_DIR/create-pr.sh" \
-    --title "$RESYNC_COMMIT_SUBJECT" \
+    --title "$PR_TITLE" \
     --body "$PR_BODY" \
     --label "loom:review-requested" \
     --base "$DEFAULT_BRANCH" --head "$BRANCH")"; then

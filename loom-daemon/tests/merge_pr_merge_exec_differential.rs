@@ -628,6 +628,8 @@ source "$repo_root/funcs.sh"
 REPO_NWO=owner/repo
 PR_NUMBER=42
 MERGE_PRECONDITION_SHA=aaaa1111bbbb2222cccc3333dddd4444eeee5555
+_KEPT_SET_BASE_REF=main
+_KEPT_SET_BASE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 REPO_MERGE_METHOD=squash
 FORGE_TYPE=github
 GH=gh
@@ -648,6 +650,8 @@ fi
 export TEST_MODE="$mode"
 
 source "$helpers"
+# The first read in each run checks the comparison supplied by the gate.
+: > "$REPO_ROOT/before-merge"
 awk '/^_execute_merge_and_verify\(\) \{/ { on=1 }
      on { print }
      on && /^success "PR #\$PR_NUMBER merged successfully"$/ { last=1; next }
@@ -673,7 +677,7 @@ forge_merge_pr() {
       echo "gh: Head branch was modified. (HTTP 409)"
       return 1
       ;;
-    bad_state) echo "Base branch was modified"; return 1 ;;
+    bad_state|retarget) echo "Base branch was modified"; return 1 ;;
     req_check)
       echo "Required status check \"ci/unit\" is pending"
       return 1
@@ -698,9 +702,15 @@ forge_merge_pr() {
   esac
 }
 forge_get_pr_nocache() {
+  if [[ -f "$REPO_ROOT/before-merge" ]]; then
+    rm -f "$REPO_ROOT/before-merge"
+    echo '{"merged":false,"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}'
+    return 0
+  fi
   case "${TEST_MODE:-ok}" in
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
     bad_state) echo "upstream temporarily unavailable" ;;
+    retarget) echo '{"merged":false,"base":{"ref":"other","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
     strict_behind|strict_update_race|strict_old_helper)
       # 1st read: the recheck after the refusal — BEHIND a strict base. 2nd: the re-read after the update.
@@ -808,6 +818,36 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert_eq!(out.status.code(), Some(1), "stdout={stdout}\nstderr={stderr}");
     assert!(stderr.contains("Failed to merge PR #42:"), "{stderr}");
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
+}
+
+#[test]
+fn both_live_merge_loops_defer_a_retarget_after_the_first_attempt() {
+    let real = env!("CARGO_BIN_EXE_loom-daemon");
+    for shell in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let helpers = write_stub_forge_helpers(tmp.path());
+        let fallback = tmp.path().join("fallback");
+        fs::write(&fallback, format!("#!/bin/sh\nif [ \"$*\" = 'merge-pr --help' ]; then exit 2; fi\nexec '{real}' \"$@\"\n")).unwrap();
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = if shell {
+            fallback.as_path()
+        } else {
+            Path::new(real)
+        };
+        let out = Command::new("bash")
+            .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+            .arg(merge_pr_path())
+            .arg(&helpers)
+            .arg(tmp.path())
+            .arg("retarget")
+            .arg(bin)
+            .arg("-")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("checked base changed"), "{out:?}");
+        assert_eq!(fs::read_to_string(tmp.path().join("writes")).unwrap(), "merge\n");
+    }
 }
 
 /// #17231 through the real wrapper: a strict base's refusal on a BEHIND head

@@ -1,13 +1,12 @@
 //! The kept-set gate (#17672): the one place that decides whether a PR that
-//! changes a protected file may merge.
+//! changes a protected file may merge, asked for **every** merge.
 //!
 //! The ruling (#16708, #16712) needs two Judge approvals of the same head from
 //! different runtimes before a protected ("kept-set") file merges. It used to
 //! live only in Champion's full prompt, behind an axis that had to read red
 //! first, so the minimal prompt merged those PRs on one approval. Here it is
-//! code. The merge queue ([`crate::forge_merge_queue`]) asks it, and
-//! `loom-daemon merge-pr kept-set` exposes it. `merge-pr.sh` does not call that
-//! verb yet: the call follows once the fleet runs a release that has it.
+//! code, and both merge routes ask it: `merge-pr.sh` (`loom-daemon merge-pr
+//! kept-set`) and the merge queue ([`crate::forge_merge_queue`]).
 //!
 //! # The decision ([`evaluate`])
 //!

@@ -323,6 +323,7 @@ gh_stub_reset
 make_origin origin-d
 make_primary origin-d primary-d
 advance_origin origin-d other-d
+printf '{"loom_version":"1.2.3"}\n' > "$WORKDIR/primary-d/.loom/install-metadata.json"
 printf 'updated\n' > "$WORKDIR/primary-d/.loom/hooks/foo.sh"
 OUT="$(cd "$WORKDIR/primary-d" && "$SCRIPT" 2>&1)"; RC=$?
 ORIGIN_MAIN_LOG="$(git --git-dir="$WORKDIR/origin-d.git" log --oneline main)"
@@ -348,10 +349,10 @@ if git --git-dir="$WORKDIR/origin-d.git" log -1 --format='%s' refs/heads/chore/r
 else
     fail "the side branch on origin carries the resync commit"
 fi
-if grep -q "^gh pr create" "$GH_CALLS_LOG" 2>/dev/null; then
-    pass "create-pr.sh's gh pr create was invoked for the fallback branch"
+if grep "^gh pr create" "$GH_CALLS_LOG" | grep -qF -- "--title chore(loom): resync installed Loom to v1.2.3"; then
+    pass "fallback PR names the release from the pushed commit for waiver evaluation"
 else
-    fail "create-pr.sh's gh pr create was invoked for the fallback branch"
+    fail "fallback PR names the release from the pushed commit for waiver evaluation"
 fi
 if grep "^gh pr create" "$GH_CALLS_LOG" 2>/dev/null | grep -q -- "--label loom:review-requested"; then
     pass "the fallback PR is created with loom:review-requested so it enters the Judge queue"
