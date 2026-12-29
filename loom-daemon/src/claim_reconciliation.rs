@@ -1042,6 +1042,12 @@ pub struct ClaimedPr {
     /// run still renews its lease while its watched PID lives. `None` on
     /// fetch failure, a released/yielded or TTL-stale lease (fail-open).
     pub most_recent_pr_lease_at: Option<DateTime<Utc>>,
+    /// When this pass read the captain's record and found the item held
+    /// (#18047): a row the captain renews with its holder's every
+    /// heartbeat, the record the lease comments give way to in fleet mode.
+    /// `None` when the captain was not asked (not in fleet mode, or the
+    /// claim is young), could not answer, or holds no row.
+    pub captain_held_at: Option<DateTime<Utc>>,
     /// The PR's head branch name, when available — the only join key to an
     /// issue number this pass has (see [`crate::worktree_ops::naming::issue_from_branch`]).
     pub head_ref_name: Option<String>,
@@ -2653,9 +2659,28 @@ pub mod forge {
                     (chrono::Utc::now() - since).num_seconds() as f64 / 60.0 >= stale_after
                 };
                 let aged_since = claim_labeled_at.filter(|s| aged(*s));
-                let most_recent_pr_lease_at = aged_since.and_then(|_| {
-                    super::liveness::fetch_live_pr_lease_at(gh_bin, root, r.number, label, None)
+                // #18047: the captain's record is read before the forge's.
+                // A row it holds is renewed by its holder's every heartbeat,
+                // at least as good as a renewed lease comment, and in fleet
+                // mode it is the record the comments give way to; then the
+                // forge read is spared. No answer (not in fleet mode, a
+                // captain in its grace window, a captain from before the
+                // read, a call that failed) leaves the lease comment the
+                // evidence, as before.
+                let captain_held_at = aged_since.and_then(|_| {
+                    matches!(
+                        super::liveness::fetch_captain_held(root, r.number),
+                        Some(crate::fleet_dispatch::worker::Held::Row { .. })
+                    )
+                    .then(chrono::Utc::now)
                 });
+                let most_recent_pr_lease_at = if captain_held_at.is_some() {
+                    None
+                } else {
+                    aged_since.and_then(|_| {
+                        super::liveness::fetch_live_pr_lease_at(gh_bin, root, r.number, label, None)
+                    })
+                };
                 let (most_recent_judge_activity_at, most_recent_head_push_at) = match aged_since {
                     Some(since) => (
                         if is_reviewing {
@@ -2687,6 +2712,7 @@ pub mod forge {
                     most_recent_judge_activity_at,
                     most_recent_head_push_at,
                     most_recent_pr_lease_at,
+                    captain_held_at,
                     head_ref_name: r.head_ref,
                 }
             })

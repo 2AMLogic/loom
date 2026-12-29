@@ -1901,3 +1901,101 @@ fn a_deferring_claim_carries_the_captains_deferral_on_its_grant() {
     let offered = candidates_for_test(&server.url(), &resp).remove(0);
     assert!(offered.grant.lease_deferred());
 }
+
+/// #18047: a reader's `held` read carries the captain's answer back — a
+/// row with its host, step and state, an outright free, or a captain still
+/// rebuilding — and asks nothing else. It feeds no hysteresis: three reads
+/// that fail leave the mode alone.
+#[test]
+#[serial]
+fn a_held_read_carries_the_captains_answer_and_nothing_else() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let row = json!({"server_epoch":"e1","held":true,"host":"worker-a","step":"judge",
+                     "assignment_id":"a-1","state":"granted","grace":false});
+    let server = TestServer::start(move |_, _| (200, row.clone()));
+    enable(dir.path(), &server.url(), true);
+    assert_eq!(
+        held(dir.path(), 7),
+        Some(Held::Row {
+            host: Some("worker-a".to_string()),
+            step: "judge".to_string(),
+            state: HeldState::Granted,
+        })
+    );
+    let sent = &server.requests_to(proto::HELD_PATH)[0];
+    assert_eq!(
+        (sent["item"].as_u64(), sent["repo"].as_str()),
+        (Some(7), Some(repo_of(dir.path()).as_str()))
+    );
+    assert_eq!(sent["host_id"], crate::host_identity::host_identity());
+    assert_eq!(server.requests().len(), 1, "a read asks nothing else");
+
+    // A held row for no host (someone outside fleet mode won the forge).
+    let server = TestServer::start(|_, _| {
+        (
+            200,
+            json!({"server_epoch":"e1","held":true,"step":"builder","assignment_id":"a-2",
+                   "state":"held","grace":false}),
+        )
+    });
+    enable(dir.path(), &server.url(), true);
+    assert_eq!(
+        held(dir.path(), 8),
+        Some(Held::Row {
+            host: None,
+            step: "builder".to_string(),
+            state: HeldState::Held,
+        })
+    );
+    assert!(!held(dir.path(), 8).unwrap().is_free());
+
+    // An outright free, and a captain still rebuilding: two answers.
+    let free =
+        TestServer::start(|_, _| (200, json!({"server_epoch":"e1","held":false,"grace":false})));
+    enable(dir.path(), &free.url(), true);
+    assert_eq!(held(dir.path(), 9), Some(Held::Free));
+    assert!(held(dir.path(), 9).unwrap().is_free());
+    let rebuilding =
+        TestServer::start(|_, _| (200, json!({"server_epoch":"e2","held":false,"grace":true})));
+    enable(dir.path(), &rebuilding.url(), true);
+    assert_eq!(held(dir.path(), 9), Some(Held::Rebuilding));
+    assert!(!held(dir.path(), 9).unwrap().is_free());
+
+    // Not in fleet mode: no call at all.
+    enable(dir.path(), &free.url(), false);
+    assert_eq!(held(dir.path(), 9), None);
+    assert!(free.requests_to(proto::HELD_PATH).is_empty());
+}
+
+/// #18047: a captain that cannot say — unreachable, from before the read
+/// (`404`), or answering a held row with no step or state — is unknown,
+/// never an item nobody holds. The read feeds no hysteresis: failures leave
+/// the mode alone, and in fallback nothing is asked.
+#[test]
+#[serial]
+fn a_held_read_the_captain_cannot_answer_is_unknown() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let dead = TestServer::dead_url();
+    enable(dir.path(), &dead, true);
+    assert_eq!(held(dir.path(), 7), None);
+    let older = TestServer::start(|_, _| (404, json!({"server_epoch":"e0","error":"not found"})));
+    enable(dir.path(), &older.url(), true);
+    assert_eq!(held(dir.path(), 7), None);
+    let partial = TestServer::start(|_, _| (200, json!({"server_epoch":"e1","held":true})));
+    enable(dir.path(), &partial.url(), true);
+    assert_eq!(held(dir.path(), 7), None);
+    // Three unknowns, one of them a dead captain: not one counts as a failure.
+    assert_eq!(mode(), Mode::Normal);
+
+    // In fallback the heartbeat probes the captain; a reader asks nothing.
+    let five = TestServer::start(|_, _| (503, json!({})));
+    enable(dir.path(), &five.url(), true);
+    for _ in 0..3 {
+        assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
+    }
+    assert_eq!(mode(), Mode::Fallback);
+    assert_eq!(held(dir.path(), 7), None);
+    assert_eq!(five.requests_to(proto::HELD_PATH).len(), 0);
+}

@@ -491,6 +491,16 @@ impl Row {
     }
 }
 
+/// The record's answer for one item ([`Table::held`], #18047).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// The row that stands for the item, if any.
+    pub row: Option<Row>,
+    /// The captain is still in its start-up grace window: a [`None`] row
+    /// may only mean a holder has not heartbeated yet.
+    pub grace: bool,
+}
+
 /// What the table last heard from a host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostState {
@@ -860,6 +870,18 @@ impl Table {
     #[must_use]
     pub fn row(&self, repo: &str, item: u64) -> Option<&Row> {
         self.rows.get(&(repo.to_string(), item))
+    }
+
+    /// What the record says about `(repo, item)` at `now` (#18047): the row
+    /// that stands once expired rows are dropped, and whether the captain is
+    /// still in its start-up grace window, when a [`None`] row may only mean
+    /// a holder has not heartbeated yet. A reader's read: nothing is
+    /// granted, renewed or ended.
+    pub fn held(&mut self, now: Mono, repo: &str, item: u64) -> Held {
+        self.expire(now);
+        let row = self.rows.get(&(repo.to_string(), item)).cloned();
+        let grace = self.in_grace(now);
+        Held { row, grace }
     }
 
     /// Every row, keyed by `(repo, item)`.
