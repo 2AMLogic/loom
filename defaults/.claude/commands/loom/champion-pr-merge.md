@@ -3968,14 +3968,14 @@ for issue in $LINKED_ISSUES; do
     # 13 STALE-MARKER and 1 ERROR do NOT ("could not run" is not "criteria met").
     AC_RC=0
     ./.loom/scripts/classify-ac-verification.sh --issue "$issue" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" >/dev/null || AC_RC=$?
-    case "$AC_RC" in 0|10|11) ;; *) echo "Issue #$issue: AC gate not cleared (exit $AC_RC) — NOT unblocking dependents (the daemon holds on 12/13; on 1 it defers and retries)"; continue ;; esac
+    case "$AC_RC" in 0|10|11) ;; *) echo "Issue #$issue: AC gate not cleared (exit $AC_RC) — NOT unblocking dependents (the daemon routes 12/13; on 1 it defers and retries)"; continue ;; esac
   fi
   # Read the live state for this unblocking decision.
   if [ "$(forge_get_issue_state "$REPO" "$issue")" = "CLOSED" ]; then READY_TO_UNBLOCK="$READY_TO_UNBLOCK $issue"; fi
 done
 # Step 5 runs only for $READY_TO_UNBLOCK. An issue still OPEN or skipped above is
-# picked up on a later pass, once the daemon has finished with it or a human has
-# cleared the hold.
+# picked up on a later pass, once the daemon has finished with it or the step
+# has been performed.
 ```
 
 #### Out-of-Band Acceptance-Criteria Gate (#6883)
@@ -4024,12 +4024,14 @@ ordinary prose.
   merged `headRefOid` (abbreviation-tolerant). A marker naming a different tree
   is `STALE-MARKER` (exit `13`) and holds like no marker at all.
 
-**Champion only reads.** Since #14905 the **daemon** performs the hold (the
-merge-observation pass named in Step 4): on exit `12` or `13` it posts one
-`<!-- champion:ac-hold pr=<N> sha=<head> -->` notice per `(PR, head)` first,
-then reopens the issue if GitHub's `Closes #N` linkage closed it, then adds
-`loom:operator`. The PR stays merged: this gate is about the issue's state,
-never about reversing a merge. **No notice, no hold.** Exit `1` (ERROR) is no
+**Champion only reads.** Since #14905 the **daemon** acts (the
+merge-observation pass named in Step 4): on exit `12` or `13` it posts a notice
+per `(PR, head)` first, reopens the issue if `Closes #N` closed it, then routes
+it (#18044): a batch or simulation job back to `loom:issue` for that step only,
+a doubtful match to `loom:triage`, and a step a person must do (or anything it
+cannot establish) to `loom:operator`. Two worker passes with no evidence also
+end in `loom:operator`. The PR stays merged: this gate is about the issue's
+state, never about reversing a merge. **No notice, no change.** Exit `1` is no
 verdict: the issue stays as found and a later tick retries. Step 4's read-only check
 withholds dependent unblocking on anything but `0`/`10`/`11`; that is
 withholding, not holding, and it never reopens or labels anything.

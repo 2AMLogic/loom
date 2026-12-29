@@ -390,7 +390,7 @@ _resync_checkout_keeps_bytes() {
 # blob is named <commit>:<path>, never a pathspec, which a sibling could match.
 # An encoding or filter attribute fails if .gitattributes sets it at <commit> or
 # in this reviewer's checkout: the installer then read other bytes than the
-# blob's. A rule only the producing clone has is not visible here (#18025).
+# blob's. A rule only the producing clone has is not visible here (#18024).
 _resync_base_marked() {
   local mode
   mode="$(_resync_base_mode "$1" "$2" "$3")" || return 1
@@ -753,6 +753,13 @@ a pin reads `REPO_OWNED` in any spelling `is_ignored()` honours, including
 `agents-skills/<name>/SKILL.md`, as `resync_agent_skills` reports it (#17293,
 #17295). Either blocks: the bytes
 proof cannot tell that removal from a deletion of the repo's own.
+
+**Known limit (#18024).** The generated-file check reads the committed blob, not
+the producing checkout's bytes, which are what the installer reads. A
+`working-tree-encoding` or `filter` rule present only in the producing clone
+(`.git/info/attributes`, or a global or system attributes file) is not visible
+here. So a separately made deletion (by hand, or by another tool) of a file the
+installer would have kept is still accepted as `PAYLOAD`.
 
 ### File it upstream (Judge and Doctor)
 
