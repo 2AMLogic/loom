@@ -64,16 +64,21 @@ case "$1 $2" in
   "api repos/o/r/issues/23/sub_issues")
     case "${NATIVE_REPLY:-not-found}" in
       not-found|partial-404)
-        if [[ "${NATIVE_REPLY:-}" == partial-404 ]]; then emit '[{"number":61,"state":"closed"}]'; fi
+        if [[ "${NATIVE_REPLY:-}" == partial-404 ]]; then emit '[{"repository_url":"https://api.github.com/repos/o/r","number":61,"state":"closed"}]'; fi
         # gh prints the error body on stdout even with --jq.
         echo '{"message":"Not Found","status":"404"}'
         echo "gh: Not Found (HTTP 404)" >&2
         exit 1 ;;
       timeout) exit 124 ;;
       pages)
-        emit '[{"number":61,"state":"closed"}]'
-        emit '[{"number":62,"state":"open"}]' ;;
-      invalid-state) emit '[{"number":62,"state":"unknown"}]' ;;
+        emit '[{"repository_url":"https://api.github.com/repos/o/r","number":61,"state":"closed"}]'
+        emit '[{"repository_url":"https://api.github.com/repos/o/r","number":62,"state":"open"}]' ;;
+      other-phase) emit '[{"repository_url":"https://api.github.com/repos/o/other","number":60,"state":"open"}]' ;;
+      other-parent) emit '[{"repository_url":"https://api.github.com/repos/o/other","number":23,"state":"open"}]' ;;
+      reopened) emit '[{"repository_url":"https://api.github.com/repos/O/R","number":60,"state":"open"}]' ;;
+      same-closed) emit '[{"repository_url":"https://api.github.com/repos/O/R","number":60,"state":"closed"}]' ;;
+      missing-repo) emit '[{"number":60,"state":"closed"}]' ;;
+      invalid-state) emit '[{"repository_url":"https://api.github.com/repos/o/r","number":62,"state":"unknown"}]' ;;
     esac ;;
   "issue close")
     [[ -n "${GH_WRITE_LOG:-}" ]] && echo "gh issue close $3" >> "$GH_WRITE_LOG"
@@ -185,10 +190,14 @@ eq "native 404 with a JSON body, only closed children: releases" \
     "$(classify EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "epic-complete-unpromoted"
 eq "native 404, no children anywhere: undecomposed" "$(classify EMPTY_CONTAINMENT=1)" "blocked-not-started"
 # A closed phase alone would release the dependent. A later native page can still have an open child.
-for reply in pages timeout partial-404 invalid-state; do
+for reply in pages timeout partial-404 invalid-state missing-repo other-phase other-parent reopened; do
     eq "native response $reply, one closed phase: keeps blocking" \
         "$(classify NATIVE_REPLY="$reply" EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "blocked-in-progress"
 done
+eq "same closed child in two sources counts once regardless of repository case" \
+    "$(run NATIVE_REPLY=same-closed EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "0 1 yes phase-marker,sub-issues"
+eq "conflicting observations count the child once as open" \
+    "$(run NATIVE_REPLY=reopened EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "1 0 yes phase-marker,sub-issues"
 # Exercise the decision itself if discovery cannot produce a count.
 echo 'discover_epic_children() { EPIC_CHILD_CONTAINMENT_COMPLETE=yes; }' > "$TMP/counts.sh"
 eq "missing open count, one closed: keeps blocking" \
@@ -308,6 +317,10 @@ cat > "$TMP/unlabeled.json" <<'FX'
   {"number":24,"state":"CLOSED","title":"task-list child","body":"Part of Epic #23","labels":[]}
 ]
 FX
+echo '[{"number":60,"state":"OPEN","title":"Epic #23","body":""}]' > "$TMP/local-mention.json"
+eq "a foreign native child cannot hide a local weak reference with the same number" \
+    "$(run_weak EMPTY_CONTAINMENT=1 NATIVE_REPLY=other-phase WEAK_FIXTURE="$TMP/local-mention.json")" \
+    "1 0 1 0 yes sub-issues,prose-reference|#60"
 out_weak="$(run_weak WEAK_FIXTURE="$TMP/unlabeled.json")"
 read -r wopen wclosed sopen sclosed complete srcs <<<"${out_weak%%|*}"
 wnums="${out_weak#*|}"

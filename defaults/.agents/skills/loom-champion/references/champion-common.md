@@ -322,7 +322,8 @@ discover_epic_children() {
   berr=$(mktemp)
   if pages=$(gh api "repos/$repo/issues/$num/sub_issues" --paginate 2>"$berr"); then
     b=$(jq -ces 'select(length > 0 and all(.[]; type == "array")) | add
-      | map({number, state: (.state | ascii_upcase)})
+      | map({number, state: (.state | ascii_upcase),
+             repo: (.repository_url | capture("/repos/(?<name>[^/]+/[^/]+)/?$").name // error("missing repository"))})
       | select(all(.[]; (.number | type == "number" and . > 0 and floor == .)
                         and (.state == "OPEN" or .state == "CLOSED")))' <<<"$pages") \
       || { b='[]'; EPIC_CHILD_DISCOVERY_COMPLETE=no; }
@@ -375,13 +376,20 @@ discover_epic_children() {
     || { d='[]'; EPIC_CHILD_DISCOVERY_COMPLETE=no; }
   page_full "$d" 200 && EPIC_CHILD_DISCOVERY_COMPLETE=no
 
-  # Strong = the containment sources, minus the epic itself; weak = (d) minus
-  # every strong child.
+  # Only native children can be cross-repo. Group by repo and number;
+  # an OPEN observation wins over a stale CLOSED one.
   local strong weak
-  strong=$(jq -s --argjson e "$num" 'add | map(select(.number != $e)) | unique_by(.number)' \
+  strong=$(jq -s --arg repo "$repo" --argjson n "$num" '
+    ($repo | ascii_downcase) as $local
+    | add | map(.repo = ((.repo // $local) | ascii_downcase))
+    | map(select(.repo != $local or .number != $n))
+    | group_by(.repo, .number)
+    | map(max_by(.state == "OPEN"))' \
     <(printf '%s' "$a") <(printf '%s' "$b") <(printf '%s' "$c") <(printf '%s' "$e"))
-  weak=$(jq -s --argjson e "$num" '(.[0] | map(.number)) as $s
-    | .[1] | map(select(.number != $e and (.number | IN($s[]) | not))) | unique_by(.number)' \
+  # Weak search is local. Exclude the epic and local containment children.
+  weak=$(jq -s --arg repo "$repo" --argjson n "$num" '
+    (.[0] | map(select(.repo == ($repo | ascii_downcase)) | .number)) as $s
+    | .[1] | map(select(.number != $n and (.number | IN($s[]) | not))) | unique_by(.number)' \
     <(printf '%s' "$strong") <(printf '%s' "$d"))
 
   EPIC_CHILD_STRONG_OPEN=$(printf '%s' "$strong" | jq '[.[] | select(.state=="OPEN")] | length')
