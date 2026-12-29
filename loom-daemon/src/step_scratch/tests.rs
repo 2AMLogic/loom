@@ -1,12 +1,18 @@
 use super::*;
+use crate::forge_etag_store::set_test_tmpdir;
 use crate::run_target_dir::sweep_end::{self, DirKind, Reclaimed, SweepEndProbes};
 use crate::target_orphan_reclaim::{self as orphan, AgeGates, NameMatcher, RootScope, ScanRoot};
 
 /// A checkout one level inside a tempdir, so the scratch root beside it is too.
+/// The host's temp base is a sibling of the checkout, so the fixture is not
+/// inside it.
 fn checkout() -> (Checkout, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap().join("repo");
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("repo");
     std::fs::create_dir_all(root.join(".loom")).unwrap();
+    std::fs::create_dir(base.join("host-tmp")).unwrap();
+    set_test_tmpdir(Some(base.join("host-tmp")));
     (Checkout(tmp), root)
 }
 
@@ -15,6 +21,7 @@ struct Checkout(tempfile::TempDir);
 
 impl Drop for Checkout {
     fn drop(&mut self) {
+        set_test_tmpdir(None);
         let Ok(mine) = self.0.path().canonicalize() else {
             return;
         };
@@ -67,6 +74,33 @@ fn a_checkout_directly_in_a_temp_dir_gets_no_root() {
     assert_eq!(root_for(&shared.join("app")), None);
     assert!(provision(&shared.join("app"), 4242, 7).is_err());
     assert!(!shared.join(ROOT_NAME).exists());
+}
+
+#[test]
+fn a_checkout_anywhere_inside_the_hosts_temp_base_gets_no_root() {
+    let (_tmp, repo) = checkout();
+    let throwaway = repo.parent().unwrap().join("host-tmp/tmp.abc/app");
+    std::fs::create_dir_all(throwaway.join(".loom")).unwrap();
+    assert_eq!(root_for(&throwaway), None);
+    assert!(provision(&throwaway, 4242, 7).is_err());
+    assert!(!throwaway.parent().unwrap().join(ROOT_NAME).exists());
+}
+
+#[test]
+fn links_are_pruned_only_from_a_private_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("links");
+    std::fs::create_dir(&base).unwrap();
+    let link = base.join("dangling");
+    std::os::unix::fs::symlink(tmp.path().join("gone"), &link).unwrap();
+    let mode = |m| std::fs::set_permissions(&base, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o755);
+    prune_dangling_links_in(&base);
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "others can enter: left alone");
+    mode(0o700);
+    prune_dangling_links_in(&base);
+    assert!(std::fs::symlink_metadata(&link).is_err());
 }
 
 #[test]

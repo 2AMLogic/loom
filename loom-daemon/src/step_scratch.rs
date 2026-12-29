@@ -39,6 +39,14 @@
 //! When the root cannot be used the step keeps the host's `TMPDIR`; a launch
 //! never fails over its scratch directory.
 //!
+//! # A caller's `TMPDIR` is replaced
+//!
+//! Unlike `CARGO_TARGET_DIR`, which an operator's value wins, a `TMPDIR` the
+//! launcher already has is replaced. `TMPDIR` is routinely set by the system
+//! (macOS gives every user one), so a set value does not show that anybody
+//! chose it, and honouring it would leave those hosts with no per-step scratch.
+//! The caller's value stays the base for what outlives the step (below).
+//!
 //! # What must not resolve under it
 //!
 //! [`HOST_TMPDIR_ENV`] carries the host's own `TMPDIR` to the step, and
@@ -105,19 +113,20 @@ fn main_checkout(repo_root: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// Whether `dir` is a temp directory: world-writable, or the host's temp base.
-/// A root there would be shared between users, and no pass returns to one left
-/// by a throwaway checkout.
+/// Whether `dir` is a temp directory: world-writable itself, or the host's temp
+/// base or anywhere inside it. A root there would be shared between users, or
+/// left by a throwaway checkout that no pass returns to.
 fn is_temp_dir(dir: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
         || crate::forge_etag_store::host_tmp_base()
             .canonicalize()
-            .is_ok_and(|base| base == dir)
+            .is_ok_and(|base| dir.starts_with(base))
 }
 
 /// `<repo parent>/.loom-step-tmp/<repo name>`. `None` for a checkout that is,
-/// or sits directly under, the filesystem root, or directly in a temp dir.
+/// or sits directly under, the filesystem root, or in a temp dir ([`is_temp_dir`]
+/// of its parent).
 #[must_use]
 pub fn root_for(repo_root: &Path) -> Option<PathBuf> {
     let main = main_checkout(repo_root);
@@ -184,7 +193,19 @@ pub fn unlink(dir: &Path) {
 /// Remove the links that name nothing: their step dir went some other way. A
 /// link is made after its target, so a live one never dangles.
 pub fn prune_dangling_links() {
-    for entry in std::fs::read_dir(LINK_BASE).into_iter().flatten().flatten() {
+    prune_dangling_links_in(Path::new(LINK_BASE));
+}
+
+/// [`prune_dangling_links`] of `base`, only when it is what [`provision`] makes:
+/// a real directory of this user's that nobody else can enter.
+fn prune_dangling_links_in(base: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let private = own_real_dir(base)
+        && std::fs::symlink_metadata(base).is_ok_and(|m| m.permissions().mode() & 0o077 == 0);
+    if !private {
+        return;
+    }
+    for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
         let link = entry.path();
         let dangles = std::fs::read_link(&link).is_ok()
             && std::fs::metadata(&link).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);

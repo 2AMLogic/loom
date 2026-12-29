@@ -10630,9 +10630,14 @@ one (#13935, below). It replaces the short pin a guarded native launch sets. A
 path under it resolves through a symlink, as on macOS: a program that compares
 canonical paths sees the long form.
 
+A `TMPDIR` the launcher already has is replaced, unlike an operator's
+`CARGO_TARGET_DIR`: systems set it unasked (macOS does for every user), so a set
+value does not show that anybody chose it.
+
 `worker_spawn` logs `# LOOM_STEP_TMPDIR <link>`. It logs `unset: <why>`, and the
 run keeps the `TMPDIR` it would have had, when the checkout has no `.loom`
-directory or sits directly in a temp directory, or when the root or
+directory, sits directly in a world-writable directory or anywhere inside the
+host's temp base (`TMPDIR`, else `/tmp`), or when the root or
 `/tmp/loom-st` is not a directory of this user's (the root also has to be on the
 checkout's volume). A containerized re-entry and a replay keep the `TMPDIR` they
 have.

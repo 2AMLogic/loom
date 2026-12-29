@@ -24,7 +24,8 @@ fn launch(root: &Path, extra: &[(&str, &str)]) -> (String, String) {
         // This test may itself run inside a step.
         .env_remove("LOOM_STEP_SCRATCH_DIR")
         .env_remove("LOOM_HOST_TMPDIR")
-        .env("TMPDIR", "/tmp")
+        // A base of its own, which the checkout is not inside.
+        .env("TMPDIR", root.parent().unwrap().join("host-tmp"))
         .env("LOOM_CONFIG_DEFAULTS_FILE", "")
         .env("LOOM_SHARED_API_KEYS_DIR", "")
         .env("LOOM_LISTING_CACHE_DIR", root.join(".loom-etag-cache"))
@@ -62,6 +63,7 @@ fn checkout() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let root = tmp.path().canonicalize().unwrap().join("repo");
     std::fs::create_dir_all(root.join(".loom")).unwrap();
+    std::fs::create_dir(root.parent().unwrap().join("host-tmp")).unwrap();
     (tmp, root)
 }
 
@@ -80,7 +82,11 @@ fn a_mktemp_run_by_the_step_lands_in_the_steps_own_tmpdir() {
     assert!(made.canonicalize().unwrap().starts_with(&real));
     assert!(log.contains("# LOOM_STEP_TMPDIR "), "{log}");
     // Host-wide state does not move under it.
-    assert!(value(&first, "daemon_log=").starts_with("/tmp/loom-worker-isolation-"));
+    let host_log = root
+        .parent()
+        .unwrap()
+        .join("host-tmp/loom-worker-isolation-");
+    assert!(value(&first, "daemon_log=").starts_with(host_log.to_str().unwrap()), "{first}");
 
     let (second, _) = launch(&root, &[]);
     assert_ne!(value(&second, "tmpdir="), value(&first, "tmpdir="), "one per step");
@@ -93,7 +99,7 @@ fn a_mktemp_run_by_the_step_lands_in_the_steps_own_tmpdir() {
 fn a_contained_re_entry_keeps_the_tmpdir_it_has() {
     let (_tmp, root) = checkout();
     let (stdout, _) = launch(&root, &[("LOOM_SPAWN_CONTAINERIZED", "1")]);
-    assert_eq!(value(&stdout, "tmpdir="), "/tmp");
+    assert_eq!(Path::new(value(&stdout, "tmpdir=")), root.parent().unwrap().join("host-tmp"));
     assert!(!root.parent().unwrap().join(".loom-step-tmp").exists());
 }
 
