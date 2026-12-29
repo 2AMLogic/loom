@@ -551,6 +551,44 @@ fn an_unknown_that_turns_out_mergeable_leaves_the_pr_for_champion() {
     assert!(fleet.crew_b(MERGE, "base-1").is_ok());
 }
 
+/// A progressing release that arrives after the row is gone still clears the
+/// item's holds on other steps.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_deferred_progressing_release_clears_the_items_other_holds() {
+    let fleet = Fleet::new(&["loom:pr"], "null");
+    let doctor = fleet.crew_b("doctor", "base-1").unwrap();
+    fleet.captain.crew_b_releases(&doctor, "noop");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    assert_eq!(fleet.crew_b("doctor", "base-1"), Err(RefusalReason::Held));
+    fleet.forge.put("mergeable", "true");
+    fleet.tick();
+    assert_eq!(fleet.last_release(), "verdict");
+    assert!(fleet.crew_b("doctor", "base-1").is_ok());
+}
+
+/// The first tick past [`RETRY_FOR`] still reads the PR, so writes that have
+/// recovered by then route it.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn an_expired_retry_takes_one_last_look() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("edits_fail", "");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    for waiting in unsettled().get_mut(&fleet.root).unwrap().values_mut() {
+        waiting.until = Instant::now();
+    }
+    std::fs::remove_file(fleet.forge.path("edits_fail")).unwrap();
+    fleet.tick();
+    assert_eq!(fleet.forge.labels(), labels(&ROUTED));
+    assert_eq!(fleet.last_release(), "ci_wait");
+    assert!(!has_unsettled(&fleet.root));
+}
+
 /// A relabel that fails after its comment landed is finished by the next tick
 /// without a second comment. An unreadable PR is also asked about again.
 #[test]

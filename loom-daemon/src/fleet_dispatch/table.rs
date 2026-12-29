@@ -1807,7 +1807,7 @@ impl Table {
 
     /// A later release for the [`CONFLICT_HOLD_OUTCOME`] hold `assignment_id`
     /// left behind, from the `host` that left it: the same outcome renews it, a
-    /// progressing one lifts it, and [`CI_WAIT_OUTCOME`] (the conflict is now
+    /// progressing one lifts it and every other hold on the item, and [`CI_WAIT_OUTCOME`] (the conflict is now
     /// routed) turns it into that hold, its window starting now. Whether there
     /// was such a hold to act on.
     fn update_conflict_hold(
@@ -1837,7 +1837,11 @@ impl Table {
             }
             true
         } else if release_progressed(outcome) {
-            self.cooldowns.remove(&triple).is_some()
+            // As for any progressing release, every hold on the item goes.
+            let (repo, item, _) = triple;
+            self.cooldowns
+                .retain(|(r, i, _), _| !(*r == repo && *i == item));
+            true
         } else {
             false
         }

@@ -29,13 +29,17 @@
 //! at all ([`crate::step_dispatch::tick::exclude_stale_merges`]). The hold never delays the PR's return: a routed PR gets `loom:pr` back only
 //! from a Judge, whose own verdict clears every hold on the item.
 //!
-//! An unsettled PR is asked again on each later tick for [`RETRY_FOR`]
-//! ([`retry`]). Its captain hold ([`CONFLICT_HOLD_OUTCOME`], 5 min, no merge
+//! An unsettled PR is asked again on each later tick for [`RETRY_FOR`], and
+//! once more at the first tick past it ([`retry`]). Its captain hold ([`CONFLICT_HOLD_OUTCOME`], 5 min, no merge
 //! slot) is renewed each time it stays unsettled and lifted as soon as the PR
 //! turns out not to conflict, with this host's own ledger wait. A retry that
-//! routes it turns that hold into a `ci_wait` one, starting then.
+//! routes it turns that hold into a `ci_wait` one, starting then. A PR still
+//! unsettled at that last ask is left to the conflict pass: once the hold
+//! lapses, a fresh listing can draw a merge step on it until the pass visits.
 //!
-//! [`CONFLICT_HOLD_OUTCOME`]: crate::fleet_dispatch::table::CONFLICT_HOLD_OUTCOME
+//! The release is sent once, with no acknowledgement or retry (#18051). If the
+//! captain misses the `ci_wait` conversion of a routed PR, only the labels hold
+//! it, so a host whose listing predates them can run one more merge session.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -44,7 +48,8 @@ use std::time::{Duration, Instant};
 
 use super::outcome_ledger::{OutcomeClass, StepOutcome, BASE_CONFLICT};
 use crate::claim_reconciliation::review_conflict::{route_rejected, RejectedPr};
-use crate::fleet_dispatch::{table::CI_WAIT_OUTCOME, worker};
+use crate::fleet_dispatch::table::{CI_WAIT_OUTCOME, CONFLICT_HOLD_OUTCOME};
+use crate::fleet_dispatch::worker;
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::ended::EndedStep;
 
@@ -136,7 +141,7 @@ pub(super) fn has_unsettled(root: &Path) -> bool {
 }
 
 /// Ask again about each unsettled rejection of `root`, `read` giving the PR as
-/// it is now. One that is settled, or was asked about for [`RETRY_FOR`], is
+/// it is now. One that is settled, or is still unsettled after [`RETRY_FOR`], is
 /// dropped. `recovered` is told each PR that turned out not to conflict, so
 /// this host's own wait for the rejection can end too.
 pub(super) fn retry(
@@ -150,13 +155,15 @@ pub(super) fn retry(
     let left: BTreeMap<u32, Waiting> = waiting
         .into_iter()
         .filter(|(item, w)| {
-            if w.until <= now {
-                return false;
-            }
             match route(gh_bin, root, *item, read(*item).as_ref()) {
-                RejectedPr::Unsettled => {
+                RejectedPr::Unsettled if w.until > now => {
                     worker::hold_deferred(&w.sweep_id);
                     true
+                }
+                // The last ask: renew the hold once and forget the grant.
+                RejectedPr::Unsettled => {
+                    worker::release_deferred(&w.sweep_id, CONFLICT_HOLD_OUTCOME);
+                    false
                 }
                 // Lifts the captain's hold: the PR is drawable at once.
                 RejectedPr::NoConflict => {
