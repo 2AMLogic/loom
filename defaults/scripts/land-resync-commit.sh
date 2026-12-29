@@ -508,21 +508,22 @@ is_guide_backfill() {
 # resync-installed.sh names as AGENT_SKILL_MARKER.
 AGENT_SKILL_MARKER='<!-- loom-managed-skill -->'
 
-# generated_skill_md  (stdin: a SKILL.md's bytes) -- succeed only when the
-# bytes have the generator's SKILL.md shape: `---` on line 1, the frontmatter
-# closed by the next `---` line, and the marker as the WHOLE line right after
-# it. This is resync-installed.sh's agent_skill_is_generated for a SKILL.md
-# and no looser (#17962), so a deletion is vouched for exactly when the
-# installer makes it: a file that merely quotes the marker, in a fence or
-# mid-line, is the consumer's. One trailing CR ends a line, so a CRLF copy
-# still qualifies. As there, a final line needs no LF, NUL is mapped to a byte
+# generated_skill_md [1]  (stdin: a file's bytes) -- succeed only when the
+# bytes have the shape the generator writes. For a SKILL.md: `---` on line 1,
+# the frontmatter closed by the next `---` line, and the marker as the WHOLE
+# line right after it. With argument 1, for a page beside a SKILL.md: the
+# marker as the whole line 1. This is resync-installed.sh's
+# agent_skill_is_generated and no looser (#17962): a file that merely quotes
+# the marker, in a fence or mid-line, is the consumer's. One trailing CR ends
+# a line, so a CRLF copy still qualifies. As there, a final line needs no LF, NUL is mapped to a byte
 # that matches nothing, a long line costs linear time, and all of stdin is
 # read, so the producer of a large blob is not killed by SIGPIPE under
 # pipefail. Read from stdin, so the HEAD blob needs no checkout.
 generated_skill_md() {
-    LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -v marker="$AGENT_SKILL_MARKER" '
+    LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -v page="${1:-0}" -v marker="$AGENT_SKILL_MARKER" '
         done { next }
         { sub(/\r$/, "") }
+        page { found = ($0 == marker); done = 1; next }
         NR == 1 { done = ($0 != "---"); next }
         closed { found = ($0 == marker); done = 1; next }
         $0 == "---" { closed = 1 }
@@ -556,7 +557,7 @@ checkout_keeps_bytes() {
 
 is_agent_skill_resync() {
     local path="$1" code="$2"
-    local file="$REPO_ROOT/$path" skill name
+    local file="$REPO_ROOT/$path" skill name dir parent page
     if [[ -z "$RELEASE_DEFAULTS" || ! -d "$RELEASE_DEFAULTS/.agents/skills" ]]; then
         err "Cannot verify $(printf '%q' "$path") against the release. Use the daemon release or --source checkout that performed the resync."
         return 1
@@ -571,15 +572,36 @@ is_agent_skill_resync() {
             matches_resync_file "$path" "$code" "$RELEASE_DEFAULTS/$path"
             ;;
         ' D'|'D ')
-            # The writer retires only top-level loom-*/SKILL.md entries whose
-            # HEAD copy is proven generated (the marker as a whole line after
-            # the closed frontmatter), with no source directory, in a skill
-            # release that itself ships a generated skill.
+            # retire_agent_skills removes two kinds of file under loom-*/, each
+            # with a HEAD copy proven generated, in a skill release that itself
+            # ships a generated skill: the skill's SKILL.md once the release has
+            # no directory for it, and a page the release has no file for,
+            # whether or not the skill still ships (#17871, #18031). It keeps a
+            # nested SKILL.md.
             name="${path#.agents/skills/}"
             name="${name%%/*}"
-            # Match the exact path even under Bash's nocasematch option.
-            [ "${name#loom-}" != "$name" ] && [ "$path" = ".agents/skills/$name/SKILL.md" ] || return 1
-            [[ ! -e "$file" && ! -L "$file" && ! -e "$RELEASE_DEFAULTS/${path%/*}" && ! -L "$RELEASE_DEFAULTS/${path%/*}" ]] || return 1
+            dir=".agents/skills/$name"
+            # `[`, not `[[`: exact comparisons even under Bash's nocasematch.
+            [ "${name#loom-}" != "$name" ] || return 1
+            if [ "$path" = "$dir/SKILL.md" ]; then
+                page=0
+                [[ ! -e "$RELEASE_DEFAULTS/$dir" && ! -L "$RELEASE_DEFAULTS/$dir" ]] || return 1
+            else
+                page=1
+                [ "${path##*/}" != SKILL.md ] || return 1
+                [[ ! -e "$RELEASE_DEFAULTS/$path" && ! -L "$RELEASE_DEFAULTS/$path" ]] || return 1
+                # The installer leaves alone a skill whose SKILL.md path holds
+                # something other than a file.
+                [[ ! -e "$REPO_ROOT/$dir/SKILL.md" || -f "$REPO_ROOT/$dir/SKILL.md" ]] || return 1
+                # It walks no linked directory, and keeps a page whose
+                # directory the release replaced with a file or a link.
+                parent="${path%/*}"
+                while [[ "$parent" == */*/* ]]; do
+                    [[ ! -L "$REPO_ROOT/$parent" && ! -L "$RELEASE_DEFAULTS/$parent" && ! -f "$RELEASE_DEFAULTS/$parent" ]] || return 1
+                    parent="${parent%/*}"
+                done
+            fi
+            [[ ! -e "$file" && ! -L "$file" ]] || return 1
             checkout_keeps_bytes "$REPO_ROOT" HEAD "$path" || return 1
             # A regular file only: the installer walks no symlink, and a
             # link's blob is its target text, which could pass the proof.
@@ -587,7 +609,7 @@ is_agent_skill_resync() {
                 '100644 blob '* | '100755 blob '*) ;;
                 *) return 1 ;;
             esac
-            git -C "$REPO_ROOT" cat-file blob "HEAD:$path" 2>/dev/null | generated_skill_md || return 1
+            git -C "$REPO_ROOT" cat-file blob "HEAD:$path" 2>/dev/null | generated_skill_md "$page" || return 1
             for skill in "$RELEASE_DEFAULTS"/.agents/skills/loom-*/SKILL.md; do
                 [[ -f "$skill" ]] && generated_skill_md < "$skill" && return 0
             done

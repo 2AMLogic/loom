@@ -1202,6 +1202,9 @@ for shape in fence midline bare unclosed inside genuine crlf noeol utf16 nul upp
     c="$(eval "$CLASSIFIER_GENERATED"; quote_shape "$shape" | _resync_generated SKILL.md && echo yes || echo no)"
     assert_eq "$a" "$b" "the landing script and the installer agree on a SKILL.md whose marker is $shape"
     assert_eq "$a" "$c" "the classifier and the installer agree on a SKILL.md whose marker is $shape"
+    a="$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape "$shape" | agent_skill_is_generated page.md && echo yes || echo no)"
+    b="$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; quote_shape "$shape" | generated_skill_md 1 && echo yes || echo no)"
+    assert_eq "$a" "$b" "the landing script and the installer agree on a page whose marker is $shape"
 done
 assert_eq yes "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape genuine | agent_skill_is_generated SKILL.md && echo yes || echo no)" "fixture: the genuine shape is generated"
 assert_eq no "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape fence | agent_skill_is_generated SKILL.md && echo yes || echo no)" "fixture: a fenced quote is not"
