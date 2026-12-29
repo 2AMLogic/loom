@@ -695,7 +695,7 @@ pub(crate) fn live_linked_labels(
         Default::default()
     };
     let mut issues = Vec::new();
-    for &number in links.keys().chain(&possible) {
+    for &number in links.keys().chain(possible.keys()) {
         let unread = || format!("linked issue #{number}'s state or labels could not be read");
         let issue = crate::comment_trust::records::fetch_issue_object(
             repo,
@@ -714,13 +714,18 @@ pub(crate) fn live_linked_labels(
         let labels = gate::label_names(&issue).ok_or_else(unread)?;
         issues.push((number, labels));
     }
-    let (hidden, linked): (Vec<_>, Vec<_>) = issues.iter().partition(|(n, _)| possible.contains(n));
+    let (hidden, linked): (Vec<_>, Vec<_>) =
+        issues.iter().partition(|(n, _)| possible.contains_key(n));
     Ok(LinkedIssueLabels::new(
         linked.iter().map(|(n, labels)| (*n, labels.as_slice())),
         Some(&links),
         branch_metadata_unverified(&pull),
     )
-    .with_possible(hidden.iter().map(|(n, labels)| (*n, labels.as_slice()))))
+    .with_possible(
+        hidden
+            .iter()
+            .map(|(n, labels)| (*n, possible[n], labels.as_slice())),
+    ))
 }
 
 /// `forge verdict-proof` (#16709, read-only): are there approvals from two

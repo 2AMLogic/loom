@@ -1031,19 +1031,20 @@ fn classify_item(
     } else {
         Lane::Normal
     };
-    let possible = pr.map_or_else(BTreeSet::new, |p| possible_links(p, &inputs.repo));
+    // Only the item that owns the PR is gated on what the PR might link; an
+    // issue that merely shares it keeps its own `shared_pr` row.
+    let possible = pr
+        .filter(|_| pr_links.is_some())
+        .map_or_else(BTreeMap::new, |p| possible_links(p, &inputs.repo));
     let linked_labels = LinkedIssueLabels::new(
         linked.iter().map(|i| (i.number, i.labels.as_slice())),
         pr_links,
         pr.is_some_and(|p| p.linkage_unverified),
     )
-    .with_possible(
-        inputs
-            .issues
-            .iter()
-            .filter(|i| possible.contains(&i.number))
-            .map(|i| (i.number, i.labels.as_slice())),
-    );
+    .with_possible(inputs.issues.iter().filter_map(|i| {
+        let kind = *possible.get(&i.number)?;
+        Some((i.number, kind, i.labels.as_slice()))
+    }));
     let operator_on_pr = super::is_operator_hold(&pr_labels);
     let routing_opened = operator_on_pr
         && pr.is_some_and(|p| p.markers.capped_routed && p.granted_doctor(&pr_labels));
@@ -1083,7 +1084,7 @@ fn classify_item(
     };
     let unnamed_blocker = match (pr, verdict) {
         (Some(pr), Verdict::Step(_) | Verdict::Pass(PassReason::OrphanStackMarkersUnknown)) => {
-            unnamed_join_blocker(pr, review_step, &inputs.issues)
+            unnamed_join_blocker(pr, &inputs.host.extra_skip_labels, review_step, &inputs.issues)
         }
         _ => None,
     };
@@ -1134,9 +1135,9 @@ fn classify_item(
 
 /// The issues `pr` links only if its unreported head repository turns out to
 /// be this one: its Builder branch's, and an untrusted author's body links.
-fn possible_links(pr: &PullInput, repo: &RepoInput) -> BTreeSet<u32> {
+fn possible_links(pr: &PullInput, repo: &RepoInput) -> BTreeMap<u32, LinkageKind> {
     if !pr.head_repo_unknown {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     hidden_links(
         &repo.slug,
@@ -1154,30 +1155,42 @@ pub(crate) fn hidden_links(
     head_ref: Option<&str>,
     known_untrusted: bool,
     github_issue_urls: bool,
-) -> BTreeSet<u32> {
+) -> BTreeMap<u32, LinkageKind> {
     let links = |same_repo| {
         linked_issues(owner_repo, body, head_ref, same_repo, known_untrusted, github_issue_urls)
     };
     let confirmed = links(false);
     links(true)
-        .into_keys()
-        .filter(|number| !confirmed.contains_key(number))
+        .into_iter()
+        .filter(|(number, _)| !confirmed.contains_key(number))
         .collect()
 }
 
-/// Without a head branch any open issue may be the Builder join. The lowest
-/// one that would refuse the step: a frozen issue passes every step, an
-/// operator-held one every step but a review (#18005).
-fn unnamed_join_blocker(pr: &PullInput, review_step: bool, issues: &[IssueInput]) -> Option<u32> {
+/// Whether the linked-label rules refuse a step on a PR over an issue it might
+/// link. `joins`: that link would be a closing one, the only kind an operator
+/// hold binds through, and it binds no review (#18005).
+fn refuses_possible_link(labels: &[String], joins: bool, skips: &[String], review: bool) -> bool {
+    has(labels, FROZEN)
+        || (joins && !review && super::is_operator_hold(labels))
+        || crate::hard_exclusion::is_hard_excluded(labels)
+        || has_host_skip_label(labels, skips)
+        || is_claimed(labels, true, None)
+}
+
+/// Without a head branch any open issue may be the Builder join: the lowest
+/// one whose labels would refuse the step.
+fn unnamed_join_blocker(
+    pr: &PullInput,
+    skips: &[String],
+    review_step: bool,
+    issues: &[IssueInput],
+) -> Option<u32> {
     if pr.head_ref.is_some() || !(pr.same_repo || pr.head_repo_unknown) {
         return None;
     }
     issues
         .iter()
-        .filter(|i| {
-            has(&canonical_labels(&i.labels), FROZEN)
-                || (!review_step && super::is_operator_hold(&i.labels))
-        })
+        .filter(|i| refuses_possible_link(&canonical_labels(&i.labels), true, skips, review_step))
         .map(|i| i.number)
         .min()
 }
@@ -1189,8 +1202,8 @@ pub(crate) struct LinkedIssueLabels {
     labels: Vec<Vec<String>>,
     operator_hold: Option<LinkedOperatorHold>,
     /// Issues linked only if the PR's head is in this repository
-    /// ([`hidden_links`]), with their labels.
-    possible: BTreeMap<u32, Vec<String>>,
+    /// ([`hidden_links`]), with the kind of that link and their labels.
+    possible: BTreeMap<u32, (LinkageKind, Vec<String>)>,
 }
 
 impl LinkedIssueLabels {
@@ -1221,10 +1234,10 @@ impl LinkedIssueLabels {
     /// Add the open issues of [`hidden_links`].
     pub(crate) fn with_possible<'a>(
         mut self,
-        issues: impl Iterator<Item = (u32, &'a [String])>,
+        issues: impl Iterator<Item = (u32, LinkageKind, &'a [String])>,
     ) -> Self {
         self.possible = issues
-            .map(|(number, labels)| (number, canonical_labels(labels)))
+            .map(|(number, kind, labels)| (number, (kind, canonical_labels(labels))))
             .collect();
         self
     }
@@ -1240,12 +1253,8 @@ impl LinkedIssueLabels {
         }
         self.possible
             .iter()
-            .find(|(_, l)| {
-                has(l, FROZEN)
-                    || (!review_step && super::is_operator_hold(l))
-                    || crate::hard_exclusion::is_hard_excluded(l)
-                    || has_host_skip_label(l, skips)
-                    || is_claimed(l, true, None)
+            .find(|(_, (kind, l))| {
+                refuses_possible_link(l, *kind == LinkageKind::Closes, skips, review_step)
             })
             .map(|(number, _)| *number)
     }

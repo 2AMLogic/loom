@@ -115,11 +115,12 @@ issue listing alone has no head branch, and a partial worklist can name the
 branch but not its repository. With the repository unreported, the PR is read
 as a same-repository one would be: its Builder-branch issue, and the body
 links of an untrusted author, are gated by every label rule of the step
-(frozen, hard exclusion, host skip, claim, and an operator hold on any step but
-Judge and Doctor). A step one of them would refuse passes
-`operator_link_unverified`, naming that issue. A confirmed fork adds neither.
-With no branch name at all, any open issue may be the join, and a
-`loom:frozen` or (outside Judge and Doctor) operator-held one passes the step.
+(frozen, hard exclusion, host skip, claim, and, for a link that would be
+closing, an operator hold on any step but Judge and Doctor). A step one of them
+would refuse passes `operator_link_unverified`, naming that issue. A confirmed
+fork adds neither. With no branch name at all, any open issue may be the
+closing join, and the same rules apply to each. These links gate only the item
+that owns the PR.
 The targeted protected Judge and the Doctor-grant consumption read the same
 links.
 
