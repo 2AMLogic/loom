@@ -1957,6 +1957,8 @@ git -C "$V_SRC" config user.name "$LOOM_NAME"
 git -C "$V_SRC" config user.email "$LOOM_EMAIL"
 printf '{\n  "version": "9.9.9"\n}\n' > "$V_SRC/package.json"
 v_ship hooks/guard-agy-bridge.sh '#!/usr/bin/env bash' 'echo agy guard'
+# The release's writer declares page retirement, as the real one does.
+v_ship scripts/resync-installed.sh '#!/usr/bin/env bash' 'retire_agent_skill_file() {' '    :' '}'
 for skill in "$KEEP" "$GONE"; do
     v_ship "$skill/SKILL.md" '---' "name: ${skill##*/}" '---' "$V_MARKER" 'skill'
 done
@@ -2055,6 +2057,35 @@ else
 fi
 rmdir "$V/$KEEP/SKILL.md"
 git -C "$V" checkout -q -- "$KEEP/SKILL.md"
+# The same directory, tracked: removing its last file removes it too, so only
+# HEAD still shows that the installer skipped the skill.
+git -C "$V" checkout -q -- "$KEEP/notes/genuine.md"
+V_SKIP_BASE="$(git -C "$V" rev-parse HEAD)"
+git -C "$V" rm -q -- "$KEEP/SKILL.md"
+mkdir -p "$V/$KEEP/SKILL.md"
+printf '%s\n' "$V_MARKER" 'mine' > "$V/$KEEP/SKILL.md/notes.md"
+git -C "$V" add -- "$KEEP/SKILL.md/notes.md"
+git -C "$V" commit -qm 'scaffold: a directory at the SKILL.md path'
+v_resync
+V_HEAD="$(git -C "$V" rev-parse HEAD)"
+for page in "$KEEP/SKILL.md/notes.md" "$KEEP/notes/genuine.md"; do
+    [[ -f "$V/$page" ]] || fail "fixture: the installer removed $page from a skipped skill"
+done
+git -C "$V" rm -q -- "$KEEP/SKILL.md/notes.md"
+# The installer's staged copy of the skill it could not write lands inside the
+# directory; drop it so the directory goes, as in a checkout without one.
+rm -f -- "$V/$KEEP/SKILL.md"/.resync-stage.*
+[[ ! -d "$V/$KEEP/SKILL.md" ]] || rmdir "$V/$KEEP/SKILL.md" || fail "fixture: the directory at SKILL.md survived"
+rm -- "$V/$KEEP/notes/genuine.md"
+OUT="$(cd "$V" && "$SCRIPT" --source "$V_SRC" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$KEEP/notes/genuine.md"* ]]; then
+    pass "a removed directory at SKILL.md still refuses the skill's page deletions"
+else
+    fail "accepted page deletions of a skipped skill (rc=$RC, out=$OUT)"
+fi
+git -C "$V" reset -q --hard "$V_SKIP_BASE"
+V_HEAD="$V_SKIP_BASE"
+rm -- "$V/$KEEP/notes/genuine.md"
 # The control for the refusals above: the same page alone is accepted.
 OUT="$(cd "$V" && "$SCRIPT" --source "$V_SRC" --dry-run 2>&1)"; RC=$?
 if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$KEEP/notes/genuine.md" ]]; then
@@ -2062,6 +2093,32 @@ if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$KEEP/notes/genuine.md" ]]; t
 else
     fail "refused a retired generated page (rc=$RC, out=$OUT)"
 fi
+
+# An unstamped --source whose tracked page, or whole skill, is not on disk
+# still ships it: the installer reads the index, and so must the landing.
+rm -- "$V/.loom/install-metadata.json"
+V_META_DIRT="$(git -C "$V" status --porcelain -- .loom/install-metadata.json)"
+[[ -z "$V_META_DIRT" ]] || git -C "$V" commit -qm 'scaffold: an unstamped install' -- .loom/install-metadata.json
+git -C "$V_SRC" update-index --skip-worktree -- "defaults/$KEEP/references/kept.md"
+rm -- "$V_SRC/defaults/$KEEP/references/kept.md"
+v_resync
+[[ -f "$V/$KEEP/references/kept.md" ]] || fail "fixture: the installer removed a tracked, absent page"
+git -C "$V" add -A
+git -C "$V" diff --cached --quiet || git -C "$V" commit -qm 'scaffold: resynced unstamped'
+V_HEAD="$(git -C "$V" rev-parse HEAD)"
+v_refused "$KEEP/references/kept.md" "page an unstamped source tracks but lacks on disk"
+git -C "$V_SRC" update-index --no-skip-worktree -- "defaults/$KEEP/references/kept.md"
+git -C "$V_SRC" checkout -q -- "defaults/$KEEP/references/kept.md"
+
+# A release whose writer predates page retirement keeps every page. The
+# resync above retired our extra page, so track it again.
+printf '%s\n' "$V_MARKER" 'mine' > "$V/$KEEP/notes/genuine.md"
+git -C "$V" add -- "$KEEP/notes/genuine.md"
+git -C "$V" commit -qm 'scaffold: the generated page again'
+V_HEAD="$(git -C "$V" rev-parse HEAD)"
+printf '%s\n' '#!/usr/bin/env bash' > "$V_SRC/defaults/scripts/resync-installed.sh"
+v_refused "$KEEP/notes/genuine.md" "page under a release whose writer retires no pages"
+git -C "$V_SRC" checkout -q -- defaults/scripts/resync-installed.sh
 
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
 if [[ $TESTS_FAILED -gt 0 ]]; then

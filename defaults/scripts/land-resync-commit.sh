@@ -461,7 +461,8 @@ materialize_checkout_defaults() (
     # falls back to .gitattributes in the source's current working tree.
     export GIT_DIR="$git_dir" GIT_INDEX_FILE="$PWD/release-index" GIT_WORK_TREE="$PWD"
     git read-tree "$object" || return 1
-    git ls-files -z -- defaults/.agents/skills/ defaults/.loom/AGENTS.md |
+    git ls-files -z -- defaults/.agents/skills/ defaults/.loom/AGENTS.md \
+        defaults/scripts/resync-installed.sh |
         git checkout-index --ignore-skip-worktree-bits -z --stdin || return 1
     [[ -d defaults/.agents/skills || -f defaults/.loom/AGENTS.md ]]
 )
@@ -555,9 +556,30 @@ checkout_keeps_bytes() {
     LC_ALL=C awk '/: (unspecified|unset)$/ { ok++ } END { exit !(NR == 4 && ok == 4) }' <<<"$attrs"
 }
 
+# An unstamped --source is read from its working tree, which can lack files
+# the release tracks (sparse checkout, skip-worktree). As in the installer, a
+# Git source's index decides absence: succeed when it names <path below
+# defaults/> (itself or, for a directory, anything under it) or an ancestor of
+# it below .agents/skills, or cannot be read. A materialized release is
+# complete on disk, so this never matches one.
+source_index_names() {
+    local path="defaults/$1" entries
+    [[ -n "$SOURCE_OVERRIDE" && "$RELEASE_DEFAULTS" == "$SOURCE_OVERRIDE/defaults" ]] || return 1
+    git -C "$SOURCE_OVERRIDE" rev-parse --git-dir >/dev/null 2>&1 || return 1
+    entries="$(git -C "$SOURCE_OVERRIDE" --literal-pathspecs ls-files -- "$path")" || return 0
+    [[ -z "$entries" ]] || return 0
+    while path="${path%/*}" && [[ "$path" == defaults/.agents/skills/* ]]; do
+        entries="$(git -C "$SOURCE_OVERRIDE" --literal-pathspecs ls-files -- "$path")" || return 0
+        # Only an entry for the ancestor itself (a file or link), not the
+        # files tracked under it.
+        ! grep -qxF -- "$path" <<<"$entries" || return 0
+    done
+    return 1
+}
+
 is_agent_skill_resync() {
     local path="$1" code="$2"
-    local file="$REPO_ROOT/$path" skill name dir parent page
+    local file="$REPO_ROOT/$path" skill name dir parent page entry
     if [[ -z "$RELEASE_DEFAULTS" || ! -d "$RELEASE_DEFAULTS/.agents/skills" ]]; then
         err "Cannot verify $(printf '%q' "$path") against the release. Use the daemon release or --source checkout that performed the resync."
         return 1
@@ -577,7 +599,8 @@ is_agent_skill_resync() {
             # ships a generated skill: the skill's SKILL.md once the release has
             # no directory for it, and a page the release has no file for,
             # whether or not the skill still ships (#17871, #18031). It keeps a
-            # nested SKILL.md.
+            # nested SKILL.md. A page needs a release whose writer retires
+            # pages: an older one kept them.
             name="${path#.agents/skills/}"
             name="${name%%/*}"
             dir=".agents/skills/$name"
@@ -586,6 +609,7 @@ is_agent_skill_resync() {
             if [ "$path" = "$dir/SKILL.md" ]; then
                 page=0
                 [[ ! -e "$RELEASE_DEFAULTS/$dir" && ! -L "$RELEASE_DEFAULTS/$dir" ]] || return 1
+                ! source_index_names "$dir" || return 1
             else
                 page=1
                 # The installer walks only skill directories: a file sitting
@@ -593,9 +617,19 @@ is_agent_skill_resync() {
                 [ "${path#"$dir/"}" != "$path" ] || return 1
                 [ "${path##*/}" != SKILL.md ] || return 1
                 [[ ! -e "$RELEASE_DEFAULTS/$path" && ! -L "$RELEASE_DEFAULTS/$path" ]] || return 1
+                ! source_index_names "$path" || return 1
+                # A checkout keeps the writer under scripts/, the embedded
+                # payload under .loom/scripts/.
+                grep -qsx 'retire_agent_skill_file() {' \
+                    "$RELEASE_DEFAULTS/scripts/resync-installed.sh" \
+                    "$RELEASE_DEFAULTS/.loom/scripts/resync-installed.sh" || return 1
                 # The installer leaves alone a skill whose SKILL.md path holds
                 # something other than a file.
                 [[ ! -e "$REPO_ROOT/$dir/SKILL.md" || -f "$REPO_ROOT/$dir/SKILL.md" ]] || return 1
+                # HEAD too: removing such a directory's last tracked file
+                # removes the directory, and with it the sign of the skip.
+                entry="$(git -C "$REPO_ROOT" --literal-pathspecs ls-tree HEAD -- "$dir/SKILL.md")" || return 1
+                case "$entry" in '' | '100644 blob '* | '100755 blob '*) ;; *) return 1 ;; esac
                 # It walks no linked directory, and keeps a page whose
                 # directory the release replaced with a file or a link.
                 parent="${path%/*}"
