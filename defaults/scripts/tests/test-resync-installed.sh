@@ -46,20 +46,11 @@
 #   (#6032) re-stamp also STRIPS a legacy loom_source field, on both the jq
 #       and (jq-unavailable) python3 fallback code paths; a fixture with no
 #       loom_source field to begin with is a no-op (none is added)
-# Canonical-guard-defer (#4041, #4403, #4566):
-#   (o) canonical guard + git-TRACKED vendored guard -> preserved, tree clean, and
-#       reported as an informational note (NOT a WARN) that --quiet suppresses
-#   (p) canonical guard + UNTRACKED vendored guard   -> removed (unchanged behavior)
-#   (p2) (#17473) every subset of the dispatcher's shared probe list
-#       through a real Quick-Install-shaped repo: the vendored copy is removed
-#       only for the complete set, and exactly one engine decides either way
-#   (p3) (#17473) an INSTALLED resync upgrading across differing probe lists
-#       (the installed dispatcher and the incoming one under defaults/):
-#       the vendored copy survives the upgrade, and exactly one engine decides
-#   (p4) (#17473) recovery from the first upgrade: the dispatcher verifies the
-#       canonical guard on its own, and resync restores the fallback if needed
-#   (u) LINKED canonical guard -> vendored guard installed, refreshed or kept, never
-#       removed (#17668)
+# Bash engine retirement (#17242):
+#   (o) resync installs the shipped dispatcher and removes the retired engine,
+#       tracked or not, leaving a guard that takes the daemon's decision
+#   (p) a dispatcher the sync does not replace (pinned) keeps the engine it runs
+#   (p2) a pin on the retired engine is honoured, not reported dead (#13680)
 # Worktree-isolation refusal (#4563):
 #   (q) invoked from a linked worktree -> non-zero exit, NOTHING written to main
 #   (r) --allow-worktree / LOOM_RESYNC_ALLOW_WORKTREE=1 -> permitted (warns)
@@ -2074,583 +2065,101 @@ else
     fail "(#6621) unrelated 'Last updated:' line was clobbered despite no Loom Version header"
 fi
 
-hooks_src="${HELPERS_DIR%/*}/hooks"
-dispatcher_src="$hooks_src/guard-destructive.sh"
-generic_src="$hooks_src/guard-destructive-generic.sh"
-# Machine-level wiring can omit both hooks. Quick Install with a compatible
-# Repo Skills guard omits just the vendored engine. A dangling link is an error.
-installed_hook_omitted() {
-    [[ "${HELPERS_DIR%/*}" == */.loom && ! -e "$1" && ! -L "$1" ]]
-}
-if installed_hook_omitted "$dispatcher_src" && installed_hook_omitted "$generic_src"; then
+# --- (#17242) the bash engine is retired ------------------------------------
+dispatcher_src="${HELPERS_DIR%/*}/hooks/guard-destructive.sh"
+ENGINE_REL="hooks/guard-destructive-generic.sh"
+# Machine-level wiring can omit the hook. A dangling link is an error.
+if [[ "${HELPERS_DIR%/*}" == */.loom && ! -e "$dispatcher_src" && ! -L "$dispatcher_src" ]]; then
     skip "dispatcher resync tests require a per-repo dispatcher (omitted by this installed copy)"
 elif [[ ! -f "$dispatcher_src" || ! -r "$dispatcher_src" ]]; then
-    fail "canonical guard resync fixture missing or unreadable: $dispatcher_src"
+    fail "dispatcher resync fixture missing or unreadable: $dispatcher_src"
     exit 1
 else
-# shellcheck source=../lib/guard-probes.sh
-source "$HELPERS_DIR/lib/guard-probes.sh" || exit 1
-if ! _guard_dispatcher_matches_probes "$dispatcher_src"; then
-    fail "canonical guard resync fixture does not match the shared probe definition: $dispatcher_src"
-    exit 1
-fi
 
-stage_dispatchers() {
-    cp "$dispatcher_src" "$1/defaults/hooks/guard-destructive.sh" &&
-        cp "$dispatcher_src" "$1/.loom/hooks/guard-destructive.sh" &&
-        git -C "$1" add -- defaults/hooks/guard-destructive.sh
+# A repo installed before #17242 resyncing to this release: the dispatcher that
+# execs the engine, the engine, and the release's dispatcher and retired list.
+make_engine_fixture() {
+    local repo
+    repo="$(make_fixture)"
+    cp "$dispatcher_src" "$repo/defaults/hooks/guard-destructive.sh"
+    printf '%s\nscripts/lib/guard-probes.sh\n' "$ENGINE_REL" > "$repo/defaults/.loom-retired.list"
+    git -C "$repo" add -- defaults/hooks/guard-destructive.sh defaults/.loom-retired.list
+    printf '%s\n' '#!/usr/bin/env bash' 'VENDORED_GUARD="${0%/*}/guard-destructive-generic.sh"' \
+        'exec bash "$VENDORED_GUARD"' > "$repo/.loom/hooks/guard-destructive.sh"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo ENGINE-RAN' > "$repo/.loom/$ENGINE_REL"
+    printf '%s\n' '#!/usr/bin/env bash' > "$repo/.loom/scripts/lib/guard-probes.sh"
+    echo "$repo"
 }
 
-# The release ships its fallback. The consumer's installed copy can still be
-# tracked or untracked independently.
-write_vendored_source() {
-    printf '#!/usr/bin/env bash\necho %s\n' "${2:-vendored}" > "$1/defaults/hooks/guard-destructive-generic.sh" &&
-        git -C "$1" add -- defaults/hooks/guard-destructive-generic.sh
+# run_installed_guard <repo> <daemon>
+run_installed_guard() {
+    printf '{"tool_input":{"command":"ls"},"cwd":"%s"}\n' "$1" |
+        env -u LOOM_GUARD_WIRING_FAILOPEN LOOM_DAEMON_SELF_BIN="$2" LOOM_PROJECT_ROOT="$1" \
+            bash "$1/.loom/hooks/guard-destructive.sh" 2>/dev/null
 }
 
-# write_canonical_guard <repo> [omit-marker ...]: a canonical Repo Skills guard
-# carrying every shared marker except the ones named. It prints a sentinel and
-# allows, so a run of it is identifiable.
-write_canonical_guard() {
-    local repo="$1"
-    shift
-    mkdir -p "$repo/.claude/skills/repo/hooks"
-    {
-        printf '%s\n' '#!/usr/bin/env bash' '# canonical Repo Skills guard'
-        for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
-            [[ " $* " == *" $marker "* ]] || printf '# marker: %s\n' "$marker"
-        done
-        printf '%s\n' 'echo CANON-RAN' 'exit 0'
-    } > "$repo/.claude/skills/repo/hooks/guard-destructive.sh"
-}
-
-# --- (#4403) canonical-guard-defer: git-tracked target must NOT be removed --
-echo "Test group 14: canonical guard present + tracked vendored guard is preserved (#4403)"
-REPO="$(make_fixture)"
-stage_dispatchers "$REPO" || exit 1
-write_canonical_guard "$REPO" || exit 1
-write_vendored_source "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/.loom/hooks/guard-destructive-generic.sh"
-git -C "$REPO" add .loom/hooks/guard-destructive-generic.sh >/dev/null 2>&1
-git -C "$REPO" commit -qm "track vendored guard" >/dev/null 2>&1
-OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
-RC=$?
-if [[ $RC -eq 0 ]]; then pass "(#4403) apply exits 0 with a tracked vendored guard present"; else fail "(#4403) apply exits 0 (got $RC)"; fi
-if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
-    pass "(#4403) git-tracked hooks/guard-destructive-generic.sh preserved (not removed)"
-else
-    fail "(#4403) git-tracked hooks/guard-destructive-generic.sh was removed"
-fi
-if grep -q "git-tracked vendored fallback kept" <<<"$OUT"; then
-    pass "(#4403) the preserved tracked file is reported explicitly"
-else
-    fail "(#4403) no report explaining the preserved tracked file"
-fi
-# #4566: a committed vendored guard is a deliberate, documented posture, so this
-# is the expected steady state on EVERY run — it must not be reported at
-# alarm level (a WARN here reprinted forever with no way to acknowledge it).
-# (Scoped to this message: an unrelated WARN, e.g. the #4280 missing-daemon
-# .gitignore notice, can legitimately appear in the same run.)
-if grep -qEi "WARN.*(git-tracked|guard-destructive-generic)" <<<"$OUT"; then
-    fail "(#4566) tracked vendored guard must not produce a WARN (got: $(grep -Ei "WARN.*(git-tracked|guard-destructive-generic)" <<<"$OUT" | head -1))"
-else
-    pass "(#4566) no WARN for the deliberately-tracked vendored guard"
-fi
-if [[ -z "$(cd "$REPO" && git status --porcelain -- .loom/hooks/guard-destructive-generic.sh 2>&1)" ]]; then
-    pass "(#4403) tracked guard file stays non-dirty (no local mods/deletions) after the run"
-else
-    fail "(#4403) tracked guard file is dirty after the run"
-fi
-# #4566: routed through note(), so --quiet suppresses it entirely while the
-# file is still preserved (behavior unchanged, only the reporting is quieter).
-OUT_Q="$(cd "$REPO" && bash "$SCRIPT" --quiet 2>&1)"
-RC=$?
-if [[ $RC -eq 0 ]]; then pass "(#4566) --quiet rerun exits 0"; else fail "(#4566) --quiet rerun exits 0 (got $RC)"; fi
-if grep -q "git-tracked vendored fallback kept" <<<"$OUT_Q"; then
-    fail "(#4566) --quiet still printed the tracked-guard message (not routed through note())"
-else
-    pass "(#4566) --quiet suppresses the tracked-guard message"
-fi
-if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
-    pass "(#4566) --quiet rerun still preserves the git-tracked vendored guard"
-else
-    fail "(#4566) --quiet rerun removed the git-tracked vendored guard"
+if [[ -f "${HELPERS_DIR%/*}/.loom-retired.list" ]]; then
+    assert_contains "$(cat "${HELPERS_DIR%/*}/.loom-retired.list")" "$ENGINE_REL" \
+        "(#17242) the shipped retired list names the bash engine"
 fi
 
-# --- (#4403) canonical-guard-defer: untracked target keeps existing behavior -
-echo "Test group 15: canonical guard present + UNTRACKED vendored guard is still removed (#4403)"
-REPO="$(make_fixture)"
-stage_dispatchers "$REPO" || exit 1
-write_canonical_guard "$REPO" || exit 1
-write_vendored_source "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/.loom/hooks/guard-destructive-generic.sh"
-# Note: intentionally NOT git-added, so this is the normal consumer-repo case
-# where .loom/ isn't committed.
-# Exercise the positive preview path with unchanged release hooks. Trace
-# only this synthetic repository to verify which files the shell sources.
-trace="$WORKDIR/guard-preview.trace"
-RC=0
-OUT="$(cd "$REPO" && env -i HOME="$WORKDIR" PATH="$PATH" BASH_XTRACEFD=3 \
-    bash -x "$SCRIPT" --dry-run 3>"$trace" 2>&1)" || RC=$?
-assert_eq 2 "$RC" "(#17473) preview reports the untracked fallback as removable"
-assert_contains "$OUT" "would remove hooks/guard-destructive-generic.sh" \
-    "(#17473) preview checks the compatible canonical guard"
-assert_no_grep '^[+]+ (source|\.) .*/hooks/guard-destructive[.]sh' "$trace" \
-    "(#17473) preview inspects the installed and release hooks without sourcing either"
-OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
-RC=$?
-if [[ $RC -eq 0 ]]; then pass "(#4403) apply exits 0 with an untracked vendored guard present"; else fail "(#4403) apply exits 0 (got $RC)"; fi
-if [[ ! -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
-    pass "(#4403) untracked hooks/guard-destructive-generic.sh removed (existing behavior unchanged)"
-else
-    fail "(#4403) untracked hooks/guard-destructive-generic.sh was NOT removed"
-fi
-if grep -q "removed.*hooks/guard-destructive-generic.sh" <<<"$OUT"; then
-    pass "(#4403) removal reported as before"
-else
-    fail "(#4403) removal not reported"
-fi
-
-# --- (#13680) a pin on the generic guard is not a dead pin ---------------------
-echo "Test group 15d: pin on hooks/guard-destructive-generic.sh is not reported dead (#13680)"
-for FORM in "hooks/guard-destructive-generic.sh" ".loom/hooks/guard-destructive-generic.sh"; do
-    REPO="$(make_fixture)"
-    stage_dispatchers "$REPO" || exit 1
-    write_canonical_guard "$REPO" || exit 1
-    write_vendored_source "$REPO" || exit 1
-    printf '#!/usr/bin/env bash\necho vendored\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
-    printf '%s  # keep\nhooks/gaurd-typo.sh  # dead\n' "$FORM" > "$REPO/.loom/resync-ignore"
-    for FLAGS in "" "--dry-run"; do
-        OUT="$(cd "$REPO" && bash "$SCRIPT" $FLAGS 2>&1)"
-        if ! grep -q "pin had no effect: '$FORM'" <<<"$OUT"; then
-            pass "(#13680) canonical present, pin '$FORM' ${FLAGS:-apply}: not reported dead"
-        else
-            fail "(#13680) canonical present, pin '$FORM' ${FLAGS:-apply}: wrongly reported dead"
-        fi
-        if grep -q "pin had no effect: 'hooks/gaurd-typo.sh'" <<<"$OUT"; then
-            pass "(#13680) mistyped pin still reported dead (${FLAGS:-apply})"
-        else
-            fail "(#13680) mistyped pin no longer reported dead (${FLAGS:-apply})"
-        fi
-    done
-done
-
-echo "Test group 15e: canonical guard absent + pin on generic guard is honoured, not dead (#13680)"
-REPO="$(make_fixture)"
-write_vendored_source "$REPO" vendored-new || exit 1
-printf 'LOCAL-GUARD\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
-printf 'hooks/guard-destructive-generic.sh  # keep\nhooks/gaurd-typo.sh  # dead\n' > "$REPO/.loom/resync-ignore"
-OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
-if [[ "$(cat "$REPO/.loom/hooks/guard-destructive-generic.sh")" == "LOCAL-GUARD" ]]; then
-    pass "(#13680) pinned local guard left unsynced"
-else
-    fail "(#13680) pinned local guard was overwritten"
-fi
-if ! grep -q "pin had no effect: 'hooks/guard-destructive-generic.sh'" <<<"$OUT"; then
-    pass "(#13680) valid pin not reported dead (canonical absent)"
-else
-    fail "(#13680) valid pin reported dead (canonical absent)"
-fi
-if grep -q "pin had no effect: 'hooks/gaurd-typo.sh'" <<<"$OUT"; then
-    pass "(#13680) mistyped pin still reported dead (canonical absent)"
-else
-    fail "(#13680) mistyped pin not reported dead (canonical absent)"
-fi
-
-# --- (#17668) linked canonical guard: never replaces the vendored guard -----
-# `.claude/skills/repo` is a symlink, so the compatible guard behind it belongs to
-# this machine and not to the repo.
-echo "Test group 15i: LINKED canonical guard -> vendored guard in place, whatever its state before (#17668)"
-for STATE in tracked untracked missing; do
-    REPO="$(make_fixture)"
-    stage_dispatchers "$REPO" || exit 1
-    write_canonical_guard "$REPO" || exit 1
-    CHANNEL="$(mktemp -d "$WORKDIR/channel.XXXXXX")"
-    mv "$REPO/.claude/skills/repo" "$CHANNEL/repo" &&
-        ln -s "$CHANNEL/repo" "$REPO/.claude/skills/repo" || exit 1
-    write_vendored_source "$REPO" current || exit 1
-    GENERIC="$REPO/.loom/hooks/guard-destructive-generic.sh"
-    [[ "$STATE" == missing ]] || printf '#!/usr/bin/env bash\necho older\n' > "$GENERIC"
+echo "Test group 14: resync replaces the dispatcher and retires the bash engine (#17242)"
+for STATE in tracked untracked; do
+    REPO="$(make_engine_fixture)"
     if [[ "$STATE" == tracked ]]; then
-        # A routine install subject, so the refresh is not held as a local fix.
-        git -C "$REPO" add "$GENERIC" && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
+        git -C "$REPO" add -- .loom/hooks .loom/scripts/lib && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
     fi
+    OUT="$(cd "$REPO" && bash "$SCRIPT" --dry-run 2>&1)"
+    assert_contains "$OUT" "would remove $ENGINE_REL" "(#17242) $STATE: preview reports the engine as removable"
     RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)" || RC=$?
-    assert_eq 0 "$RC" "(#17668) linked, $STATE vendored guard: apply exits 0"
-    if cmp -s "$GENERIC" "$REPO/defaults/hooks/guard-destructive-generic.sh"; then
-        pass "(#17668) linked, $STATE vendored guard: in place and current"
+    assert_eq 0 "$RC" "(#17242) $STATE: apply exits 0"
+    if [[ ! -e "$REPO/.loom/$ENGINE_REL" && ! -e "$REPO/.loom/scripts/lib/guard-probes.sh" ]]; then
+        pass "(#17242) $STATE: the engine and its probe library are removed"
     else
-        fail "(#17668) linked, $STATE vendored guard: missing or stale after resync: $OUT"
+        fail "(#17242) $STATE: a retired guard file survived: $OUT"
+    fi
+    if cmp -s "$REPO/.loom/hooks/guard-destructive.sh" "$dispatcher_src"; then
+        pass "(#17242) $STATE: the shipped dispatcher is installed"
+    else
+        fail "(#17242) $STATE: the old dispatcher survived: $OUT"
     fi
 done
 
-# link_canonical_guard <dir>: turn <dir>'s copied Repo Skills guard into a link.
-link_canonical_guard() {
-    local channel
-    channel="$(mktemp -d "$WORKDIR/channel.XXXXXX")" &&
-        mv "$1/.claude/skills/repo" "$channel/repo" &&
-        ln -s "$channel/repo" "$1/.claude/skills/repo"
-}
+# The upgraded install has a working guard: the daemon's decision is taken, and
+# without a deciding daemon the call is denied rather than allowed.
+printf '#!/bin/sh\ncat >/dev/null\necho DAEMON-DECIDED\nexit 10\n' > "$WORKDIR/deciding-daemon"
+chmod +x "$WORKDIR/deciding-daemon"
+assert_eq "DAEMON-DECIDED" "$(run_installed_guard "$REPO" "$WORKDIR/deciding-daemon")" \
+    "(#17242) the upgraded dispatcher takes the daemon's decision"
+assert_contains "$(run_installed_guard "$REPO" "$WORKDIR/no-such-daemon")" '"permissionDecision":"deny"' \
+    "(#17242) the upgraded dispatcher denies without a daemon"
 
-echo "Test group 15j: LINKED canonical guard -> an uncommitted edit to a tracked vendored guard is kept (#17668)"
-for CASE in "add no" "add yes" "delete no" "delete yes"; do
-    read -r EDIT STAGED <<<"$CASE"
-    REPO="$(make_fixture)"
-    stage_dispatchers "$REPO" && write_canonical_guard "$REPO" && link_canonical_guard "$REPO" &&
-        write_vendored_source "$REPO" current || exit 1
-    GENERIC="$REPO/.loom/hooks/guard-destructive-generic.sh"
-    # The committed copy is current, so only the edit differs from the source.
-    echo '# last line' >> "$REPO/defaults/hooks/guard-destructive-generic.sh"
-    cp "$REPO/defaults/hooks/guard-destructive-generic.sh" "$GENERIC"
-    git -C "$REPO" add "$GENERIC" && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
-    if [[ "$EDIT" == add ]]; then echo '# local edit' >> "$GENERIC"
-    else printf '#!/usr/bin/env bash\necho current\n' > "$GENERIC"; fi
-    cp "$GENERIC" "$WORKDIR/edited"
-    [[ "$STAGED" == no ]] || git -C "$REPO" add "$GENERIC"
-    OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
-    if cmp -s "$GENERIC" "$WORKDIR/edited"; then
-        pass "(#17668) uncommitted edit kept ($EDIT, staged: $STAGED)"
+echo "Test group 15: a dispatcher the sync does not replace keeps its engine (#17242)"
+REPO="$(make_engine_fixture)"
+printf 'hooks/guard-destructive.sh  # keep\n' > "$REPO/.loom/resync-ignore"
+for FLAGS in "--dry-run" ""; do
+    OUT="$(cd "$REPO" && bash "$SCRIPT" $FLAGS 2>&1)"
+    assert_contains "$OUT" "still runs it" "(#17242) pinned dispatcher ${FLAGS:-apply}: the kept engine is reported"
+    assert_not_contains "$OUT" "would remove $ENGINE_REL" "(#17242) pinned dispatcher ${FLAGS:-apply}: no removal planned"
+    if [[ "$(run_installed_guard "$REPO" "$WORKDIR/no-such-daemon")" == ENGINE-RAN ]]; then
+        pass "(#17242) pinned dispatcher ${FLAGS:-apply}: its guard still runs"
     else
-        fail "(#17668) uncommitted edit overwritten ($EDIT, staged: $STAGED): $OUT"
-    fi
-    assert_contains "$OUT" "uncommitted edit would be lost" "(#17668) the kept edit is reported ($EDIT, staged: $STAGED)"
-    OUT="$(cd "$REPO" && bash "$SCRIPT" --force 2>&1)"
-    if cmp -s "$GENERIC" "$REPO/defaults/hooks/guard-destructive-generic.sh"; then
-        pass "(#17668) --force refreshes it ($EDIT, staged: $STAGED)"
-    else
-        fail "(#17668) --force left it stale ($EDIT, staged: $STAGED): $OUT"
+        fail "(#17242) pinned dispatcher ${FLAGS:-apply}: left with no guard: $OUT"
     fi
 done
 
-echo "Test group 15k: --output where the staged commit links Repo Skills and the primary still has a copy (#17668)"
-REPO="$(make_fixture)"
-stage_dispatchers "$REPO" && write_canonical_guard "$REPO" && write_vendored_source "$REPO" current &&
-    git -C "$REPO" add -A && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
-LINK_WT="$WORKDIR/link-wt"; LINK_STAGE="$WORKDIR/link-stage"
-git -C "$REPO" worktree add -q -b link-repo-skills "$LINK_WT" && link_canonical_guard "$LINK_WT" &&
-    git -C "$LINK_WT" add -A && git -C "$LINK_WT" commit -qm "chore: link Repo Skills" || exit 1
-RC=0; OUT="$(cd "$LINK_WT" && bash "$SCRIPT" --output "$LINK_STAGE" 2>&1)" || RC=$?
-assert_eq 0 "$RC" "(#17668) staged link: --output exits 0"
-if cmp -s "$LINK_STAGE/.loom/hooks/guard-destructive-generic.sh" "$REPO/defaults/hooks/guard-destructive-generic.sh"; then
-    pass "(#17668) staged link: the vendored guard is in the staged tree"
-else
-    fail "(#17668) staged link: the staged tree has no vendored guard: $OUT"
-fi
-rm -rf "$LINK_WT" "$LINK_STAGE"
-
-# --- (#4894) capability-gap canonical guard: vendored guard must be KEPT ----
-# The canonical guard carries the repo#29 VERSION marker but NOT the
-# write-confinement CAPABILITY marker (the Repo Skills 0.7.0 shape that
-# motivated #4894). Before #4894, CANONICAL_GUARD_PRESENT was version-only, so
-# this untracked vendored copy would have been removed here too — stripping
-# the dispatcher's fallback out from under it and leaving zero destructive-
-# command coverage, since the dispatcher (correctly, post-#4894) declines to
-# exec a canonical guard that fails the capability probe.
-echo "Test group 15b: canonical guard has version marker but NOT capability marker -> vendored guard is kept, not removed (#4894)"
-REPO="$(make_fixture)"
-stage_dispatchers "$REPO" || exit 1
-mkdir -p "$REPO/.claude/skills/repo/hooks"
-printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard ONLY\necho canonical\n' \
-    > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-write_vendored_source "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/.loom/hooks/guard-destructive-generic.sh"
+echo "Test group 15d: a pin on the retired engine is honoured, not reported dead (#13680)"
+REPO="$(make_engine_fixture)"
+printf '%s  # keep\nhooks/gaurd-typo.sh  # dead\n' "$ENGINE_REL" > "$REPO/.loom/resync-ignore"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
-RC=$?
-if [[ $RC -eq 0 ]]; then pass "(#4894) apply exits 0 with a capability-gap canonical guard present"; else fail "(#4894) apply exits 0 (got $RC)"; fi
-if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
-    pass "(#4894) vendored guard-destructive-generic.sh is KEPT (dispatcher's fallback preserved)"
+if [[ -f "$REPO/.loom/$ENGINE_REL" ]]; then
+    pass "(#13680) pinned engine left in place"
 else
-    fail "(#4894) vendored guard-destructive-generic.sh was removed despite the canonical guard lacking write-confinement"
+    fail "(#13680) pinned engine was removed: $OUT"
 fi
-
-# --- (#5916) search/jq-mask-gap canonical guard: vendored guard must be KEPT -
-# The canonical guard carries the repo#29 VERSION marker AND the
-# write-confinement CAPABILITY marker, but NOT the --comment|--search /
-# --arg|--argjson search/jq-mask CAPABILITY markers (today's real-world Repo
-# Skills shape that motivated #5916, since rjwalters/repo has not yet ported
-# an equivalent search/jq masking fix upstream). This untracked vendored copy
-# must stay, mirroring Test group 15b's #4894 coverage for the new probe (c) —
-# stripping it here would leave zero destructive-command coverage once the
-# dispatcher (correctly, post-#5916) declines to exec a canonical guard that
-# fails the search/jq-mask capability probe.
-echo "Test group 15c: canonical guard has version + write-confinement markers but NOT search/jq-mask markers -> vendored guard is kept, not removed (#5916)"
-REPO="$(make_fixture)"
-stage_dispatchers "$REPO" || exit 1
-mkdir -p "$REPO/.claude/skills/repo/hooks"
-printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard\n# implements worktree-write-confinement\necho canonical\n' \
-    > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-write_vendored_source "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/.loom/hooks/guard-destructive-generic.sh"
-OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
-RC=$?
-if [[ $RC -eq 0 ]]; then pass "(#5916) apply exits 0 with a search/jq-mask-gap canonical guard present"; else fail "(#5916) apply exits 0 (got $RC)"; fi
-if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
-    pass "(#5916) vendored guard-destructive-generic.sh is KEPT (dispatcher's fallback preserved)"
-else
-    fail "(#5916) vendored guard-destructive-generic.sh was removed despite the canonical guard lacking search/jq-mask markers"
-fi
-
+assert_not_contains "$OUT" "pin had no effect: '$ENGINE_REL'" "(#13680) valid pin not reported dead"
+assert_contains "$OUT" "pin had no effect: 'hooks/gaurd-typo.sh'" "(#13680) mistyped pin still reported dead"
 fi # dispatcher fixture available
-
-if installed_hook_omitted "$generic_src"; then
-    skip "vendored engine resync tests require guard-destructive-generic.sh (omitted by this installed copy)"
-elif [[ ! -f "$generic_src" || ! -r "$generic_src" ]]; then
-    fail "canonical guard resync fixture missing or unreadable: $generic_src"
-    exit 1
-else
-
-# Run every subset of the shared probe list through real resync and dispatch.
-# The complete set removes the untracked fallback. All other subsets keep it.
-echo "Test group 15f: every subset of the shared marker list leaves exactly one engine after resync (#17473)"
-n_markers="${#LOOM_CANONICAL_GUARD_MARKERS[@]}"
-# Assembled so no literal appears in this file.
-danger="rm -r""f /"
-
-stage_quick_install() {
-    local repo="$1"
-    stage_dispatchers "$repo" &&
-        printf '#!/usr/bin/env bash\necho vendored\n' > "$repo/.loom/hooks/guard-destructive-generic.sh" &&
-        cp "$generic_src" "$repo/defaults/hooks/guard-destructive-generic.sh" &&
-        git -C "$repo" add -- defaults/hooks/guard-destructive-generic.sh &&
-        cp "$HELPERS_DIR/lib/repo-root.sh" "$repo/.loom/scripts/lib/"
-}
-
-# engine_in_repo <repo> -> canonical | vendored | none (which includes the
-# dispatcher's own no-engine deny, #17668) | MULTI: which engine the
-# REAL dispatcher installed in <repo> decides with for a destructive payload.
-# Bash is selected for the probe (#17978): with no engine named, a loom-daemon
-# on PATH whose Rust guard denies the payload exits 10 and the dispatcher
-# prints that decision, whose "deny" passes for a vendored run and masks a
-# missing or incompatible guard. Both names are set, so neither inherited as
-# rust selects it. Default dispatch is covered by case 15 of
-# tests/hooks/test-guard-destructive-dispatcher.sh.
-engine_in_repo() {
-    local repo="$1" engine_out ran_canonical=no ran_vendored=no
-    engine_out="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$danger" "$repo" \
-        | REPO_GUARD_ENGINE=bash LOOM_GUARD_ENGINE=bash LOOM_PROJECT_ROOT="$repo" \
-            bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null)"
-    if grep -q 'No generic command guard can run' <<<"$engine_out"; then echo none; return; fi
-    grep -q 'CANON-RAN' <<<"$engine_out" && ran_canonical=yes
-    grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$engine_out" && ran_vendored=yes
-    if [[ "$ran_canonical" == yes && "$ran_vendored" == yes ]]; then echo MULTI
-    elif [[ "$ran_canonical" == yes ]]; then echo canonical
-    elif [[ "$ran_vendored" == yes ]]; then echo vendored
-    else echo none; fi
-}
-
-bad_verdict=0
-bad_engine=0
-first_verdict=""
-first_engine=""
-mask=0
-while (( mask < (1 << n_markers) )); do
-    omit=()
-    for ((i = 0; i < n_markers; i++)); do
-        if (( (mask & (1 << i)) == 0 )); then omit+=("${LOOM_CANONICAL_GUARD_MARKERS[i]}"); fi
-    done
-    REPO="$(make_fixture)"
-    write_canonical_guard "$REPO" ${omit[@]+"${omit[@]}"} || exit 1
-    stage_quick_install "$REPO" || exit 1
-    if ! OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"; then
-        fail "(#17473) resync failed for marker subset $mask: $OUT"
-        exit 1
-    fi
-
-    # This script's verdict, read off what it did to the vendored copy...
-    if [[ ${#omit[@]} -eq 0 ]]; then
-        # Complete set: the canonical guard decides, so the untracked copy goes.
-        if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
-            bad_verdict=$((bad_verdict + 1))
-            [[ -n "$first_verdict" ]] || first_verdict="complete marker set, but the vendored copy was kept"
-        fi
-    else
-        # Incomplete: the fallback stays, refreshed from defaults/.
-        if ! cmp -s "$REPO/.loom/hooks/guard-destructive-generic.sh" "$generic_src"; then
-            bad_verdict=$((bad_verdict + 1))
-            [[ -n "$first_verdict" ]] || first_verdict="a guard lacking [${omit[*]}] lost its vendored fallback"
-        fi
-    fi
-
-    # ...and what the REAL dispatcher then does with that state.
-    engine="$(engine_in_repo "$REPO")"
-    if [[ ${#omit[@]} -eq 0 ]]; then want=canonical; else want=vendored; fi
-    if [[ "$engine" != "$want" ]]; then
-        bad_engine=$((bad_engine + 1))
-        [[ -n "$first_engine" ]] || first_engine="a guard lacking [${omit[*]-}] left '$engine', want '$want'"
-    fi
-    mask=$((mask + 1))
-done
-if [[ $bad_verdict -eq 0 ]]; then
-    pass "(#17473) resync removes the vendored copy for the complete marker set and keeps it for all $(( (1 << n_markers) - 1 )) incomplete subsets"
-else
-    fail "(#17473) resync's verdict disagrees with the shared predicate on $bad_verdict subsets (first: $first_verdict)"
-fi
-if [[ $bad_engine -eq 0 ]]; then
-    pass "(#17473) all $((1 << n_markers)) marker subsets leave exactly one engine through the real dispatcher (never zero, never two)"
-else
-    fail "(#17473) $bad_engine of $((1 << n_markers)) marker subsets leave the wrong engine (first: $first_engine)"
-fi
-
-# --- (#17473) an installed resync upgrading across DIFFERING probe lists ------
-#
-# Either release's dispatcher can run during resync. Keep the vendored guard
-# when either release requires a capability the canonical guard lacks.
-echo "Test group 15g: an installed resync upgrading across differing probe lists keeps exactly one engine (#17473)"
-upgrade_marker="fixture-only-upgrade-marker"
-
-# Add a marker to the array to model a new dispatcher capability.
-with_extra_marker() {
-    awk -v m="$3" '
-        BEGIN { q = sprintf("%c", 39) }
-        $0 == ")" && !done { print "    " q m q; done = 1 }
-        { print }
-    ' "$1" > "$2"
-}
-
-stage_upgrade() {
-    local repo="$1" installed_dispatcher="$2" incoming_dispatcher="$3"
-    stage_quick_install "$repo" &&
-        cp "$incoming_dispatcher" "$repo/defaults/hooks/guard-destructive.sh" &&
-        sed '/^# End of shared canonical guard probes[.]$/q' "$incoming_dispatcher" > "$repo/defaults/scripts/lib/guard-probes.sh" &&
-        git -C "$repo" add -- defaults/scripts/lib/guard-probes.sh &&
-        cp "$installed_dispatcher" "$repo/.loom/hooks/guard-destructive.sh" &&
-        cp "$SCRIPT" "$repo/.loom/scripts/resync-installed.sh" &&
-        cp -R "$HELPERS_DIR/lib/." "$repo/.loom/scripts/lib/"
-}
-
-extra_marker_dispatcher="$WORKDIR/extra-marker-dispatcher.sh"
-with_extra_marker "$dispatcher_src" "$extra_marker_dispatcher" "$upgrade_marker" || exit 1
-# A customization can leave every probe intact while changing the hook bytes.
-# Keep the fallback until the release hook has actually been deployed.
-custom_dispatcher="$WORKDIR/custom-dispatcher.sh"
-cp "$dispatcher_src" "$custom_dispatcher" || exit 1
-echo '# Local copy-mode customization' >> "$custom_dispatcher"
-# A historical hook did not have a predicate-only source mode. Sourcing such
-# a hook would run it, potentially consuming resync's stdin.
-legacy_dispatcher="$WORKDIR/legacy-dispatcher.sh"
-printf '%s\n' '#!/usr/bin/env bash' 'touch legacy-dispatcher-ran' 'exit 0' > "$legacy_dispatcher"
-for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker legacy-dispatcher customized-dispatcher; do
-    REPO="$(make_fixture)"
-    case "$upgrade_case" in
-        incoming-adds-a-marker)
-            installed="$dispatcher_src"
-            incoming="$extra_marker_dispatcher"
-            want_engine=vendored
-            want_copy_after_settle=present
-            ;;
-        installed-requires-an-extra-marker)
-            installed="$extra_marker_dispatcher"
-            incoming="$dispatcher_src"
-            want_engine=canonical
-            want_copy_after_settle=absent
-            ;;
-        legacy-dispatcher|customized-dispatcher)
-            if [[ "$upgrade_case" == legacy-dispatcher ]]; then
-                installed="$legacy_dispatcher"
-            else
-                installed="$custom_dispatcher"
-            fi
-            incoming="$dispatcher_src"
-            want_engine=canonical
-            want_copy_after_settle=absent
-            ;;
-    esac
-    stage_upgrade "$REPO" "$installed" "$incoming" || exit 1
-    write_canonical_guard "$REPO" || exit 1
-    INSTALLED_RESYNC="$REPO/.loom/scripts/resync-installed.sh"
-    if [[ "$upgrade_case" == customized-dispatcher ]]; then
-        RC=0
-        OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" --dry-run 2>&1)" || RC=$?
-        assert_eq 2 "$RC" "(#17473) preview reports the customized dispatcher as drift"
-        assert_not_contains "$OUT" "would remove hooks/guard-destructive-generic.sh" \
-            "(#17473) preview keeps the fallback while dispatcher bytes differ"
-        cmp -s "$installed" "$REPO/.loom/hooks/guard-destructive.sh" || { fail "preview modified the installed hook"; exit 1; }
-    fi
-    if ! OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" 2>&1)"; then
-        fail "(#17473) $upgrade_case: resync failed: $OUT"
-        exit 1
-    fi
-    if [[ "$upgrade_case" == legacy-dispatcher ]]; then
-        if [[ -e "$REPO/legacy-dispatcher-ran" ]]; then
-            fail "(#17473) resync executed the legacy dispatcher while checking compatibility"
-        else
-            pass "(#17473) resync kept the fallback without executing the legacy dispatcher"
-        fi
-    fi
-
-    engine="$(engine_in_repo "$REPO")"
-    if [[ "$engine" == "$want_engine" ]]; then
-        pass "(#17473) $upgrade_case: exactly one engine through the upgrade ($want_engine)"
-    else
-        fail "(#17473) $upgrade_case: wrong engine through the upgrade (got '$engine', want '$want_engine')"
-    fi
-    if cmp -s "$REPO/.loom/hooks/guard-destructive.sh" "$incoming"; then
-        pass "(#17473) $upgrade_case: resync installed the incoming dispatcher and its probes"
-    else
-        fail "(#17473) $upgrade_case: resync did not install the incoming dispatcher"
-    fi
-    if cmp -s "$REPO/.loom/hooks/guard-destructive-generic.sh" "$generic_src"; then
-        pass "(#17473) $upgrade_case: the vendored fallback was carried through the upgrade"
-    else
-        fail "(#17473) $upgrade_case: the vendored fallback was lost through the upgrade"
-    fi
-
-    # The run after the upgrade, with one release settled: the copy goes only
-    # if the canonical guard now satisfies the rules the dispatcher reads.
-    if ! OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" 2>&1)"; then
-        fail "(#17473) $upgrade_case: resync failed after upgrade: $OUT"
-        exit 1
-    fi
-    engine="$(engine_in_repo "$REPO")"
-    if [[ "$engine" == "$want_engine" ]]; then
-        pass "(#17473) $upgrade_case: still exactly one engine on the run after the upgrade"
-    else
-        fail "(#17473) $upgrade_case: wrong engine on the run after the upgrade (got '$engine', want '$want_engine')"
-    fi
-    copy_state=present
-    [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]] || copy_state=absent
-    if [[ "$copy_state" == "$want_copy_after_settle" ]]; then
-        pass "(#17473) $upgrade_case: the vendored copy is $want_copy_after_settle once the release has settled"
-    else
-        fail "(#17473) $upgrade_case: the vendored copy is $copy_state once the release has settled (want $want_copy_after_settle)"
-    fi
-    if [[ "$upgrade_case" == incoming-adds-a-marker ]]; then
-        echo "# $upgrade_marker" >> "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-        if ! OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" 2>&1)"; then
-            fail "(#17473) resync failed with the upgraded canonical guard: $OUT"
-            exit 1
-        fi
-        assert_eq canonical "$(engine_in_repo "$REPO")" "(#17473) upgraded canonical guard passes the new probe"
-        if [[ -e "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
-            fail "(#17473) the settled incoming release kept an unnecessary vendored copy"
-        else
-            pass "(#17473) the settled incoming release removes the fallback when its new probe passes"
-        fi
-    fi
-done
-
-# The real v0.20.146 rename is covered in tests/install/test-guard-first-resync.sh.
-# Start from that interruption state and verify recovery if the Repo Skills
-# guard changes before the next resync.
-echo "Test group 15h: recover an interrupted first upgrade after the canonical guard changes (#17473)"
-REPO="$(make_fixture)"
-write_canonical_guard "$REPO" || exit 1
-stage_quick_install "$REPO" || exit 1
-rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
-assert_eq canonical "$(engine_in_repo "$REPO")" "(#17473) the dispatcher verifies the canonical guard before resync completes"
-
-write_canonical_guard "$REPO" 'gh-comment-body-literal-at' || exit 1
-assert_eq none "$(engine_in_repo "$REPO")" "(#17473) the now-incompatible guard stays unexecuted"
-if ! OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"; then
-    fail "(#17473) resync failed while restoring the fallback: $OUT"
-    exit 1
-fi
-assert_eq vendored "$(engine_in_repo "$REPO")" "(#17473) resync restores a working vendored guard"
-fi
 
 # --- (#4563) refuse to run from a linked worktree ----------------------------
 #

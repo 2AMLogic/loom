@@ -2882,6 +2882,19 @@ remove_retired_files() {
             continue
         fi
 
+        # #17242: a dispatcher this sync did not replace (pinned, or holding
+        # local edits) still runs the bash engine; removing the engine would
+        # leave it with no guard. A preview has replaced nothing yet, so there
+        # only a pin says the old dispatcher stays.
+        if [[ "$rel" == hooks/guard-destructive-generic.sh ]] &&
+            grep -qs '^[^#]*guard-destructive-generic[.]sh' "$INSTALLED_HOOKS/guard-destructive.sh" &&
+            { [[ "$DRY_RUN" -eq 0 ]] || is_ignored hooks/guard-destructive.sh; }; then
+            warn "$rel: kept, because the installed hooks/guard-destructive.sh still runs it."
+            warn "  The bash engine is retired (#17242): take the shipped dispatcher (unpin it, or --force), then re-run the resync."
+            N_SKIPPED=$((N_SKIPPED + 1))
+            continue
+        fi
+
         if [[ "$DRY_RUN" -eq 1 ]]; then
             printf '%b\n' "  ${BOLD}would remove${NC} $rel ${YELLOW}(retired from defaults/, #5981)${NC}"
             PLANNED_REMOVAL_PATHS+=("${dst#"$WRITE_ROOT/"}")
@@ -3538,6 +3551,8 @@ migrate_repo_owned_to_project() {
         while IFS= read -r -d '' name; do
             name="${name##*/}"
             [[ -f "$DEFAULTS_DIR/$dir/$name" ]] && continue
+            # A retired name is Loom's even when the retirement kept the file.
+            grep -qsxF -- "$dir/$name" "$DEFAULTS_DIR/.loom-retired.list" && continue
             rel=".loom/$dir/$name"
             target="$WRITE_ROOT/.loom-project/$dir/$name"
             count=$((count + 1))

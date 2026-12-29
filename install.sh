@@ -328,14 +328,15 @@ run_dry_run_preview() {
   fi
 }
 
-# Whether an install may remove the target's stale bash engine (#17242): only
-# a copy no checkout shares. One tracked in git stays, as in
-# resync-installed.sh (#4403). Git's repository variables are cleared first: a
+# Whether an install may remove the target's stale bash engine (#17242): the
+# installed dispatcher no longer runs it (a preserved older one still does), and
+# no other checkout shares the file (one tracked in git stays, as in
+# resync-installed.sh, #4403). Git's repository variables are cleared first: a
 # spawned agent's GIT_DIR would otherwise answer for its own worktree instead
 # of the target.
-stale_bash_guard_is_untracked() {
+stale_bash_guard_is_removable() {
   local target="$1"
-  ! (
+  ! grep -qs '^[^#]*guard-destructive-generic[.]sh' "$target/.loom/hooks/guard-destructive.sh" && ! (
     # shellcheck disable=SC2046  # one variable name per line
     unset $(git rev-parse --local-env-vars)
     git -C "$target" ls-files --error-unmatch -- \
@@ -355,7 +356,7 @@ stale_bash_guard_is_untracked() {
 #
 # Issue #17242: the bash engine (guard-destructive-generic.sh) is gone. The
 # dispatcher runs the Rust command guard only, so an untracked copy from a
-# prior install is removed; nothing runs it, and a tracked one is left alone.
+# prior install is removed once the installed dispatcher no longer runs it.
 install_hooks_and_cli() {
   local loom_root="$1"
   local target="$2"
@@ -370,12 +371,6 @@ install_hooks_and_cli() {
   if [[ $# -ge 4 ]]; then
     have_snapshot=true
     preexisting_hooks="$4"
-  fi
-
-  if [[ -f "$target/.loom/hooks/guard-destructive-generic.sh" ]] &&
-    stale_bash_guard_is_untracked "$target"; then
-    rm -f "$target/.loom/hooks/guard-destructive-generic.sh"
-    info "Removed the bash engine guard-destructive-generic.sh: the dispatcher runs the Rust command guard (#17242)"
   fi
 
   # Install hooks
@@ -394,6 +389,13 @@ install_hooks_and_cli() {
         success "Installed hook: $hook_name"
       fi
     done
+  fi
+
+  # After the hooks, so this judges the dispatcher the target ends up with.
+  if [[ -f "$target/.loom/hooks/guard-destructive-generic.sh" ]] &&
+    stale_bash_guard_is_removable "$target"; then
+    rm -f "$target/.loom/hooks/guard-destructive-generic.sh"
+    info "Removed the bash engine guard-destructive-generic.sh: the dispatcher runs the Rust command guard (#17242)"
   fi
   # NOTE (#4401): the copies written above are ONLY reachable through a
   # project-level `.claude/settings.json` entry, and neither the 0.16.0 defaults

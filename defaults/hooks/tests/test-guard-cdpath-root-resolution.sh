@@ -46,7 +46,7 @@ mkdir -p "$WT/src" "$TMPROOT/.loom/hooks" "$TMPROOT/.loom/scripts/lib"
 : > "$WT/.loom-managed"
 mkdir -p "$DECOY/.git"
 
-for _h in guard-destructive-generic.sh guard-worktree-paths.sh hook-wiring.sh; do
+for _h in guard-worktree-paths.sh hook-wiring.sh; do
     cp "$HOOKS_DIR/$_h" "$TMPROOT/.loom/hooks/$_h"
     chmod +x "$TMPROOT/.loom/hooks/$_h"
 done
@@ -65,16 +65,12 @@ run_wiring() {
     local payload="$1" cdpath="$2" out="" rc=0
     out=$(cd "$TMPROOT" && printf '%s' "$payload" \
         | env -i PATH="$PATH" HOME="$SANDBOX_HOME" TMPDIR="$SANDBOX_TMP" CDPATH="$cdpath" \
-            bash "$TMPROOT/.loom/hooks/hook-wiring.sh" PreToolUse guard-destructive-generic.sh 2>/dev/null) || rc=$?
+            bash "$TMPROOT/.loom/hooks/hook-wiring.sh" PreToolUse guard-worktree-paths.sh 2>/dev/null) || rc=$?
     printf '%s|%s' "$rc" "$out"
 }
 
 edit_write_input() {
     jq -n --arg fp "$1" --arg cwd "$2" '{tool_input: {file_path: $fp}, cwd: $cwd}'
-}
-
-bash_input() {
-    jq -n --arg cmd "$1" --arg cwd "$2" '{tool_name: "Bash", tool_input: {command: $cmd}, cwd: $cwd}'
 }
 
 decision_of() {
@@ -101,7 +97,6 @@ assert_decision() {
 }
 
 EDITS="$TMPROOT/.loom/hooks/guard-worktree-paths.sh"
-BASHES="$TMPROOT/.loom/hooks/guard-destructive-generic.sh"
 MAIN_TARGET="$TMPROOT/notes.md"
 
 echo "=== CDPATH-safe guard root resolution (#16873) ==="
@@ -124,39 +119,18 @@ assert_decision deny "CDPATH: Edit/Write into the main checkout still denies" \
     "resolves to the main repository checkout"
 
 echo ""
-echo "--- Bash-tool write confinement (guard-destructive-generic.sh) ---"
-assert_decision deny "control: Bash redirect into the main checkout denies (no CDPATH)" \
-    "$(run_guard "$BASHES" "$(bash_input "echo x > $MAIN_TARGET" "$TMPROOT")" "")" \
-    "resolves to the main repository checkout"
-assert_decision deny "CDPATH: Bash redirect into the main checkout still denies" \
-    "$(run_guard "$BASHES" "$(bash_input "echo x > $MAIN_TARGET" "$TMPROOT")" "$DECOY")" \
-    "resolves to the main repository checkout"
-
-echo ""
-echo "--- stash-stack scope (guard-destructive-generic.sh) ---"
-assert_decision ask "control: git stash pop in the main checkout asks (no CDPATH)" \
-    "$(run_guard "$BASHES" "$(bash_input "git stash pop" "$TMPROOT")" "")" \
-    "MAIN checkout"
-assert_decision ask "CDPATH: git stash pop in the main checkout still asks" \
-    "$(run_guard "$BASHES" "$(bash_input "git stash pop" "$TMPROOT")" "$DECOY")" \
-    "MAIN checkout"
-
-echo ""
 echo "--- hook launcher (hook-wiring.sh): a redirected ROOT is a silent exit 0, i.e. every wired guard skipped ---"
 assert_decision deny "control: hook-wiring.sh reaches the guard and denies (no CDPATH)" \
-    "$(run_wiring "$(bash_input "echo x > $MAIN_TARGET" "$TMPROOT")" "")" \
+    "$(run_wiring "$(edit_write_input "$MAIN_TARGET" "$TMPROOT")" "")" \
     "resolves to the main repository checkout"
 assert_decision deny "CDPATH: hook-wiring.sh still reaches the guard and denies (no silent exit 0)" \
-    "$(run_wiring "$(bash_input "echo x > $MAIN_TARGET" "$TMPROOT")" "$DECOY")" \
+    "$(run_wiring "$(edit_write_input "$MAIN_TARGET" "$TMPROOT")" "$DECOY")" \
     "resolves to the main repository checkout"
 
 echo ""
 echo "--- no over-blocking ---"
 assert_decision allow "CDPATH: Edit/Write inside the managed worktree still allows" \
     "$(run_guard "$EDITS" "$(edit_write_input "$WT/src/new.rs" "$TMPROOT")" "$DECOY")"
-assert_decision allow "CDPATH: Bash redirect inside the managed worktree still allows" \
-    "$(run_guard "$BASHES" "$(bash_input "echo x > $WT/src/f.sh" "$TMPROOT")" "$DECOY")"
-
 echo ""
 echo "--- source contract scanner: judges each cd on a line by the CDPATH= before that cd (fixture lines, not shipped hooks) ---"
 # Prints `file:line:<cd …>` for every cd whose text up to the next cd on its line holds

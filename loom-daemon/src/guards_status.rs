@@ -18,8 +18,8 @@
 //! and the tier file that supplied the value is reported. Accepted values are
 //! the hook's `case` arms verbatim (case-sensitive, per category and per tier);
 //! anything else is ignored and falls through, as in the hook. Keep
-//! [`CATEGORIES`] in sync with `toggle_hint_for_tag()` in
-//! `defaults/hooks/guard-destructive-generic.sh` and the toggle readers in
+//! [`CATEGORIES`] in sync with the rule families of the Rust command guard
+//! (`loom_guard::config`) and the toggle readers in `guard-loom-workflow.sh` /
 //! `guard-worktree-paths.sh` / `guard-background-subagents.sh`.
 
 use std::collections::BTreeMap;
@@ -37,12 +37,6 @@ use crate::session_scratch::{self, RootSource};
 pub const DEFAULT_ASK_THRESHOLD: usize = 3;
 /// Window for the log-based warnings.
 pub const WINDOW_DAYS: i64 = 7;
-/// Share of in-window decisions that are `*-unresolved-var` denies above which
-/// the scratch-dir warning fires...
-pub const UNRESOLVED_VAR_SHARE: f64 = 0.25;
-/// ...provided at least this many decisions were logged in the window.
-pub const UNRESOLVED_VAR_MIN_SAMPLE: usize = 10;
-
 /// How a category's value is shaped, and which values each tier accepts.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -60,9 +54,6 @@ enum Kind {
     /// `force_scope_mode()`. Env: `all|protected|off`.
     /// Config: `protected|off`, anything else => all.
     ForceScope,
-    /// `guards.engine` in `guard-destructive.sh`. Unset or `rust` is the Rust
-    /// guard; any other value is the bash guard.
-    Engine,
 }
 
 const fn tiered_bool(default: bool) -> Kind {
@@ -78,8 +69,6 @@ const fn tiered_bool(default: bool) -> Kind {
 enum Tiers {
     /// `loom_config_get` / `loom_resolve_config`: all four tiers merged.
     All,
-    /// `_fastpath_tiered_get`: `.loom-project/project.json`, else `.loom/config.json`.
-    ProjectThenLegacy,
     /// `guard-background-subagents.sh`: `.loom/config.json` only.
     LegacyOnly,
 }
@@ -95,14 +84,6 @@ struct Category {
 }
 
 const CATEGORIES: &[Category] = &[
-    Category {
-        // Which guard decides a Bash call (#17242), read by the dispatcher.
-        key: "engine",
-        env: "LOOM_GUARD_ENGINE",
-        kind: Kind::Engine,
-        tiers: Tiers::ProjectThenLegacy,
-        tags: &[],
-    },
     Category {
         key: "sqlDdl",
         env: "LOOM_GUARD_SQL",
@@ -140,27 +121,6 @@ const CATEGORIES: &[Category] = &[
             config_str: true,
         },
         tiers: Tiers::All,
-        tags: &[],
-    },
-    Category {
-        key: "readOnlyFastPath",
-        env: "LOOM_GUARD_READONLY_FASTPATH",
-        kind: tiered_bool(true),
-        tiers: Tiers::ProjectThenLegacy,
-        tags: &[],
-    },
-    Category {
-        // The Rust guard's shadow run beside the bash guard (epic #17177):
-        // the hook checks the env var, `loom-daemon guard bash --shadow`
-        // reads the config (project tier, else legacy). Records only.
-        key: "rustShadow",
-        env: "LOOM_GUARD_RUST_SHADOW",
-        kind: Kind::Bool {
-            default: true,
-            env_on_off: true,
-            config_str: true,
-        },
-        tiers: Tiers::ProjectThenLegacy,
         tags: &[],
     },
     Category {
@@ -255,6 +215,44 @@ const CATEGORIES: &[Category] = &[
         tags: &["force-op:"],
     },
 ];
+
+/// Warn about each setting that used to pick the bash engine (#17242). There is
+/// one guard now, so a value left behind reads as a choice that is not made.
+fn ignored_engine_settings(
+    repo_root: &Path,
+    env_layers: &[(String, BTreeMap<String, String>)],
+) -> Vec<Warning> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for var in ["LOOM_GUARD_ENGINE", "REPO_GUARD_ENGINE"] {
+        if let Some((origin, m)) = env_layers.iter().find(|(_, m)| m.contains_key(var)) {
+            if !matches!(m[var].as_str(), "" | "rust") {
+                found.push((format!("{var}={}", m[var]), origin.clone()));
+            }
+        }
+    }
+    for rel in [".loom-project/project.json", ".loom/config.json"] {
+        let Some(json) = read_json(&repo_root.join(rel)) else {
+            continue;
+        };
+        for (key, default) in [("guards.engine", "rust"), ("guards.genericGuard", "")] {
+            match config_resolver::get_path(&json, key) {
+                Some(v) if !v.is_null() && v.as_str() != Some(default) => {
+                    found.push((format!("{key}={v}"), rel.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(setting, origin)| Warning {
+            headline: "IGNORED-ENGINE-SETTING".into(),
+            detail: format!(
+                "{setting} ({origin}) selects nothing: the bash engine was removed (#17242) and `loom-daemon guard bash` decides every Bash command. Delete the setting."
+            ),
+        })
+        .collect()
+}
 
 /// The category (config key) a decision-log rule tag belongs to, if toggleable.
 #[must_use]
@@ -430,23 +428,12 @@ fn env_value(kind: Kind, raw: &str) -> Option<String> {
             "off" | "0" | "no" | "permissive" => "off",
             _ => return None,
         },
-        Kind::Engine if raw.is_empty() => return None,
-        Kind::Engine => engine(raw),
         Kind::ForceScope => match raw {
             "all" | "protected" | "off" => raw,
             _ => return None,
         },
     };
     Some(v.to_string())
-}
-
-/// The guard a non-empty `guards.engine` value selects.
-fn engine(raw: &str) -> &'static str {
-    if raw == "rust" {
-        "rust"
-    } else {
-        "bash"
-    }
 }
 
 /// The value the hook takes from a config key, or `None` when the hook treats
@@ -467,8 +454,6 @@ fn config_value(kind: Kind, v: &Value) -> Option<String> {
             Value::String(s),
         ) if s == "true" || s == "false" => s.as_str(),
         (Kind::RmScope, Value::String(s)) if s == "off" || s == "permissive" => "off",
-        (Kind::Engine, Value::Null) => return None,
-        (Kind::Engine, v) => engine(v.as_str().unwrap_or_default()),
         (Kind::ForceScope, Value::String(s)) if s == "protected" || s == "off" => s.as_str(),
         _ => return None,
     };
@@ -494,7 +479,6 @@ fn config_lookup(repo_root: &Path, cat: &Category) -> Option<(Value, PathBuf)> {
             }
             Some((v, config_resolver::source_of(repo_root, &dotted)?))
         }
-        Tiers::ProjectThenLegacy => first_of(&[".loom-project/project.json", ".loom/config.json"]),
         Tiers::LegacyOnly => first_of(&[".loom/config.json"]),
     }
 }
@@ -510,7 +494,6 @@ fn default_of(kind: Kind) -> String {
         Kind::Bool { default, .. } => default.to_string(),
         Kind::RmScope => "repo".into(),
         Kind::ForceScope => "all".into(),
-        Kind::Engine => "rust".into(),
     }
 }
 
@@ -831,24 +814,8 @@ pub fn collect(inputs: &Inputs) -> Report {
         });
     }
 
-    // (d) unresolved-var deny share.
-    let (mut recent_total, mut recent_unres) = (0usize, 0usize);
-    for (tag, c) in &log.by_rule {
-        recent_total += c.ask_7d + c.deny_7d;
-        if tag.ends_with("-unresolved-var") {
-            recent_unres += c.deny_7d;
-        }
-    }
-    if recent_total >= UNRESOLVED_VAR_MIN_SAMPLE
-        && (recent_unres as f64) / (recent_total as f64) >= UNRESOLVED_VAR_SHARE
-    {
-        warnings.push(Warning {
-            headline: "HIGH-UNRESOLVED-VAR-DENY-RATE".into(),
-            detail: format!(
-                "{recent_unres} of {recent_total} guard decisions in the last {WINDOW_DAYS} days were *-unresolved-var denies (rm/redirect to a $VAR the guard cannot resolve). Write to a literal scratch dir (LOOM_GUARD_SCRATCH_ROOT / guards.scratchRoot, see defaults/docs/guard-hooks.md) instead of a shell variable path."
-            ),
-        });
-    }
+    // (d) settings of the removed bash engine (#17242).
+    warnings.extend(ignored_engine_settings(repo, &layers));
 
     warnings.extend(scratch_warnings);
     Report {
@@ -1076,18 +1043,13 @@ mod tests {
         put(
             repo.path(),
             ".loom-local/local.json",
-            r#"{"guards":{"backgroundSubagents":false,"readOnlyFastPath":false}}"#,
+            r#"{"guards":{"backgroundSubagents":false}}"#,
         );
         let r = collect(&inputs(repo.path(), home.path()));
         assert_eq!(find(&r, "backgroundSubagents").source, Source::Default);
-        assert_eq!(find(&r, "readOnlyFastPath").source, Source::Default);
-        put(
-            repo.path(),
-            ".loom-project/project.json",
-            r#"{"guards":{"readOnlyFastPath":false}}"#,
-        );
+        put(repo.path(), ".loom/config.json", r#"{"guards":{"backgroundSubagents":false}}"#);
         let r = collect(&inputs(repo.path(), home.path()));
-        assert_eq!(find(&r, "readOnlyFastPath").value, "false");
+        assert_eq!(find(&r, "backgroundSubagents").value, "false");
     }
 
     #[test]
@@ -1236,34 +1198,39 @@ mod tests {
             .is_empty());
     }
 
+    /// #17242: `guards.engine` and its relatives select nothing now; a value
+    /// left behind is reported instead of being shown as a choice.
     #[test]
-    fn high_unresolved_var_deny_rate_warns() {
+    fn settings_of_the_removed_bash_engine_warn_that_they_are_ignored() {
         let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let mut log = String::new();
-        for _ in 0..8 {
-            log += &deny_line("rm-scope-unresolved-var", "2026-10-04T00:00:00Z");
-        }
-        for _ in 0..4 {
-            log += &deny_line("rm-protected-path", "2026-10-04T00:00:00Z");
-        }
-        put(repo.path(), ".loom/logs/guard-decisions.log", &log);
-        let r = collect(&inputs(repo.path(), home.path()));
-        let w = r
-            .warnings
-            .iter()
-            .find(|w| w.headline == "HIGH-UNRESOLVED-VAR-DENY-RATE")
-            .expect("warning");
-        assert!(w.detail.contains("LOOM_GUARD_SCRATCH_ROOT"));
+        let ignored = |repo: &Path, home: &Path| {
+            collect(&inputs(repo, home))
+                .warnings
+                .into_iter()
+                .filter(|w| w.headline == "IGNORED-ENGINE-SETTING")
+                .map(|w| w.detail)
+                .collect::<Vec<_>>()
+        };
+        put(repo.path(), ".loom/config.json", r#"{"guards":{"engine":"rust"}}"#);
+        assert!(ignored(repo.path(), home.path()).is_empty());
 
-        // Too small a sample: silent.
         put(
             repo.path(),
-            ".loom/logs/guard-decisions.log",
-            &deny_line("rm-scope-unresolved-var", "2026-10-04T00:00:00Z"),
+            ".loom/config.json",
+            r#"{"guards":{"engine":"bash","genericGuard":"vendored"}}"#,
         );
-        assert!(collect(&inputs(repo.path(), home.path()))
-            .warnings
-            .is_empty());
+        put(repo.path(), ".claude/settings.json", r#"{"env":{"LOOM_GUARD_ENGINE":"bash"}}"#);
+        let found = ignored(repo.path(), home.path());
+        assert_eq!(found.len(), 3, "{found:?}");
+        for setting in [
+            "LOOM_GUARD_ENGINE=bash",
+            "guards.engine=\"bash\"",
+            "guards.genericGuard=\"vendored\"",
+        ] {
+            assert!(found.iter().any(|d| d.starts_with(setting)), "{setting}: {found:?}");
+        }
+        let r = collect(&inputs(repo.path(), home.path()));
+        assert!(r.categories.iter().all(|c| c.key != "engine"));
     }
 
     #[test]

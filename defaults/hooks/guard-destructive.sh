@@ -20,7 +20,7 @@
 # and LOOM_GUARD_ENGINE / REPO_GUARD_ENGINE select nothing: any value is
 # ignored, and the same binary decides in every repository, with or without
 # Repo Skills.
-# requires-daemon: guard optional   #17242 — a missing or older binary never exits 10, so the call is denied and the repair named.
+# requires-daemon: guard >= 0.20.192   #17242 — no bash engine: a missing or older binary never exits 10, so the call is denied and the repair named.
 
 # Any unexpected error below must end in the deny too: an empty stdout IS the
 # allow on this wire. _no_decision clears the trap before it prints.
