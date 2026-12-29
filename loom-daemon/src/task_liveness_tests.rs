@@ -76,6 +76,41 @@ fn beat_if_registered_beats_a_registered_task_and_ignores_an_unknown_one() {
     assert_eq!(registry.snapshot_at(t0).len(), 1, "no slot for an unregistered task");
 }
 
+/// The change from 10 minutes to 2 hours on 2026-12-28 lands between two
+/// beats, so the next beat is hours away. Without it, every host reported the
+/// loop dead 21 minutes after its last beat.
+#[test]
+fn a_longer_interval_between_beats_moves_the_window_from_the_last_beat() {
+    let registry = Registry::default();
+    let t0 = Instant::now();
+    registry.beat("role_runner.champion", 10 * MIN, t0, Utc::now());
+    registry.set_interval("role_runner.champion", 120 * MIN);
+    let window = default_stale_after(120 * MIN);
+    let e = entry(&registry, "role_runner.champion", t0 + window);
+    assert!(e.alive);
+    assert_eq!(e.interval_secs, 7200);
+    let late = entry(&registry, "role_runner.champion", t0 + window + Duration::from_secs(1));
+    assert!(!late.alive, "a loop that really stopped is still reported");
+}
+
+#[test]
+fn a_beat_with_a_shorter_interval_shrinks_the_window_and_keeps_registered_slack() {
+    let registry = Registry::default();
+    let t0 = Instant::now();
+    let slack = 5 * MIN;
+    registry.register("t", 120 * MIN, default_stale_after(120 * MIN) + slack, t0);
+    registry.beat("t", 10 * MIN, t0, Utc::now());
+    let window = default_stale_after(10 * MIN) + slack;
+    assert_eq!(entry(&registry, "t", t0).stale_after_secs, window.as_secs());
+}
+
+#[test]
+fn set_interval_on_an_unregistered_task_is_a_no_op() {
+    let registry = Registry::default();
+    registry.set_interval("never_registered", MIN);
+    assert!(registry.snapshot_at(Instant::now()).is_empty());
+}
+
 #[test]
 fn mark_dead_on_an_unregistered_task_is_a_no_op() {
     let registry = Registry::default();

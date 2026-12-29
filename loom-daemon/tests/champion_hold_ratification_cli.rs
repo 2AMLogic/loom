@@ -177,6 +177,41 @@ esac
         assert!(stdout.contains(expected), "{stdout}");
     }
 
+    // With nothing naming the target, `gh` reads a fork's upstream: that
+    // repository's policy decides, not the fork checkout's.
+    let upstream = ["remote", "add", "upstream", "https://github.com/o/r.git"];
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(other.path())
+        .args(upstream)
+        .status()
+        .unwrap()
+        .success());
+    for (registered, code, expected) in [(true, 0, "action=hold"), (false, 3, "")] {
+        let roots = if registered {
+            vec![json!({"root": root})]
+        } else {
+            Vec::new()
+        };
+        std::fs::write(&registry, json!({"version": 1, "workspaces": roots}).to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+            .args(["champion-hold", "ratification", "--pr", "7"])
+            .current_dir(other.path())
+            .env("LOOM_GH_BIN", &gh)
+            .env("LOOM_CONFIG_DEFAULTS_FILE", "")
+            .env("LOOM_FORGE_TYPE", "github")
+            .env("LOOM_WORKSPACES_PATH", &registry)
+            .env_remove("LOOM_WORKSPACE")
+            .env_remove("LOOM_REPO")
+            .env_remove("GH_REPO")
+            .env("MOCK_REVIEWS", "[]")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(code), "{stdout}");
+        assert!(stdout.contains(expected), "{stdout}");
+    }
+
     // The fleet that may have added `loom:operator` is the target's, never
     // the invoking checkout's.
     let comment = json!([{

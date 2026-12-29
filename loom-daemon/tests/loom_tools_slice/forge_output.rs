@@ -60,6 +60,72 @@ esac"#,
     assert!(stdout.contains("not-protected-hold-stage"), "{stdout}");
 }
 
+/// #17858: an explicit proof against another repository reads that
+/// repository's review policy, and an unmanaged one is unread.
+#[test]
+fn protected_second_review_uses_the_target_repositorys_review_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let target = home.join("gadgets");
+    fs::create_dir_all(target.join(".loom")).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/gadgets.git",
+        ],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&target)
+            .args(args)
+            .status();
+        assert!(status.unwrap().success());
+    }
+    // App-only with one App is refused, so reaching it reads as unread.
+    let invalid = json!({"ratificationLane": {"reviewApps": {
+        "counts": "reviews",
+        "ee": {"accountId": 1, "endpoint": "https://app.example/reviews"},
+    }}});
+    fs::write(target.join(".loom/config.json"), invalid.to_string()).unwrap();
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/gadgets/issues/7/labels?per_page=100') echo '[{"name":"loom:pr"},{"name":"loom:blocked"}]'; exit 0 ;;
+    'api repos/acme/gadgets/pulls/7') echo '{"number":7,"state":"open","comments":0,"labels":[]}'; exit 0 ;;
+    'api repos/acme/gadgets/issues/7/comments') echo '[]'; exit 0 ;;
+esac"#,
+    );
+    let registry = home.join("workspaces.json");
+    for (roots, reason) in [
+        (json!([]), "not a repository this installation manages"),
+        (json!([{"root": target}]), "the key review history could not be read"),
+    ] {
+        fs::write(&registry, json!({"version": 1, "workspaces": roots}).to_string()).unwrap();
+        let mut cmd = base(DAEMON, home, &repo);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
+            .env("LOOM_WORKSPACES_PATH", &registry)
+            .args([
+                "forge",
+                "verdict-proof",
+                "7",
+                "--repo",
+                "acme/gadgets",
+                "--protected-second-review",
+                "--for-runtime",
+                "codex",
+            ]);
+        let out = run(cmd, None);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(reason), "{out:?}");
+    }
+}
+
 #[test]
 fn verdict_proof_requires_every_distinct_github_comment() {
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";

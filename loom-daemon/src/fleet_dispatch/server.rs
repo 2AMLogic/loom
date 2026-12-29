@@ -77,12 +77,15 @@ use super::proto::{
     FilingLockRequest, FilingLockResponse, FilingUnlockRequest, HeartbeatRequest,
     HeartbeatResponse, KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest,
     KeyMarksResponse, NextRequest, NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest,
-    ReleaseRequest, TokensRefreshRequest, TokensRefreshResponse, WritePermitRequest,
-    WritePermitResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH, HEARTBEAT_PATH,
-    KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH, PARK_ENDED_PATH, PATHS,
-    REFUSE_PATH, RELEASE_PATH, TOKENS_REFRESH_PATH, WRITE_PERMIT_PATH,
+    ReleaseRequest, RolePassDoneRequest, RolePassRequest, RolePassResponse, TokensRefreshRequest,
+    TokensRefreshResponse, WritePermitRequest, WritePermitResponse, CLAIM_PATH, FILING_LOCK_PATH,
+    FILING_UNLOCK_PATH, HEARTBEAT_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN,
+    NEXT_PATH, PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, ROLE_PASS_DONE_PATH,
+    ROLE_PASS_IN_FLIGHT, ROLE_PASS_PATH, ROLE_PASS_UNCHANGED, TOKENS_REFRESH_PATH,
+    WRITE_PERMIT_PATH,
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
+use super::role_pass::{BeginDecision, PassLedger, MAX_FIELD_LEN};
 use super::roster::{Roster, RosterSource};
 use super::table::{
     ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, RowState, Table,
@@ -206,6 +209,8 @@ pub struct Server<I: Identity> {
     table: Mutex<Table>,
     /// The fleet-wide issue-filing slot (#13918).
     filing: Mutex<FilingSlot>,
+    /// The fleet-wide Champion and Guide passes (#18026).
+    role_passes: Mutex<PassLedger>,
     queue: Mutex<Queue>,
     counters: Mutex<Counters>,
     seq: AtomicU64,
@@ -307,6 +312,7 @@ impl<I: Identity> Server<I> {
             roster: RwLock::new(Arc::new(roster)),
             table: Mutex::new(table),
             filing: Mutex::new(FilingSlot::new()),
+            role_passes: Mutex::new(PassLedger::new()),
             queue: Mutex::new(Queue::new(Duration::from_secs(DEFAULT_REFRESH_SECS))),
             counters: Mutex::new(Counters::default()),
             seq: AtomicU64::new(0),
@@ -944,6 +950,8 @@ impl<I: Identity> Server<I> {
                 .error(404, "the tokens-refresh route is served async (Server::tokens_refresh)")),
             KEY_MARKS_PATH => self.key_marks_report(host, body),
             KEY_MARKS_READ_PATH => self.key_marks_read(host, body),
+            ROLE_PASS_PATH => self.role_pass(host, body, &mut call),
+            ROLE_PASS_DONE_PATH => self.role_pass_done(host, body, &mut call),
             _ => Err(self.error(404, "not found")),
         };
         let reply = reply.unwrap_or_else(|e| e);
@@ -1442,6 +1450,74 @@ impl<I: Identity> Server<I> {
         }))
     }
 
+    /// `host` asks to make a role's pass of a queue (#18026). Soft state
+    /// like the filing slot, so not gated on the grace window.
+    fn role_pass(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: RolePassRequest = self.parse(host, body)?;
+        check_pass_fields(&[&req.repo, &req.role, &req.fingerprint])
+            .map_err(|m| self.error(400, m))?;
+        let decision = self.role_passes().begin(
+            self.clock.now(),
+            host,
+            &req.repo,
+            &req.role,
+            &req.fingerprint,
+        );
+        let (reason, held_by, retry_after_s) = match decision {
+            BeginDecision::Run => (None, None, None),
+            BeginDecision::Unchanged {
+                passed_by,
+                retry_after_s,
+            } => (Some(ROLE_PASS_UNCHANGED), Some(passed_by), Some(retry_after_s)),
+            BeginDecision::InFlight {
+                held_by,
+                retry_after_s,
+            } => (Some(ROLE_PASS_IN_FLIGHT), Some(held_by), Some(retry_after_s)),
+        };
+        call.result = if reason.is_some() {
+            "refused"
+        } else {
+            "granted"
+        };
+        call.reason = reason.map(str::to_string);
+        call.held_by.clone_from(&held_by);
+        call.retry_after_s = retry_after_s;
+        Ok(self.ok(&RolePassResponse {
+            server_epoch: self.epoch.clone(),
+            granted: reason.is_none(),
+            reason: reason.map(str::to_string),
+            held_by,
+            retry_after_s,
+        }))
+    }
+
+    /// `host`'s granted pass ended (#18026).
+    fn role_pass_done(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: RolePassDoneRequest = self.parse(host, body)?;
+        check_pass_fields(&[&req.repo, &req.role, &req.fingerprint])
+            .map_err(|m| self.error(400, m))?;
+        let known = self.role_passes().end(
+            self.clock.now(),
+            host,
+            &req.repo,
+            &req.role,
+            &req.fingerprint,
+            req.ok,
+        );
+        call.reason = Some(if req.ok { "passed" } else { "failed" }.to_string());
+        Ok(self.ok(&AckResponse {
+            server_epoch: self.epoch.clone(),
+            known,
+            park: false,
+        }))
+    }
+
+    fn role_passes(&self) -> std::sync::MutexGuard<'_, PassLedger> {
+        self.role_passes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A worker's park of an item ended, or it made none (#13919): forget the
     /// item's fast-fail streak and park order. An operator's clear also lifts
     /// the item's no-progress hold; a TTL expiry does not (#14047).
@@ -1763,6 +1839,17 @@ fn new_permit_id() -> String {
     format!("write-{}", uuid::Uuid::new_v4().simple())
 }
 
+/// A role pass's `repo`, `role` and `fingerprint`: non-empty and bounded.
+fn check_pass_fields(fields: &[&str]) -> Result<(), &'static str> {
+    if fields
+        .iter()
+        .any(|f| f.is_empty() || f.len() > MAX_FIELD_LEN)
+    {
+        return Err("repo, role and fingerprint must be 1 to 200 bytes");
+    }
+    Ok(())
+}
+
 /// A filing `holder` id: non-empty and bounded.
 fn check_holder(holder: &str) -> Result<(), &'static str> {
     if holder.is_empty() || holder.len() > MAX_HOLDER_LEN {
@@ -1807,7 +1894,9 @@ host_body!(
     TokensRefreshRequest,
     KeyMarksRequest,
     KeyMarksReadRequest,
-    WritePermitRequest
+    WritePermitRequest,
+    RolePassRequest,
+    RolePassDoneRequest
 );
 
 /// A parsed request head.

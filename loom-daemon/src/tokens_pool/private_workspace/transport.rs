@@ -120,6 +120,9 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         eprintln!("private session: {life}");
     }
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
+    // #18035: the step-end settings, resolved where the config tiers are.
+    args.env
+        .extend(crate::session_exec::seat_target::host_env(&root));
     args.child_env = auth.child_env();
     carry_standing_authorizations(&mut args, &root);
     carry_review_policy(&mut args, &root);

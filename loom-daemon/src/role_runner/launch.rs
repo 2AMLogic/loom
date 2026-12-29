@@ -465,6 +465,9 @@ pub(super) fn run_role_with_timeout(
     // pid is the group id.
     #[cfg(unix)]
     run_target.watch_process_group(pid);
+    // #18035: and its scratch dir. Declared before the residue teardown below,
+    // so this drops after it.
+    let _scratch = crate::run_target_dir::sweep_end::ScratchAtEnd::new(workspace_root, &item, pid);
     // #8555: hand this tick's metered backstop slot (the one `runtime_preflight`
     // took, carried here by value) to the child that will spend it. No-op when
     // no ceiling is configured or the tick did not fall through to a governed
@@ -721,7 +724,7 @@ pub(super) fn run_role_with_timeout(
                     );
                     // #11931: the agent never reached `lease pr release`; do
                     // it on its behalf, before any peer can take the PR.
-                    lease_reap.reap_with_daemon(crate::pr_lease_reap::REASON_TIMEOUT);
+                    lease_reap.reap_with_daemon(crate::pr_lease_reap::REASON_TIMEOUT, None);
                     // A load-saturated ceiling is `skipped_load`, not a failure.
                     if matches!(outcome, RoleTickOutcome::Failure(_)) {
                         hold.failure(failure_class::timed_out(timeout));

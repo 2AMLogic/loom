@@ -803,7 +803,8 @@ fn failed_before_launch(
         | RoleTickOutcome::NoTokenPool
         | RoleTickOutcome::PoolExhausted { .. }
         | RoleTickOutcome::ModelRuntimeMismatch(_)
-        | RoleTickOutcome::QueueEmpty => true,
+        | RoleTickOutcome::QueueEmpty
+        | RoleTickOutcome::QueueUnchanged(_) => true,
         // The runner also uses this channel for a launched version-roll stop
         // and for an unclassified failure without a launch span. Neither is
         // positive evidence that the invocation was refused before launch.

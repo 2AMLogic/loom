@@ -429,6 +429,9 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.step.outcome.agrees"
                     // #16720: the bounded gate a Champion stop named.
                     | "loom.step.outcome.gate"
+                    // #18035: what the step-end pass removed.
+                    | "loom.step.reclaimed.run_target_bytes"
+                    | "loom.step.reclaimed.scratch_bytes"
                     // #14898: the Judge verdict of record on the close, with
                     // its reason set and the head it was evaluated against.
                     | "loom.step.outcome.verdict"
