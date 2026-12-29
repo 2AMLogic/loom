@@ -339,12 +339,9 @@ pub fn diff_values(path: &str, current: &Value, wanted: &Value, out: &mut Vec<St
 }
 
 /// The bare dotted paths that differ between `current` (on disk) and
-/// `wanted` (rendered) — the path half of [`diff_values`]'s formatted lines,
-/// for a caller (`fleet-config render`'s live-reload classification, #9597)
-/// that needs to classify each change rather than print it. A separate walk
-/// rather than post-parsing `diff_values`'s output: the formatted lines
-/// truncate long values ([`brief`]), which would corrupt a path containing
-/// `": "` — this never touches formatting at all.
+/// `wanted` (rendered), for reload classification. An added or removed
+/// `forge` object is split by setting because its children have different
+/// reload policies.
 pub fn diff_paths(path: &str, current: &Value, wanted: &Value, out: &mut Vec<String>) {
     match (current, wanted) {
         (Value::Object(c), Value::Object(w)) => {
@@ -352,12 +349,12 @@ pub fn diff_paths(path: &str, current: &Value, wanted: &Value, out: &mut Vec<Str
                 let p = join(path, k);
                 match w.get(k) {
                     Some(wv) => diff_paths(&p, cv, wv, out),
-                    None => out.push(p),
+                    None => push_added_or_removed(p, cv, out),
                 }
             }
-            for (k, _) in w {
+            for (k, wv) in w {
                 if !c.contains_key(k) {
-                    out.push(join(path, k));
+                    push_added_or_removed(join(path, k), wv, out);
                 }
             }
         }
@@ -368,6 +365,16 @@ pub fn diff_paths(path: &str, current: &Value, wanted: &Value, out: &mut Vec<Str
             path.to_string()
         }),
     }
+}
+
+fn push_added_or_removed(path: String, value: &Value, out: &mut Vec<String>) {
+    if path == "forge" {
+        if let Some(settings) = value.as_object().filter(|obj| !obj.is_empty()) {
+            out.extend(settings.keys().map(|key| join(&path, key)));
+            return;
+        }
+    }
+    out.push(path);
 }
 
 /// [`diff_paths`] between `target`'s on-disk file and its rendered value —

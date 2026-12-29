@@ -61,6 +61,41 @@ fn live_only_change_is_no_demand() {
 }
 
 #[test]
+fn write_worker_changes_do_not_demand_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let enabled = json!({"forge": {"writeWorker": {"enabled": true}}});
+    for other in [
+        json!({"forge": {"writeWorker": {"enabled": false}}}),
+        json!({"forge": {}}),
+        json!({}),
+    ] {
+        for (before, after) in [(&other, &enabled), (&enabled, &other)] {
+            put(dir.path(), "defaults.json", before);
+            let boot = BootSnapshot::take(files(dir.path()));
+            put(dir.path(), "defaults.json", after);
+            assert_eq!(compare(&boot, None, Utc::now()), None, "{before} -> {after}");
+        }
+    }
+}
+
+#[test]
+fn gateway_changes_still_demand_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let after =
+        json!({"forge": {"gateway": {"region": "us-west-2"}, "writeWorker": {"enabled": true}}});
+    for (before, restart_path) in [
+        (json!({}), "forge.gateway"),
+        (json!({"forge": {"gateway": {"region": "us-east-1"}}}), "forge.gateway.region"),
+    ] {
+        put(dir.path(), "defaults.json", &before);
+        let boot = BootSnapshot::take(files(dir.path()));
+        put(dir.path(), "defaults.json", &after);
+        let demand = compare(&boot, None, Utc::now()).unwrap();
+        assert_eq!(demand.paths, [restart_path]);
+    }
+}
+
+#[test]
 fn change_then_revert_clears_the_demand() {
     let dir = tempfile::tempdir().unwrap();
     put(dir.path(), "defaults.json", &cfg(false, false));
