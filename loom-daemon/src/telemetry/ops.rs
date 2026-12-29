@@ -230,6 +230,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.forge.purpose",
     "loom.discovery.fallback_reason",
     "loom.dispatch.spawn_hold",
+    "loom.dispatch.dirty_seats_skipped",
     "loom.dispatch.phase.spawn_resolve_ms",
     "loom.dispatch.phase.spawn_claim_ms",
     "loom.dispatch.phase.spawn_launch_ms",

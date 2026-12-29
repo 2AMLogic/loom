@@ -1676,7 +1676,17 @@ pub fn session_recover(
             action
         };
         match docker::recover_target(&session, target, action, issue, branches, &paths, &auth) {
-            Ok(outcome) => clones.push(outcome),
+            Ok(outcome) => {
+                // #18060: a listing, or a recovery that found nothing to
+                // act on, leaves the clone as it was.
+                if !(outcome.published.is_empty()
+                    && outcome.discarded.is_empty()
+                    && outcome.removed_worktrees.is_empty())
+                {
+                    super::dirty_seats::forget(&dir, &target.repository);
+                }
+                clones.push(outcome);
+            }
             Err(failure) => {
                 if branch_action && !withhold_branch_actions && remaining.peek().is_some() {
                     // A capability reply proves identity checks, but a lost
@@ -2318,6 +2328,9 @@ fn seat_reclaim_one(
         ),
         state["Config"]["Image"].as_str(),
     );
+    if let Ok(outcome) = &outcome {
+        super::dirty_seats::maintained(&dir, outcome);
+    }
     if outcome.is_ok() && pacing.is_some_and(|m| recorded || m.window.is_some()) {
         let _ = super::seat_reclaim::record_turn(&dir, chrono::Utc::now());
     }

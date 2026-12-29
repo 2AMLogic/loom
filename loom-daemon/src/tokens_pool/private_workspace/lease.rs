@@ -118,6 +118,7 @@ impl Lease {
     }
 
     pub fn finish(&self) -> Result<()> {
+        dirty_seats::job_ended(&self.dir);
         // Retire the containment provenance with the job it belongs to, so a
         // finished lease can never leave a live-looking admission record.
         match std::fs::rename(self.dir.join(ADMISSION), self.dir.join("last-admission.json")) {

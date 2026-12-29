@@ -650,11 +650,26 @@ impl Selection {
         let mut tried = std::collections::BTreeSet::new();
         let mut passed_over: Vec<(String, SeatOutcome)> = Vec::new();
         let mut unreadable = 0;
+        // #18060: seats that refused this repository as dirty, set aside
+        // until no other seat is left.
+        let mut set_aside = std::collections::BTreeSet::new();
+        let mut retry_set_aside = false;
         // For the log only: the identity's URL never carries a credential.
         let repository = logical
             .as_deref()
             .and_then(|url| identify(url).ok())
             .map_or_else(|| "an unidentified repository".to_owned(), |id| id.url);
+        // Seats set aside and never tried are the ones this walk skipped.
+        let skipped = |set_aside: &std::collections::BTreeSet<String>,
+                       tried: &std::collections::BTreeSet<String>,
+                       winner: Option<&str>| {
+            let seats: Vec<&str> = set_aside
+                .iter()
+                .filter(|seat| !tried.contains(*seat) && winner != Some(seat.as_str()))
+                .map(String::as_str)
+                .collect();
+            super::dirty_seats::note_skips(&repository, &seats);
+        };
         loop {
             // A previous preparation establishes a match even if that
             // account disappears from a later selection snapshot. Unknown
@@ -662,7 +677,9 @@ impl Selection {
             let routing_miss = Cell::new(logical.is_some() && tried.is_empty());
             let host_mode = Cell::new(0);
             let account = codex_guard::select(root, model, role, |account| {
-                if tried.contains(&account.id.name) {
+                if tried.contains(&account.id.name)
+                    || (!retry_set_aside && set_aside.contains(&account.id.name))
+                {
                     return false;
                 }
                 let route = repository_route(&account.credential_reference, logical.as_deref());
@@ -679,6 +696,16 @@ impl Selection {
                 eligible == Some(true)
             });
             let account = match account {
+                // No other seat is left: the remembered ones are still tried,
+                // so a stale memory never parks a repository (#18060).
+                Err(error)
+                    if error.is::<super::super::health::NoHealthyAccountError>()
+                        && !retry_set_aside
+                        && !set_aside.is_empty() =>
+                {
+                    retry_set_aside = true;
+                    continue;
+                }
                 Err(error) if error.is::<super::super::health::NoHealthyAccountError>() => {
                     // A routing miss (no eligible seat serves this repository)
                     // is neither "busy" nor a failed proof, so it keeps its
@@ -729,10 +756,20 @@ impl Selection {
             // Checked only once another eligible seat is in hand, so a walk that
             // ran out of seats still reports an exhausted pool.
             if unreadable >= REPOSITORY_READ_FAILURES_MAX {
+                skipped(&set_aside, &tried, None);
                 return Err(unreadable_error(unreadable, &passed_over).into());
             }
             let AccountBinding::CodexHome { directory } = account.binding;
             let name = account.id.name;
+            if !retry_set_aside
+                && logical.as_deref().is_some_and(|logical| {
+                    state_dir(&directory)
+                        .is_ok_and(|dir| super::dirty_seats::remembered(&dir, logical))
+                })
+            {
+                set_aside.insert(name);
+                continue;
+            }
             let started = Instant::now();
             let prepared = prepare(name.clone(), directory);
             let took = started.elapsed();
@@ -741,6 +778,7 @@ impl Selection {
                     if let Some(line) = slow_preparation(&name, &repository, took) {
                         log::info!("{line}");
                     }
+                    skipped(&set_aside, &tried, Some(&name));
                     return Ok(Some(selection));
                 }
                 Err(error) if error.is::<super::AccountBusy>() => {
@@ -861,7 +899,14 @@ impl Selection {
         lease.begin(&job)?;
         docker::reclaim_legacy_uv_venv(&state, id)?;
         // The issue helper owns creation of its worktree/branch in the clone.
-        job.base_revision = docker::prepare_target(&config, root, &target, id, None)?;
+        job.base_revision =
+            docker::prepare_target(&config, root, &target, id, None).inspect_err(|error| {
+                // #18060: written under the lease this walk still holds.
+                if super::dirty_seats::is_dirty_refusal(error) {
+                    super::dirty_seats::remember(&dir, &target.repository);
+                }
+            })?;
+        super::dirty_seats::forget(&dir, &target.repository);
         docker::setup(&config)?;
         // Bind the verified control boundary to this account/container/lease
         // BEFORE any mutable work is admitted. Spawn rechecks the same identity.
