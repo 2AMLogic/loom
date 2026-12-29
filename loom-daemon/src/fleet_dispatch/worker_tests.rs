@@ -1963,9 +1963,10 @@ fn a_held_read_carries_the_captains_answer_and_nothing_else() {
     assert!(!held(dir.path(), 9).unwrap().is_free());
 
     // Not in fleet mode: no call at all.
+    let asked = free.requests_to(proto::HELD_PATH).len();
     enable(dir.path(), &free.url(), false);
     assert_eq!(held(dir.path(), 9), None);
-    assert!(free.requests_to(proto::HELD_PATH).is_empty());
+    assert_eq!(free.requests_to(proto::HELD_PATH).len(), asked);
 }
 
 /// #18047: a captain that cannot say — unreachable, from before the read

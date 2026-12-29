@@ -4323,7 +4323,7 @@ async fn held_reads_the_record_without_changing_it() {
 
     // Over the wire, asked by the other host.
     let (status, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 7})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 7})).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(
         answer,
@@ -4339,7 +4339,7 @@ async fn held_reads_the_record_without_changing_it() {
     );
     // A `claim_lost` hold: held, for no host.
     let (_, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 8})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 8})).await;
     assert_eq!(
         answer,
         json!({
@@ -4353,14 +4353,14 @@ async fn held_reads_the_record_without_changing_it() {
     );
     // Nobody holds it: an outright free, with no row fields at all.
     let (status, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 9})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 9})).await;
     assert_eq!(
         (status, answer),
         (200, json!({"server_epoch": "epoch-test", "held": false, "grace": false}))
     );
     // Another repo's item 7 is another item.
     let (_, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "other/r", "item": 7})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "other/r", "item": 7})).await;
     assert_eq!(answer["held"], json!(false));
 
     // The span carries the item and the read's result.
@@ -4382,7 +4382,7 @@ async fn held_reads_the_record_without_changing_it() {
     let (_, ack) = post(addr, RELEASE_PATH, &release).await;
     assert_eq!(ack["known"], json!(true));
     let (_, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 7})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 7})).await;
     assert_eq!(answer["held"], json!(false));
 }
 
@@ -4395,7 +4395,7 @@ async fn held_is_identity_checked_and_answers_during_grace() {
     let addr = listen(Arc::clone(&s)).await;
     // A body naming another host.
     let (status, reply) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 1})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 1})).await;
     assert_eq!(status, 403);
     assert_eq!(reply["server_epoch"], json!("epoch-test"));
     // Malformed, or no repository named.
@@ -4421,7 +4421,7 @@ async fn held_is_identity_checked_and_answers_during_grace() {
     let fresh = server(identity("node-a"), Arc::clone(&clock));
     let addr = listen(Arc::clone(&fresh)).await;
     let (status, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 5})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 5})).await;
     assert_eq!(
         (status, answer),
         (200, json!({"server_epoch": "epoch-test", "held": false, "grace": true}))
@@ -4429,13 +4429,13 @@ async fn held_is_identity_checked_and_answers_during_grace() {
     let live = json!([{"repo": "acme/w", "item": 5, "step": "judge", "assignment_id": "a-old"}]);
     assert_eq!(post(addr, HEARTBEAT_PATH, &hb_body(A, live, 3)).await.0, 200);
     let (_, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 5})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 5})).await;
     assert_eq!(answer["held"], json!(true));
     assert_eq!((answer["host"].as_str(), answer["state"].as_str()), (Some(A), Some("live")));
     assert_eq!(answer["grace"], json!(true), "B itself has not heartbeated");
     // Past the window: a free is final.
     clock.set(91);
     let (_, answer) =
-        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 6})).await;
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 6})).await;
     assert_eq!(answer, json!({"server_epoch": "epoch-test", "held": false, "grace": false}));
 }

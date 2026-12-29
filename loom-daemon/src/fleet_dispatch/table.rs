@@ -876,7 +876,8 @@ impl Table {
     /// that stands once expired rows are dropped, and whether the captain is
     /// still in its start-up grace window, when a [`None`] row may only mean
     /// a holder has not heartbeated yet. A reader's read: nothing is
-    /// granted, renewed or ended.
+    /// granted or renewed, and no row ends but by its own deadline, dropped
+    /// here as every call drops it.
     pub fn held(&mut self, now: Mono, repo: &str, item: u64) -> Held {
         self.expire(now);
         let row = self.rows.get(&(repo.to_string(), item)).cloned();
