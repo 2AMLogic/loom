@@ -65,12 +65,13 @@ pub(super) fn classify(
                 _ => CmdOutcome::Ran(out),
             }
         }
-        Ok(GhCompletion::Captured(Completion::TimedOut { stdout, .. })) => {
-            CmdOutcome::Unavailable(Unavailable::TimedOut {
-                after: timeout,
-                partial_stdout: stdout,
-            })
-        }
+        Ok(
+            GhCompletion::Captured(Completion::TimedOut { stdout, .. })
+            | GhCompletion::DeadlineCut { stdout, .. },
+        ) => CmdOutcome::Unavailable(Unavailable::TimedOut {
+            after: timeout,
+            partial_stdout: stdout,
+        }),
         // Unreachable for a captured contract; reported as "no answer" rather
         // than invented.
         Ok(GhCompletion::Passthrough(status)) => CmdOutcome::Unavailable(Unavailable::Collect(

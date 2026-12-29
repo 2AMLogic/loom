@@ -427,10 +427,15 @@ fn w3_refusal_recovery(
     assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
     assert!(host.resync_worktrees().is_empty());
 
+    let on_the_page =
+        |pass: &WorkspacePass| loom_ui::alerts(&host.memory.borrow(), pass, &|_, _| false).len();
+    assert_eq!(on_the_page(&pass), 0, "a new PR is waiting for its review");
+
     // Past the backoff the open PR is still the answer: neither the branch
-    // head nor the PR changes.
+    // head nor the PR changes. It is late now, so the Alerts page has it.
     host.now.set(t0() + ChronoDuration::hours(7));
     let again = host.pass_with(Mode::Write, &|| Ok(()), floor);
+    assert_eq!(on_the_page(&again), 1, "still open at the next attempt");
     assert!(reason(only(&again)).contains("resync pull request open: #1 "), "{again:?}");
     assert_eq!(fx.forge.pulls.borrow().len(), 1, "still one PR");
     assert_eq!(origin_branch(&fx, &branch).as_deref(), Some(pushed.as_str()));
@@ -800,7 +805,9 @@ fn only_a_finished_install_ends_a_stranded_alert() {
         let host = Host::new(&fx, "host-a");
         let first = host.pass();
         let stranded = |pass: &WorkspacePass| {
-            let open = loom_ui::alerts(&host.memory.borrow(), pass, &|_, _| false);
+            // As if an earlier process had raised it: what ends it is under test.
+            let held = |rule: &str, _: &str| rule == "resync.branch-protection";
+            let open = loom_ui::alerts(&host.memory.borrow(), pass, &held);
             assert!(open.iter().all(|a| a.rule == "resync.branch-protection"), "{name}: {open:?}");
             assert!(open.iter().all(|a| a.severity == Severity::Critical), "{name}: {open:?}");
             !open.is_empty()

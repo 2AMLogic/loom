@@ -319,6 +319,11 @@ pub enum GhCompletion {
     /// was involved. Classified as
     /// [`crate::cmd_out::Unavailable::DeadlineReached`].
     DeadlineReached,
+    /// Sent, then killed at the work-finder tick's deadline, which had cut
+    /// its timeout short (#18027). "No answer" like a timeout, but it says
+    /// nothing about who was asked, so it is never a gateway fault. Carries
+    /// what [`Completion::TimedOut`] would have.
+    DeadlineCut { stdout: Vec<u8>, stderr: Vec<u8> },
     /// Not run (#17578): a content-creating write whose permit the captain
     /// said to wait for. No request was sent. Classified as
     /// [`crate::cmd_out::Unavailable::WriteDeferred`].
@@ -1233,13 +1238,8 @@ impl GhInvocation {
         if let (OutputContract::Captured { timeout }, Some(endpoint)) =
             (self.contract, paged::plan(&self))
         {
-            let run_page = |page: GhInvocation| match page.execute_once(program, source)? {
-                GhCompletion::Captured(completion) => Ok(completion),
-                _ => Err(ExecError::Collect(std::io::Error::other(
-                    "a captured page did not capture",
-                ))),
-            };
-            return paged::walk(&self, endpoint, timeout, run_page).map(GhCompletion::Captured);
+            let run_page = |page: GhInvocation| page.execute_once(program, source);
+            return paged::walk_completion(&self, endpoint, timeout, run_page);
         }
         self.execute_once(program, source)
     }
@@ -1251,11 +1251,15 @@ impl GhInvocation {
         source: GhBinSource,
     ) -> Result<GhCompletion, ExecError> {
         // #12074: a read inside a tick deadline gets only the time left.
+        let mut clamped = false;
         if let (AccessIntent::Read, OutputContract::Captured { timeout }) =
             (self.intent, self.contract)
         {
             match read_deadline::clamp(timeout) {
-                Some(timeout) => self.contract = OutputContract::Captured { timeout },
+                Some(left) => {
+                    clamped = left < timeout;
+                    self.contract = OutputContract::Captured { timeout: left };
+                }
                 None => return Ok(self.deadline_shed()),
             }
         }
@@ -1269,7 +1273,13 @@ impl GhInvocation {
                     Stdio::null()
                 });
                 let result = proc_exec::run_bounded(cmd, timeout);
-                let (outcome, code) = telemetry::classify_captured(&result);
+                let (mut outcome, code) = telemetry::classify_captured(&result);
+                // #18027: a clamped read that ran out of time ran out of the
+                // tick's, not its own.
+                let cut = clamped && outcome == telemetry::Outcome::Timeout;
+                if cut {
+                    outcome = telemetry::Outcome::Deadline;
+                }
                 let captured = match &result {
                     Ok(Completion::Exited(out)) => Some((&out.stdout[..], &out.stderr[..])),
                     Ok(Completion::TimedOut { stdout, stderr }) => Some((&stdout[..], &stderr[..])),
@@ -1280,7 +1290,12 @@ impl GhInvocation {
                 if let Ok(Completion::Exited(out)) = &result {
                     crate::forge_gateway::outage::note_attempt(self.config_dir.as_deref(), out);
                 }
-                result.map(GhCompletion::Captured)
+                result.map(|completion| match completion {
+                    Completion::TimedOut { stdout, stderr } if cut => {
+                        GhCompletion::DeadlineCut { stdout, stderr }
+                    }
+                    completion => GhCompletion::Captured(completion),
+                })
             }
             OutputContract::Passthrough => {
                 cmd.stdin(Stdio::inherit())
@@ -1328,6 +1343,10 @@ pub(crate) mod test_support;
 #[cfg(test)]
 #[path = "write_permit_gate_tests.rs"]
 mod write_permit_gate_tests;
+
+#[cfg(test)]
+#[path = "deadline_cut_tests.rs"]
+mod deadline_cut_tests;
 
 #[cfg(test)]
 #[path = "w4c_sites_tests.rs"]

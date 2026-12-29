@@ -2062,11 +2062,17 @@ fn prepare_worker<'a>(
     }
     // Preserve #8077 isolation defaults without repointing live IPC/token paths.
     if nonempty_env("LOOM_DAEMON_LOG").is_none() {
+        // The host's base, never a step's scratch (#18035).
         command.env(
             "LOOM_DAEMON_LOG",
-            std::env::temp_dir()
+            crate::forge_etag_store::host_tmp_base()
                 .join(format!("loom-worker-isolation-{}/daemon.log", std::process::id())),
         );
+    }
+    // #18035: a host-native run's own TMPDIR, removed when the run ends. A
+    // contained re-exec keeps the container's, and replay its sealed one.
+    if replay_proof.is_none() && nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_none() {
+        crate::step_scratch::apply(&mut command, root, log.as_mut());
     }
     if nonempty_env("LOOM_TEST_ALLOW_SYSTEMD").is_none() {
         command.env("LOOM_TEST_ALLOW_SYSTEMD", "0");

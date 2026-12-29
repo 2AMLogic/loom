@@ -353,7 +353,9 @@ pub fn admission_attributes(outcome: &crate::role_runner::RoleTickOutcome) -> Tr
     let (result, _) = crate::role_tick_telemetry::classify(outcome);
     insert_worked(&mut attrs, Some(result.spawned()));
     match outcome {
-        RoleTickOutcome::Success | RoleTickOutcome::QueueEmpty => {}
+        RoleTickOutcome::Success
+        | RoleTickOutcome::QueueEmpty
+        | RoleTickOutcome::QueueUnchanged(_) => {}
         // #10455: a container-down refusal is its own cause, not a bare failure.
         RoleTickOutcome::Failure(reason)
             if crate::role_tick_telemetry::is_session_down_reason(reason) =>

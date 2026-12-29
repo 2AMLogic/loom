@@ -436,3 +436,63 @@ fn the_only_reader_refusing_the_repo_is_a_shed_not_an_absent() {
         assert_eq!(calls(&log), [refusing, refusing], "{refusing}: writer stub NOT invoked");
     }
 }
+
+/// #18027: on this path too, only a read that used its own full timeout
+/// counts against the gateway; one the tick deadline cut off (or left unsent)
+/// neither counts nor resets, and is not rerun.
+#[test]
+fn a_listing_cut_off_by_the_tick_deadline_is_not_a_gateway_fault() {
+    use crate::forge_gateway::{outage, GATEWAY_APP_ID};
+    use crate::gh_invocation::read_deadline;
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = tmp.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let short = Duration::from_millis(700);
+
+    // One gateway read; how often the router was asked (2 = rerun).
+    let read = |timeout: Duration, deadline: Option<Instant>| {
+        let _scope = deadline.map(read_deadline::enter);
+        let asked = Cell::new(0);
+        let route = |_: &RouteRequest<'_>| {
+            asked.set(asked.get() + 1);
+            if asked.get() > 1 {
+                return budget();
+            }
+            RouteDecision::Reader {
+                dir: tmp.path().join("gateway"),
+                app_id: GATEWAY_APP_ID.to_string(),
+                placement: Placement::Home,
+            }
+        };
+        let site = site(ReadClass::Gate).within(Some(timeout));
+        let r = fetch_conditional_via(site, &gh, None, &target(), URL, None, &route);
+        (r.map(|x| x.0).unwrap_err(), asked.get())
+    };
+    let full = || read(short, None);
+    let clamped = || read(Duration::from_secs(60), Some(Instant::now() + short));
+    let unsent =
+        || read(Duration::from_secs(60), Instant::now().checked_sub(Duration::from_secs(1)));
+    let withdrawn = || !outage::take_test_outages().is_empty();
+    outage::note_answered();
+    let _ = outage::take_test_outages();
+
+    for n in 0..=outage::RERUNS_BEFORE_WITHDRAW {
+        let (err, asked) = clamped();
+        assert!(err.downcast_ref::<TickDeadlineReached>().is_some(), "{n}: {err:#}");
+        assert_eq!(asked, 1, "{n}: not rerun");
+    }
+    assert!(!withdrawn(), "clamped reads alone never withdraw");
+
+    for _ in 1..outage::RERUNS_BEFORE_WITHDRAW {
+        let (_, asked) = full();
+        assert_eq!(asked, 2, "a full-length timeout is rerun");
+    }
+    let _ = clamped();
+    let _ = unsent();
+    assert!(!withdrawn(), "neither counts");
+    let _ = full();
+    assert!(withdrawn(), "nor resets: the third full-length timeout withdraws");
+}

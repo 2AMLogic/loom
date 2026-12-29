@@ -39,6 +39,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::agent_skills::{is_generated, MarkerSite};
 use crate::init::hook_wiring::Wiring;
 use crate::init::payload::surfaces::retired_targets;
 
@@ -1673,7 +1674,8 @@ fn mode_only_matches(
 }
 
 /// `retire_agent_skills` does nothing unless the source set holds at least
-/// one readable `loom-*/SKILL.md` carrying [`crate::agent_skills::MARKER`].
+/// one readable `loom-*/SKILL.md` proven generated
+/// ([`crate::agent_skills::is_generated`]).
 fn release_ships_marked_skill(src: &dyn Source, tag: &str) -> Result<(), String> {
     let kids = src
         .upstream_children(Kind::Loom, SKILLS_UPSTREAM, tag)
@@ -1681,7 +1683,7 @@ fn release_ships_marked_skill(src: &dyn Source, tag: &str) -> Result<(), String>
     for name in kids.iter().filter(|n| n.starts_with("loom-")) {
         let path = format!("{SKILLS_UPSTREAM}/{name}/SKILL.md");
         if let Ok(Some(text)) = src.upstream_text(Kind::Loom, &path, tag) {
-            if text.contains(crate::agent_skills::MARKER) {
+            if is_generated(&text, MarkerSite::SkillMd) {
                 return Ok(());
             }
         }
@@ -1745,18 +1747,25 @@ fn base_holds_regular_file(src: &dyn Source, path: &str, base: &str) -> Result<(
     }
 }
 
-/// The file at `path` in the PR base carries [`crate::agent_skills::MARKER`]:
-/// Loom generated it, and the consumer never detached it.
-fn base_file_carries_marker(src: &dyn Source, path: &str, base: &str) -> Result<(), String> {
+/// The file at `path` in the PR base carries [`crate::agent_skills::MARKER`]
+/// where the generator writes it (`site`): Loom generated it, and the consumer
+/// never detached it. A file that only quotes the marker is the consumer's,
+/// and the installer keeps it (#17962).
+fn base_file_is_generated(
+    src: &dyn Source,
+    path: &str,
+    base: &str,
+    site: MarkerSite,
+) -> Result<(), String> {
     let Some(text) = src
         .repo_text(path, base)
         .map_err(|e| format!("{path} unreadable at the PR base: {e}"))?
     else {
         return Err(format!("{path} is removed but absent at the PR base"));
     };
-    if !text.contains(crate::agent_skills::MARKER) {
+    if !is_generated(&text, site) {
         return Err(format!(
-            "{path} is removed but the PR base copy carries no {} marker",
+            "{path} is removed but the PR base copy has no {} line where the generator writes it",
             crate::agent_skills::MARKER
         ));
     }
@@ -1815,8 +1824,8 @@ fn generated_skill_page(installed: &str) -> Option<(String, String)> {
 ///   not;
 /// - the PR base held a regular file ([`REGULAR`], with no symlinked ancestor
 ///   directory) at `f.filename`;
-/// - that base file carries [`crate::agent_skills::MARKER`], proving Loom
-///   generated it and the consumer never detached it.
+/// - that base file carries [`crate::agent_skills::MARKER`] as a whole line
+///   where the generator writes it (#17962), proving Loom generated it and the consumer never detached it.
 ///
 /// A pin (including `agents-skills/loom-<name>/SKILL.md`) is checked before
 /// this, and a merge-gate path never reaches it.
@@ -1840,7 +1849,7 @@ fn retired_skill_removal(
         return Err(format!("{} is removed but {skill_dir} still exists at {tag}", f.filename));
     }
     base_holds_regular_file(src, &f.filename, base)?;
-    base_file_carries_marker(src, &f.filename, base)
+    base_file_is_generated(src, &f.filename, base, MarkerSite::SkillMd)
 }
 
 /// A release retires a page only through an installer that makes that
@@ -1878,8 +1887,8 @@ pub(crate) fn release_retires_pages_in(script: &str) -> bool {
 /// - the PR base held a regular file at `f.filename` ([`REGULAR`], reached
 ///   through tree entries alone, so never under a symlinked directory — the
 ///   one case `find` steps over);
-/// - that base file carries [`crate::agent_skills::MARKER`], proving Loom
-///   generated it and the consumer never detached it;
+/// - that base file carries [`crate::agent_skills::MARKER`] as a whole line
+///   where the generator writes it (#17962), proving Loom generated it and the consumer never detached it;
 /// - the skill's own `SKILL.md` (`skill_md`) in the PR base is a regular
 ///   file or absent. A directory there makes the skill the workspace's in
 ///   both installers, a symlink in the native one (`not_a_file`); the shell
@@ -1927,7 +1936,7 @@ fn retired_page_removal(
         Err(e) => return Err(format!("{skill_md} unreadable at the PR base: {e}")),
     }
     base_holds_regular_file(src, &f.filename, base)?;
-    base_file_carries_marker(src, &f.filename, base)
+    base_file_is_generated(src, &f.filename, base, MarkerSite::Page)
 }
 
 /// How the daemon's attempt to land its own resync PR ended.
