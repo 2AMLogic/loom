@@ -116,22 +116,60 @@ jobs:
       # build input it saw change was not identified. Every other step
       # therefore sits between the build and the full run, where each finds
       # the binaries fresh.
+      #
+      # #18068: the same shutdown came back after #17816. The scheduled run
+      # of 12-29 (job 162620342697) was killed 9m45s into this one build --
+      # exit 143, no compiler diagnostic, every later step skipped -- after
+      # its readings fell from 13.9 GB available to 1.0 GB, and the 12-28 run
+      # that passed dipped to 0.8 GB in the same step. That fits memory
+      # exhaustion on the image's ~16 GB RAM and 3 GB swap (#17915), which no
+      # build flag lowers (#17913): the one rustc building the `loom-daemon`
+      # lib-test target needs about 15 GB on its own. The headroom comes from
+      # the machine instead, the swap file below.
+      #
+      # Best effort, exactly as in ci.yml's `backend-tests`: a runner image
+      # that refuses the swap file must not fail the nightly over a
+      # mitigation. The step warns and continues, and the build's first
+      # `headroom` line shows the swap the compile actually had.
+      - name: Add swap headroom for the test-binary compile (#18068)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          swapfile=/swapfile-loom
+          before_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          if swap_err="$({
+            sudo -n fallocate -l 16G "$swapfile" &&
+              sudo -n chmod 600 "$swapfile" &&
+              sudo -n mkswap "$swapfile" > /dev/null &&
+              sudo -n swapon "$swapfile"
+          } 2>&1)"; then
+            echo "swap: $(swapon --show=NAME,SIZE --noheadings | tr -s ' ' | tr '\n' ';')"
+          else
+            echo "::warning::could not add ${swapfile} (${swap_err//$'\n'/; }) -- the test-binary compile runs on the image's swap only (#18068)"
+            sudo -n rm -f "$swapfile" || true
+          fi
+          after_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          echo "swap_total_mb: before=$((before_kb / 1024)) after=$((after_kb / 1024))"
       - name: Build every test binary, --all-features
         if: ${{ !cancelled() }}
         # The headroom lines are what the next shutdown leaves behind: one
-        # before the build, one every 30 seconds during it, one after.
+        # before the build, one every 10 seconds during it, one after. Swap
+        # and the kernel's cumulative OOM-kill count are in every line
+        # (#18068): the 12-29 kill was blamed on memory without either.
         run: |
           set -euo pipefail
           headroom() {
-            local disk mem
+            local disk mem swap oom
             disk="$(df -P -h "$PWD" | awk 'NR==2 { print $4 " free of " $2 " on " $6 " (" $5 " used)" }' || true)"
             mem="$(awk '/^MemAvailable:/ { printf "%.1f GB", $2 / 1048576 }' /proc/meminfo || true)"
-            echo "headroom ($1): disk ${disk:-unavailable}, memory available ${mem:-unavailable}"
+            swap="$(awk '/^SwapTotal:/ { t = $2 } /^SwapFree:/ { f = $2 } END { if (t == "" || f == "") exit 1; printf "%.1f GB used of %.1f GB", (t - f) / 1048576, t / 1048576 }' /proc/meminfo || true)"
+            oom="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat || true)"
+            echo "headroom ($1): disk ${disk:-unavailable}, memory available ${mem:-unavailable}, swap ${swap:-unavailable}, oom_kill ${oom:-unavailable}"
           }
           headroom "before the build"
           # The sampler's sleep writes nothing to the log, so a sleep left
           # behind by the kill below never holds the step's output open.
-          (while sleep 30 >/dev/null 2>&1; do headroom "during"; done) &
+          (while sleep 10 >/dev/null 2>&1; do headroom "during"; done) &
           sampler="$!"
           trap 'kill "$sampler" 2>/dev/null || true; headroom "after"' EXIT
           cargo nextest run --workspace --all-features --profile ci --no-run

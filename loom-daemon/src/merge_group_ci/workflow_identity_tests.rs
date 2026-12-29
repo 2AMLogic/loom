@@ -557,3 +557,153 @@ fn unit_test_compile_readings_keep_a_full_disk_apart_from_a_failed_read() {
     let failed = log_of("exit 1");
     assert!(failed.contains("min_disk_free_mb=50 "), "{failed}");
 }
+
+/// #18068. The nightly `full-suite` compile was shut down again after #17816
+/// (exit 143, no compiler diagnostic, 1.0 GB of RAM left on the readings; the
+/// green run the night before dipped to 0.8 GB), and unlike `ci.yml` the job
+/// added no swap. The swap headroom is added by the step directly before the
+/// build, every reading names swap and the kernel's OOM-kill count beside
+/// memory and disk, and the build stays the gate: no `continue-on-error` or
+/// retry can turn a compile error into a pass, and nothing restores a cache.
+#[test]
+fn daily_full_suite_build_has_swap_headroom_and_logs_swap_and_oom_kills() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let daily =
+        yaml::parse(&std::fs::read_to_string(root.join(".github/workflows/ci-daily.yml")).unwrap())
+            .unwrap();
+    let steps = at(&daily, &["jobs", "full-suite", "steps"]).items();
+    let index = |name: &str| {
+        steps
+            .iter()
+            .position(|step| step.get("name").and_then(Node::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("full-suite: no step named {name}"))
+    };
+    const BUILD: &str = "Build every test binary, --all-features";
+    const SWAP: &str = "Add swap headroom for the test-binary compile (#18068)";
+    assert_eq!(
+        index(SWAP) + 1,
+        index(BUILD),
+        "the swap headroom step runs directly before the build"
+    );
+
+    for name in [SWAP, BUILD] {
+        let step = &steps[index(name)];
+        for key in ["continue-on-error", "retry"] {
+            assert!(
+                step.get(key).is_none(),
+                "`{key}` on `{name}` could turn a compile error into a pass"
+            );
+        }
+    }
+    let run = |name: &str| {
+        steps[index(name)]
+            .get("run")
+            .and_then(Node::as_str)
+            .unwrap_or_else(|| panic!("full-suite: `{name}` has no run block"))
+    };
+    for needle in [
+        "/^MemAvailable:/",
+        "/^SwapTotal:/",
+        "/^SwapFree:/",
+        "oom_kill",
+    ] {
+        assert!(run(BUILD).contains(needle), "the build's readings lack `{needle}`");
+    }
+    assert!(
+        run(SWAP).contains("::warning::"),
+        "a refused swap file warns instead of failing the nightly"
+    );
+    let last = run(BUILD).lines().map(str::trim).next_back().unwrap();
+    assert_eq!(
+        last, "cargo nextest run --workspace --all-features --profile ci --no-run",
+        "the compile is the step's last command, unpartitioned, so its exit status is the step's"
+    );
+    assert!(
+        steps.iter().all(|step| {
+            !step
+                .get("uses")
+                .and_then(Node::as_str)
+                .is_some_and(|uses| uses.contains("rust-cache"))
+        }),
+        "the build must still start from scratch"
+    );
+}
+
+/// #18068. Runs the two steps' own scripts the way Actions runs them
+/// (`bash -e`) with `cargo`, `sleep`, `sudo` and `swapon` stubbed: a compile
+/// error stays the step's exit status with the readings in the log, and a
+/// refused swap file leaves the step green. The readings come from `/proc`,
+/// hence Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn daily_full_suite_scripts_keep_the_gate_and_tolerate_a_refused_swap_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let daily =
+        yaml::parse(&std::fs::read_to_string(root.join(".github/workflows/ci-daily.yml")).unwrap())
+            .unwrap();
+    let step = |name: &str| {
+        at(&daily, &["jobs", "full-suite", "steps"])
+            .items()
+            .iter()
+            .find(|step| step.get("name").and_then(Node::as_str) == Some(name))
+            .and_then(|step| step.get("run"))
+            .and_then(Node::as_str)
+            .unwrap_or_else(|| panic!("full-suite: no run block for {name}"))
+            .to_owned()
+    };
+    let run_with = |script: &str, stubs: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in stubs {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::process::Command::new("bash")
+            .args(["-e", "-c", script])
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap()))
+            .output()
+            .unwrap()
+    };
+
+    let build = run_with(
+        &step("Build every test binary, --all-features"),
+        &[
+            ("sleep", "exec /bin/sleep 0.05"),
+            ("cargo", "echo cargo-done\nexit 101"),
+        ],
+    );
+    let log = String::from_utf8(build.stdout).unwrap();
+    assert_eq!(build.status.code(), Some(101), "the compile's status is the step's");
+    let (before_exit, _) = log.split_once("cargo-done").expect("cargo ran");
+    for when in ["before the build", "during"] {
+        let line = before_exit
+            .lines()
+            .find(|line| line.contains(&format!("headroom ({when})")))
+            .unwrap_or_else(|| panic!("no `{when}` reading: {log}"));
+        for needle in ["memory available ", "swap ", " GB used of ", "oom_kill "] {
+            assert!(line.contains(needle), "the `{when}` reading lacks `{needle}`: {line}");
+        }
+    }
+
+    let refused = run_with(
+        &step("Add swap headroom for the test-binary compile (#18068)"),
+        &[("sudo", "echo 'sudo: a password is required' >&2\nexit 1")],
+    );
+    let refused_log = String::from_utf8(refused.stdout).unwrap();
+    assert_eq!(refused.status.code(), Some(0), "{refused_log}");
+    assert!(
+        refused_log.contains("::warning::could not add /swapfile-loom"),
+        "a refused swap file must warn: {refused_log}"
+    );
+    assert!(
+        refused_log.contains("swap_total_mb: before="),
+        "the step shows the swap the compile actually had: {refused_log}"
+    );
+}
