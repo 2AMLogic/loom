@@ -615,6 +615,23 @@ eq "0c (open containment child #103): 0a classified it open-containment" \
     "$(outcome open-containment)" "open-containment"
 eq "0c (open containment child #103): produces zero writes" "$(writes open-containment)" "0"
 
+# The phase and sub-issues reads saw local child #60 closed. The subsequent
+# title/body search saw the same child open.
+reopened_child=(EMPTY_CONTAINMENT=1 NATIVE_REPLY=same-closed
+    PHASE_FIXTURE="$TMP/one-closed-phase.json" WEAK_FIXTURE="$TMP/local-mention.json")
+run_step0c reopened-child "${reopened_child[@]}"
+eq "0a: a reopened containment child routes to open-containment" \
+    "$(outcome reopened-child)" "open-containment"
+eq "0c: a reopened containment child prevents the epic close" \
+    "$(cat "$TMP/writes-reopened-child.log")" ""
+eq "the reopened child counts once as strong-open" \
+    "$(run_weak "${reopened_child[@]}")" "0 0 1 0 yes phase-marker,sub-issues|"
+eq "Step 2 keeps the dependent blocked on the reopened child" \
+    "$(classify "${reopened_child[@]}")" "blocked-in-progress"
+eq "Step 2 releases when only an unrelated weak reference is open" \
+    "$(classify EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json" WEAK_FIXTURE="$TMP/only-weak-open.json")" \
+    "epic-complete-unpromoted"
+
 # Case H: STEP0A_OUTCOME unset — 0a's block did not run in this shell. Fail
 # closed: no writes, whatever the counts say.
 run_step0c unset-all-zero EMPTY_CONTAINMENT=1 SKIP_STEP0A=1

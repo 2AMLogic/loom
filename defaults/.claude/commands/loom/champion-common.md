@@ -371,21 +371,19 @@ discover_epic_children() {
     || { d='[]'; EPIC_CHILD_DISCOVERY_COMPLETE=no; }
   page_full "$d" 200 && EPIC_CHILD_DISCOVERY_COMPLETE=no
 
-  # Only native children can be cross-repo. Group by repo and number;
-  # an OPEN observation wins over a stale CLOSED one.
-  local strong weak
-  strong=$(jq -s --arg repo "$repo" --argjson n "$num" '
+  # Containment establishes membership. Any OPEN observation of that same
+  # issue wins, including a reopen seen only by the local reference search.
+  local children strong weak
+  children=$(jq -cs --arg repo "$repo" --argjson n "$num" --slurpfile mentions <(printf '%s' "$d") '
     ($repo | ascii_downcase) as $local
-    | add | map(.repo = ((.repo // $local) | ascii_downcase))
+    | (add | map(.strong = true)) + $mentions[0]
+    | map(.repo = ((.repo // $local) | ascii_downcase))
     | map(select(.repo != $local or .number != $n))
     | group_by(.repo, .number)
-    | map(max_by(.state == "OPEN"))' \
+    | map({number: .[0].number, strong: any(.strong), state: max_by(.state == "OPEN").state})' \
     <(printf '%s' "$a") <(printf '%s' "$b") <(printf '%s' "$c") <(printf '%s' "$e"))
-  # Weak search is local. Exclude the epic and local containment children.
-  weak=$(jq -s --arg repo "$repo" --argjson n "$num" '
-    (.[0] | map(select(.repo == ($repo | ascii_downcase)) | .number)) as $s
-    | .[1] | map(select(.number != $n and (.number | IN($s[]) | not))) | unique_by(.number)' \
-    <(printf '%s' "$strong") <(printf '%s' "$d"))
+  strong=$(jq -c 'map(select(.strong))' <<<"$children")
+  weak=$(jq -c 'map(select(.strong | not))' <<<"$children")
 
   EPIC_CHILD_STRONG_OPEN=$(printf '%s' "$strong" | jq '[.[] | select(.state=="OPEN")] | length')
   EPIC_CHILD_STRONG_CLOSED=$(printf '%s' "$strong" | jq '[.[] | select(.state=="CLOSED")] | length')
