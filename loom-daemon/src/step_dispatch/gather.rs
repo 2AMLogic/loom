@@ -416,13 +416,13 @@ pub fn trusted_declarations(
             );
             policy.trusts(&author)
         })
-        .filter_map(|r| {
+        .map(|r| {
             // An omitted body is not an empty one: it defers the item.
             let declaration = match r.body.as_deref() {
                 Some(body) => step_item::declared_capability_set(body),
                 None => unread_declaration(),
             };
-            Some((r.number, declaration))
+            (r.number, declaration)
         })
         .collect()
 }

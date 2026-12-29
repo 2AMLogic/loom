@@ -2667,7 +2667,11 @@ fn the_step_gather_lifts_a_landed_cooldown_on_a_reopened_issue() {
         root,
         r#"{"champion":{"mergeMode":"direct"},"autonomous":{"workFinder":{"landedPrefilter":true}}}"#,
     );
-    let issue = |n: u64| json!({"number": n, "state": "open", "labels": [{"name": "loom:issue"}]});
+    // A trusted empty body: these issues declare no capability (#17963).
+    let issue = |n: u64| {
+        json!({"number": n, "state": "open", "labels": [{"name": "loom:issue"}],
+               "body": "", "author_association": "OWNER"})
+    };
     fs::write(root.join("issues"), json!([issue(5), issue(6), issue(7)]).to_string()).unwrap();
     fs::write(root.join("pulls"), "[]").unwrap();
     // The closes-graph answers: #5's merge predates its reopen (not landed),

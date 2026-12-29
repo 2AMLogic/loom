@@ -690,6 +690,7 @@ fn a_shorter_worklist_bound_holds_builders_while_the_issue_remains_visible() {
         "watermark": {"known": true, "repo": slug, "served_at": now(),
             "last_reconciled_at": "2026-10-16T11:55:00Z"},
         "items": [{"number": 7, "type": "issue", "state": "open", "labels": ["loom:issue"],
+            "body": "", "author": "alice", "author_association": "MEMBER",
             "labels_at": {"loom:issue": "2026-10-16T11:00:00Z"}}]
     }}})
     .to_string();

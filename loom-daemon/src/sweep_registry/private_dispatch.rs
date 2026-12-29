@@ -180,12 +180,18 @@ impl SweepRegistry {
         if policy.trusts_json(&row) {
             return Some(body.to_owned());
         }
-        let comments = records::fetch_trusted_comments(
-            &format!("{owner}/{repo}"),
-            &issue.to_string(),
-            &self.config.workspace_root,
-            false,
-        )?;
+        // The same `gh` as the body read. No trusted comment declares nothing;
+        // only a failed or unparsable listing is unknown.
+        let cmd = self
+            .gh_inv("guard.issue_declaration_comments", AccessIntent::Read, &gh)
+            .arg("api")
+            .arg(format!("repos/{owner}/{repo}/issues/{issue}/comments"))
+            .arg("--paginate");
+        let output = self.run_counted(cmd).ok()??;
+        if !output.status.success() {
+            return None;
+        }
+        let comments = policy.trusted_listing(&output.stdout)?;
         Some(crate::capability::comment_declarations(&records::bodies(&comments)))
     }
 

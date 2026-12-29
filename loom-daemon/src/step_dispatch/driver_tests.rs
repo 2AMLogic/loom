@@ -482,6 +482,8 @@ fn fixture_capacity_registry(root: &std::path::Path, repo: &str) -> SweepRegistr
     let issues = serde_json::json!([row[0], {
         "number": 8,
         "state": "open",
+        "body": "",
+        "author_association": "OWNER",
         "labels": [{"name": "loom:issue"}]
     }]);
     std::fs::write(
