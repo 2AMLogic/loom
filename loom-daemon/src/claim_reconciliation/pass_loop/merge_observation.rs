@@ -1542,6 +1542,7 @@ fn hold_for_unverified_ac(
         .lines()
         .filter_map(|l| {
             let (phrase, text) = l.split_once('\t')?;
+            let text = ac_route::inert(text);
             Some(format!("> - [ ] {text}\n>\n>   _(matched: `{phrase}`)_\n"))
         })
         .collect::<String>();

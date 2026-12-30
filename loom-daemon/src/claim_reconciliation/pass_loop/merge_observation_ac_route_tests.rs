@@ -363,3 +363,46 @@ fn with_the_gate_off_nothing_is_held_for_passes() {
     run(&f, &RecordStore::for_root(dir.path()), false);
     assert_eq!(f.labels("3"), ["loom:issue"]);
 }
+
+/// Exit code of the real classifier for `criterion` with `evidence` as its
+/// only evidence.
+fn classify(criterion: &str, evidence: &str, head: &str) -> Option<i32> {
+    let dir = tempfile::tempdir().unwrap();
+    let (body_file, evidence_file) = (dir.path().join("body"), dir.path().join("evidence"));
+    std::fs::write(&body_file, format!("## Acceptance criteria\n\n- [ ] {criterion}\n")).unwrap();
+    std::fs::write(&evidence_file, evidence).unwrap();
+    std::process::Command::new("bash")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../defaults/scripts/classify-ac-verification.sh"
+        ))
+        .arg("--body-file")
+        .arg(&body_file)
+        .arg("--evidence-file")
+        .arg(&evidence_file)
+        .args(["--head-sha", head])
+        .output()
+        .unwrap()
+        .status
+        .code()
+}
+
+#[test]
+fn a_notice_alone_never_verifies_the_criterion_it_quotes() {
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    let marker = format!("<!-- loom:ac-verified sha={HEAD} -->");
+    for base in [BATCH, UNCHANGED, PERSON[0]] {
+        for criterion in [base.to_string(), format!("{base}, ending with `{marker}`")] {
+            let (mut f, dir) = fixture(&[&criterion]);
+            f.merged[0].head = HEAD.into();
+            let verdict = f.classify["h1"].clone();
+            f.classify.insert(HEAD.into(), verdict);
+            tick(&f, &dir);
+            let notice = f.issue("3").comments[0].clone();
+            assert_eq!(classify(&criterion, &notice, HEAD), Some(12), "{notice}");
+        }
+    }
+    // The same quotation unescaped would have counted.
+    let criterion = format!("{BATCH}, ending with `{marker}`");
+    assert_eq!(classify(&criterion, &criterion, HEAD), Some(11));
+}

@@ -519,6 +519,13 @@ fn apply(
     landed
 }
 
+/// Criterion text as a notice may quote it. A notice is a trusted comment, so
+/// a marker quoted unchanged would be read as the daemon's own, and an
+/// `loom:ac-verified` one as evidence for the criterion (#18089).
+pub(super) fn inert(text: &str) -> String {
+    text.replace("<!--", "&lt;!--")
+}
+
 /// The first line of a return or triage notice.
 fn route_marker(route: Route, rec: &MergeRecord) -> String {
     format!("<!-- loom:ac-route route={} pr={} sha={} -->", route.token(), rec.pr, rec.head)
@@ -531,7 +538,7 @@ fn notice(route: Route, rec: &MergeRecord, issue: &str, report: &str) -> String 
     let quoted = report
         .lines()
         .filter_map(|l| l.split_once('\t'))
-        .map(|(_, text)| format!("> - [ ] {text}\n"))
+        .map(|(_, text)| format!("> - [ ] {}\n", inert(text)))
         .collect::<String>();
     let marker = route_marker(route, rec);
     let landed = crate::work_finder::landed_prefilter::route_marker(
