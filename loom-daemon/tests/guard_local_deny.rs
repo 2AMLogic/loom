@@ -535,3 +535,87 @@ fn the_rule_is_read_from_a_checkout_whose_git_directory_is_elsewhere() {
     let status = host.claude(&repo, Engine::Rust, "git status");
     assert_eq!(status.0, "allow", "{status:?}");
 }
+
+/// The deadline is running at the first access to a policy file, with or without
+/// rules in it, and a read that fails part way is not a complete policy.
+#[test]
+fn the_first_read_of_a_policy_is_bounded_and_must_complete() {
+    let host = Host::new();
+    let ruled = host.repo("ruled", &rule_config());
+    let plain = host.repo("plain", &json!({}));
+    // Only the policy read passes `cat` a path; the hook event comes on stdin.
+    let cases = [
+        ("stuck", "exec sleep 30", "did not finish within 5s"),
+        ("partial", "printf '{'; exit 1", "cannot be read"),
+    ];
+    for (name, failure, expected) in cases {
+        let body = format!("case \"$*\" in *config.json) {failure} ;; esac\nexec /bin/cat \"$@\"");
+        let path = shadow_program(&host, name, "cat", &body);
+        for repo in [&ruled, &plain] {
+            let mut cmd = host.command("guard-destructive.sh", repo, Engine::Rust);
+            cmd.env("PATH", &path);
+            let event = json!({"tool_name": "Bash", "tool_input": {"command": "git status"},
+                "cwd": repo.to_str().unwrap()});
+            let start = Instant::now();
+            let out = run(cmd, &event.to_string());
+            assert!(start.elapsed() < Duration::from_secs(20), "{name}: {:?}", start.elapsed());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains(r#""permissionDecision":"deny""#), "{name}: {stdout}");
+            assert!(stdout.contains(expected), "{name}: {stdout}");
+        }
+    }
+}
+
+/// With `xpg_echo`, `echo` would turn the response's JSON escapes into bytes.
+#[test]
+fn a_multiline_reason_survives_xpg_echo() {
+    let host = Host::new();
+    let reason = "first line\nsecond \"quoted\" \\ line";
+    let config = json!({"guards": {"denyCommands": [{"pattern": "status", "reason": reason}]}});
+    let repo = host.repo("repo", &config);
+    let mut cmd = host.command("guard-destructive.sh", &repo, Engine::Rust);
+    cmd.env("BASHOPTS", "xpg_echo");
+    let event = json!({"tool_name": "Bash", "tool_input": {"command": "git status"},
+        "cwd": repo.to_str().unwrap()});
+    let out = run(cmd, &event.to_string());
+    let answer: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let got = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(got.contains(reason), "{got:?}");
+}
+
+/// The timer's `sleep` is waited for by the hook, not left to an orphan reaper.
+/// This process becomes a subreaper, so one that is left behind lands here.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_deadline_timer_is_reaped_by_the_hook() {
+    // SAFETY: prctl with this option takes plain integers.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let host = Host::new();
+    let repo = host.repo("repo", &rule_config());
+    let pidfile = host.base.join("timer.pid");
+    let file = pidfile.display();
+    // Record the timer's `sleep`, and hold the decision until it has started.
+    let sleep = format!("[ \"$1\" = 5 ] && echo $$ >'{file}'\nexec /bin/sleep \"$@\"");
+    shadow_program(&host, "reap", "sleep", &sleep);
+    let grep = format!("until [ -s '{file}' ]; do /bin/sleep 0.01; done\nexec /bin/grep \"$@\"");
+    let path = shadow_program(&host, "reap", "grep", &grep);
+    for (command, denied) in [("git status", false), (TARGET, true)] {
+        let _ = std::fs::remove_file(&pidfile);
+        let mut cmd = host.command("guard-destructive.sh", &repo, Engine::Rust);
+        cmd.env("PATH", &path);
+        let event = json!({"tool_name": "Bash", "tool_input": {"command": command},
+            "cwd": repo.to_str().unwrap()});
+        let out = run(cmd, &event.to_string());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).contains(r#""deny""#), denied);
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: a null status pointer is allowed.
+        let left = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(left, -1, "{command}: the timer's sleep {pid} was left behind");
+    }
+}

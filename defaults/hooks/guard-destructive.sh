@@ -143,18 +143,17 @@ _local_deny_failed() {
     exit 0
 }
 
-# Sets LOCAL_DENY_TEXT to the content of a policy file. Returns 1 when there is
-# no such file, and 2 when there may be one and it cannot be read: that is not
-# the same as having no rules.
+# Sets LOCAL_DENY_TEXT to one snapshot of a policy file. Returns 1 when there is
+# no such file, and 2 when there may be one and it cannot be read whole: that is
+# not the same as having no rules. `cat`, because the `read` builtin reports a
+# read error and the end of the file alike.
 _local_deny_read() {
-    local cfg="$1" dir="${1%/*}" opened=0
+    local cfg="$1" dir="${1%/*}"
     LOCAL_DENY_TEXT=""
     [[ ! -d "$dir" || -x "$dir" ]] || return 2
     [[ -e "$cfg" || -L "$cfg" ]] || return 1
     [[ -f "$cfg" ]] || return 2
-    # opened stays 0 when the redirection itself fails.
-    { opened=1; IFS= read -r -d '' LOCAL_DENY_TEXT || true; } 2>/dev/null < "$cfg" || true
-    [[ "$opened" -eq 1 ]] || return 2
+    LOCAL_DENY_TEXT="$(cat -- "$cfg" 2>/dev/null)" || return 2
     return 0
 }
 
@@ -174,7 +173,7 @@ _local_deny_load() {
         fi
         [[ "$LOCAL_DENY_TEXT" == *'"denyCommands"'* ]] || continue
         LOCAL_DENY_FILE="$cfg"
-        out="$(jq -rs --argjson max "$LOCAL_DENY_MAX_RULES" --argjson len "$LOCAL_DENY_MAX_PATTERN" '
+        out="$(printf '%s' "$LOCAL_DENY_TEXT" | jq -rs --argjson max "$LOCAL_DENY_MAX_RULES" --argjson len "$LOCAL_DENY_MAX_PATTERN" '
             def rule: type == "object" and (keys == ["pattern", "reason"])
                 and (.pattern | type == "string" and length > 0 and length <= $len
                     and (test("[\n\r\u0000]") | not) and (test("\\\\[1-9]") | not))
@@ -184,7 +183,7 @@ _local_deny_load() {
                 | if . == null then "[]"
                   elif type == "array" and length <= $max and all(.[]; rule) then tojson
                   else "invalid" end
-            end' "$cfg" </dev/null 2>/dev/null)" || out="invalid"
+            end' 2>/dev/null)" || out="invalid"
         if [[ "$out" == "invalid" ]]; then
             LOCAL_DENY_ERROR="jq is unavailable, or $cfg is not one valid JSON document whose guards.denyCommands is a list of at most $LOCAL_DENY_MAX_RULES {pattern, reason} objects (pattern: one line, at most $LOCAL_DENY_MAX_PATTERN characters, no backreference)"
             return 1
@@ -221,11 +220,17 @@ _local_deny_match() {
     return 0
 }
 
-# Everything that runs another program for the check. Prints one line: "allow",
-# "deny <response JSON>" or "fail <why>".
+# The whole check, from the first look at a policy file. Prints one line:
+# "allow", "deny <response JSON>" or "fail <why>". printf, not echo: with
+# xpg_echo set, echo would interpret the JSON escapes.
 _local_deny_evaluate() {
     local verdict index reason response
-    _local_deny_load || { echo "fail $LOCAL_DENY_ERROR"; return 0; }
+    # The repository's main checkout. A root supplied by the wiring is trusted
+    # as is; otherwise ask git for the checkout, which is not the parent of the
+    # git directory when the metadata is stored separately.
+    LOCAL_DENY_ROOT="${LOOM_PROJECT_ROOT:-}"
+    [[ -n "$LOCAL_DENY_ROOT" ]] || LOCAL_DENY_ROOT="$(_find_main_checkout_root 2>/dev/null)" || LOCAL_DENY_ROOT="$CANONICAL_ROOT"
+    _local_deny_load || { printf '%s\n' "fail $LOCAL_DENY_ERROR"; return 0; }
     [[ -n "$LOCAL_DENY_RULES" ]] || { echo allow; return 0; }
     verdict="$(_local_deny_match)"
     case "$verdict" in
@@ -237,7 +242,7 @@ _local_deny_evaluate() {
                 '{hookSpecificOutput: {hookEventName: "PreToolUse",
                     permissionDecision: "deny", permissionDecisionReason: $reason}}' 2>/dev/null)" || response=""
             if [[ -n "$response" ]]; then
-                echo "deny $response"
+                printf '%s\n' "deny $response"
             else
                 echo "fail rule $((index + 1)) in $LOCAL_DENY_FILE matched, and jq could not write the response"
             fi
@@ -251,43 +256,33 @@ _local_deny_evaluate() {
 }
 
 # _local_deny_evaluate under one deadline. Returns its status, 137 when the
-# deadline killed it. `set -m` gives the worker and the timer a process group
-# each, so killing a group takes every program it started; both are reaped
-# before this returns. No `timeout`: macOS has none.
+# deadline killed it. `set -m` gives the worker a process group, so killing the
+# group takes every program it started. The timer owns its `sleep`: told to
+# stop, it kills and reaps it, so a finished check leaves no process behind on a
+# host with a lazy orphan reaper. No `timeout`: macOS has none.
 _local_deny_bounded() (
     exec 2>/dev/null
     set -m
     _local_deny_evaluate &
     worker=$!
-    (sleep "$LOCAL_DENY_TIMEOUT"; kill -KILL -- "-$worker") >/dev/null &
+    (
+        trap 'kill "$!"; wait "$!"; exit 0' TERM
+        sleep "$LOCAL_DENY_TIMEOUT" &
+        wait "$!"
+        kill -KILL -- "-$worker"
+    ) >/dev/null &
     timer=$!
     rc=0
     wait "$worker" || rc=$?
-    kill -KILL -- "-$timer" || true
+    kill -TERM "$timer" || true
     wait "$timer" || true
     exit "$rc"
 )
 
+# Every policy file access happens under the deadline, so it applies to a
+# repository with no rules too: until the files are read, that is not known.
 _local_deny_check() {
-    local cfg rc out="" named=0
-    # The repository's main checkout. A root supplied by the wiring is trusted
-    # as is; otherwise ask git for the checkout, which is not the parent of the
-    # git directory when the metadata is stored separately.
-    LOCAL_DENY_ROOT="${LOOM_PROJECT_ROOT:-}"
-    [[ -n "$LOCAL_DENY_ROOT" ]] || LOCAL_DENY_ROOT="$(_find_main_checkout_root 2>/dev/null)" || LOCAL_DENY_ROOT="$CANONICAL_ROOT"
-    # Builtins only, so a repository that never names the key starts nothing.
-    for cfg in "$LOCAL_DENY_ROOT/.loom-project/project.json" "$LOCAL_DENY_ROOT/.loom/config.json"; do
-        rc=0
-        _local_deny_read "$cfg" || rc=$?
-        [[ "$rc" -ne 1 ]] || continue
-        if [[ "$rc" -ne 0 || "$LOCAL_DENY_TEXT" == *'"denyCommands"'* ]]; then
-            named=1
-            break
-        fi
-    done
-    [[ "$named" -eq 1 ]] || return 0
-    INPUT="$(cat 2>/dev/null)" || INPUT=""
-    rc=0
+    local rc=0 out=""
     out="$(_local_deny_bounded)" || rc=$?
     [[ "$rc" -eq 0 ]] || out=""
     case "$out" in
@@ -302,14 +297,10 @@ _local_deny_check() {
     return 0
 }
 
-# Hand the call to a bash guard. INPUT is set once stdin has been consumed, by
-# the check above or the Rust guard; until then the guard reads the hook event
-# from ours. Unset first: an INPUT in the session's environment is not the hook
-# event.
-unset INPUT
+# The hook event is read once, here: the check above and every guard get it.
+INPUT="$(cat 2>/dev/null)" || INPUT=""
 _local_deny_check
 _run_bash_guard() {
-    [[ -n "${INPUT+set}" ]] || exec bash "$1"
     printf '%s' "$INPUT" | bash "$1" || exit $?
     exit 0
 }
@@ -336,7 +327,6 @@ case "$ENGINE" in
     "" | null | rust)
         DAEMON="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"
         if command -v "$DAEMON" >/dev/null 2>&1; then
-            [[ -n "${INPUT+set}" ]] || INPUT="$(cat 2>/dev/null)" || INPUT=""
             RC=0
             DECISION="$(printf '%s' "$INPUT" | "$DAEMON" guard bash 2>/dev/null)" || RC=$?
             if [[ "$RC" -eq 10 ]]; then
