@@ -5410,6 +5410,110 @@ mod bound {
         assert_eq!(rows, expected);
     }
 
+    /// Key sessions that write the given text, and report where it is kept.
+    struct Located {
+        ee: String,
+        market: String,
+        last: Key,
+        calls: Vec<String>,
+    }
+
+    impl RoleInvocationRunner for Located {
+        fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+            self.last = if role == MARKET { Key::Market } else { Key::Ee };
+            self.calls.push(role.to_string());
+            RoleTickOutcome::Success
+        }
+        fn last_output(&self) -> Option<String> {
+            Some(match self.last {
+                Key::Ee => self.ee.clone(),
+                Key::Market => self.market.clone(),
+            })
+        }
+        fn trace_context(&self) -> Option<crate::observability::lifecycle::RoleTrace> {
+            let execution = format!("role-ratification-{}-fixture", self.last.wire());
+            Some(crate::observability::lifecycle::RoleTrace {
+                context: crate::telemetry::trace::TraceContext::derived("fixture", &[&execution]),
+                execution,
+                started_at: t0(),
+                failure: None,
+                judge: None,
+            })
+        }
+        fn log_anchor(&self) -> Option<String> {
+            Some(format!("2026-12-29T23:00:00.{}Z", self.last.wire().len()))
+        }
+    }
+
+    /// #18088: a `no_verdict` key span says what the parser saw and where the
+    /// session's output is, and nothing the reviewer wrote. The marker stays
+    /// withheld and the key held. A malformed review keeps `verdict_invalid`
+    /// and carries none of it.
+    #[test]
+    fn a_no_verdict_key_span_says_what_the_parser_saw_and_where_the_output_is() {
+        use crate::role_runner::ratification_lane::no_verdict::{
+            DIAGNOSTIC_MISSING, KEY_DIAGNOSTIC, KEY_EXECUTION, KEY_LOG_ANCHOR, KEY_REVIEW_LINES,
+        };
+        const SENTINEL: &str = "SENTINEL-18088";
+
+        let bench = Bench::new();
+        let thread = Threaded::new();
+        let mut r = Located {
+            ee: format!("## EE-key review: {SENTINEL}\n\nNo verdict: {SENTINEL}.\n"),
+            market: format!("## Market-key review: b\n- **Overall verdict:** {SENTINEL}\n"),
+            last: Key::Ee,
+            calls: Vec::new(),
+        };
+        let spans = lane_spans_of(|| {
+            bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(0));
+        });
+        assert_eq!(std::mem::take(&mut r.calls), [EE, MARKET]);
+
+        let key_span_of = |key: &str| {
+            spans
+                .iter()
+                .find(|s| {
+                    s.name.as_str() == "ratification_lane.key"
+                        && s.attributes[KEY_REVIEW_KEY] == key
+                })
+                .unwrap_or_else(|| panic!("no {key} key span: {spans:?}"))
+                .clone()
+                .bounded()
+        };
+        let ee = key_span_of("ee");
+        let carried = |k: &str| ee.attributes.get(k).map(String::as_str);
+        assert_eq!(carried(KEY_OUTCOME), Some("no_verdict"));
+        assert_eq!(carried(KEY_DIAGNOSTIC), Some(DIAGNOSTIC_MISSING));
+        assert_eq!(carried(KEY_REVIEW_LINES), Some("3"));
+        assert_eq!(carried(KEY_EXECUTION), Some("role-ratification-ee-fixture"));
+        assert_eq!(carried(KEY_LOG_ANCHOR), Some("2026-12-29T23:00:00.2Z"));
+
+        let market = key_span_of("market");
+        assert_eq!(market.attributes[KEY_OUTCOME], "verdict_invalid");
+        for key in [
+            KEY_DIAGNOSTIC,
+            KEY_REVIEW_LINES,
+            KEY_EXECUTION,
+            KEY_LOG_ANCHOR,
+        ] {
+            assert!(!market.attributes.contains_key(key), "{key} on verdict_invalid");
+        }
+
+        // Nothing the reviewer wrote is on any span or in the fixed notice.
+        assert!(!format!("{spans:?}").contains(SENTINEL), "{spans:?}");
+        let bodies = thread.bodies();
+        assert_eq!(bodies, [no_verdict_notice_body(Key::Ee, HEAD, 7)], "no marker");
+        assert!(!bodies[0].contains(SENTINEL));
+
+        // The accounting and the hold are as before: one record a key, the
+        // `no_verdict` one holding its key and the other still retried.
+        let records = bench.records();
+        let classes: Vec<_> = records.iter().map(|r| r.class.as_str()).collect();
+        assert_eq!(classes, ["no_verdict", "verdict_invalid"], "{records:?}");
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(23 * 60));
+        assert_eq!(r.calls, [MARKET], "ee is held for the window");
+    }
+
     /// #17499: a dispatched key's `ratification_lane.key` span carries what
     /// its rubric check found before the session — the class for each key,
     /// the two blob SHAs on a `mismatch` alone, never a failed read's
