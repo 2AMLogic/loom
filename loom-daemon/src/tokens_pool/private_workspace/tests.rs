@@ -208,7 +208,7 @@ fn prepare_cleans_only_a_lone_untracked_guide_receipt_in_the_docs_worktree() {
     let revision = f.prepare().unwrap();
     let repo = f.root.join("repo");
     std::fs::create_dir_all(repo.join(".git/info")).unwrap();
-    std::fs::write(repo.join(".git/info/exclude"), "/.loom/worktrees/\n").unwrap();
+    std::fs::write(repo.join(".git/info/exclude"), "/.loom/worktrees/\n.loom-managed\n").unwrap();
     let docs = repo.join(".loom/worktrees/repo/docs-guide");
     git(
         &repo,
@@ -234,6 +234,24 @@ fn prepare_cleans_only_a_lone_untracked_guide_receipt_in_the_docs_worktree() {
     assert_eq!(std::fs::read_to_string(docs.join("fixture")).unwrap(), "keep this edit");
     assert!(receipt.exists());
     git(&docs, &["restore", "fixture"]);
+
+    // Without the marker the slot belongs to the user.
+    assert!(dirty().contains("?? .loom-work-plan-receipt"));
+    assert!(receipt.is_file());
+    std::fs::write(docs.join(".loom-managed"), "").unwrap();
+
+    // A redirected checkout must not have either directory's file removed.
+    let elsewhere = f.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::copy(docs.join("fixture"), elsewhere.join("fixture")).unwrap();
+    std::fs::write(elsewhere.join(name), "keep this file").unwrap();
+    git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    let target = elsewhere.to_str().unwrap();
+    git(&docs, &["config", "--worktree", "core.worktree", target]);
+    assert!(f.prepare().is_err());
+    assert!(receipt.is_file());
+    assert!(elsewhere.join(name).is_file());
+    git(&docs, &["config", "--worktree", "--unset", "core.worktree"]);
 
     assert_eq!(f.prepare().unwrap(), revision);
     assert!(!receipt.exists());

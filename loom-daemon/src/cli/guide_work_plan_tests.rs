@@ -93,7 +93,7 @@ fn record_read_round_trip() {
     record_written_receipt(dir.path(), "6c47a827e98f").unwrap();
     assert_eq!(
         read(dir.path(), TEST_RECEIPT),
-        "receipt=written\nrender_hash=6c47a827e98f\nbranch=refs/heads/main\n"
+        "receipt=written\nrender_hash=6c47a827e98f\nslot=none\n"
     );
     assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some("written"));
     assert_eq!(read_field(dir.path(), "render_hash").unwrap().as_deref(), Some("6c47a827e98f"));
@@ -116,26 +116,39 @@ fn linked_worktree_receipt_is_private_and_leaves_git_status_clean() {
     git(main.path(), &["worktree", "remove", docs.to_str().unwrap()]);
 }
 
-/// An installed `docs-worktree.sh` that predates the receipt's move resets and
-/// cleans the slot, then takes a fresh branch, but leaves the receipt (#14015).
+/// An installed `docs-worktree.sh` that predates the receipt's move rewrites
+/// the slot marker, resets, cleans and takes the branch again, but leaves the
+/// receipt behind, whether or not the branch name changes (#14015).
 #[test]
-fn a_receipt_from_an_earlier_ticks_branch_is_not_read() {
+fn a_receipt_from_an_earlier_run_of_the_slot_is_not_read() {
     use crate::test_git_helpers::run as git;
+    use std::time::{Duration, SystemTime};
 
-    let dir = git_worktree();
-    let wt = dir.path();
-    git(wt, &["commit", "--allow-empty", "-m", "base"]);
-    git(wt, &["checkout", "-q", "-B", "docs/guide-update-1"]);
-    record_receipt(wt, "current", "abcdef012345").unwrap();
+    for next in ["docs/guide-update-1", "docs/guide-update-2"] {
+        let dir = git_worktree();
+        let wt = dir.path();
+        git(wt, &["commit", "--allow-empty", "-m", "base"]);
+        // Distinct mtimes without depending on the filesystem's clock tick.
+        let run_helper = |branch: &str, seconds: u64| {
+            let marker = fs::File::create(wt.join(".loom-managed")).unwrap();
+            marker
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+            git(wt, &["reset", "--hard", "-q", "HEAD"]);
+            git(wt, &["clean", "-qfd", "-e", ".loom-managed"]);
+            git(wt, &["checkout", "-q", "-B", branch]);
+        };
+        run_helper("docs/guide-update-1", 1);
+        record_receipt(wt, "current", "abcdef012345").unwrap();
+        assert_eq!(read_field(wt, "receipt").unwrap().as_deref(), Some("current"));
 
-    git(wt, &["reset", "--hard", "-q", "HEAD"]);
-    git(wt, &["clean", "-qfd"]);
-    git(wt, &["checkout", "-q", "-B", "docs/guide-update-2"]);
+        run_helper(next, 2);
 
-    assert!(wt.join(TEST_RECEIPT).exists(), "fixture: the old reset leaves it");
-    assert_eq!(read_field(wt, "receipt").unwrap(), None);
-    let body = render_pr_body(read_work_plan_receipt(wt).as_ref(), "2026-12-29T00:00:00Z");
-    assert!(body.contains("NOT RUN (render-hash none,"), "{body}");
+        assert!(wt.join(TEST_RECEIPT).exists(), "fixture: the old reset leaves it");
+        assert_eq!(read_field(wt, "receipt").unwrap(), None, "{next}");
+        let body = render_pr_body(read_work_plan_receipt(wt).as_ref(), "2026-12-29T00:00:00Z");
+        assert!(body.contains("NOT RUN (render-hash none,"), "{body}");
+    }
 }
 
 #[test]
@@ -155,7 +168,7 @@ fn record_replaces_previous_content() {
     record_receipt(dir.path(), "write-failed", "").unwrap();
     assert_eq!(
         read(dir.path(), TEST_RECEIPT),
-        "receipt=write-failed\nrender_hash=\nbranch=refs/heads/main\n"
+        "receipt=write-failed\nrender_hash=\nslot=none\n"
     );
     assert_eq!(read_field(dir.path(), "render_hash").unwrap().as_deref(), Some(""));
 }
@@ -504,7 +517,7 @@ fn splice_records_the_stamp_free_hash_of_the_body_it_wrote() {
     assert_eq!(derived, stamp_free);
     assert_eq!(
         read(dir.path(), TEST_RECEIPT),
-        format!("receipt=written\nrender_hash={stamp_free}\nbranch=refs/heads/main\n")
+        format!("receipt=written\nrender_hash={stamp_free}\nslot=none\n")
     );
 
     // What Step 5's PR-body formatter consumes.
@@ -537,7 +550,7 @@ fn splice_file_splices_the_reported_plan_and_receipts_its_stamp_free_hash() {
     assert_eq!(read(dir.path(), PLAN_FILE), spliced);
     assert_eq!(
         read(dir.path(), TEST_RECEIPT),
-        format!("receipt=written\nrender_hash={stamp_free}\nbranch=refs/heads/main\n")
+        format!("receipt=written\nrender_hash={stamp_free}\nslot=none\n")
     );
     assert_eq!(written_render_hash(&spliced).unwrap(), stamp_free);
     let region: Vec<String> = stamped_region(STAMP).lines().map(str::to_owned).collect();

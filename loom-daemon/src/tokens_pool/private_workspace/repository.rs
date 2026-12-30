@@ -4004,11 +4004,19 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str, container: &str) -> 
         let path = &entry.path;
         let mut status = worktree_status(path)?;
         // Older Guides left their run receipt in the checkout (#18059). Clean
-        // only that untracked file in the registered Guide slot. Let Git
+        // only that untracked file in the registered, Loom-managed Guide slot. Let Git
         // check the index again at removal, then verify the resulting status.
         if status == ["?? .loom-work-plan-receipt"]
             && is_docs_slot(repo, &canonical)
             && entry.breakage(repo).is_none()
+            // `core.worktree` can point `git clean` at another directory
+            // than the one inspected here (#17693).
+            && resolves_to_itself(&canonical)?
+            // Without its marker the slot is the user's, not the Guide's.
+            && path
+                .join(".loom-managed")
+                .symlink_metadata()
+                .is_ok_and(|marker| marker.is_file())
             && path
                 .join(".loom-work-plan-receipt")
                 .symlink_metadata()?

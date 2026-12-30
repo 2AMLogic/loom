@@ -85,7 +85,7 @@ const DOCS_PR_LABEL: &str = "loom:review-requested";
 const COMMIT_SUBJECT: &str = "docs: update WORK_LOG, WORK_PLAN, and README";
 const COMMIT_BODY: &str = "Automated document maintenance by Guide triage agent.";
 
-const SENTINEL: &str = ".loom-managed";
+pub(crate) const SENTINEL: &str = ".loom-managed";
 const POST_STAGE_HOOK: &str = ".loom/docs-post-stage.sh";
 const ARCHIVE_DIR: &str = "work_log";
 const WORK_PLAN_PATH: &str = "WORK_PLAN.md";

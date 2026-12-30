@@ -16,12 +16,12 @@
 //! check, the scratch file and the atomic replace.
 //!
 //! Receipt contract (#14204/#14259): `<worktree-git-dir>/info/.loom-work-plan-receipt`
-//! holds `key=value` lines (`receipt=`, `render_hash=`, `branch=`), one per
+//! holds `key=value` lines (`receipt=`, `render_hash=`, `slot=`), one per
 //! line, first match per key wins. The file is local to this worktree, outside
 //! the checkout, and the docs-worktree reset removes it. The reader also
-//! ignores a receipt written on a branch other than the checked-out one: each
-//! tick gets a fresh branch, and an installed helper that predates the removal
-//! can run against this daemon (#14015).
+//! ignores a receipt from an earlier run of `docs-worktree.sh` (`slot=`): an
+//! installed copy-mode helper that predates the removal can run against this
+//! daemon (#14015).
 //!
 //! Splice contract (#13923): replace ONLY the text between the
 //! `<!-- guide:plan-body:start -->` / `<!-- guide:plan-body:end -->` markers
@@ -49,6 +49,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -58,7 +59,7 @@ use sha2::{Digest, Sha256};
 
 use super::guide_docs_pr::{
     classify_plan_region_change, extract_plan_region, extract_plan_region_lines, strip_plan_stamp,
-    PlanRegion, PlanRegionChange,
+    PlanRegion, PlanRegionChange, SENTINEL,
 };
 use super::work_docs_archive::{atomic_write, read_regular};
 
@@ -295,24 +296,22 @@ pub(crate) fn record_written_receipt(docs_worktree: &Path, render_hash: &str) ->
     write_receipt(docs_worktree, WRITTEN, render_hash)
 }
 
-/// The ref this worktree's HEAD names, or `detached`. A receipt is bound to it.
-fn head_ref(docs_worktree: &Path) -> Result<String> {
-    let output = crate::git_utils::git_run(
-        docs_worktree,
-        &["--git-dir=.git", "symbolic-ref", "-q", "HEAD"],
-    )?;
-    match output.status.code() {
-        Some(0) => Ok(String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_owned()),
-        Some(1) => Ok("detached".to_owned()),
-        _ => bail!("cannot read HEAD of docs worktree {}", docs_worktree.display()),
+/// Which run of `docs-worktree.sh` the slot belongs to: the mtime of the
+/// marker that helper rewrites on every run, or `none` without a marker. A
+/// receipt is bound to it, so one from an earlier run is not read even when an
+/// older helper left the file behind and reused the branch name (#14015).
+fn slot_stamp(docs_worktree: &Path) -> Result<String> {
+    let marker = docs_worktree.join(SENTINEL);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) => Ok(format!("{}.{:09}", meta.mtime(), meta.mtime_nsec())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("none".to_owned()),
+        Err(e) => Err(e).with_context(|| format!("inspect {}", marker.display())),
     }
 }
 
 fn write_receipt(docs_worktree: &Path, outcome: &str, render_hash: &str) -> Result<()> {
-    let branch = head_ref(docs_worktree)?;
-    let text = format!("receipt={outcome}\nrender_hash={render_hash}\nbranch={branch}\n");
+    let slot = slot_stamp(docs_worktree)?;
+    let text = format!("receipt={outcome}\nrender_hash={render_hash}\nslot={slot}\n");
     atomic_write(&receipt_path(docs_worktree)?, &text)
 }
 
@@ -327,7 +326,7 @@ pub(crate) fn reset_receipt(docs_worktree: &Path) -> Result<()> {
 }
 
 /// First `<field>=` value in the receipt file; `None` when file or key is
-/// absent, or the receipt names another branch than HEAD (an earlier tick's).
+/// absent, or the receipt is from an earlier run of the slot ([`slot_stamp`]).
 /// Line-based literal prefix match (the file is data, never code).
 pub(crate) fn read_field(docs_worktree: &Path, field: &str) -> Result<Option<String>> {
     let Some(text) = read_regular(&receipt_path(docs_worktree)?)? else {
@@ -338,8 +337,8 @@ pub(crate) fn read_field(docs_worktree: &Path, field: &str) -> Result<Option<Str
         text.lines()
             .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
     };
-    if let Some(branch) = first("branch") {
-        if branch != head_ref(docs_worktree)? {
+    if let Some(slot) = first("slot") {
+        if slot != slot_stamp(docs_worktree)? {
             return Ok(None);
         }
     }
