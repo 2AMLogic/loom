@@ -4,7 +4,7 @@
 
 mod tree;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -14,11 +14,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rustix::fs::{self, Mode};
+use serde_json::Value;
 
 use super::{mount_boundary, process_activity, IDLE_WINDOW_SECS};
 use crate::event_bus::EventBus;
 use crate::host_wide_cooldown::PerRepoCooldown;
-use crate::{roll_pause, scratch_reclaim, session_scratch, workspace_registry::WorkspaceRegistry};
+use crate::workspace_registry::WorkspaceRegistry;
+use crate::{config_resolver, roll_pause, scratch_reclaim, session_scratch};
 
 const EVENT_TOPIC: &str = "daemon.session_scratch.reaped";
 static COOLDOWN: PerRepoCooldown = PerRepoCooldown::new();
@@ -31,15 +33,41 @@ struct Policy {
     interval_secs: u64,
 }
 
+/// One physical scratch directory: every path the workspaces configure for it
+/// (bind mounts keep distinct canonical names) and their merged policy.
+struct SharedRoot {
+    paths: BTreeSet<PathBuf>,
+    policy: Policy,
+}
+
+type Identity = (u64, u64);
+
+fn directory_identity(path: &Path) -> std::io::Result<Identity> {
+    std::fs::metadata(path).map(|m| (m.dev(), m.ino()))
+}
+
+/// Fails when any workspace's config cannot be read: its root and its holds are
+/// then unknown, so nothing may be removed.
 fn policies(
     workspaces: &[PathBuf],
     home: Option<&Path>,
     env_root: Option<&OsStr>,
-) -> Result<BTreeMap<PathBuf, Policy>> {
-    let mut policies = BTreeMap::<PathBuf, Policy>::new();
+    identity: &dyn Fn(&Path) -> std::io::Result<Identity>,
+) -> Result<BTreeMap<Identity, SharedRoot>> {
+    let mut policies = BTreeMap::<Identity, SharedRoot>::new();
     let home_physical = home.map(Path::canonicalize).transpose()?;
     for ws in workspaces {
-        let Ok(root) = session_scratch::resolve_root(Some(ws), home, env_root).root else {
+        // One checked snapshot supplies both the root and the reclaim policy.
+        let effective = config_resolver::resolve_effective_config_checked(ws)
+            .with_context(|| format!("scratch policy of {} is unknown", ws.display()))?;
+        let configured =
+            match config_resolver::get_path(&effective, session_scratch::ROOT_CONFIG_KEY) {
+                Some(Value::String(s)) if !s.is_empty() => Some(OsStr::new(s)),
+                Some(Value::String(_) | Value::Null) | None => None,
+                Some(_) => continue,
+            };
+        let env = env_root.filter(|v| !v.is_empty()).or(configured);
+        let Ok(root) = session_scratch::resolve_root(None, home, env).root else {
             continue;
         };
         let root = match root.canonicalize() {
@@ -54,7 +82,7 @@ fn policies(
         }) {
             continue;
         }
-        let config = scratch_reclaim::read_scratch_reclaim_config(ws);
+        let config = scratch_reclaim::scratch_reclaim_config_in(&effective);
         let policy = Policy {
             enabled: scratch_reclaim::resolve_enabled(&config),
             dry_run: config.dry_run == Some(true) || scratch_reclaim::resolve_dry_run(&config),
@@ -66,14 +94,18 @@ fn policies(
             interval_secs: scratch_reclaim::resolve_min_interval_secs(&config),
         };
         policies
-            .entry(root)
+            .entry(identity(&root)?)
             .and_modify(|shared| {
-                shared.enabled &= policy.enabled;
-                shared.dry_run |= policy.dry_run;
-                shared.idle_secs = shared.idle_secs.max(policy.idle_secs);
-                shared.interval_secs = shared.interval_secs.max(policy.interval_secs);
+                shared.paths.insert(root.clone());
+                shared.policy.enabled &= policy.enabled;
+                shared.policy.dry_run |= policy.dry_run;
+                shared.policy.idle_secs = shared.policy.idle_secs.max(policy.idle_secs);
+                shared.policy.interval_secs = shared.policy.interval_secs.max(policy.interval_secs);
             })
-            .or_insert(policy);
+            .or_insert_with(|| SharedRoot {
+                paths: BTreeSet::from([root.clone()]),
+                policy,
+            });
     }
     Ok(policies)
 }
@@ -105,9 +137,11 @@ fn daemon_holds_session(workspaces: &[PathBuf], id: &str) -> Result<bool> {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
+            // Issue claims and PR claims: startup adopts live runs from both.
             if name
                 .to_str()
-                .and_then(|n| n.strip_prefix("issue-")?.parse::<u32>().ok())
+                .and_then(|n| n.strip_prefix("issue-").or_else(|| n.strip_prefix("pr-")))
+                .and_then(|n| n.parse::<u32>().ok())
                 .is_none()
             {
                 continue;
@@ -115,16 +149,8 @@ fn daemon_holds_session(workspaces: &[PathBuf], id: &str) -> Result<bool> {
             let owner = entry.path().join("owner.json");
             let raw =
                 std::fs::read_to_string(&owner).with_context(|| owner.display().to_string())?;
-            let agent = crate::sweep_registry::resume_handle::agent_from_owner(&raw, &pause_root)
-                .with_context(|| {
-                format!("unreadable session identity at {}", owner.display())
-            })?;
-            if agent
-                .resume_handle
-                .as_ref()
-                .and_then(|h| h.session_id.as_deref())
-                == Some(id)
-                && process_activity::pid_alive(agent.pid) != Some(false)
+            if crate::sweep_registry::resume_handle::live_owner_may_hold(&raw, &pause_root, id)
+                .with_context(|| format!("unreadable session identity at {}", owner.display()))?
             {
                 return Ok(true);
             }
@@ -149,40 +175,64 @@ fn run_with(
         .collect::<std::io::Result<Vec<_>>>()?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let env_root = std::env::var_os(session_scratch::ROOT_ENV);
-    let roots = policies(&workspaces, home.as_deref(), env_root.as_deref())?;
+    let roots = policies(&workspaces, home.as_deref(), env_root.as_deref(), &directory_identity)?;
     let manifest =
         crate::auto_update::pause_manifest::manifest_path().context("no roll state directory")?;
     if !roll_clear(&manifest) {
         return Ok(());
     }
     let now = Utc::now();
-    for (root, policy) in &roots {
+    for (identity, shared) in &roots {
+        let (Some(key), policy) = (shared.paths.first(), shared.policy) else {
+            continue;
+        };
         if !policy.enabled
             || COOLDOWN
-                .active_since_secs(root, now, policy.interval_secs)
+                .active_since_secs(key, now, policy.interval_secs)
                 .is_some()
         {
             continue;
         }
         // A scratch tree must never absorb a second configured scratch root.
-        if roots
-            .keys()
-            .any(|peer| peer != root && peer.starts_with(root))
-        {
+        if roots.iter().any(|(peer, other)| {
+            peer != identity
+                && other
+                    .paths
+                    .iter()
+                    .any(|p| shared.paths.iter().any(|own| p.starts_with(own)))
+        }) {
             continue;
         }
+        let paths: Vec<PathBuf> = shared.paths.iter().cloned().collect();
         if let Err(err) =
-            sweep(root, *policy, now.timestamp(), &workspaces, &manifest, directory_in_use, bus)
+            sweep(&paths, policy, now.timestamp(), &workspaces, &manifest, directory_in_use, bus)
         {
-            log::warn!("session scratch scan of {} incomplete: {err:#}", root.display());
+            log::warn!("session scratch scan of {} incomplete: {err:#}", key.display());
         }
-        COOLDOWN.record(root, now);
+        COOLDOWN.record(key, now);
     }
     Ok(())
 }
 
+/// A process may reach the tree through any of the root's paths.
+fn any_path_in_use(
+    paths: &[PathBuf],
+    name: &str,
+    directory_in_use: &dyn Fn(&Path) -> Option<bool>,
+) -> Option<bool> {
+    let mut answer = Some(false);
+    for root in paths {
+        match directory_in_use(&root.join(name)) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => answer = None,
+        }
+    }
+    answer
+}
+
 fn sweep(
-    root: &Path,
+    paths: &[PathBuf],
     policy: Policy,
     now: i64,
     workspaces: &[PathBuf],
@@ -190,6 +240,7 @@ fn sweep(
     directory_in_use: &dyn Fn(&Path) -> Option<bool>,
     bus: &EventBus,
 ) -> Result<()> {
+    let root = paths.first().context("scratch root without a path")?;
     let parent = File::from(fs::open(root, mount_boundary::OPEN_DIR, Mode::empty())?);
     let parent_stat = parent.metadata()?;
     let mount = mount_boundary::mount_id_at(&parent, Path::new("."))?;
@@ -202,6 +253,15 @@ fn sweep(
     let scan = std::fs::read_dir(root)?.try_for_each(|entry| -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
+        // Left by an interrupted pass. The next one judges it afresh.
+        if let Some(id) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(session_scratch::QUARANTINE_PREFIX))
+            .filter(|id| session_scratch::plausible_session_id(id))
+        {
+            session_scratch::restore_quarantined(&root.join(id))?;
+            return Ok(());
+        }
         let Some(id) = name
             .to_str()
             .filter(|id| session_scratch::plausible_session_id(id))
@@ -211,7 +271,7 @@ fn sweep(
         let Some(tree) = tree::IdleTree::inspect(&parent, id, mount, cutoff) else {
             return Ok(());
         };
-        match directory_in_use(&entry.path()) {
+        match any_path_in_use(paths, id, directory_in_use) {
             Some(false) => {}
             Some(true) => return Ok(()),
             None => {
@@ -228,12 +288,29 @@ fn sweep(
             "scratch root moved during scan"
         );
         if !policy.dry_run {
-            if let Err(err) = tree.remove(&parent, id, mount, cutoff) {
-                log::warn!(
-                    "session scratch cleanup of {} incomplete: {err}",
-                    entry.path().display()
-                );
-                return Ok(());
+            let removed = tree.remove(root, &parent, id, mount, cutoff, &mut |held| {
+                match any_path_in_use(paths, held, directory_in_use) {
+                    Some(false) => {}
+                    Some(true) => return Ok(false),
+                    None => {
+                        unknown_process += 1;
+                        return Ok(false);
+                    }
+                }
+                let held_by_daemon =
+                    daemon_holds_session(workspaces, id).map_err(std::io::Error::other)?;
+                Ok(!held_by_daemon && roll_clear(manifest))
+            });
+            match removed {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(err) => {
+                    log::warn!(
+                        "session scratch cleanup of {} incomplete: {err}",
+                        entry.path().display()
+                    );
+                    return Ok(());
+                }
             }
         }
         log::info!(

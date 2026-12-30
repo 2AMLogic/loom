@@ -442,6 +442,7 @@ fn lock_session_dir(dir: &Path) -> Result<std::fs::File, CreateError> {
         libc::O_NOFOLLOW | libc::O_DIRECTORY,
     );
     loop {
+        restore_quarantined(dir).map_err(|err| io_err(dir, err))?;
         ensure_dir(dir)?;
         let file = match options.open(dir) {
             Ok(file) => file,
@@ -449,13 +450,59 @@ fn lock_session_dir(dir: &Path) -> Result<std::fs::File, CreateError> {
             Err(err) => return Err(io_err(dir, err)),
         };
         file.lock().map_err(|err| io_err(dir, err))?;
+        // The reaper may have unlinked or quarantined it while we waited.
         #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&file.metadata().map_err(|e| io_err(dir, e))?) == 0
         {
-            continue;
+            use std::os::unix::fs::MetadataExt;
+            let held = file.metadata().map_err(|e| io_err(dir, e))?;
+            match std::fs::symlink_metadata(dir) {
+                Ok(named) if (named.dev(), named.ino()) == (held.dev(), held.ino()) => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(io_err(dir, err)),
+            }
         }
         return Ok(file);
     }
+}
+
+/// The name the reaper moves `<root>/<id>` to while it decides on removal. A
+/// leading dot keeps it outside [`plausible_session_id`].
+pub(crate) const QUARANTINE_PREFIX: &str = ".reaping-";
+
+/// Give a quarantined session dir its own name back: for the returning
+/// session, or after an interrupted or abandoned reap. Waits for a removal in
+/// progress, and never replaces an existing `dir`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn restore_quarantined(dir: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let (Some(root), Some(id)) = (dir.parent(), dir.file_name().and_then(OsStr::to_str)) else {
+        return Ok(());
+    };
+    let held = root.join(format!("{QUARANTINE_PREFIX}{id}"));
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    let file = match options.open(&held) {
+        Ok(file) => file,
+        Err(err) if err.kind() == NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    file.lock()?;
+    match renameat_with(CWD, &held, CWD, dir, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+    {
+        Err(err) if !matches!(err.kind(), NotFound | AlreadyExists) => Err(err),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn restore_quarantined(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> CreateError {

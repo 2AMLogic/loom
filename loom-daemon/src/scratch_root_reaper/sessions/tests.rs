@@ -43,16 +43,22 @@ fn recheck_preserves_reallocated_or_newly_written_tree() {
     let idle = inspect();
     let lock = File::open(root.join(id)).unwrap();
     lock.lock().unwrap();
-    assert!(idle.remove(&parent, id, mount, cutoff).is_err());
+    assert!(idle
+        .remove(&root, &parent, id, mount, cutoff, &mut |_| Ok(true))
+        .is_err());
     drop(lock);
     allocate(&root, id);
-    assert!(idle.remove(&parent, id, mount, cutoff).is_err());
+    assert!(idle
+        .remove(&root, &parent, id, mount, cutoff, &mut |_| Ok(true))
+        .is_err());
     assert!(tree::IdleTree::inspect(&parent, id, mount, cutoff).is_none());
 
     age_allocation(&child);
     let idle = inspect();
     std::fs::write(child.join("artifact"), b"new work").unwrap();
-    assert!(idle.remove(&parent, id, mount, cutoff).is_err());
+    assert!(idle
+        .remove(&root, &parent, id, mount, cutoff, &mut |_| Ok(true))
+        .is_err());
     assert_eq!(std::fs::read(child.join("artifact")).unwrap(), b"new work");
 }
 
@@ -147,7 +153,16 @@ fn preview_and_removal_require_an_idle_owned_unreferenced_tree() {
             ..live_policy()
         };
         let logs = crate::test_log_capture::capture_logs(|| {
-            sweep(&root, policy, now, std::slice::from_ref(&ws), &manifest, &in_use, &bus).unwrap();
+            sweep(
+                std::slice::from_ref(&root),
+                policy,
+                now,
+                std::slice::from_ref(&ws),
+                &manifest,
+                &in_use,
+                &bus,
+            )
+            .unwrap();
         });
         assert!(logs
             .iter()
@@ -193,7 +208,7 @@ fn a_roll_or_unreadable_owner_defers_an_otherwise_eligible_removal() {
     let bus = EventBus::new();
     let pass = || {
         sweep(
-            &root,
+            std::slice::from_ref(&root),
             live_policy(),
             Utc::now().timestamp() + 48 * 3600,
             std::slice::from_ref(&ws),
@@ -290,11 +305,118 @@ fn shared_and_configured_roots_get_distinct_policies_and_one_pass_each() {
         .to_string(),
     )
     .unwrap();
+    let identity = directory_identity(&shared).unwrap();
     let shared_policy =
-        policies(&workspaces, Some(home), None).unwrap()[&shared.canonicalize().unwrap()];
+        policies(&workspaces, Some(home), None, &directory_identity).unwrap()[&identity].policy;
     assert!(!shared_policy.enabled);
     assert!(
         shared_policy.dry_run,
         "a peer's explicit preview survives the environment override"
     );
+}
+
+/// Two configured names for one directory, as two bind mounts of it have.
+#[test]
+#[serial]
+fn aliases_of_one_directory_share_one_policy_and_unknown_policy_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::clear(&[scratch_reclaim::SCRATCH_RECLAIM_DRY_RUN_ENV])
+        .and_set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, Some(OsStr::new("")));
+    let home = tmp.path().canonicalize().unwrap();
+    let workspaces = [home.join("a"), home.join("b")];
+    for (ws, (mount, dry_run)) in workspaces.iter().zip([("one", false), ("two", true)]) {
+        std::fs::create_dir_all(ws.join(".loom")).unwrap();
+        std::fs::create_dir_all(home.join("mnt").join(mount)).unwrap();
+        let config = json!({"guards":{"scratchRoot":home.join("mnt").join(mount)},
+            "autonomous":{"worktreeReaper":{"scratchReclaim":{"dryRun":dry_run}}}});
+        std::fs::write(ws.join(".loom/config.json"), config.to_string()).unwrap();
+    }
+    let roots = policies(&workspaces, Some(&home), None, &|_| Ok((1, 2))).unwrap();
+    let shared = &roots[&(1, 2)];
+    assert_eq!(roots.len(), 1);
+    assert_eq!(shared.paths.len(), 2);
+    assert!(shared.policy.dry_run);
+    let seen = |path: &Path| Some(path.starts_with(home.join("mnt/two")));
+    let paths: Vec<PathBuf> = shared.paths.iter().cloned().collect();
+    assert_eq!(any_path_in_use(&paths, "some-session", &seen), Some(true));
+
+    std::fs::write(workspaces[1].join(".loom/config.json"), "{").unwrap();
+    assert!(policies(&workspaces, Some(&home), None, &directory_identity).is_err());
+}
+
+#[test]
+#[serial]
+fn a_user_arriving_after_the_process_scan_keeps_the_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scratch");
+    let id = "returning-session";
+    let child = allocate(&root, id);
+    std::fs::write(child.join("artifact"), b"keep").unwrap();
+    let manifest = tmp.path().join("roll-manifest");
+    let bus = EventBus::new();
+    let pass = |in_use: &dyn Fn(&Path) -> Option<bool>| {
+        sweep(
+            std::slice::from_ref(&root),
+            live_policy(),
+            Utc::now().timestamp() + 48 * 3600,
+            &[],
+            &manifest,
+            in_use,
+            &bus,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(child.join("artifact")).unwrap(), b"keep");
+    };
+    // A reader that opened the issued path just after the first scan.
+    pass(&|path| {
+        let held = path.ends_with(format!("{}{id}", session_scratch::QUARANTINE_PREFIX));
+        assert_eq!(child.exists(), !held, "the issued path is gone during the final scan");
+        Some(held)
+    });
+    // The session asks for its directory again during the final scan.
+    pass(&|path| {
+        if !path.ends_with(id) {
+            allocate(&root, id);
+        }
+        Some(false)
+    });
+    // An interrupted pass left it quarantined.
+    std::fs::rename(root.join(id), root.join(".reaping-returning-session")).unwrap();
+    pass(&|_| Some(true));
+}
+
+#[test]
+#[serial]
+fn live_pr_claims_and_surviving_groups_hold_their_sessions() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().to_path_buf();
+    let lock = ws.join(".loom/locks/pr-9");
+    std::fs::create_dir_all(&lock).unwrap();
+    let mut leader = std::process::Command::new("true").spawn().unwrap();
+    let dead = leader.id();
+    leader.wait().unwrap();
+    let holds = |pid: u32, pgid: Option<u32>, session: Option<&str>, id: &str| {
+        let mut owner = json!({"issue":9, "owner_pid":pid, "pgid":pgid,
+            "sweep_id":"step-doctor-9-1", "acquired_at":"now"});
+        if let Some(session) = session {
+            owner["resume_handle"] = json!({"runtime":"claude", "session_id":session});
+        }
+        std::fs::write(lock.join("owner.json"), owner.to_string()).unwrap();
+        daemon_holds_session(std::slice::from_ref(&ws), id).unwrap()
+    };
+    let me = std::process::id();
+    assert!(holds(me, None, Some("adopted-session"), "adopted-session"));
+    assert!(!holds(me, None, Some("adopted-session"), "another-session"));
+    assert!(holds(me, None, None, "another-session"), "unresolved live owner");
+    let mut member = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 >/dev/null 2>&1 & exit 0"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let orphaned = member.id();
+    member.wait().unwrap();
+    assert!(holds(dead, Some(orphaned), Some("orphan-session"), "orphan-session"));
+    assert!(!holds(dead, None, Some("orphan-session"), "orphan-session"));
+    crate::sweep_registry::libc_kill(-i32::try_from(orphaned).unwrap(), libc::SIGKILL);
 }

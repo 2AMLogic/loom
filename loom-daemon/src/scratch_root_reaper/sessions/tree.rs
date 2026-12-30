@@ -12,15 +12,26 @@ use rustix::fd::{AsFd, BorrowedFd};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 
 use super::super::mount_boundary::{mount_id_at, remove_open_directory, OPEN_DIR};
-use crate::session_scratch::{read_marker_session, MARKER};
+use crate::session_scratch::{read_marker_session, restore_quarantined, MARKER, QUARANTINE_PREFIX};
 
 pub(super) struct IdleTree {
     directory: Metadata,
     pub bytes: u64,
 }
 
-fn marked_directory(parent: &File, id: &str, mount: u64) -> Option<File> {
-    let dir = File::from(fs::openat(parent, id, OPEN_DIR, Mode::empty()).ok()?);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace(parent: &File, from: &str, to: &str) -> io::Result<()> {
+    Ok(fs::renameat_with(parent, from, parent, to, fs::RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_noreplace(_: &File, _: &str, _: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// The directory at `name` whose marker names session `id`.
+fn marked_directory(parent: &File, name: &str, id: &str, mount: u64) -> Option<File> {
+    let dir = File::from(fs::openat(parent, name, OPEN_DIR, Mode::empty()).ok()?);
     let marker = Path::new(MARKER);
     if mount_id_at(&dir, Path::new(".")).ok()? != mount
         || mount_id_at(&dir, marker).ok()? != mount
@@ -40,20 +51,49 @@ fn marked_directory(parent: &File, id: &str, mount: u64) -> Option<File> {
 
 impl IdleTree {
     pub(super) fn inspect(parent: &File, id: &str, mount: u64, cutoff: i64) -> Option<Self> {
-        let dir = marked_directory(parent, id, mount)?;
+        let dir = marked_directory(parent, id, id, mount)?;
         let directory = dir.metadata().ok()?;
         let bytes = complete_idle_size(&dir, mount, cutoff)?;
         Some(Self { directory, bytes })
     }
 
+    /// Move the tree out of its issued path, ask `still_unused` about the new
+    /// name, then unlink. A user who arrived earlier shows up under that name;
+    /// none can arrive later through the old one. Any other outcome puts the
+    /// tree back. `Ok(false)` when `still_unused` vetoed.
     pub(super) fn remove(
         &self,
+        root: &Path,
         parent: &File,
         id: &str,
         mount: u64,
         cutoff: i64,
+        still_unused: &mut dyn FnMut(&str) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let held = format!("{QUARANTINE_PREFIX}{id}");
+        self.quarantine(parent, id, &held, mount, cutoff)?;
+        // No handle inside the tree is open here: the scan would see it.
+        let removed = still_unused(&held).and_then(|unused| {
+            if unused {
+                self.unlink(parent, id, &held, mount, cutoff)?;
+            }
+            Ok(unused)
+        });
+        if !matches!(removed, Ok(true)) {
+            restore_quarantined(&root.join(id))?;
+        }
+        removed
+    }
+
+    fn quarantine(
+        &self,
+        parent: &File,
+        id: &str,
+        held: &str,
+        mount: u64,
+        cutoff: i64,
     ) -> io::Result<()> {
-        let dir = marked_directory(parent, id, mount)
+        let dir = marked_directory(parent, id, id, mount)
             .ok_or_else(|| io::Error::other("ownership or mount changed during scan"))?;
         dir.try_lock().map_err(io::Error::from)?;
         let current = dir.metadata()?;
@@ -64,7 +104,29 @@ impl IdleTree {
         {
             return Err(io::Error::other("session directory changed during scan"));
         }
-        remove_open_directory(parent, Path::new(id), dir, mount, Some(Path::new(MARKER)))
+        rename_noreplace(parent, id, held)
+    }
+
+    fn unlink(
+        &self,
+        parent: &File,
+        id: &str,
+        held: &str,
+        mount: u64,
+        cutoff: i64,
+    ) -> io::Result<()> {
+        let dir = marked_directory(parent, held, id, mount)
+            .ok_or_else(|| io::Error::other("ownership or mount changed during scan"))?;
+        dir.try_lock().map_err(io::Error::from)?;
+        let current = dir.metadata()?;
+        // The rename itself moved ctime.
+        let identity = |m: &Metadata| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec());
+        if identity(&current) != identity(&self.directory)
+            || complete_idle_size(&dir, mount, cutoff) != Some(self.bytes)
+        {
+            return Err(io::Error::other("session directory changed during scan"));
+        }
+        remove_open_directory(parent, Path::new(held), dir, mount, Some(Path::new(MARKER)))
     }
 }
 

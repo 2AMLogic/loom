@@ -2254,17 +2254,24 @@ allocate space (#16718) and the guard checks the hook's stdin at `rm` time.
 
 **Abandoned directories (#18084).** On scheduled and eager scratch-reaper
 passes, the host daemon discovers marked session directories itself. It skips
-live daemon sessions and defers during roll pause and recovery. The entire
+sessions of live issue and PR claims, including a surviving process group (a
+live claim that names no session holds every directory), and defers during roll pause and recovery. The entire
 tree must be older than both 24 hours and `scratchReclaim.maxAgeHours`. This
 idle window also protects recent work by interactive sessions outside the
 daemon registry. A host process reference, an inconclusive process scan, a
 mount boundary or an incomplete tree walk preserves the directory. Symlinks
 inside an eligible tree are unlinked without following them.
+Before unlinking, the daemon renames the tree to `.reaping-<session-id>` and
+repeats the process scan, so a process that arrived after the first scan is
+seen and none can arrive through the old path. A veto restores the name, and so
+does `scratch dir` when the session asks for its directory again.
 
 The default is **preview**. Set
 `autonomous.worktreeReaper.scratchReclaim.dryRun` to `false` to enable
 removal. Each distinct scratch root shares one cooldown across registered
-workspaces. A workspace with reclaim disabled protects its whole shared root.
+workspaces. Paths naming one directory (bind mounts) are one root. A workspace
+whose config cannot be read stops the whole pass. A workspace with reclaim
+disabled protects its whole shared root.
 An explicit `dryRun: true` keeps that root in preview even when the host sets
 `LOOM_SCRATCH_RECLAIM_DRY_RUN=0`. The daemon logs and publishes `daemon.session_scratch.reaped`
 with the root, count, apparent bytes, `dry_run` and the number of inconclusive
