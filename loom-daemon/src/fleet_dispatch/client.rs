@@ -256,6 +256,24 @@ pub fn read_key_marks(
     post_blocking(base, super::proto::KEY_MARKS_READ_PATH, request)
 }
 
+/// Read the captain's record for one item (#18047): who it holds
+/// `(repo, item)` for, if anyone.
+///
+/// An older captain, from before the read, answers `404`: a
+/// [`CallError::Status`], never an item nobody holds. A reader must be able
+/// to tell "the captain says free" from "the captain could not say", so it
+/// falls back to the forge lease on every error.
+///
+/// # Errors
+///
+/// [`CallError`]; `Status(403)` for a body naming another host.
+pub fn read_held(
+    base: &str,
+    request: &super::proto::HeldRequest,
+) -> Result<super::proto::HeldResponse, CallError> {
+    post_blocking(base, super::proto::HELD_PATH, request)
+}
+
 // ---------------------------------------------------------------------------
 // The call span
 // ---------------------------------------------------------------------------

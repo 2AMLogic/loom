@@ -2072,3 +2072,78 @@ fn a_release_or_claim_without_a_version_keeps_the_time_only_rule() {
     assert!(run_gated(&mut t, 100, A, "noop", Some("facts_unread"), Some(v("0.20.187"))));
     assert_eq!(refusal(&t.claim(at(300), B, "acme/w", 9, MERGE)).0, RefusalReason::Held);
 }
+
+// ------------------------------------------------------------------
+// #18047: a reader's read of the record for one item.
+// ------------------------------------------------------------------
+
+/// #18047: the read names the row that stands — granted, live, or held for
+/// the forge TTL — with its host when it has one, and nothing for an item
+/// nobody holds; a row past its deadline is not reported. It renews
+/// nothing: a read does not move a row's deadline.
+#[test]
+fn held_names_the_row_that_stands_and_renews_nothing() {
+    let mut t = open_table();
+    t.heartbeat(at(100), A, &hb(A, vec![], 4));
+    t.heartbeat(at(100), B, &hb(B, vec![], 4));
+    let granted = granted_id(&t.claim(at(100), A, "acme/w", 1, "judge"));
+    let lost = granted_id(&t.claim(at(100), A, "acme/w", 2, "judge"));
+    let doctor = granted_id(&t.claim(at(100), A, "acme/w", 3, "doctor"));
+    let before = t.row("acme/w", 1).unwrap().deadline;
+    t.heartbeat(at(130), A, &hb(A, vec![live("acme/w", 3, "doctor", Some(&doctor))], 3));
+    assert_eq!(
+        t.refuse(at(131), A, &lost, REFUSE_CLAIM_LOST),
+        RefuseOutcome::Held { granted: true }
+    );
+
+    // Granted: named with its host, not yet in the live set.
+    let read = t.held(at(140), "acme/w", 1);
+    assert!(!read.grace);
+    let row = read.row.unwrap();
+    assert_eq!(
+        (row.host.as_deref(), row.step.as_str(), row.state),
+        (Some(A), "judge", RowState::Granted)
+    );
+    assert_eq!(row.assignment_id, granted);
+    // The read renewed nothing: the row still ends when its grant did.
+    assert_eq!(t.row("acme/w", 1).unwrap().deadline, before);
+
+    // Live: its host's heartbeat keeps it.
+    let row = t.held(at(140), "acme/w", 3).row.unwrap();
+    assert_eq!((row.host.as_deref(), row.state), (Some(A), RowState::Live));
+
+    // Held for the forge TTL: held, for no host.
+    let row = t.held(at(140), "acme/w", 2).row.unwrap();
+    assert_eq!((row.host.clone(), row.state), (None, RowState::Held));
+
+    // Nobody holds it.
+    assert!(t.held(at(140), "acme/w", 9).row.is_none());
+    assert!(t.held(at(140), "other/r", 1).row.is_none());
+
+    // Past its TTL with no heartbeat listing it, a grant is gone; the held
+    // row keeps its own, the forge TTL, until then.
+    let ttl = t.policy().assignment_ttl.as_secs();
+    assert_eq!(t.held(at(100 + ttl - 1), "acme/w", 1).row.unwrap().state, RowState::Granted);
+    assert!(t.held(at(100 + ttl), "acme/w", 1).row.is_none());
+    assert_eq!(t.held(at(100 + ttl), "acme/w", 3).row.unwrap().state, RowState::Live);
+}
+
+/// #18047: before the grace window closes, a read says so — its `None` row
+/// may only mean a holder has not heartbeated yet, while a row a heartbeat
+/// already rebuilt stands.
+#[test]
+fn held_says_when_the_captain_is_still_rebuilding() {
+    let mut t = Table::new("epoch-0002", Policy::default(), at(0), expected(&[A, B]));
+    let fresh = t.held(at(10), "acme/w", 5);
+    assert!(fresh.row.is_none() && fresh.grace, "an empty table in the window");
+    // A holder heartbeats: its row is back, and the read says so.
+    t.heartbeat(at(20), A, &hb(A, vec![live("acme/w", 5, "judge", Some("a-old"))], 3));
+    let read = t.held(at(25), "acme/w", 5);
+    assert!(read.grace, "B has not heartbeated: the window stands");
+    assert_eq!(read.row.unwrap().host.as_deref(), Some(A));
+    assert!(t.held(at(25), "acme/w", 6).row.is_none());
+    // The window closed (every expected host heartbeated): a `None` is final.
+    t.heartbeat(at(30), B, &hb(B, vec![], 4));
+    let closed = t.held(at(31), "acme/w", 6);
+    assert!(closed.row.is_none() && !closed.grace);
+}
