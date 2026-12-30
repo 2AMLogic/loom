@@ -1554,6 +1554,12 @@ git -C "$R36" -c user.name=t -c user.email=t@example.com commit -q --allow-empty
 git -C "$R36" worktree add -q --detach "$R36_BASE/linked"
 git --git-dir="$R36_BASE/metadata" config core.worktree "$R36"
 assert_eq "$(run36 "$R36_BASE/linked")" "$inline36" "linked worktree uses the primary checkout recorded in separate metadata"
+git config --file "$R36_BASE/explicit.gitconfig" safe.bareRepository explicit
+for main36 in "$R36" "../main checkout"; do
+    git --git-dir="$R36_BASE/metadata" config core.worktree "$main36"
+    assert_eq "$(run36 "$R36_BASE/linked" GIT_CONFIG_GLOBAL="$R36_BASE/explicit.gitconfig")" \
+        "$inline36" "explicit discovery honors linked worktree core.worktree=$main36"
+done
 rm -rf "$R36_BASE"
 
 echo ""

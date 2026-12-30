@@ -362,12 +362,12 @@ a destructive command.
 The project launcher resolves `CLAUDE_PROJECT_DIR` (or the working directory)
 through Git and passes the result as `LOOM_PROJECT_ROOT`. In a primary checkout
 this is the checkout's toplevel, including after `git init --separate-git-dir`.
-In a linked worktree it uses the common Git directory's recorded work tree or
-the parent of a conventional `.git` directory. When metadata lives elsewhere
-and Git records no main checkout path, the lookup returns the common directory
-itself. To reach the primary checkout's hooks from that linked worktree, set
-`CLAUDE_PROJECT_DIR` to the primary checkout. Outside Git the launcher uses
-the project directory directly.
+In a linked worktree it reads `core.worktree` through the explicit common Git
+directory, which Git also uses as the base for relative paths. With no
+recorded path, the launcher uses the parent of a conventional `.git` directory
+or the common directory itself when metadata lives elsewhere. In the latter
+case, set `CLAUDE_PROJECT_DIR` to the primary checkout to reach its hooks.
+Outside Git the launcher uses the project directory directly.
 
 **Every wiring now routes through `defaults/hooks/hook-wiring.sh`**, which
 resolves the hook down a strict ladder — the first rung that can actually RUN it

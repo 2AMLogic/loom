@@ -97,9 +97,12 @@ const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
 /// carries inline for a host whose `.loom/hooks/` lags the launcher):
 /// 1. Resolve from `CLAUDE_PROJECT_DIR` or the cwd. Equal Git and common
 ///    directories identify the primary checkout, whose toplevel is authoritative
-///    even when its metadata lives elsewhere. For a linked worktree, ask the
-///    common directory for its recorded work tree, then use the conventional
-///    parent of `.git`, as in `_find_linked_worktree_main`. Outside Git use `$P`.
+///    even when its metadata lives elsewhere. For a linked worktree, read
+///    `core.worktree` through the explicit common Git directory and pass the
+///    recorded value back to Git to resolve relative paths. With no recorded
+///    path, use the parent of a conventional `.git` directory or the common
+///    directory itself.
+///    Outside Git use `$P`.
 /// 2. The launcher runs the hook when it is readable and owns everything from
 ///    there.
 /// 3. Otherwise the hook runs inline: directly when executable, via `bash`
@@ -119,7 +122,7 @@ const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
 ///    `readlink(1)` appends none to a target that already ends in one (#16817).
 /// 5. Otherwise the install is broken: say so on stderr, and [`DENY`] for a
 ///    PreToolUse guard.
-const BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; cd -- "$P" 2>/dev/null && D=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$D" ] && { [ "$D" -ef "$(git rev-parse --git-dir 2>/dev/null)" ] && git rev-parse --show-toplevel 2>/dev/null || git -C "$D" rev-parse --show-toplevel 2>/dev/null || printf %s "${D%/.git}"; }); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink -n "$W/.loom/hooks" 2>/dev/null; printf .); T=${T%.}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+const BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; cd -- "$P" 2>/dev/null && D=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$D" ] && { [ "$D" -ef "$(git rev-parse --git-dir 2>/dev/null)" ] && git rev-parse --show-toplevel 2>/dev/null || { M=$(git --git-dir="$D" config --get core.worktree 2>/dev/null) && [ -n "$M" ] && git --git-dir="$D" -c core.worktree="$M" rev-parse --show-toplevel 2>/dev/null; } || printf %s "${D%/.git}"; }); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink -n "$W/.loom/hooks" 2>/dev/null; printf .); T=${T%.}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
 
 /// Rung 5 for a PreToolUse guard: a deny, expressed the way every Loom guard
 /// expresses one — exit 0 plus a `hookSpecificOutput.permissionDecision`
@@ -1051,7 +1054,9 @@ mod tests {
                 "P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; ",
                 r#"cd -- "$P" 2>/dev/null && D=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && "#,
                 r#"[ -n "$D" ] && { [ "$D" -ef "$(git rev-parse --git-dir 2>/dev/null)" ] && "#,
-                r#"git rev-parse --show-toplevel 2>/dev/null || git -C "$D" rev-parse --show-toplevel 2>/dev/null || "#,
+                r#"git rev-parse --show-toplevel 2>/dev/null || { "#,
+                r#"M=$(git --git-dir="$D" config --get core.worktree 2>/dev/null) && [ -n "$M" ] && "#,
+                r#"git --git-dir="$D" -c core.worktree="$M" rev-parse --show-toplevel 2>/dev/null; } || "#,
                 r#"printf %s "${D%/.git}"; }); W=${R:-$P}; "#
             )));
             assert!(body.contains(&format!(

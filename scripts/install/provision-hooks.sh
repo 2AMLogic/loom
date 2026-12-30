@@ -279,7 +279,9 @@ _phook_cmd() {
 # safety):
 #   1. Resolve from CLAUDE_PROJECT_DIR or the cwd. In a primary checkout Git
 #      reports its toplevel even with external metadata. In a linked worktree
-#      the common directory identifies the main checkout (see _find_linked_worktree_main).
+#      read core.worktree through the explicit common Git directory. Git resolves
+#      relative values against that directory. With no recorded path, use the
+#      parent of a conventional .git directory or the common directory itself.
 #      Outside Git the project anchor itself is the fallback.
 #   2. Exec `.loom/hooks/hook-wiring.sh <event> <name>` when the launcher is
 #      readable; it owns every rung from there, stdin passed through.
@@ -367,7 +369,7 @@ _PHOOK_GATE_16677='[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0;
 _PHOOK_GATE_16394='[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; '
 # Workspace lookup for current commands and the two older resolver generations.
 # shellcheck disable=SC2016
-_PHOOK_RESOLVE='P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; cd -- "$P" 2>/dev/null && D=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$D" ] && { [ "$D" -ef "$(git rev-parse --git-dir 2>/dev/null)" ] && git rev-parse --show-toplevel 2>/dev/null || git -C "$D" rev-parse --show-toplevel 2>/dev/null || printf %s "${D%/.git}"; }); W=${R:-$P}; '
+_PHOOK_RESOLVE='P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; cd -- "$P" 2>/dev/null && D=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$D" ] && { [ "$D" -ef "$(git rev-parse --git-dir 2>/dev/null)" ] && git rev-parse --show-toplevel 2>/dev/null || { M=$(git --git-dir="$D" config --get core.worktree 2>/dev/null) && [ -n "$M" ] && git --git-dir="$D" -c core.worktree="$M" rev-parse --show-toplevel 2>/dev/null; } || printf %s "${D%/.git}"; }); W=${R:-$P}; '
 # shellcheck disable=SC2016
 _PHOOK_RESOLVE_16679='P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; '
 # shellcheck disable=SC2016
