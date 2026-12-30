@@ -1560,6 +1560,32 @@ for main36 in "$R36" "../main checkout"; do
     assert_eq "$(run36 "$R36_BASE/linked" GIT_CONFIG_GLOBAL="$R36_BASE/explicit.gitconfig")" \
         "$inline36" "explicit discovery honors linked worktree core.worktree=$main36"
 done
+
+# git < 2.31 has no --path-format. Its rev-parse echoes an option it does not
+# know; also cover a git that rejects it. Neither may cost the guard (#18092).
+mkdir -p "$R36_BASE/oldgit" "$R36/sub/deeper"
+cat > "$R36_BASE/oldgit/git" <<'SHIM'
+#!/usr/bin/env bash
+args=()
+for a in "$@"; do
+    case "$a" in
+        --path-format=*)
+            [[ "$OLD_GIT_MODE" == reject ]] && exit 129
+            printf '%s\n' "$a" ;;
+        *) args+=("$a") ;;
+    esac
+done
+exec "$REAL_GIT" "${args[@]}"
+SHIM
+chmod +x "$R36_BASE/oldgit/git"
+REAL_GIT36="$(command -v git)"
+ln -s "$R36/sub/deeper" "$R36_BASE/shortcut"
+for mode36 in echo reject; do
+    for dir36 in "$R36" "$R36/sub/deeper" "$R36_BASE/shortcut" "$R36_BASE/linked"; do
+        assert_eq "$(run36 "$dir36" PATH="$R36_BASE/oldgit:$PATH" REAL_GIT="$REAL_GIT36" OLD_GIT_MODE="$mode36")" \
+            "$inline36" "guard runs under git without --path-format ($mode36) from ${dir36#"$R36_BASE"/}"
+    done
+done
 rm -rf "$R36_BASE"
 
 echo ""
