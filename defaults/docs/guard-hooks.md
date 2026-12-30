@@ -2264,12 +2264,15 @@ inside an eligible tree are unlinked without following them.
 Before unlinking, the daemon renames the tree to `.reaping-<session-id>` and
 repeats the process scan, so a process that arrived after the first scan is
 seen and none can arrive through the old path. A veto restores the name, and so
-does `scratch dir` when the session asks for its directory again.
+does `scratch dir` when the session asks for its directory again. Only a
+`.reaping-` directory whose marker names that session is restored, and removal
+rechecks under the directory lock that it still has the quarantine name.
 
 The default is **preview**. Set
 `autonomous.worktreeReaper.scratchReclaim.dryRun` to `false` to enable
 removal. Each distinct scratch root shares one cooldown across registered
-workspaces. Paths naming one directory (bind mounts) are one root. A workspace
+workspaces. Paths naming one directory (bind mounts) are one root. A root that is
+no longer the directory its policy was read for waits for the next pass. A workspace
 whose config cannot be read stops the whole pass. A workspace with reclaim
 disabled protects its whole shared root.
 An explicit `dryRun: true` keeps that root in preview even when the host sets

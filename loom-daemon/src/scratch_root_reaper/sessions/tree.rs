@@ -117,7 +117,25 @@ impl IdleTree {
     ) -> io::Result<()> {
         let dir = marked_directory(parent, held, id, mount)
             .ok_or_else(|| io::Error::other("ownership or mount changed during scan"))?;
+        self.unlink_opened(parent, dir, held, mount, cutoff)
+    }
+
+    fn unlink_opened(
+        &self,
+        parent: &File,
+        dir: File,
+        held: &str,
+        mount: u64,
+        cutoff: i64,
+    ) -> io::Result<()> {
         dir.try_lock().map_err(io::Error::from)?;
+        // A returning session may have restored the directory between the open
+        // and the lock. Restoring takes this lock, so the answer now holds.
+        let named = fs::statat(parent, held, AtFlags::SYMLINK_NOFOLLOW)?;
+        let locked = fs::fstat(&dir)?;
+        if (named.st_dev, named.st_ino) != (locked.st_dev, locked.st_ino) {
+            return Err(io::Error::other("session directory was restored during scan"));
+        }
         let current = dir.metadata()?;
         // The rename itself moved ctime.
         let identity = |m: &Metadata| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec());
@@ -180,6 +198,28 @@ fn idle_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tree_restored_between_open_and_lock_is_not_unlinked() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "returning-session";
+        let (issued, held) = (temp.path().join(id), format!("{QUARANTINE_PREFIX}{id}"));
+        std::fs::create_dir(&issued).unwrap();
+        std::fs::write(issued.join(MARKER), format!("session={id}\n")).unwrap();
+        std::fs::write(issued.join("payload"), b"keep").unwrap();
+        let parent = File::open(temp.path()).unwrap();
+        let mount = mount_id_at(&parent, Path::new(".")).unwrap();
+        let tree = IdleTree::inspect(&parent, id, mount, i64::MAX).unwrap();
+        tree.quarantine(&parent, id, &held, mount, i64::MAX)
+            .unwrap();
+        let dir = marked_directory(&parent, &held, id, mount).unwrap();
+        restore_quarantined(&issued).unwrap();
+        assert!(tree
+            .unlink_opened(&parent, dir, &held, mount, i64::MAX)
+            .is_err());
+        assert_eq!(std::fs::read(issued.join("payload")).unwrap(), b"keep");
+        assert!(issued.join(MARKER).is_file());
+    }
 
     #[test]
     fn incomplete_walk_or_nested_mount_is_never_idle() {

@@ -472,12 +472,13 @@ pub(crate) const QUARANTINE_PREFIX: &str = ".reaping-";
 
 /// Give a quarantined session dir its own name back: for the returning
 /// session, or after an interrupted or abandoned reap. Waits for a removal in
-/// progress, and never replaces an existing `dir`.
+/// progress, and never replaces an existing `dir`. Only a directory whose
+/// marker names that session is moved.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn restore_quarantined(dir: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     use std::io::ErrorKind::{AlreadyExists, NotFound};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let (Some(root), Some(id)) = (dir.parent(), dir.file_name().and_then(OsStr::to_str)) else {
         return Ok(());
@@ -493,6 +494,15 @@ pub(crate) fn restore_quarantined(dir: &Path) -> std::io::Result<()> {
         Err(err) => return Err(err),
     };
     file.lock()?;
+    // Judged under the lock, about the directory the lock is held on.
+    let owned = owned_session_dir(&held, id);
+    let locked = file.metadata()?;
+    match std::fs::symlink_metadata(&held) {
+        Ok(named) if owned && (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
     match renameat_with(CWD, &held, CWD, dir, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
     {
         Err(err) if !matches!(err.kind(), NotFound | AlreadyExists) => Err(err),

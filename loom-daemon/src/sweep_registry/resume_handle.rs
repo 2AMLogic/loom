@@ -359,7 +359,7 @@ pub(crate) fn live_owner_may_hold(raw: &str, pause_root: &Path, session_id: &str
     let held = agent_from_owner(raw, pause_root)?
         .resume_handle
         .and_then(|h| h.session_id);
-    Some(held.map_or(true, |held| held == session_id))
+    Some(held.is_none_or(|held| held == session_id))
 }
 
 impl SweepRegistry {

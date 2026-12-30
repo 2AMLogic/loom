@@ -154,6 +154,7 @@ fn preview_and_removal_require_an_idle_owned_unreferenced_tree() {
         };
         let logs = crate::test_log_capture::capture_logs(|| {
             sweep(
+                directory_identity(&root).unwrap(),
                 std::slice::from_ref(&root),
                 policy,
                 now,
@@ -208,6 +209,7 @@ fn a_roll_or_unreadable_owner_defers_an_otherwise_eligible_removal() {
     let bus = EventBus::new();
     let pass = || {
         sweep(
+            directory_identity(&root).unwrap(),
             std::slice::from_ref(&root),
             live_policy(),
             Utc::now().timestamp() + 48 * 3600,
@@ -356,6 +358,7 @@ fn a_user_arriving_after_the_process_scan_keeps_the_tree() {
     let bus = EventBus::new();
     let pass = |in_use: &dyn Fn(&Path) -> Option<bool>| {
         sweep(
+            directory_identity(&root).unwrap(),
             std::slice::from_ref(&root),
             live_policy(),
             Utc::now().timestamp() + 48 * 3600,
@@ -419,4 +422,66 @@ fn live_pr_claims_and_surviving_groups_hold_their_sessions() {
     assert!(holds(dead, Some(orphaned), Some("orphan-session"), "orphan-session"));
     assert!(!holds(dead, None, Some("orphan-session"), "orphan-session"));
     crate::sweep_registry::libc_kill(-i32::try_from(orphaned).unwrap(), libc::SIGKILL);
+}
+
+#[test]
+fn recovery_and_removal_require_the_directory_the_evidence_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scratch");
+    std::fs::create_dir(&root).unwrap();
+    for (id, marker) in [
+        ("unmarked-session", None),
+        ("mismatch-session", Some("session=another-id\n")),
+    ] {
+        let held = root.join(format!("{}{id}", session_scratch::QUARANTINE_PREFIX));
+        std::fs::create_dir(&held).unwrap();
+        if let Some(marker) = marker {
+            std::fs::write(held.join(session_scratch::MARKER), marker).unwrap();
+        }
+        session_scratch::restore_quarantined(&root.join(id)).unwrap();
+        assert!(held.is_dir(), "{id}");
+        assert!(!root.join(id).exists(), "{id}");
+    }
+
+    // The policy was read for a directory other than the one now at the path.
+    let child = allocate(&root, "dead-session");
+    age_allocation(&child);
+    let (dev, ino) = directory_identity(&root).unwrap();
+    let pass = |identity| {
+        sweep(
+            identity,
+            std::slice::from_ref(&root),
+            live_policy(),
+            Utc::now().timestamp(),
+            &[],
+            &tmp.path().join("roll-manifest"),
+            &|_| Some(false),
+            &EventBus::new(),
+        )
+    };
+    assert!(pass((dev, ino.wrapping_add(1))).is_err());
+    assert!(child.is_dir());
+}
+
+#[test]
+#[serial]
+fn a_host_root_keeps_the_preview_of_a_peer_with_a_malformed_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::clear(&[scratch_reclaim::SCRATCH_RECLAIM_DRY_RUN_ENV])
+        .and_set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, Some(OsStr::new("")));
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("mnt/scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let workspaces = [home.join("a"), home.join("b")];
+    let reclaim = |dry_run| json!({"worktreeReaper":{"scratchReclaim":{"dryRun":dry_run}}});
+    for (ws, config) in workspaces.iter().zip([
+        json!({"autonomous": reclaim(false)}),
+        json!({"guards":{"scratchRoot":5}, "autonomous": reclaim(true)}),
+    ]) {
+        std::fs::create_dir_all(ws.join(".loom")).unwrap();
+        std::fs::write(ws.join(".loom/config.json"), config.to_string()).unwrap();
+    }
+    let roots =
+        policies(&workspaces, Some(&home), Some(root.as_os_str()), &directory_identity).unwrap();
+    assert!(roots[&directory_identity(&root).unwrap()].policy.dry_run);
 }

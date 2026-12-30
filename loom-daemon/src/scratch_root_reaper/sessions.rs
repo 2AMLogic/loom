@@ -60,14 +60,17 @@ fn policies(
         // One checked snapshot supplies both the root and the reclaim policy.
         let effective = config_resolver::resolve_effective_config_checked(ws)
             .with_context(|| format!("scratch policy of {} is unknown", ws.display()))?;
-        let configured =
-            match config_resolver::get_path(&effective, session_scratch::ROOT_CONFIG_KEY) {
+        // The allocator's precedence: a host root wins before the config value
+        // is looked at, so a malformed value cannot drop this workspace's holds.
+        let supplied = match env_root.filter(|v| !v.is_empty()) {
+            Some(env) => Some(env),
+            None => match config_resolver::get_path(&effective, session_scratch::ROOT_CONFIG_KEY) {
                 Some(Value::String(s)) if !s.is_empty() => Some(OsStr::new(s)),
                 Some(Value::String(_) | Value::Null) | None => None,
                 Some(_) => continue,
-            };
-        let env = env_root.filter(|v| !v.is_empty()).or(configured);
-        let Ok(root) = session_scratch::resolve_root(None, home, env).root else {
+            },
+        };
+        let Ok(root) = session_scratch::resolve_root(None, home, supplied).root else {
             continue;
         };
         let root = match root.canonicalize() {
@@ -204,9 +207,16 @@ fn run_with(
             continue;
         }
         let paths: Vec<PathBuf> = shared.paths.iter().cloned().collect();
-        if let Err(err) =
-            sweep(&paths, policy, now.timestamp(), &workspaces, &manifest, directory_in_use, bus)
-        {
+        if let Err(err) = sweep(
+            *identity,
+            &paths,
+            policy,
+            now.timestamp(),
+            &workspaces,
+            &manifest,
+            directory_in_use,
+            bus,
+        ) {
             log::warn!("session scratch scan of {} incomplete: {err:#}", key.display());
         }
         COOLDOWN.record(key, now);
@@ -231,7 +241,11 @@ fn any_path_in_use(
     answer
 }
 
+/// `expected` is the directory `policy` was merged for. A volume remounted
+/// since discovery has holds of its own, so it waits for the next pass.
+#[allow(clippy::too_many_arguments)]
 fn sweep(
+    expected: Identity,
     paths: &[PathBuf],
     policy: Policy,
     now: i64,
@@ -243,6 +257,10 @@ fn sweep(
     let root = paths.first().context("scratch root without a path")?;
     let parent = File::from(fs::open(root, mount_boundary::OPEN_DIR, Mode::empty())?);
     let parent_stat = parent.metadata()?;
+    anyhow::ensure!(
+        (parent_stat.dev(), parent_stat.ino()) == expected,
+        "scratch root changed since its policy was read"
+    );
     let mount = mount_boundary::mount_id_at(&parent, Path::new("."))?;
     let cutoff = now.saturating_sub(policy.idle_secs);
     let mut count = 0u64;
