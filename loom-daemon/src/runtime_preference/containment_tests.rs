@@ -215,7 +215,7 @@ fn an_explicit_codex_pin_never_falls_through() {
     let dir = workspace(Some(serde_json::json!(["claude", "opencode"])));
     let mut refused = FakePreparer::new(dir.path(), false);
     let error =
-        resolve_for_dispatch_with(dir.path(), "sweep-lifecycle", Some("codex"), &mut refused)
+        resolve_for_dispatch_with(dir.path(), "sweep-lifecycle", Some("codex"), &mut refused, &[])
             .unwrap_err();
     assert_eq!(error.runtime, "codex");
     assert_eq!(error.source, RuntimeSource::Explicit);
@@ -223,7 +223,7 @@ fn an_explicit_codex_pin_never_falls_through() {
 
     let mut verified = FakePreparer::new(dir.path(), true);
     let admission =
-        resolve_for_dispatch_with(dir.path(), "sweep-lifecycle", Some("codex"), &mut verified)
+        resolve_for_dispatch_with(dir.path(), "sweep-lifecycle", Some("codex"), &mut verified, &[])
             .unwrap();
     let admitted = admission.admitted.unwrap();
     assert_eq!(admitted.runtime, "codex");

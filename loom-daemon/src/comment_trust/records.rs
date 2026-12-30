@@ -283,18 +283,17 @@ pub fn fetch_issue_object(
         .filter(Value::is_object)
 }
 
-/// H15: the `body` of a `{body, <AUTHOR_JQ>}` object (an issue or PR), but
-/// only when its author is trusted by the workspace at `root`. `None` for an
-/// untrusted author or an unparseable object; callers treat that exactly like
-/// an absent declaration.
+/// H15: the `body` of a `{body, <AUTHOR_JQ>}` object (an issue or PR), with
+/// untrusted bodies treated as empty. `None` means the body could not be read.
 #[must_use]
 pub fn trusted_body(root: &Path, stdout: &[u8]) -> Option<String> {
     let v = serde_json::from_slice::<Value>(stdout).ok()?;
+    let body = v.get("body")?.as_str()?;
     if !TrustPolicy::for_root(root).trusts_json(&v) {
         log::info!("comment_trust: body author is not trusted; its markers are ignored (#9548)");
-        return None;
+        return Some(String::new());
     }
-    v.get("body").and_then(Value::as_str).map(str::to_string)
+    Some(body.to_owned())
 }
 
 /// The bodies of `records`, in order.

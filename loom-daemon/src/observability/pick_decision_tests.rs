@@ -742,6 +742,7 @@ fn item_draw_record_carries_terms_age_source_and_exclusion_counts() {
             second_review: None,
             host_checkout: false,
             cycle_grant: None,
+            required_capabilities: Vec::new(),
         },
         step: Step::Judge,
         terms: weight_terms(

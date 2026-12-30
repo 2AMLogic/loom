@@ -26,6 +26,7 @@ fn slow_gh_registry(ws: &Path, gh_sleep_secs: &str) -> (SweepRegistry, PathBuf, 
         format!(
             "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+         {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              sleep {sleep}\n\
              printf '%s\\n' '{open}'\n\

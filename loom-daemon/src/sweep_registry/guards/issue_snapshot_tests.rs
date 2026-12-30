@@ -4,7 +4,7 @@
 use super::*;
 use crate::sweep_registry::test_support::{
     fake_gh_graphql_arm, running_issue_sweep_id, touch_sweep_command, wait_until_dead,
-    FIXTURE_CHILD_WAIT_MS,
+    FIXTURE_CHILD_WAIT_MS, UNMARKED_ISSUE_BODY_ARM,
 };
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
@@ -40,6 +40,7 @@ fn snapshot_registry(ws: &Path) -> (SweepRegistry, PathBuf) {
     let script = format!(
         r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "{ws}/gh.log"
+{UNMARKED_ISSUE_BODY_ARM}
 if [[ "$1" == "api" && "$2" == "--include" ]]; then
   url="$3"; sent=""; prev=""
   for a in "$@"; do

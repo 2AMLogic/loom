@@ -2,8 +2,6 @@ use super::*;
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-#[cfg(test)]
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -411,6 +409,7 @@ fn clean_step_scratch(base: &std::path::Path, since: std::time::SystemTime) -> u
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::path::PathBuf;
 
     /// Worker-stdin shape: return exactly what was written, then block
     /// forever (the channel stays open). Models a live-but-slow docker exec

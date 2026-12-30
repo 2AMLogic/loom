@@ -87,7 +87,7 @@
 //! step 1).
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -109,7 +109,7 @@ use crate::step_role::StepRole;
 use crate::sweep_registry::SweepRegistry;
 use crate::work_finder::step_item::{
     self, HostInput, Inputs, IssueInput, IssueMarkers, Item, ItemState, LinkKind, MergedLink,
-    ParkKind, PassReason, PullInput, PullMarkers, RepoInput, Step, TrustedComments, Verdict,
+    PassReason, PullInput, PullMarkers, RepoInput, Step, TrustedComments, Verdict,
 };
 use crate::worktree_ops::linked_pr_listing::linked_issues;
 
@@ -149,6 +149,8 @@ const CURATED: &str = concat!("loom", ":curated");
 /// The per-issue facts read from the forge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueFacts {
+    /// [`trusted_declarations`] of the rows. Absent: the issue declares none.
+    pub declarations: std::collections::HashMap<u32, crate::capability::CapabilityDeclaration>,
     /// Issue → its merged closing PR (landed, not yet kept by Curator).
     pub landed: HashMap<u32, u32>,
     /// Issues whose red-main-fix marker counts: promoted, or filed by a
@@ -396,6 +398,48 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
     }
 }
 
+/// Comment pages one gather may spend on externally opened ready issues.
+const EXTERNAL_THREAD_READS: usize = 20;
+
+/// What each issue body declares it needs (#17963), for authors `policy`
+/// trusts (#9548); an untrusted body declares nothing, as on the sweep path.
+#[must_use]
+pub fn trusted_declarations(
+    rows: &[RestIssue],
+    policy: &crate::comment_trust::TrustPolicy,
+) -> std::collections::HashMap<u32, crate::capability::CapabilityDeclaration> {
+    rows.iter()
+        .filter(|r| {
+            let author = crate::comment_trust::Author::new(
+                r.author.as_deref(),
+                r.author_association.as_deref(),
+            );
+            policy.trusts(&author)
+        })
+        .map(|r| {
+            // An omitted body is not an empty one: it defers the item.
+            let declaration = match r.body.as_deref() {
+                Some(body) => step_item::declared_capability_set(body),
+                None => unread_declaration(),
+            };
+            (r.number, declaration)
+        })
+        .collect()
+}
+
+/// The declaration of an item whose body or thread was not read: an unknown
+/// value, which nothing holds, so the item is deferred before any claim.
+#[must_use]
+pub fn unread_declaration() -> crate::capability::CapabilityDeclaration {
+    crate::capability::CapabilityDeclaration {
+        unknown: [UNREAD_DECLARATION.to_string()].into(),
+        ..Default::default()
+    }
+}
+
+/// [`unread_declaration`]'s value.
+pub const UNREAD_DECLARATION: &str = "unread";
+
 /// The classifier's inputs from the open issue rows, the PRs and the facts.
 /// Pure.
 #[must_use]
@@ -411,14 +455,20 @@ pub fn build_inputs(
         .filter(|r| !r.is_pull_request)
         .map(|r| {
             let park = step_item::park_kind(&r.labels, r.body.as_deref());
+            // #17963: the declaration is read on an unblocked issue too; the
+            // classifier decides what it means for the item's row.
+            // Only a trusted author's body declares (`trusted_declarations`).
+            let declaration = facts
+                .declarations
+                .get(&r.number)
+                .cloned()
+                .unwrap_or_default();
             IssueInput {
                 number: r.number,
                 labels: r.labels.clone(),
                 park,
-                capabilities: match (park, r.body.as_deref()) {
-                    (ParkKind::Capability, Some(body)) => step_item::declared_capabilities(body),
-                    _ => Vec::new(),
-                },
+                capabilities: declaration.required.into_iter().collect(),
+                unknown_capabilities: declaration.unknown.into_iter().collect(),
                 merged_links: facts
                     .landed
                     .get(&r.number)
@@ -1405,6 +1455,7 @@ fn take_input_read(budget: &std::cell::Cell<usize>) -> Option<()> {
     (budget.get() > 0).then(|| budget.set(budget.get() - 1))
 }
 
+mod declarations;
 mod reviews;
 mod threads;
 use reviews::{reviews_for_row, ReviewInputs};
@@ -1461,11 +1512,11 @@ pub fn gather(
     registry: &Arc<Mutex<SweepRegistry>>,
     snapshot: &TickSnapshot,
     main_red: impl FnOnce(Vec<crate::work_finder::WorkItem>) -> bool,
-    held_capabilities: &BTreeSet<String>,
+    capabilities: &crate::capability::HostCapabilities,
     provider: &mut StageEntryProvider,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Gathered>> {
-    Ok(list(root, registry, snapshot, main_red, held_capabilities)?
+    Ok(list(root, registry, snapshot, main_red, capabilities)?
         .map(|l| finish(l, root, provider, now)))
 }
 
@@ -1540,7 +1591,7 @@ pub fn list(
     registry: &Arc<Mutex<SweepRegistry>>,
     snapshot: &TickSnapshot,
     main_red: impl FnOnce(Vec<crate::work_finder::WorkItem>) -> bool,
-    held_capabilities: &BTreeSet<String>,
+    capabilities: &crate::capability::HostCapabilities,
 ) -> anyhow::Result<Option<Listed>> {
     let target = registry
         .lock()
@@ -1664,6 +1715,9 @@ pub fn list(
     let (_, lift_reads) = crate::work_finder::landed_prefilter::lift_in(registry, &ready);
     let (landed, landed_reads) =
         crate::work_finder::landed_prefilter::landed_in_counted(registry, &ready, &linked_by_pr);
+    // #17963: a trusted worker cannot vouch for a body somebody else opened,
+    // and a row need not carry a body at all.
+    let declarations = declarations::read(&rows, &threads);
     let facts = IssueFacts {
         landed: landed.into_iter().collect(),
         red_fix: rows
@@ -1679,6 +1733,7 @@ pub fn list(
             .map(|r| r.number)
             .collect(),
         digests: crate::stale_blocked::digest::trusted_digests(&rows, &policy),
+        declarations,
     };
     let fixes = rows
         .iter()
@@ -1704,7 +1759,9 @@ pub fn list(
             main_red,
         },
         HostInput {
-            held_capabilities: held_capabilities.clone(),
+            placed_by_worker: false,
+            held_capabilities: capabilities.host.clone(),
+            held_in_seats: capabilities.seats.clone(),
             extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(
                 &crate::work_finder::read_work_finder_config(root),
             ),

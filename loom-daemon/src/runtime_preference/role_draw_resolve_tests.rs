@@ -449,6 +449,7 @@ fn a_stage_step_draws_attempt_one_while_the_role_tick_draws_its_tracked_attempt(
         None,
         &[],
         true,
+        &[],
     )
     .unwrap();
     let draw = tick.admitted.unwrap().preference.unwrap().draw.unwrap();

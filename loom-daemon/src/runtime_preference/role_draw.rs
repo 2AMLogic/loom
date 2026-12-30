@@ -670,6 +670,8 @@ impl DrawPlan {
                         _ => "no-credential",
                     },
                     SkipReason::Ceiling { .. } => "ceiling",
+                    // #17963: a seat that lacks a declared capability.
+                    SkipReason::Capability { .. } => crate::capability::CAPABILITY_MISSING_REASON,
                 };
                 record
                     .passed_over

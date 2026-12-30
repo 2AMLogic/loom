@@ -98,15 +98,8 @@ pub fn step_end_removal_disabled(var: Var<'_>) -> bool {
 ///   `/run/loom-sccache/credentials`) is a readable, non-empty regular file
 ///   with a remote backend configured, OR when `SCCACHE_DIR` sits on
 ///   `/workspace/cache`.
-#[allow(dead_code)]
 #[must_use]
-pub fn compile_cache_shared(var: Var<'_>) -> bool {
-    compile_cache_shared_with(var, &readable_nonempty_file)
-}
-
-/// [`compile_cache_shared`] with the credential-file check injected for unit tests.
-#[must_use]
-pub fn compile_cache_shared_with(var: Var<'_>, credential_ok: &dyn Fn(&Path) -> bool) -> bool {
+fn compile_cache_shared(var: Var<'_>, credential_ok: &dyn Fn(&Path) -> bool) -> bool {
     let set = |name: &str| var(name).filter(|v| !v.is_empty());
     let wrapper = set("RUSTC_WRAPPER").or_else(|| set("CARGO_BUILD_RUSTC_WRAPPER"));
     let Some(wrapper_name) = wrapper
@@ -167,15 +160,8 @@ impl Outcome {
 
 /// Apply the bound to `target`. The caller holds the seat: no other step may
 /// be building into it. A symlink is never followed.
-#[allow(dead_code)]
 #[must_use]
-pub fn bound_at_step_end(target: &Path, var: Var<'_>) -> Outcome {
-    bound_at_step_end_with(target, var, &readable_nonempty_file)
-}
-
-/// [`bound_at_step_end`] with the credential-file check injected for unit tests.
-#[must_use]
-pub fn bound_at_step_end_with(
+fn bound_at_step_end(
     target: &Path,
     var: Var<'_>,
     credential_ok: &dyn Fn(&Path) -> bool,
@@ -193,7 +179,7 @@ pub fn bound_at_step_end_with(
         .and_then(|v| crate::env_flag::parse_positive::<u64>(&v))
         .unwrap_or(DEFAULT_MAX_GIB);
     let bytes = crate::fs_util::tree_size_bytes(target);
-    let cached = compile_cache_shared_with(var, credential_ok);
+    let cached = compile_cache_shared(var, credential_ok);
     if !cached && bytes <= max_gib.saturating_mul(1 << 30) {
         return Outcome::Kept { bytes };
     }
@@ -426,7 +412,15 @@ pub fn finish_seat_step(
     var: Var<'_>,
     credential_ok: &dyn Fn(&Path) -> bool,
 ) -> SeatStepEndReport {
-    if step_end_removal_disabled(var) {
+    // Unleased session-exec calls share the cache volume. Only a host-named
+    // step may reclaim sibling scratch or worktree targets. A named step can
+    // still bound the shared target if creating its own scratch failed.
+    let step_dir = var(STEP_SCRATCH_ENV);
+    let named_step = cache_root
+        .to_str()
+        .zip(step_dir.as_deref())
+        .is_some_and(|(root, dir)| is_step_scratch_dir(root, dir));
+    if !named_step || step_end_removal_disabled(var) {
         return SeatStepEndReport::default();
     }
     let mut reclaimed = Reclaimed::default();
@@ -475,7 +469,7 @@ pub fn finish_seat_step(
     }
 
     if let Some(target) = shared_target {
-        let outcome = bound_at_step_end_with(target, var, credential_ok);
+        let outcome = bound_at_step_end(target, var, credential_ok);
         if let Outcome::Removed { bytes, .. } = outcome {
             add_opt(&mut reclaimed.run_target_bytes, bytes);
         }
@@ -496,9 +490,8 @@ pub fn finish_seat_step(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn finish_seat_step_from_env(scratch: Option<&StepScratch>) {
     let var = |name: &str| std::env::var(name).ok();
-    let shared_target = (var(STEP_SCRATCH_ENV).is_some()
-        && var("CARGO_TARGET_DIR").as_deref() == Some(TARGET_DIR))
-    .then(|| Path::new(TARGET_DIR));
+    let shared_target =
+        (var("CARGO_TARGET_DIR").as_deref() == Some(TARGET_DIR)).then(|| Path::new(TARGET_DIR));
     let clone = var("LOOM_PRIVATE_CLONE")
         .filter(|c| !c.is_empty())
         .map(PathBuf::from)
@@ -557,7 +550,11 @@ mod tests {
 
     fn run(target: &Path, env: &[(&str, &str)]) -> Outcome {
         let env: HashMap<&str, &str> = env.iter().copied().collect();
-        bound_at_step_end(target, &|name| env.get(name).map(ToString::to_string))
+        bound_at_step_end(
+            target,
+            &|name| env.get(name).map(ToString::to_string),
+            &readable_nonempty_file,
+        )
     }
 
     const CACHED: [(&str, &str); 2] = [
@@ -590,11 +587,14 @@ mod tests {
     #[test]
     fn only_a_cache_that_outlives_the_step_counts() {
         let shared = |env: &[(&str, &str)]| {
-            compile_cache_shared(&|name| {
-                env.iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| (*v).to_string())
-            })
+            compile_cache_shared(
+                &|name| {
+                    env.iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| (*v).to_string())
+                },
+                &readable_nonempty_file,
+            )
         };
         assert!(shared(&CACHED));
         assert!(shared(&[
@@ -629,7 +629,7 @@ mod tests {
         assert!(readable_nonempty_file(&link));
 
         let check_with = |env: &[(&str, &str)], ok: &dyn Fn(&Path) -> bool| {
-            compile_cache_shared_with(
+            compile_cache_shared(
                 &|name| {
                     env.iter()
                         .find(|(k, _)| *k == name)
@@ -695,7 +695,7 @@ mod tests {
             &|_| false,
         ));
 
-        // End-to-end through bound_at_step_end_with:
+        // End-to-end through bound_at_step_end:
         let (_t, target) = target_with(64);
         let env = [
             ("RUSTC_WRAPPER", "/usr/local/bin/session-rustc-wrapper"),
@@ -703,7 +703,7 @@ mod tests {
             ("SCCACHE_BUCKET", "2am-sccache"),
         ];
         assert!(matches!(
-            bound_at_step_end_with(
+            bound_at_step_end(
                 &target,
                 &|k| env
                     .iter()
@@ -834,7 +834,7 @@ mod tests {
             None,
             Some(&clone),
             &probes,
-            &|_| None,
+            &|key| (key == STEP_SCRATCH_ENV).then(|| step_path.clone()),
             &|_| false,
         );
 
@@ -850,6 +850,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_named_step_can_reclaim_other_builds_when_it_has_no_scratch() {
+        let (cache, shared) = target_with(64);
+        let sibling = cache.path().join("doctor-11.deadbeef");
+        std::fs::create_dir(&sibling).unwrap();
+        let valid = cache.path().join("builder-42.1a2b3c4d");
+        let probes = StripProbes {
+            euid: crate::target_orphan_reclaim::current_euid(),
+            in_use: &|_| Some(false),
+        };
+        let finish = |step_dir: Option<&Path>| {
+            let var = |name: &str| match name {
+                STEP_SCRATCH_ENV => step_dir.map(|p| p.display().to_string()),
+                "RUSTC_WRAPPER" => Some("sccache".into()),
+                "SCCACHE_BUCKET" => Some("test".into()),
+                _ => None,
+            };
+            finish_seat_step(None, cache.path(), Some(&shared), None, &probes, &var, &|_| false)
+        };
+        for unleased in [None, Some(shared.as_path())] {
+            assert_eq!(finish(unleased), SeatStepEndReport::default());
+            assert!(sibling.exists());
+            assert!(shared.exists());
+        }
+        // A valid host-named step that could not create its own scratch
+        // still gets the existing shared-target bound.
+        assert_eq!(finish(Some(&valid)).reclaimed.run_target_bytes, Some(64));
+        assert!(!shared.exists());
+        assert!(!sibling.exists());
+    }
+
+    #[test]
     fn step_end_removal_opt_out_skips_ephemeral_target_and_preserves_outputs() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join("cache");
@@ -858,7 +889,11 @@ mod tests {
         let mut scratch = StepScratch::named(cache.to_str().unwrap(), Some(&step_path)).unwrap();
         assert!(scratch.create());
 
-        let opt_out = |name: &str| (name == REMOVAL_ENV).then(|| "0".to_string());
+        let opt_out = |name: &str| match name {
+            STEP_SCRATCH_ENV => Some(step_path.clone()),
+            REMOVAL_ENV => Some("0".to_string()),
+            _ => None,
+        };
         assert!(scratch.prepare_target(&opt_out).is_none());
         let mut cmd = Command::new("true");
         scratch.apply_env(&mut cmd);

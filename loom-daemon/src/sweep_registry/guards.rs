@@ -1088,8 +1088,8 @@ impl SweepRegistry {
     }
 
     /// Read `issue`'s markdown body over the same REST endpoint
-    /// [`current_labels_via_rest`](Self::current_labels_via_rest) uses. `None` on
-    /// any failure; callers treat that as "no declaration" (fail closed).
+    /// [`current_labels_via_rest`](Self::current_labels_via_rest) uses. An
+    /// untrusted body is empty. `None` means the read failed.
     pub(crate) fn issue_body_via_rest(&self, issue: u32) -> Option<String> {
         let (owner, repo) = self.resolve_owner_repo()?;
         let gh = self.resolved_gh();
