@@ -10874,7 +10874,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` | env > config > default | `168` (7 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours` | env > config > default | `720` (30 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
-| `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
+| `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default; explicit config `true` always previews session scratch | `true` (preview for ticket and session scratch roots) |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
 | `LOOM_SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.seatWalkIntervalSecs` | env > config > default; floored at `minIntervalSecs`, capped at `604800` (7 days) | `21600` (6 h) |
@@ -11019,6 +11019,11 @@ the scan runs. The eager report shows the pending scan. The worker publishes
 each eligible-root event and logs a summary when the scan finishes.
 
 See `loom-daemon/src/scratch_root_reaper.rs`.
+
+The host worker also scans marked session directories under the default
+`~/.cache/loom/session-scratch` or a configured scratch root. See
+[session scratch cleanup](guard-hooks.md#session-owned-scratch-directories-8460)
+for the shared-root policy, eligibility checks and preview event.
 
 #### Aborted-fetch `.git/objects` temp-file reclaim (#10995)
 
