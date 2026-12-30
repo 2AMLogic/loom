@@ -266,13 +266,18 @@ labeled: the issue stays exactly as found, the close check is left unmarked, and
 a later pass retries (#17154 — the order used to be reopen → notice → label, and
 240 of the 336 issues one host held carried no notice at all).
 
-**To clear a hold or finish a returned step**: perform the step, comment what you ran and observed, end
-with `<!-- loom:ac-verified sha=<head> -->` (full 40-char SHA or a 7+-char
-abbreviation of the merged head), and close the issue. If the criterion was never
-actually out-of-band, reword it so it no longer reads as live/scheduled/over-time.
-No new PR is needed. A Builder on a returned step confirms the classifier exits
-`11` (`classify-ac-verification.sh --issue <N> --pr <PR>`) before it closes the
-issue.
+**To clear a hold or finish a returned step**, perform the quoted criteria on the
+merged PR head. A marker attests only the revision it names. If a scheduled
+run or deployment used another revision, or its revision is unknown, record
+what you observed, leave the criterion open and post no marker.
+
+After verifying the criteria on the merged head, comment with what you ran and
+observed, ending with `<!-- loom:ac-verified sha=<head> -->` (full 40-char SHA
+or a 7+-char abbreviation of the merged head), then close the issue. On a
+returned step, the Builder must first confirm that
+`classify-ac-verification.sh --issue <N> --pr <PR>` exits `11`. No new PR is
+needed. If the criterion was never actually out-of-band, reword it so it no
+longer reads as live/scheduled/over-time.
 
 **6. Exit `1` (ERROR) is no verdict — leave the issue as found and retry.**
 A missing classifier script, one that could not spawn, or a usage,

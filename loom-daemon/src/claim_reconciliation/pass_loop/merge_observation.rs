@@ -1552,7 +1552,9 @@ fn hold_for_unverified_ac(
          \n{why}Unmet criteria:\n\n{quoted}\nA green suite is not evidence for these — merging proves \
          the criteria CI can check, not a live-source, real-run, or over-time observation. See \
          `champion-pr-merge.md` → \"Out-of-Band Acceptance-Criteria Gate\" (#6883).\n\n**To clear \
-         this**: perform the step, then post a comment on this issue (or on PR #{pr}) saying what \
+         this**: verify the criteria on the merged PR head. If a run used another or unknown \
+         revision, record the observation and leave the issue open without a marker. If the \
+         criteria passed on the merged head, post a comment here (or on PR #{pr}) saying what \
          you ran and what you observed, ending with\n\n    <!-- loom:ac-verified sha=<head> \
          -->\n\nwhere `<head>` is the merged head `{head}` (the full 40-char SHA or a 7+-char \
          abbreviation of it both match), and close the issue. If the criterion was never actually \

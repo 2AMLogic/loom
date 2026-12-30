@@ -551,9 +551,13 @@ fn notice(route: Route, rec: &MergeRecord, issue: &str, report: &str) -> String 
              criteria are unmet and ask for a batch or simulation job a worker can run:\n\n\
              {quoted}\n**This pass is for that step only**: the PR's work is merged, so do not \
              rebuild it or open a PR, and do not stop because it has merged. \
-             `worktree.sh` refuses a merged branch (#8280), so work in `git worktree add \
-             --detach .loom/worktrees/ac-step-{issue} origin/<default>` and remove it after. \
-             Perform only the quoted criteria. For a step you performed, {how} Then remove \
+             Fetch the PR head with `git fetch origin refs/pull/{pr}/head`, then run \
+             `git worktree add --detach .loom/worktrees/ac-step-{issue} {head}`. Verify that \
+             `git -C .loom/worktrees/ac-step-{issue} rev-parse HEAD` prints `{head}`. If the \
+             fetch, checkout or verification fails, leave the criterion open and post no marker. \
+             Never substitute a branch tip. Run the quoted criteria from that worktree, confirm \
+             the job used that revision and remove the worktree afterwards. If all the criteria \
+             passed on that head, {how} Then remove \
              `loom:building` (`verdict` / `closed`).\n\nNot done: comment why, then \
              `+loom:issue -loom:building`, or if it needs a person `+loom:operator \
              -loom:building -loom:issue` (`verdict` / `parked`). Never write \
@@ -568,7 +572,9 @@ fn notice(route: Route, rec: &MergeRecord, issue: &str, report: &str) -> String 
              perform:\n\n{quoted}\n**Curator**: ordinary prose → reword it so it no longer reads \
              as a live, scheduled or over-time step; a step a person must do → `loom:operator`; a \
              step a worker can run → keep the issue for a Builder. Do not close it as finished \
-             while the classifier exits `12` or `13`. Whoever performs a step must {how}"
+             while the classifier exits `12` or `13`. For an observation on another or unknown \
+             revision, record what you observed and leave the criterion open without a marker. \
+             If the criteria passed on the merged PR head, {how}"
         )
     };
     format!("{marker}\n{landed}\n{body}\n\n*Automated by Loom post-merge bookkeeping (#18044)*")

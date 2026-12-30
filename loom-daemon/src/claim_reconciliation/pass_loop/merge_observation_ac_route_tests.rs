@@ -130,9 +130,20 @@ fn a_batch_criterion_returns_the_issue_to_the_queue_for_that_step() {
     assert!(notice.contains("for that step only"), "{notice}");
     assert!(notice.contains("<!-- loom:landed-route pr=9 -->"), "{notice}");
     assert!(!notice.contains("loom:ac-verified sha=h1"), "{notice}");
+    let head = &f.merged[0].head;
+    assert!(
+        notice.contains(&format!("`git worktree add --detach .loom/worktrees/ac-step-3 {head}`")),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(&format!("where `<head>` is the merged head `{head}`")),
+        "{notice}"
+    );
+    assert!(!notice.contains("origin/<default>"), "{notice}");
     // The step-only procedure travels in the notice, not in the role prompt.
     for step in [
-        "worktree add --detach",
+        "git fetch origin refs/pull/9/head",
+        "git -C .loom/worktrees/ac-step-3 rev-parse HEAD",
         "`+loom:issue -loom:building`",
         ".no-changes-needed",
     ] {
