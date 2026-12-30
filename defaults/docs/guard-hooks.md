@@ -367,7 +367,8 @@ directory, which Git also uses as the base for relative paths. With no
 recorded path, the launcher uses the parent of a conventional `.git` directory
 or the common directory itself when metadata lives elsewhere. In the latter
 case, set `CLAUDE_PROJECT_DIR` to the primary checkout to reach its hooks.
-Outside Git the launcher uses the project directory directly.
+Outside Git the launcher uses the project directory directly. A root reached
+through a symlinked ancestor keeps the caller's spelling, not the physical one.
 
 **Every wiring now routes through `defaults/hooks/hook-wiring.sh`**, which
 resolves the hook down a strict ladder — the first rung that can actually RUN it

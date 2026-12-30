@@ -1586,6 +1586,14 @@ for mode36 in echo reject; do
             "$inline36" "guard runs under git without --path-format ($mode36) from ${dir36#"$R36_BASE"/}"
     done
 done
+# A checkout reached through a symlink keeps the caller's spelling (#4495).
+ln -s "$R36_BASE" "$R36_BASE/alias"
+alias36="$R36_BASE/alias/main checkout"
+for dir36 in "$alias36" "$alias36/sub/deeper"; do
+    assert_eq "$(run36 "$R36_BASE/other" CLAUDE_PROJECT_DIR="$dir36")" \
+        "$alias36/.loom/hooks/guard-destructive.sh $alias36" \
+        "symlinked checkout path stays logical from ${dir36#"$R36_BASE"/}"
+done
 rm -rf "$R36_BASE"
 
 echo ""
