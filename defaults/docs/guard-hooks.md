@@ -784,6 +784,40 @@ You can also add project-specific guards to protect read-only directories from a
 
 Two sealed paths run `guard-destructive-generic.sh` directly and are unchanged: the private session image's control bundle and the Codex bridge's `--replay-protected` mode.
 
+### Repo-owned deny rules (`guards.denyCommands`, #18087)
+
+A repository can add its own narrow denials without editing a managed hook, registering another one or changing engine. Set the list in the **main checkout's** `.loom/config.json` (or `.loom-project/project.json`):
+
+```json
+{
+  "guards": {
+    "denyCommands": [
+      {
+        "pattern": "(^|[;&|({[:space:]])rm[[:space:]][^;&|]*\\$\\{?UNKNOWN_RESULTS_ROOT([^A-Za-z0-9_]|$)",
+        "reason": "UNKNOWN_RESULTS_ROOT is not set here; spell the results path out."
+      }
+    ]
+  }
+}
+```
+
+That rule denies `rm -rf "$UNKNOWN_RESULTS_ROOT/sim/iq/results"` and leaves `rm -rf "$OTHER_ROOT/sim/iq/results"`, `rm -f "$f"`, `rm -f "$TMPDIR/example"` and `t=$(mktemp -d); rm -rf "$t"` to the guard. The denial names the rule number, its `reason` and the file that set it.
+
+**Rules can only deny.** `guard-destructive.sh` checks them before it chooses an engine. A match denies; anything else goes to the Rust or bash guard exactly as before, so existing denies and asks stand, and an ask becomes a deny only when a rule matches the same command. There is no allow form, and an entry with any key besides `pattern` and `reason` is invalid.
+
+**Match boundaries.** `pattern` is a POSIX extended regular expression (`grep -E`, `C` locale, case-sensitive). Remember to escape it again for JSON.
+
+- It is matched against the command **text**, not parsed shell. Each line is matched on its own, after backslash-newline continuations are joined.
+- It therefore also matches quoted text and comments, such as a commit message that quotes the denied command. It does not see what a script file, an `eval`, another variable holding the same path or a remote shell will run. The rule above does not fire on `d="$UNKNOWN_RESULTS_ROOT"; rm -rf "$d"`. Treat these rules as a guard against a known mistake, not as a security boundary.
+- A variable set earlier in the same command does not exempt it: the text still matches.
+- At most 32 rules; each pattern is one line of at most 512 characters, without backreferences (`\1` to `\9`).
+
+**Where it is read.** The same root as other dispatcher settings: `LOOM_PROJECT_ROOT` when the hook wiring or bridge sets it, else the main checkout of the hook process's working directory. A linked worktree uses the main checkout's rules; its own copy of the config is not read. One machine-level dispatcher serves many repositories, and each sees only its own rules. `.loom-project/project.json` is read first, then `.loom/config.json`; the first file that has `guards.denyCommands` decides, so the two lists are not merged. `[]` or `null` means no rules. There is no environment variable. Write the key literally: one spelled with JSON escapes is not recognized.
+
+**Failure behavior.** A file that names `"denyCommands"` opts the repository in, and from then on a check that cannot finish **denies every Bash command**, naming the problem: the file is not one valid JSON document (including a syntax error elsewhere in it), the list or an entry is malformed, a pattern does not compile, `jq` is missing or fails, or matching takes longer than 5 seconds. Fix the file with an editor. A change to the tracked config reaches every session in that repository, so test a new pattern before committing it. As for a broken guard install, `LOOM_GUARD_WIRING_FAILOPEN=1` in the environment that starts the session is the way out: the dispatcher logs `BROKEN LOCAL GUARD RULES` on stderr and hands the command to the usual guard. A config file that is missing or unreadable, or that does not contain the key, adds no rule.
+
+**Caller coverage.** Everything that calls `guard-destructive.sh`, with no separate registration: Claude Code Bash `PreToolUse`, Codex shell calls (`guard-codex-bridge.sh`), Antigravity `run_command` (`guard-agy-bridge.sh`) and Freehand `pre_bash` (`guard-freehand-bridge.sh`), each denying in its own response format. It holds under `guards.engine: "bash"` and when the Rust guard falls back to bash. It does **not** apply to the two sealed paths that run `guard-destructive-generic.sh` directly: the private session image's control bundle and `guard-codex-bridge.sh --replay-protected`. A local denial records no `guard.verdict` span.
+
 ### Which bash guard is used — and why the vendored copy stays (#4403, #4566)
 
 **When a bash guard decides, the canonical Repo Skills guard wins** when it is present **and passes all four dispatcher probes** (version + write-confinement capability + search/jq-mask capability + `--body @path` literal-string capability, #4894 / #5916 / #5974 — the shared list in `defaults/hooks/guard-destructive.sh`, #17473; see the bullet above): `guard-destructive.sh` is a dispatcher, so the vendored `guard-destructive-generic.sh` is a *fallback*, never a second guard running alongside it. A canonical guard that has the `repo#29` fix but not (yet) the write-confinement, search/jq-mask, and/or `--body @path` categories still routes to the vendored fallback.
