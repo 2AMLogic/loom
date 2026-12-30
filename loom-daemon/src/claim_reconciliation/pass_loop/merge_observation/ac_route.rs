@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use super::{
-    claim_predates_merge, comment_once, hold_for_unverified_ac, issue_body_from_json, mk_rec,
+    claim_predates_merge, classify_linked_issue, comment_once, hold_for_unverified_ac, mk_rec,
     AcHold, Forge, MergeRecord, RecordStore,
 };
 use crate::merge_pr::post_merge_bookkeeping as bookkeeping;
@@ -35,6 +35,13 @@ const OPERATOR: &str = "loom:operator";
 const FROZEN: &str = "loom:frozen";
 
 const HOLD_MARKER: &str = "<!-- champion:ac-hold ";
+const ROUTE_MARKER: &str = "<!-- loom:ac-route ";
+
+/// The daemon writes the marker at the start of the comment. An observation
+/// can refer to an earlier notice elsewhere in its body.
+pub(super) fn is_notice(body: &str) -> bool {
+    body.starts_with(HOLD_MARKER) || body.starts_with(ROUTE_MARKER)
+}
 
 /// The three routes, ordered so that the greatest one of several criteria is
 /// the report's route.
@@ -519,9 +526,15 @@ fn apply(
     landed
 }
 
+/// Escape markers in quoted criteria. Routing readers and older evidence
+/// readers see the containing notice as a trusted daemon comment (#18089).
+pub(super) fn inert(text: &str) -> String {
+    text.replace("<!--", "&lt;!--")
+}
+
 /// The first line of a return or triage notice.
 fn route_marker(route: Route, rec: &MergeRecord) -> String {
-    format!("<!-- loom:ac-route route={} pr={} sha={} -->", route.token(), rec.pr, rec.head)
+    format!("{ROUTE_MARKER}route={} pr={} sha={} -->", route.token(), rec.pr, rec.head)
 }
 
 /// The notice of a return or a triage. It carries the landed-route marker so
@@ -531,7 +544,7 @@ fn notice(route: Route, rec: &MergeRecord, issue: &str, report: &str) -> String 
     let quoted = report
         .lines()
         .filter_map(|l| l.split_once('\t'))
-        .map(|(_, text)| format!("> - [ ] {text}\n"))
+        .map(|(_, text)| format!("> - [ ] {}\n", inert(text)))
         .collect::<String>();
     let marker = route_marker(route, rec);
     let landed = crate::work_finder::landed_prefilter::route_marker(
@@ -551,9 +564,13 @@ fn notice(route: Route, rec: &MergeRecord, issue: &str, report: &str) -> String 
              criteria are unmet and ask for a batch or simulation job a worker can run:\n\n\
              {quoted}\n**This pass is for that step only**: the PR's work is merged, so do not \
              rebuild it or open a PR, and do not stop because it has merged. \
-             `worktree.sh` refuses a merged branch (#8280), so work in `git worktree add \
-             --detach .loom/worktrees/ac-step-{issue} origin/<default>` and remove it after. \
-             Perform only the quoted criteria. For a step you performed, {how} Then remove \
+             Fetch the PR head with `git fetch origin refs/pull/{pr}/head`, then run \
+             `git worktree add --detach .loom/worktrees/ac-step-{issue} {head}`. Verify that \
+             `git -C .loom/worktrees/ac-step-{issue} rev-parse HEAD` prints `{head}`. If the \
+             fetch, checkout or verification fails, leave the criterion open and post no marker. \
+             Never substitute a branch tip. Run the quoted criteria from that worktree, confirm \
+             the job used that revision and remove the worktree afterwards. If all the criteria \
+             passed on that head, {how} Then remove \
              `loom:building` (`verdict` / `closed`).\n\nNot done: comment why, then \
              `+loom:issue -loom:building`, or if it needs a person `+loom:operator \
              -loom:building -loom:issue` (`verdict` / `parked`). Never write \
@@ -568,7 +585,9 @@ fn notice(route: Route, rec: &MergeRecord, issue: &str, report: &str) -> String 
              perform:\n\n{quoted}\n**Curator**: ordinary prose → reword it so it no longer reads \
              as a live, scheduled or over-time step; a step a person must do → `loom:operator`; a \
              step a worker can run → keep the issue for a Builder. Do not close it as finished \
-             while the classifier exits `12` or `13`. Whoever performs a step must {how}"
+             while the classifier exits `12` or `13`. For an observation on another or unknown \
+             revision, record what you observed and leave the criterion open without a marker. \
+             If the criteria passed on the merged PR head, {how}"
         )
     };
     format!("{marker}\n{landed}\n{body}\n\n*Automated by Loom post-merge bookkeeping (#18044)*")
@@ -607,15 +626,7 @@ pub(super) fn enforce_pass_limit(
             continue;
         }
         let trusted = f.trusted_evidence(&rec.repo, number, false);
-        let evidence = trusted
-            .iter()
-            .cloned()
-            .chain(f.trusted_evidence(&rec.repo, rec.pr, true))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let Some((rc, report)) =
-            f.classify_ac(&issue_body_from_json(&issue_json), &evidence, &rec.head)
-        else {
+        let Some((rc, report)) = classify_linked_issue(f, rec, &issue_json, &trusted) else {
             continue;
         };
         let Some(verdict) = AcHold::from_rc(rc) else {

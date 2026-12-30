@@ -62,7 +62,10 @@ source "$EXPANDER"
 MIN_BUILDER="$(loom_expand_role_prompt "/loom:builder 42" "$REPO_ROOT" "minimal")"
 STOCK_BUILDER="$(loom_expand_role_prompt "/loom:builder 42" "$REPO_ROOT" "stock")"
 assert_contains "minimal builder expands target argument" "$MIN_BUILDER" "Target: \`42\`"
-if (( ${#MIN_BUILDER} < 3000 && ${#STOCK_BUILDER} > 4 * ${#MIN_BUILDER} )); then
+# Cap: the previous 3000, plus 227 from #18089 (the merged-head rule for a
+# step-only notice, which must also bind notices queued before an upgrade, so
+# it lives in the contract itself rather than only in the notice).
+if (( ${#MIN_BUILDER} < 3227 && ${#STOCK_BUILDER} > 4 * ${#MIN_BUILDER} )); then
     PASS=$((PASS + 1))
     printf '  PASS: minimal builder is %d B vs stock %d B (>4x smaller)\n' "${#MIN_BUILDER}" "${#STOCK_BUILDER}"
 else
