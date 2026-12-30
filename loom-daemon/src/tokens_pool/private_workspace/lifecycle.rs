@@ -2270,11 +2270,23 @@ fn seat_reclaim_one(
     pacing: Option<&super::seat_reclaim::Maintenance>,
     image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
-    use super::seat_reclaim::{SeatFailure, SeatSkip};
+    use super::seat_reclaim::{missed_walks, SeatFailure, SeatSkip};
     let dir = state_dir(&config.profile)
         .map_err(|e| SeatSkip::failed(SeatFailure::StateDir, e.to_string()))?;
+    let track_skips = pacing.is_some_and(|m| m.window.is_some());
+    let missed = || {
+        if track_skips {
+            if let Err(error) = missed_walks::note(&dir, chrono::Utc::now()) {
+                log::warn!(
+                    "could not record missed maintenance walk for {}: {error:#}",
+                    config.account
+                );
+            }
+        }
+    };
     let lease = lease::Lease::acquire(&dir).map_err(|error| {
         if error.downcast_ref::<AccountBusy>().is_some() {
+            missed();
             SeatSkip::Busy
         } else {
             SeatSkip::failed(SeatFailure::Lease, error.to_string())
@@ -2293,6 +2305,9 @@ fn seat_reclaim_one(
         || !docker::idle(Some(&state), &config.container)
             .map_err(|e| SeatSkip::failed(SeatFailure::Idle, e.to_string()))?
     {
+        if state["State"]["Running"] == true {
+            missed();
+        }
         return Err(SeatSkip::NotIdle);
     }
     if state["Id"].as_str().is_none() {
@@ -2305,9 +2320,14 @@ fn seat_reclaim_one(
     // twice in a row.
     let recorded = dir.join(super::seat_reclaim::MAINTENANCE_RECORD).exists();
     if let Some(maintenance) = pacing {
-        if (recorded || maintenance.window.is_some())
-            && !super::seat_reclaim::turn_due(&dir, chrono::Utc::now(), maintenance.min_interval)
+        let now = chrono::Utc::now();
+        // A fresh walk can also repair an unreadable missed-walk record.
+        let overdue = track_skips && !matches!(missed_walks::overdue(&dir, now), Ok(None));
+        if !overdue
+            && (recorded || track_skips)
+            && !super::seat_reclaim::turn_due(&dir, now, maintenance.min_interval)
         {
+            missed();
             return Err(SeatSkip::Recent);
         }
     }
@@ -2330,6 +2350,10 @@ fn seat_reclaim_one(
     );
     if let Ok(outcome) = &outcome {
         super::dirty_seats::maintained(&dir, outcome);
+        if outcome.completed_pass() {
+            missed_walks::completed(&dir)
+                .map_err(|e| SeatSkip::failed(SeatFailure::StateDir, e.to_string()))?;
+        }
     }
     if outcome.is_ok() && pacing.is_some_and(|m| recorded || m.window.is_some()) {
         let _ = super::seat_reclaim::record_turn(&dir, chrono::Utc::now());

@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use super::{
-    gitfile_owner, read_small_regular, relative, Budget, RemovedItem, SeatReclaimOutcome,
-    VolumeInventory, MARKER_READ_LIMIT,
+    gitfile_owner, read_small_regular, relative, Budget, Phase, Progress, RemovedItem,
+    SeatReclaimOutcome, VolumeInventory, MARKER_READ_LIMIT,
 };
 use crate::proc_exec::{run_bounded, Completion};
 use crate::worktree_activity::{probe_worktree_activity, resolve_activity_window, ActivityProbe};
@@ -60,6 +60,7 @@ pub(super) fn free_idle_targets(
     volume: &VolumeInventory,
     surviving: &BTreeSet<PathBuf>,
     rule: &IdleRule<'_>,
+    progress: &mut Progress,
     outcome: &mut SeatReclaimOutcome,
 ) {
     // A stale gitdir back-pointer can name a locked checkout through an
@@ -88,6 +89,9 @@ pub(super) fn free_idle_targets(
         }
     }
     for (checkout, owner) in registrations {
+        if !progress.unit(Phase::Targets, root, &checkout) {
+            continue;
+        }
         if rule.budget.exhausted() {
             outcome.budget_exhausted = true;
             return;
@@ -114,6 +118,9 @@ pub(super) fn free_idle_targets(
             _ if surviving.contains(&target) => Some("contains a registered worktree".to_owned()),
             _ => keep_reason(&checkout, rule),
         };
+        if rule.budget.stops(outcome) {
+            return;
+        }
         if let Some(reason) = kept {
             log::debug!("seat_reclaim: kept {rel}: {reason}");
             outcome
@@ -147,6 +154,8 @@ pub(super) fn free_idle_targets(
                 outcome
                     .trees_preserved
                     .push(format!("build output not removed, {error} ({rel})"));
+                outcome.cleanup_error =
+                    Some(format!("failed to remove Cargo output ({rel}): {error}"));
                 break;
             }
             freed += bytes;
@@ -163,6 +172,9 @@ pub(super) fn free_idle_targets(
                 tip: None,
                 bytes: Some(freed),
             });
+        }
+        if outcome.budget_exhausted || outcome.cleanup_error.is_some() {
+            return;
         }
     }
 }

@@ -1513,17 +1513,22 @@ pub(super) fn seat_reclaim(
 /// the periodic pass's to drive, so here it is one failed call.
 pub(super) fn seat_reclaim_within(
     config: &Config,
-    max_age_secs: i64,
-    clone_max_age_secs: i64,
-    clone_remove_after_secs: i64,
-    grace_secs: i64,
+    settings: &super::seat_reclaim::VerbWindows,
     auth: &forge_auth::ExecAuth,
     budget: Duration,
+    pass: Option<uuid::Uuid>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
-    let clone_max_age = clone_max_age_secs.to_string();
-    let clone_remove_after = clone_remove_after_secs.to_string();
+    let clone_max_age = settings.clone_max_age_secs.to_string();
+    let clone_remove_after = settings.clone_remove_after_secs.to_string();
     let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
-    match exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs, Some(budget)) {
+    match exec_seat_reclaim(
+        config,
+        auth,
+        &windows,
+        settings.max_age_secs,
+        settings.grace_secs,
+        Some((budget, pass)),
+    ) {
         SeatVerb::Answered(output) => seat_reclaim_report(&output),
         SeatVerb::Unavailable(error) => Err(error),
         SeatVerb::Rejected => Err(anyhow::anyhow!(
@@ -1572,17 +1577,24 @@ fn exec_seat_reclaim(
     clone_windows: &[&str],
     max_age_secs: i64,
     grace_secs: i64,
-    budget: Option<Duration>,
+    turn: Option<(Duration, Option<uuid::Uuid>)>,
 ) -> SeatVerb {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
     let grace = grace_secs.to_string();
+    let budget = turn.map(|(budget, _)| budget);
+    let pass_env = turn
+        .and_then(|(_, pass)| pass)
+        .map(|id| format!("{}={id}", super::seat_reclaim::PASS_ENV));
     let verb_budget = budget
         .map(verb_budget_ms)
         .map(|ms| format!("{}={ms}", super::seat_reclaim::BUDGET_ENV));
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
     if let Some(verb_budget) = &verb_budget {
         args.extend(["--env", verb_budget.as_str()]);
+    }
+    if let Some(pass) = &pass_env {
+        args.extend(["--env", pass]);
     }
     for name in auth.names() {
         args.extend(["--env", name]);

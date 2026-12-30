@@ -726,14 +726,41 @@ seat one maintenance turn before the job begins.
   `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS`, default the pass
   cooldown `minIntervalSecs`), so back-to-back jobs are not each delayed. The
   record lives in the seat's lease directory (`seat-maintenance.json`) and
-  the periodic walk honors it too — a seat turned recently is
+  the periodic walk honors it too — an ordinary seat turned recently is
   `skip(recent)` — and records its own sweep, so a walk right before an
   admission does not cost the job a second turn. A record that cannot be read
-  or written leaves the turn untaken; the job is never delayed for
-  maintenance that cannot be paced.
+  or written leaves an ordinary turn untaken. An overdue seat follows the
+  completion rule below.
+- **Progress across turns (#18082).** Each bounded verb inventories live
+  registrations first, including locks, aliases and registrations from other
+  owners. It then checks Cargo targets, step scratch, pytest trees, merged
+  worktrees, abandoned clone removals, idle clones and the uv cache. The
+  periodic walk still starts a fresh pass. In the session's tmpfs,
+  `/tmp/.loom-seat-reclaim-v1.json` records the phase and candidate about to
+  be inspected. An exec killed before reporting retries that candidate with
+  fresh safety checks. Earlier candidates that change or appear behind the
+  cursor get another look next pass. Missing, malformed or mismatched
+  progress starts a fresh pass. Replacing the container loses its tmpfs
+  checkpoint. Progress requires enough time for the live inventory and one
+  candidate’s checks. Existing `seat-maintenance.json` records still pace turns.
+- **Overdue seats (#18082).** With admission maintenance enabled, the host
+  records the first periodic walk skipped for a busy lease, a running seat
+  with a live process, or recent maintenance. A seat becomes overdue after
+  at least two such skips and **24 hours of elapsed wall time from the first
+  skip** without a completed pass. Further skips and partial turns preserve
+  that first timestamp in the seat's lease directory
+  (`seat-missed-walks.json`). The next leased, running, idle admission
+  bypasses ordinary pacing and starts a fresh pass with its own identifier.
+  Retries resume that pass within the same configured window per admission,
+  shared across the seats tried. Only an explicit completion report covering
+  all applicable checks, including keep decisions, clears the obligation.
+  A timeout, failed inspection, spent window or older image without that
+  acknowledgement defers this seat's job and leaves it due. Selection can
+  continue with another seat. A successful periodic pass can also clear the
+  obligation. Read-only probes and disabled admission maintenance take no turn.
 - **Telemetry.** One `loom.seat_reclaim` span per admission turn with
   `loom.seat_reclaim.trigger = admission` (a walk's carry `walk`) and the
-  walk's outcome vocabulary plus `abandoned`; a turn that ran also publishes
+  walk's outcome vocabulary plus `abandoned` and `deferred(overdue)`; a turn that ran also publishes
   the walk's `reaper.pass` pair and one `reaper.removal` span per removal.
   See [`telemetry-schema.md`](telemetry-schema.md).
 
