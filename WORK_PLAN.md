@@ -7,13 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T20:52:43Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T22:14:04Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#18067**: feat(daemon): pause dispatch below a disk admission floor *(held: champion merge-risk hold)*
-- **#18069**: fix(guide): keep WORK_PLAN receipts out of the checkout *(held: champion merge-risk hold)*
+- **#18056**: fix(writes): stop sending comments during a content-creation block *(held: champion merge-risk hold)*
 - **#18072**: Enforce protected-file approval on direct merges *(held: champion merge-risk hold)* *(draft: not queued)*
 
 ## Very Important
@@ -22,12 +21,11 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 - **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it)
 - **#16587**: loom-daemon main process leaks anonymous memory, about 2.5–3.5 GB/h on 0.20.69/0.20.70 *(held)*
+- **#17242**: Guard switch-over: make the Rust guard authoritative after the shadow soak, then delete the bash guard (#17177) *(held)*
 - **#17951**: champion: merge approved PRs in batches, tested once *(held)*
-- **#17953**: Prepare and verify a candidate from approved PR heads
+- **#17954**: Publish one merge-batch CI candidate per repository
 - **#17963**: dispatch: an item that needs a host credential should not go to a seat container that lacks it
 - **#18046**: Comments keep being sent during a content-creation block: the GraphQL fallback doubles them and background writers ignore the hold
-- **#18064**: Release a Builder lease by editing its comment, not by posting a second one
-- **#18065**: Let Curator and promotion claims run on the captain's record, without a lease comment
 
 ## Important
 
@@ -48,28 +46,37 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16708**: Champion: stop routing kept-set, ratification and critical-file merges through the operator (operator ruling 2026-12-03) *(held)*
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope)
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
-- **#17242**: Guard switch-over: make the Rust guard authoritative after the shadow soak, then delete the bash guard (#17177)
+- **#17182**: Confine agent writes with Landlock around the harness process instead of predicting them in the guard (#17177) *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky
 - **#17858**: Ratification: let each reviewer post as its own GitHub App, and accept that review at the gate
+- **#17955**: Authorize and reconcile landing of a tested merge batch *(held)*
+- **#17957**: Attribute combined CI failures to a merge-batch member *(held)*
+- **#17958**: Cancel CI for retired batch candidates and queue groups *(held)*
+- **#17959**: Keep active batch members out of build back-off and measure throughput *(held)*
 - **#17984**: An agent killing its own orphan's parent stops the user manager and every job on the host
 - **#18036**: Work finder: enforce pre-dispatch disk floor across /, worktree_root, and DockerRootDir with immediate reclaim
 - **#18047**: Stop creating a GitHub comment for every claimed step: leases are over half of what the dispatch App posts
 - **#18055**: Merging a PR that says "Refs #N, does not close it" closes issue N as delivered
 - **#18059**: Guide's leftover .loom-work-plan-receipt makes Codex seats refuse the repo as seat_dirty (over half of all refusals)
 - **#18062**: Seat reclaim keeps merged-PR worktrees whose head commit is missing, so seat volumes fill
+- **#18065**: Let Curator and promotion claims run on the captain's record, without a lease comment
 - **#18066**: Tell the author when a PR has too many files to be ratified
+- **#18080**: private-workspace: allow managed /workspace/cache directory on fresh seat volumes before identity.json exists
+- **#18082**: Large seats never get a complete cleanup pass: busy for full walks, and short turns run out of time
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#16270**: Contain every role run in a per-step scope with a memory ceiling: an uncontained OpenCode process froze two hosts (2026-12-01)
-- **#17242**: Guard switch-over: make the Rust guard authoritative after the shadow soak, then delete the bash guard (#17177)
-- **#17953**: Prepare and verify a candidate from approved PR heads
-- **#18045**: telemetry: Codex role attempts never record loom.output.* (trace journal is not relayed out of session containers)
+- **#17954**: Publish one merge-batch CI candidate per repository
+- **#18047**: Stop creating a GitHub comment for every claimed step: leases are over half of what the dispatch App posts
+- **#18062**: Seat reclaim keeps merged-PR worktrees whose head commit is missing, so seat volumes fill
 - **#18065**: Let Curator and promotion claims run on the captain's record, without a lease comment
 - **#18066**: Tell the author when a PR has too many files to be ratified
+- **#18080**: private-workspace: allow managed /workspace/cache directory on fresh seat volumes before identity.json exists
+- **#18081**: doctor_grant.refused and .expired spans carry no reason attribute
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -96,29 +103,25 @@ Issues currently being built (`loom:building`).
 - **#18005**: Review a pull request even when its linked issue is held for the operator; keep the merge held
 - **#18013**: A released critical-file hold never leads to a merge in repositories without a merge queue
 - **#18036**: Work finder: enforce pre-dispatch disk floor across /, worktree_root, and DockerRootDir with immediate reclaim
+- **#18045**: telemetry: Codex role attempts never record loom.output.* (trace journal is not relayed out of session containers)
 - **#18046**: Comments keep being sent during a content-creation block: the GraphQL fallback doubles them and background writers ignore the hold
-- **#18047**: Stop creating a GitHub comment for every claimed step: leases are over half of what the dispatch App posts
 - **#18055**: Merging a PR that says "Refs #N, does not close it" closes issue N as delivered
 - **#18059**: Guide's leftover .loom-work-plan-receipt makes Codex seats refuse the repo as seat_dirty (over half of all refusals)
-- **#18062**: Seat reclaim keeps merged-PR worktrees whose head commit is missing, so seat volumes fill
-- **#18064**: Release a Builder lease by editing its comment, not by posting a second one
-- **#18068**: [ci-daily] Full Suite (clean, unpartitioned)
+- **#18082**: Large seats never get a complete cleanup pass: busy for full walks, and short turns run out of time
+- **#18087**: guard: no hook point for a repo-owned narrow deny rule that covers all runtimes
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#18056**: fix(writes): stop sending comments during a content-creation block *(held)*
-- **#18061**: fix(merge-pr): treat `Refs #N` for the branch issue as a partial increment
-- **#18070**: ci(daily): add swap headroom and log swap/OOM kills in the Full Suite build (#18068)
-- **#18073**: Release a Builder lease by editing its comment, not by posting a second one
+- **#18061**: fix(merge-pr): treat `Refs #N` for the branch issue as a partial increment *(held)*
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#18067**: feat(daemon): pause dispatch below a disk admission floor — closes #18036 *(held: champion merge-risk hold)*
-- **#18069**: fix(guide): keep WORK_PLAN receipts out of the checkout — closes #18059 *(held: champion merge-risk hold)*
+- **#18056**: fix(writes): stop sending comments during a content-creation block — closes #18046 *(held: champion merge-risk hold)*
+- **#18070**: ci(daily): add swap headroom and log swap/OOM kills in the Full Suite build (#18068)
 - **#18072**: Enforce protected-file approval on direct merges — closes #17672 *(held: champion merge-risk hold)* *(draft: not queued)*
 
 ## Proposed
@@ -203,7 +206,7 @@ Issues carrying `loom:curated`.
 - **#17135**: guard-destructive-generic.sh: systemctl_ask_reason reads the comment-stripped buffer, not the heredoc-masked one, so inert prose that starts with systemctl restart|stop|disable asks (the #5216 false positive, left on this one site) (systemctl ask) *(curated)* *(held)*
 - **#17149**: guard-destructive-generic.sh: the primary-checkout mutation guard still allows a commit into the primary checkout through git -C "$DIR", a cd behind a redirection, pushd, and a launcher operand it cannot place (found while building #17094) *(curated)* *(held)*
 - **#17161**: guard-destructive-generic.sh: the git / gh command word and the git subcommand are compared by their bytes in the primary-checkout mutation guard (g''it commit -m z, "git" commit -m z, git "commit" -m z allow in a primary checkout) *(curated)* *(held)*
-- **#17242**: Guard switch-over: make the Rust guard authoritative after the shadow soak, then delete the bash guard (#17177) *(curated)*
+- **#17242**: Guard switch-over: make the Rust guard authoritative after the shadow soak, then delete the bash guard (#17177) *(curated)* *(held)*
 - **#17261**: guard-destructive-generic.sh: sed in-place is recognised only as -i or a token starting with -i, so sed --in-place and sed -si on a main-checkout file allow (worktree confinement) *(curated)* *(held)*
 - **#17287**: guard-destructive-generic.sh: a cd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) cd MAIN; echo hi > f;; esac allows) (worktree confinement) *(curated)* *(held)*
 - **#17300**: write confinement: a cp/mv inside a `case` pattern body is never judged *(curated)* *(held)*
@@ -227,7 +230,7 @@ Issues carrying `loom:curated`.
 - **#17922**: guard-destructive-generic.sh: a symlink staged in the SAME command as the write is not seen (ln -s ../../.. esc && printf x > esc/f allows) (follow-up to #17917) *(curated)* *(held)*
 - **#17923**: Two hosts can post duplicate base-conflict flags when ref creation is denied *(curated)* *(held)*
 - **#17950**: Merge guard recommends merge-pr.sh for repos where merge-pr.sh always refuses *(curated)*
-- **#17953**: Prepare and verify a candidate from approved PR heads *(curated)*
+- **#17954**: Publish one merge-batch CI candidate per repository *(curated)*
 - **#17963**: dispatch: an item that needs a host credential should not go to a seat container that lacks it *(curated)*
 - **#17973**: guard: fallback merge grep misses a repo flag placed before the pr subcommand *(curated)* *(held)*
 - **#17984**: An agent killing its own orphan's parent stops the user manager and every job on the host *(curated)*
@@ -246,7 +249,10 @@ Issues carrying `loom:curated`.
 - **#18059**: Guide's leftover .loom-work-plan-receipt makes Codex seats refuse the repo as seat_dirty (over half of all refusals) *(curated)*
 - **#18062**: Seat reclaim keeps merged-PR worktrees whose head commit is missing, so seat volumes fill *(curated)*
 - **#18066**: Tell the author when a PR has too many files to be ratified *(curated)*
-- **#18068**: [ci-daily] Full Suite (clean, unpartitioned) *(curated)*
+- **#18080**: private-workspace: allow managed /workspace/cache directory on fresh seat volumes before identity.json exists *(curated)*
+- **#18081**: doctor_grant.refused and .expired spans carry no reason attribute *(curated)*
+- **#18082**: Large seats never get a complete cleanup pass: busy for full walks, and short turns run out of time *(curated)*
+- **#18087**: guard: no hook point for a repo-owned narrow deny rule that covers all runtimes *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -266,15 +272,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 3 |
-| Very important | 8 |
-| Important | 26 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 6 |
-| In Progress (`loom:building`) | 21 |
-| Held, no other bucket | 41 |
-| PRs awaiting review | 4 |
+| Operator merge-risk holds | 2 |
+| Very important | 7 |
+| Important | 33 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 8 |
+| In Progress (`loom:building`) | 20 |
+| Held, no other bucket | 37 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 122 |
+| Curated | 125 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
