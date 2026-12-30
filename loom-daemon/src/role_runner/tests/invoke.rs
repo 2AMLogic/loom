@@ -206,6 +206,35 @@ fn test_invoke_success_on_zero_exit() {
     assert_eq!(runner.invoke("curator", "/curator"), RoleTickOutcome::Success);
 }
 
+/// #18088: the anchor the runner reports opens this invocation's own section of
+/// the role log, so a span carrying it locates the retained output.
+#[test]
+#[serial]
+fn the_log_anchor_locates_this_invocations_section_of_the_role_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_fake_script(tmp.path(), "fake-spawn.sh", "echo \"run $$\"; exit 0");
+    let ws = crate::write_scope_test_support::WritableRoot::register(tmp.path());
+    let mut runner = ScriptRoleInvocationRunner::new(tmp.path().to_path_buf())
+        .with_gh_bin(ws.gh.clone())
+        .with_spawn_bin(script);
+    assert_eq!(runner.log_anchor(), None, "nothing has run");
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(runner.invoke("curator", "/curator"), RoleTickOutcome::Success);
+        runs.push((runner.log_anchor().unwrap(), runner.last_output().unwrap()));
+    }
+    let log = fs::read_to_string(role_log_path(&tmp.path().join(".loom/logs"), "curator")).unwrap();
+    for (anchor, output) in runs {
+        let section = super::super::model_resolution::role_log_section(&log, &anchor)
+            .unwrap_or_else(|| panic!("no section for {anchor}: {log}"));
+        let printed = output
+            .lines()
+            .find(|line| line.starts_with("run "))
+            .unwrap();
+        assert!(section.contains(printed), "{anchor}: {section:?}");
+    }
+}
+
 #[test]
 #[serial]
 fn invocation_telemetry_recovers_the_current_header_after_truncation_and_regrowth() {
