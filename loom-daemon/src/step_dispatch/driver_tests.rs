@@ -39,11 +39,42 @@ fn a_stale_or_pr_blind_listing_draws_no_builder_step() {
         },
     ] {
         let mut w = workspace(0, "acme/one", &forge()).weighing;
-        let others = w.pool.len() - builders(&w);
+        let merges = w
+            .pool
+            .iter()
+            .filter(|c| c.step == Step::ChampionMerge)
+            .count();
+        let dropped = if listing.stale_listing { merges } else { 0 };
+        let others = w.pool.len() - builders(&w) - dropped;
         assert_eq!(shape_pool(&mut w, &DrawClaims::default(), listing), 1, "{listing:?}");
         assert_eq!(builders(&w), 0, "{listing:?}");
-        assert_eq!(w.pool.len(), others, "only the Builder step leaves: {listing:?}");
+        assert_eq!(w.pool.len(), others, "Builder, and a stale merge, leave: {listing:?}");
         assert_eq!(w.excluded[&Exclusion::Pass(PassReason::SharedPr)], 1);
+    }
+}
+
+/// A last-good listing cannot show a PR is still approved, so it draws no
+/// merge step; Doctor and Judge stay. A failed PR listing beside fresh rows
+/// keeps the merge step (#17691).
+#[test]
+fn a_stale_listing_draws_no_merge_step() {
+    let count = |w: &crate::step_dispatch::item_draw::Weighing, step| {
+        w.pool.iter().filter(|c| c.step == step).count()
+    };
+    let stale = ListingState {
+        stale_listing: true,
+        ..fresh()
+    };
+    let blind = ListingState {
+        pulls_complete: false,
+        ..fresh()
+    };
+    for (listing, merges) in [(stale, 0), (blind, 1), (fresh(), 1)] {
+        let mut w = workspace(0, "acme/one", &forge()).weighing;
+        shape_pool(&mut w, &DrawClaims::default(), listing);
+        assert_eq!(count(&w, Step::ChampionMerge), merges, "{listing:?}");
+        assert_eq!(count(&w, Step::Doctor), 1, "{listing:?}");
+        assert_eq!(count(&w, Step::Judge), 1, "{listing:?}");
     }
 }
 

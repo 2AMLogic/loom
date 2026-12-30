@@ -766,6 +766,15 @@ pub fn exclude_builders(w: &mut Weighing) -> usize {
     })
 }
 
+/// Take every Champion merge step out of `w`'s pool: the item listing is the
+/// last good one, so it cannot show that a PR is still approved (#17691).
+/// Pure.
+pub fn exclude_stale_merges(w: &mut Weighing) -> usize {
+    w.exclude_where(super::item_draw::Exclusion::StaleApproval, |c| {
+        c.step == crate::work_finder::step_item::Step::ChampionMerge
+    })
+}
+
 /// The closed-set skip reason a spawn refusal reads as on `pick.decision`.
 fn refusal_skip(reason: &str) -> PickSkipReason {
     match disposition_of(reason) {
@@ -812,6 +821,8 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
             // #6685: the issue's own `loom:recheck-interval` window.
             E::RecheckInterval => &mut report.skipped_recheck_interval,
             E::Pass(PassReason::HardExclusion) => &mut report.skipped_declined,
+            // #17691: an approval read from a last-good listing.
+            E::StaleApproval => &mut report.skipped_noop_cooldown,
             // #15971: a parked review lane is an operator hold, like `Pass(Operator)`.
             E::ReviewLaneParked => &mut report.skipped_labeled,
             E::Pass(

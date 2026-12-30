@@ -2398,7 +2398,7 @@ the step classifier excludes an issue whose joined PR is parked, so the label
 count overstates it. `loom.dispatch.excluded_items` is the complement, per
 `repo` and `reason` (a `PassReason` name, or `pool_exhausted`,
 `build_backoff`, `install_incompatible`, `cooling_down`, `merge_in_flight`,
-`review_lane_parked`, `host_constraint`). Both emit non-zero pairs
+`review_lane_parked`, `host_constraint`, `stale_approval`). Both emit non-zero pairs
 only, so an absent series means zero. `repo` is the registered workspace
 slug; `step` and `reason` are closed sets, so cardinality is bounded.
 `loom.dispatch.candidates` counts both together.
@@ -3554,7 +3554,8 @@ emitted nor forgotten. Weight drift (`iw`, `weight`) alone is not a change.
 An absent `gate_until`, `reeval_rung` or `reeval_next` means *no such gate is
 known* — never "now" or `0`. `exclusion` is `Exclusion::as_str()`: a classifier
 pass reason (`frozen`, `operator`, `claimed`, `shared_pr`, …), `pool_exhausted`,
-`build_backoff`, `install_incompatible`, `cooling_down`, `merge_in_flight`, `review_lane_parked` or
+`build_backoff`, `install_incompatible`, `cooling_down`, `merge_in_flight`, `review_lane_parked`,
+`stale_approval` (a `champion_merge` step drawn from a last-good listing, #17691) or
 `host_constraint` (a `loom:host:<id>` label or `<!-- loom:requires-host=<id>
 -->` marker that does not name this host, #7456). The
 Champion
@@ -3563,8 +3564,8 @@ not-yet-due merge/promote item surfaces as `cooling_down` with `gate_until`
 from `StepCooldowns::until`. An `install_incompatible` exclusion holds Builders
 until the checkout's worktree helper supports strict Builder ownership. The
 scheduler reads the helper again on the next tick with eligible Builders.
-Like `pool_exhausted`, `build_backoff`, `merge_in_flight`, `review_lane_parked`
-and `host_constraint`, it has no per-item end and carries no `gate_until`.
+Like `pool_exhausted`, `build_backoff`, `merge_in_flight`, `review_lane_parked`,
+`stale_approval` and `host_constraint`, it has no per-item end and carries no `gate_until`.
 
 **Which gate, and which step armed it** (#17408). Several windows can hold one
 item at once; `gate_until` is the end of the last of them and `gate_source`

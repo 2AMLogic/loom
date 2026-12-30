@@ -308,6 +308,8 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // trusted records its callers pass. It fetches nothing itself.
         ("champion_hold/capped_routing.rs", "parses already-filtered bodies"),
         ("step_dispatch/doctor_grant_tests.rs", "test fixture"),
+        // #17691: checks the flag comment a fake `gh` was asked to post.
+        ("step_dispatch/conflict_rejection_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea
         // reads as absent, so it refuses). It fetches nothing itself.

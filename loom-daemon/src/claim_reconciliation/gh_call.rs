@@ -203,6 +203,10 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "sequence.comment_delete"
         | "guard.step_lease_release" => ops::COMMENT_EDIT_DELETE,
         "merged_obs.issue_close" | "post_merge.issue_close" => ops::ISSUE_CLOSE_WITH_REASON,
+        "review_conflict.flag_lock" | "review_conflict.flag_unlock" => {
+            ops::GIT_WRITE_REFS_AND_CONTENTS
+        }
+        "review_conflict.pr_live" => ops::PR_VIEW_STATE,
         _ => return None,
     })
 }

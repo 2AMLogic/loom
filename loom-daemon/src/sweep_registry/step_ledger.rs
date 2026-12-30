@@ -366,6 +366,16 @@ impl SweepRegistry {
         self.note_noop_for_hold(item, sweep, Some(reason));
     }
 
+    /// #17691: `item`'s base conflict is gone; end this host's wait for it.
+    pub(crate) fn clear_conflict_wait(&mut self, item: u32) {
+        if self
+            .step_ledger
+            .clear_noop_wait(item, StepRole::ChampionMerge)
+        {
+            self.persist_step_ledger();
+        }
+    }
+
     /// The draw's query at `now`: this host's ledger. The cutover adds the forge
     /// ladder's due times ([`reeval_ladder::due`]) from the listing's bodies.
     #[must_use]
