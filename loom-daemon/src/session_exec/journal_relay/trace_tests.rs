@@ -631,3 +631,69 @@ fn a_relayed_completion_never_takes_a_host_span_id() {
         .iter()
         .any(|span| span.record.context == sibling.context));
 }
+
+/// Failed and skipped drains leave their copies in the seat. Later launches
+/// reclaim them, and never one that a process still names.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn a_later_launch_reclaims_abandoned_copies_but_not_live_ones() {
+    let host = Host::new();
+    let _env = host.env();
+    let _docker = host.docker(FAKE_DOCKER);
+    let root = host.container_root().join("tmp/loom-trace-journal");
+    let launch_one = || {
+        let relays = Relays::bind(
+            &mut launch(LaunchPath::Seat),
+            &serde_json::json!({ "Mounts": [] }),
+            false,
+        );
+        relays.prepare("c", &|| false);
+        relays
+    };
+    let copies = || -> Vec<PathBuf> {
+        std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    // Abandoned: seeded, never read back.
+    for _ in 0..3 {
+        launch_one();
+    }
+    let abandoned = copies();
+    assert_eq!(abandoned.len(), 3);
+    // One more, still running: a process names its copy.
+    launch_one();
+    let live = copies()
+        .into_iter()
+        .find(|dir| !abandoned.contains(dir))
+        .unwrap();
+    let mut worker = std::process::Command::new("sleep")
+        .arg("60")
+        .env(CONTEXT_FILE_ENV, live.join("0a1b.json"))
+        .spawn()
+        .unwrap();
+    // A first sight only marks: the launch may be about to be read back.
+    launch_one().drain("c", &|| false, None);
+    let after_first = copies();
+    // Age the marks, then a healthy launch reclaims.
+    for dir in &after_first {
+        let mark = dir.join(".idle");
+        if mark.exists() {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+            std::fs::File::options()
+                .write(true)
+                .open(mark)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+    launch_one().drain("c", &|| false, None);
+    let left = copies();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    assert_eq!(after_first.len(), 4, "{after_first:?}");
+    assert_eq!(left, vec![live]);
+}

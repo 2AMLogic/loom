@@ -14,11 +14,14 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{effective, exec, plain_name, reaches_host_file, repoint, Answer, PREPARE_DEADLINE};
+use super::{
+    effective, exec, plain_name, reaches_host_file, repoint, write_host, Answer, PREPARE_DEADLINE,
+};
 use crate::telemetry::trace::journal::relay::Seed;
 use crate::telemetry::trace::journal::{Journal, MAX_JOURNAL_BYTES};
 use crate::telemetry::trace::store::{CONTEXT_FILE_ENV, TRACEPARENT_ENV};
@@ -27,18 +30,44 @@ use crate::telemetry::trace::TraceContext;
 /// Where a session container keeps its copies, whatever the host's path is.
 const CONTAINER_DIR: &str = "/tmp/loom-trace-journal";
 
+/// Opens the stderr line naming a failed drain. It follows the worker's
+/// reply, so the outcome reader skips it as a launcher trailer.
+pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: trace journal not relayed from ";
+
 /// `$0` of the two relay scripts.
 const ARG0: &str = "loom-trace-journal";
 
+/// How long abandoned copies are told from live ones: see [`SEED_SCRIPT`].
+/// The argument of `find -mmin`, far above [`super::DRAIN_DEADLINE`].
+const IDLE_MINUTES: &str = "+1";
+
 /// `$1` the launch's directory, `$2` the journal's name, `$3` its first lines.
-const SEED_SCRIPT: &str = "mkdir -p -- \"$1\" && printf %s \"$3\" > \"$1/$2\"";
+///
+/// Seeds the copy, then reclaims what earlier launches left behind: a failed
+/// or skipped read-back keeps its directory, and a long-lived seat's `/tmp`
+/// is shared with every later worker. It runs before the exec, so off the
+/// worker's return path. A directory some process still names in its
+/// environment belongs to a running launch. One that none names may be a
+/// launch about to start or about to be read back, so it is only marked
+/// idle, and removed by a later pass that finds the mark old.
+const SEED_SCRIPT: &str = r#"mkdir -p -- "$1" && printf %s "$3" > "$1/$2"
+status=$?
+for dir in "${1%/*}"/*/; do
+  dir=${dir%/}
+  [ -d "$dir" ] && [ "$dir" != "$1" ] || continue
+  if grep -qsaF -- "$dir/" /proc/[0-9]*/environ; then rm -f -- "$dir/.idle"
+  elif [ ! -e "$dir/.idle" ]; then : > "$dir/.idle"
+  elif [ -n "$(find "$dir/.idle" -mmin "$4")" ]; then rm -rf -- "$dir"
+  fi
+done 2>/dev/null
+exit "$status""#;
 
 /// One launch's trace journal: the host's context file, the container's copy
 /// of it, and what that copy starts from.
 pub(crate) struct TraceRelay {
     host: PathBuf,
     in_container: PathBuf,
-    seed: Seed,
+    seed: Arc<Seed>,
 }
 
 impl TraceRelay {
@@ -102,7 +131,7 @@ impl TraceRelay {
         Some(Self {
             host,
             in_container,
-            seed,
+            seed: Arc::new(seed),
         })
     }
 
@@ -126,13 +155,18 @@ impl TraceRelay {
             Answer::Done(stdout) => (stdout, None),
             Answer::Failed { why, stdout } => (stdout, Some(why)),
         };
-        if let Err(error) =
-            Journal::for_context(&self.host).absorb_relayed(&self.seed, &stdout, cancelled)
-        {
-            failed = Some(format!("{error:#}"));
+        let (host, seed) = (self.host.clone(), Arc::clone(&self.seed));
+        let skip = cancelled();
+        let written = write_host(cancelled, move |abandoned| {
+            Journal::for_context(&host).absorb_relayed(&seed, &stdout, &|| skip || abandoned())
+        });
+        match written {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => failed = Some(format!("{error:#}")),
+            None => failed = Some("host journal write not finished".to_owned()),
         }
         if let Some(why) = failed {
-            eprintln!("session-exec: trace journal not relayed from {container} ({why})");
+            eprintln!("{DRAIN_FAILURE_PREFIX}{container} ({why})");
         }
     }
 
@@ -156,6 +190,7 @@ impl TraceRelay {
             part(journal.parent()),
             part(journal.file_name().map(Path::new)),
             self.seed.lines().into(),
+            IDLE_MINUTES.into(),
         ]
     }
 
@@ -168,8 +203,8 @@ impl TraceRelay {
             "/bin/sh".into(),
             "-c".into(),
             format!(
-                "if [ -f \"$1\" ]; then head -c {cap} -- \"$1\" && rm -f -- \"$1\" && \
-                 {{ rmdir -- \"${{1%/*}}\" 2>/dev/null || :; }}; fi"
+                "if [ -f \"$1\" ]; then head -c {cap} -- \"$1\" && \
+                 rm -f -- \"$1\" \"${{1%/*}}/.idle\" && {{ rmdir -- \"${{1%/*}}\" 2>/dev/null || :; }}; fi"
             ),
             ARG0.into(),
             self.journal_copy().display().to_string(),

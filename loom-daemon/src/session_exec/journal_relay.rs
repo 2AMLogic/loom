@@ -37,6 +37,8 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -60,6 +62,41 @@ const PREPARE_DEADLINE: Duration = Duration::from_secs(3);
 pub(super) const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: pick journal not relayed from ";
+
+/// What a host write always gets, even past the cutoff, before it is left
+/// behind: the lines already read are still relayed.
+const HOST_WRITE_GRACE: Duration = Duration::from_millis(250);
+
+/// Run a write to the host's journal, waiting for it only until `stopped`.
+/// A blocked write or sync (#18045) must not hold the worker's acknowledged
+/// status past the step deadline, so it runs on its own thread and `None`
+/// says it was left behind. That thread ends with this process, so nothing is
+/// appended after the launch has returned and the journal's order holds; a
+/// tail it leaves unterminated is cut off by the next reader. The flag it is
+/// given turns true once nobody waits, so it starts no further write.
+fn write_host<T: Send + 'static>(
+    stopped: &dyn Fn() -> bool,
+    write: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+) -> Option<T> {
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&abandoned);
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(write(&|| flag.load(Ordering::Relaxed)));
+    });
+    let started = Instant::now();
+    loop {
+        match result.recv_timeout(Duration::from_millis(10)) {
+            Ok(value) => return Some(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if started.elapsed() >= HOST_WRITE_GRACE && stopped() {
+            abandoned.store(true, Ordering::Relaxed);
+            return None;
+        }
+    }
+}
 
 /// Every journal one launch relays.
 #[derive(Default)]
@@ -173,8 +210,14 @@ impl Relay {
             Answer::Done(stdout) => (stdout, None),
             Answer::Failed { why, stdout } => (stdout, Some(why)),
         };
-        pick_journal::append_relayed(&self.host, &stdout);
-        if let Some(why) = failed {
+        let host = self.host.clone();
+        let written = write_host(cancelled, move |_| {
+            pick_journal::append_relayed(&host, &stdout);
+        });
+        let pending = written
+            .is_none()
+            .then(|| "host journal write not finished".to_owned());
+        if let Some(why) = failed.or(pending) {
             eprintln!("{DRAIN_FAILURE_PREFIX}{container} ({why})");
         }
     }
