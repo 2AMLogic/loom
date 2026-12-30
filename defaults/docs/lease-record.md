@@ -35,6 +35,7 @@ documented here.
 - [Phase 3 (Issue #6309) has now shipped: sweep-side fencing before push/PR-open](#phase-3-issue-6309-has-now-shipped-sweep-side-fencing-before-pushpr-open)
 - [Yield/renewal/fence coordination gap, closed (Issue #6485)](#yieldrenewalfence-coordination-gap-closed-issue-6485)
 - [Publish-side yield-exclusion (Loom #7639; kicad-tools #5331)](#publish-side-yield-exclusion-loom-7639-kicad-tools-5331)
+- [A Builder step's release edits its lease comment (#18064)](#a-builder-steps-release-edits-its-lease-comment-18064)
 - [Reclaim instrumentation: absent vs. stale (#6320)](#reclaim-instrumentation-absent-vs-stale-6320)
 - [PR-phase leases (#9401)](#pr-phase-leases-9401)
 - [Dead-record pruning keeps comment volume bounded (#13245)](#dead-record-pruning-keeps-comment-volume-bounded-13245)
@@ -738,6 +739,44 @@ path converges — that also requires the daemon read-failure fix (Loom #7597)
 and live-fleet confirmation after resync, since a race of this
 shape cannot be fully proven by a synthetic-fixture unit test alone.
 
+
+## A Builder step's release edits its lease comment (#18064)
+
+A Builder step that ends releases its issue lease by **editing its own lease
+comment** into the yield record. No second comment is created, so the release
+spends no comment-creation permit. The edited comment's first line is the
+ordinary yield marker, and the lease marker is gone:
+
+```
+<!-- loom:lease-yield host=<host-id> sweep=<sweep-id> earliest_host=<h> earliest_sweep=<s> -->
+```
+
+It covers a finished step (#14482) and a refused claim's rollback (#12822).
+
+- **Own comment only.** The comment must carry the lease marker with this
+  host's published id **and** this step's sweep id, from a trusted author. A
+  peer's lease is never edited.
+- **Fallback.** After winning the claim, the daemon records its exact repo,
+  issue, host and sweep locally in the renewer state directory. With this
+  evidence, a failed listing, an omitted lease or a failed edit triggers a
+  separate yield. A visible trusted yield for that pair ends cleanup without
+  another write. A provisional step lock alone cannot authorize a fallback.
+- **Renewer.** Before reading the lease, a native renewal records its intent
+  under the same local lock that cleanup uses to retire the claim. A cycle
+  with a definite result clears its intent. If a PATCH may still land, or the
+  loop predates this protocol, cleanup posts a separate yield. That record
+  excludes the pair even if a delayed PATCH restores the old lease body.
+  Cleanup marks the owner released and signals it only after verifying the
+  recorded start identity and the renewer's command line.
+- **Readers.** Claim ordering, `forge check-claim`, the fence, the renewer and
+  claim reconciliation all select leases by the first-line marker, so they read
+  the edited comment as released. Claim reconciliation reports the lease as
+  absent, not as fresh until its TTL runs out.
+- **Rolling upgrade.** A daemon from before this change already reads that first
+  line as a yield, and no longer sees a lease.
+
+Other releases (`loom-daemon lease release`, the dispatch-order stand-down) still
+post a new yield comment.
 
 ## Reclaim instrumentation: absent vs. stale (#6320)
 
