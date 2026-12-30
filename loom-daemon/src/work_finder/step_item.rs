@@ -75,6 +75,8 @@
 //! | landed: a merged **closing** PR (or one built on the issue's `feature/issue-N` branch into the default branch, #12251), issue still open | Curator keep-or-close |
 //! | `loom:decision-malformed` | Curator |
 //! | `loom:triage`, whatever other stage label it carries (#12713) | Curator |
+//! | `loom:issue` whose body declares a capability, every declared one held by the host or by a seat on it (#17963) | Builder; the spawn lands it on a runtime whose execution environment holds them |
+//! | the same, a declared capability held nowhere on this host, or a value outside the vocabulary | pass `capability_missing` |
 //! | `loom:issue` | Builder |
 //! | `loom:curated` | Champion promote |
 //!
@@ -147,6 +149,13 @@
 //!   priority boost and backoff exemption, [`super::main_red_fix`]); a
 //!   capability-only park is [`Lane::Capability`] (propose mode, #6893) and
 //!   weight 0 on a host without the capability.
+//! - **Capabilities are held per execution environment** (#17963). A marker
+//!   on an unblocked `loom:issue` is no park: the item is drawn wherever
+//!   some environment on the host — its own, or a seat configured to hold
+//!   the capability — holds every declared value, and the spawn's runtime
+//!   walk refuses a runtime whose seat does not (`capability_missing`, no
+//!   label, no comment, drawn again later). An unmarked item is routed as
+//!   before.
 //!
 //! Nothing calls this yet: the step engine is dark until a later child of
 //! #11894 wires the draw (`#[allow(dead_code)]` is not needed: the items are
@@ -207,10 +216,14 @@ pub struct IssueInput {
     /// The kind of `loom:blocked` park the body declares ([`park_kind`]).
     #[serde(default)]
     pub park: ParkKind,
-    /// The capabilities a [`ParkKind::Capability`] park declares
-    /// ([`declared_capabilities`]). ANDed.
+    /// The known capabilities the body declares ([`declared_capabilities`]),
+    /// on a parked or an unblocked issue alike (#17963). ANDed.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Marker values outside the closed vocabulary (#17963): nothing can
+    /// hold one, so a declaration carrying any is never drawable.
+    #[serde(default)]
+    pub unknown_capabilities: Vec<String>,
     /// Merged PRs that reference this issue, and how.
     #[serde(default)]
     pub merged_links: Vec<MergedLink>,
@@ -475,10 +488,15 @@ pub struct RepoInput {
 /// The host the draw runs on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInput {
-    /// The capabilities this worker holds
+    /// The capabilities this host's own environment holds
     /// ([`crate::capability::held_capabilities`]).
     #[serde(default)]
     pub held_capabilities: BTreeSet<String>,
+    /// What each seat container on this host declares
+    /// ([`crate::capability::seat_held_sets`], #17963). With the host's own,
+    /// the environments a launch on this host can run in.
+    #[serde(default)]
+    pub held_in_seats: Vec<BTreeSet<String>>,
     /// This host's resolved `autonomous.workFinder.extraSkipLabels` (#13891,
     /// [`crate::work_finder::resolve_extra_skip_labels_with_config`]): an item
     /// carrying one is never drawn here, the step path's copy of the role-tick
@@ -486,6 +504,10 @@ pub struct HostInput {
     /// the table byte-identical.
     #[serde(default)]
     pub extra_skip_labels: Vec<String>,
+    /// The caller places no launch (the fleet captain, #17963): a ready item's
+    /// declaration is left to the worker that takes it.
+    #[serde(default)]
+    pub placed_by_worker: bool,
 }
 
 // ============================================================================
@@ -551,6 +573,11 @@ pub struct Item {
     /// scope to Doctor. `None` on every other step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
+    /// #17963: the host capabilities a Builder step's issue declares, sorted.
+    /// The spawn lands the step only on a runtime whose execution
+    /// environment holds every one. Empty for every other step and item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capabilities: Vec<String>,
 }
 
 impl Item {
@@ -1064,6 +1091,10 @@ fn classify_item(
             }
             _ => None,
         },
+        required_capabilities: match (&verdict, issue) {
+            (Verdict::Step(Step::Builder), Some(issue)) => issue.capabilities.clone(),
+            _ => Vec::new(),
+        },
     }
 }
 
@@ -1308,7 +1339,10 @@ fn decide_issue(issue: &IssueInput, labels: &[String], host: &HostInput) -> (Ite
     }
     if super::is_blocked_hold(labels) {
         if issue.park == ParkKind::Capability && has(labels, READY) {
-            let held = !issue.capabilities.is_empty()
+            // The propose-only lane (#6893): this host's own environment
+            // holds every declared capability.
+            let held = declares_only_known(issue)
+                && !issue.capabilities.is_empty()
                 && issue
                     .capabilities
                     .iter()
@@ -1341,12 +1375,51 @@ fn decide_issue(issue: &IssueInput, labels: &[String], host: &HostInput) -> (Ite
         // Builder spawn, invisible to the Curator's queue.
         step(ItemState::Triage, Step::Curator)
     } else if has(labels, READY) {
+        // #17963: a marker on an unblocked item is a constraint on where the
+        // ordinary Builder run may land, not a park. Some environment on this
+        // host must hold every declared capability for the step to be drawn;
+        // the spawn then picks the runtime whose environment does.
+        // A caller that places nothing omits only a value no host can hold.
+        let placed_elsewhere = host.placed_by_worker
+            && issue
+                .unknown_capabilities
+                .iter()
+                .all(|c| c == crate::step_dispatch::gather::UNREAD_DECLARATION);
+        if !placed_elsewhere
+            && (!issue.capabilities.is_empty() || !issue.unknown_capabilities.is_empty())
+        {
+            // One environment must hold the whole set.
+            let holds_all = |held: &std::collections::BTreeSet<String>| {
+                issue.capabilities.iter().all(|c| held.contains(c))
+            };
+            return if declares_only_known(issue)
+                && !issue.capabilities.is_empty()
+                && (holds_all(&host.held_capabilities) || host.held_in_seats.iter().any(holds_all))
+            {
+                step(ItemState::Ready, Step::Builder)
+            } else {
+                log::info!(
+                    "issue #{}: capability_missing: no environment on this host holds all of \
+                     [{}] (unknown: [{}])",
+                    issue.number,
+                    issue.capabilities.join(", "),
+                    issue.unknown_capabilities.join(", ")
+                );
+                pass(ItemState::Ready, PassReason::CapabilityMissing)
+            };
+        }
         step(ItemState::Ready, Step::Builder)
     } else if has(labels, CURATED) {
         step(ItemState::Curated, Step::ChampionPromote)
     } else {
         step(ItemState::Unlabeled, Step::Curator)
     }
+}
+
+/// Whether the issue's declaration carries no value outside the closed
+/// vocabulary: one it does is held by nothing, however capable the host.
+fn declares_only_known(issue: &IssueInput) -> bool {
+    issue.unknown_capabilities.is_empty()
 }
 
 /// A merged PR closes the issue, and Curator has not already kept that landing.
@@ -1464,6 +1537,13 @@ pub fn declared_capabilities(body: &str) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// The whole declaration a body carries, known and unknown values apart
+/// (#17963): the gather's read for every issue, parked or not.
+#[must_use]
+pub fn declared_capability_set(body: &str) -> crate::capability::CapabilityDeclaration {
+    crate::capability::extract_capability_markers(body)
 }
 
 /// Comment bodies a trust policy believes, oldest first.

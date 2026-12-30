@@ -30,6 +30,7 @@ fn item(issue: Option<u32>, pr: Option<u32>, verdict: Verdict, lane: Lane) -> It
         second_review: None,
         host_checkout: false,
         cycle_grant: None,
+        required_capabilities: Vec::new(),
     }
 }
 

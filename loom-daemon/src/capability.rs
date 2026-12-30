@@ -49,6 +49,18 @@
 //!   approve". There is deliberately **no live-execution variant** (#6893 AC4);
 //!   adding one is a separate, explicit opt-in and a deliberate edit to
 //!   [`MechanicalRouting`].
+//! - **Declared by a trusted author.** The issue body when its opener is
+//!   trusted; on an outsider's issue, marker lines of trusted comments
+//!   ([`comment_declarations`]).
+//! - **Held per execution environment, not per runtime** (#17963). The host's
+//!   own environment holds [`held_capabilities`]; a launch placed in a seat
+//!   container holds [`seat_capabilities`] and nothing by default, whatever
+//!   the host declares — a Codex seat cannot submit with the host's cloud
+//!   profile. A marked **unblocked** item is therefore drawn as an ordinary
+//!   Builder step only where some environment on the host holds every
+//!   declared capability, and the runtime walk then lands it on a runtime
+//!   whose environment does; with none free it passes `capability_missing`
+//!   unlabelled, for a later tick or another host.
 //!
 //! # Parser contract
 //!
@@ -92,6 +104,78 @@ use std::collections::BTreeSet;
 /// default everywhere — means "no capabilities", which keeps every
 /// mechanical operator hold parked exactly as before this module existed.
 pub const WORKER_CAPABILITIES_ENV: &str = "LOOM_WORKER_CAPABILITIES";
+
+/// Environment-variable prefix naming the capabilities a **seat** of one
+/// runtime holds on this host (#17963): `LOOM_SEAT_CAPABILITIES_<RUNTIME>`,
+/// e.g. `LOOM_SEAT_CAPABILITIES_CLAUDE="cloud-profile:prod-aws"`. A seat is
+/// any container a launch is placed in — a session seat, a private clone, an
+/// ephemeral container — and it mounts none of the host's credentials unless
+/// the operator mounted them; this variable is how the operator says so.
+///
+/// Unset — the default — means the seat holds **nothing**, `forge-admin-token`
+/// included: a seat's read-only forge config is a repo-write credential, not
+/// an admin-scoped token. Like [`WORKER_CAPABILITIES_ENV`] it is read from the
+/// environment only, never from a committed config file, and an unknown value
+/// grants nothing.
+pub const SEAT_CAPABILITIES_ENV_PREFIX: &str = "LOOM_SEAT_CAPABILITIES_";
+
+/// The spawn refusal and pass that says a step's declared capability is held
+/// by no runtime this host can launch it on (#17963). A wait, not a fault:
+/// the item stays in the pool, unlabelled, for a later tick or another host.
+pub const CAPABILITY_MISSING_REASON: &str = "capability_missing";
+
+/// Where a launch's process runs, which decides what it can reach (#17963).
+///
+/// A capability is held by the **execution environment**, not the runtime
+/// name: the same runtime can be launched on the host or inside a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchEnvironment {
+    /// On the host, in its own environment: holds [`held_capabilities`].
+    Host,
+    /// Inside a container the daemon or its adapter places the launch in (a
+    /// session seat, a private clone, an ephemeral container) — or a runtime
+    /// whose transport the walk does not place, which is credited the same,
+    /// fail closed. Holds [`seat_capabilities`] and nothing by default.
+    Seat,
+    /// Not yet decided between the host and a seat (a seat host with no
+    /// account selected): holds only what **both** declare, so the launch is
+    /// admitted only where either placement would hold the value.
+    Unresolved,
+}
+
+impl LaunchEnvironment {
+    /// How the environment is named in a refusal, so `capability_missing`
+    /// telemetry reads which one it was.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Seat => "seat",
+            Self::Unresolved => "host or seat, undecided",
+        }
+    }
+}
+
+/// What this host holds, by execution environment (#17963), read once per
+/// tick so a gather reads the environment once rather than per candidate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostCapabilities {
+    /// The host's own environment ([`held_capabilities`]).
+    pub host: BTreeSet<String>,
+    /// What each seat on this host declares ([`seat_held_sets`]).
+    pub seats: Vec<BTreeSet<String>>,
+}
+
+impl HostCapabilities {
+    /// Read the host's and its seats' declarations from the environment.
+    #[must_use]
+    pub fn read() -> Self {
+        Self {
+            host: held_capabilities(),
+            seats: seat_held_sets(),
+        }
+    }
+}
 
 /// Closed vocabulary, literal values. Kept in sync with the table in
 /// `defaults/docs/label-state-machine.md` ("Capability-declaration convention")
@@ -230,6 +314,21 @@ pub fn extract_capability_markers(body: &str) -> CapabilityDeclaration {
     decl
 }
 
+/// The declaration lines of trusted comment `bodies`: only a marker that
+/// opens its own line counts, so a comment quoting one in prose declares
+/// nothing. How a trusted worker declares on an externally opened issue,
+/// whose body is not believed (#17963).
+#[must_use]
+pub fn comment_declarations(bodies: &[String]) -> String {
+    bodies
+        .iter()
+        .flat_map(|b| b.lines())
+        .map(str::trim)
+        .filter(|l| l.starts_with(COMMENT_OPEN) && !markers_in_line(l).is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Every `<!-- loom:capability=<value> -->` value on a single line, in
 /// left-to-right, non-overlapping order — the same match stream `grep -o`
 /// produces.
@@ -356,6 +455,83 @@ pub fn parse_held_capabilities(raw: &str) -> BTreeSet<String> {
         .filter(|s| is_known_capability(s))
         .map(str::to_string)
         .collect()
+}
+
+/// The capabilities a seat of `runtime` holds on this host, from
+/// `LOOM_SEAT_CAPABILITIES_<RUNTIME>` ([`SEAT_CAPABILITIES_ENV_PREFIX`]).
+/// Empty — the default — grants nothing.
+#[must_use]
+pub fn seat_capabilities(runtime: &str) -> BTreeSet<String> {
+    std::env::var(format!(
+        "{SEAT_CAPABILITIES_ENV_PREFIX}{}",
+        runtime.replace(['-', '.'], "_").to_ascii_uppercase()
+    ))
+    .ok()
+    .map(|raw| parse_held_capabilities(&raw))
+    .unwrap_or_default()
+}
+
+/// What each seat on this host declares: one set per
+/// `LOOM_SEAT_CAPABILITIES_*` in the environment, unknown values dropped. Kept
+/// apart because one launch runs in one environment: two seats that hold one
+/// required value each do not hold both.
+#[must_use]
+pub fn seat_held_sets() -> Vec<BTreeSet<String>> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.to_string_lossy();
+            key.starts_with(SEAT_CAPABILITIES_ENV_PREFIX)
+                .then(|| parse_held_capabilities(&value.to_string_lossy()))
+        })
+        .collect()
+}
+
+/// The capabilities a launch of an item with `body` must find in its
+/// execution environment (#17963): every declared value, known or not. An
+/// unknown one is kept, not dropped — nothing holds it, so the launch fails
+/// closed — and the walk only needs the set, not the partition.
+#[must_use]
+pub fn required_for_launch(body: &str) -> Vec<String> {
+    let decl = extract_capability_markers(body);
+    decl.required.union(&decl.unknown).cloned().collect()
+}
+
+/// Whether `environment` holds every capability in `required` (#17963): the
+/// one question the runtime walk, an operator pin and the sweep path each ask
+/// of the launch they are about to place. The returned vector names what is
+/// missing; empty means held.
+#[must_use]
+pub fn missing_from_environment(
+    environment: LaunchEnvironment,
+    runtime: &str,
+    required: &[String],
+) -> Vec<String> {
+    let held = match environment {
+        LaunchEnvironment::Host => held_capabilities(),
+        LaunchEnvironment::Seat => seat_capabilities(runtime),
+        LaunchEnvironment::Unresolved => held_capabilities()
+            .intersection(&seat_capabilities(runtime))
+            .cloned()
+            .collect(),
+    };
+    required
+        .iter()
+        .filter(|c| !held.contains(*c))
+        .cloned()
+        .collect()
+}
+
+/// The one-line refusal for a launch that lacks a declared capability,
+/// naming the capability and the runtime (#17963): what `capability_missing`
+/// telemetry reads.
+#[must_use]
+pub fn missing_detail(environment: LaunchEnvironment, runtime: &str, missing: &[String]) -> String {
+    format!(
+        "{} not held by {} ({}); the item stays in the pool for a runtime that holds it",
+        missing.join(", "),
+        runtime,
+        environment.as_str()
+    )
 }
 
 // ============================================================================
@@ -924,5 +1100,75 @@ mod tests {
             };
             assert_eq!(routing.is_dispatchable(), expected, "{routing:?}");
         }
+    }
+
+    // ---- per-environment holding (#17963) ----------------------------------
+
+    #[test]
+    fn a_launch_requirement_keeps_unknown_values_so_nothing_holds_them() {
+        let required = required_for_launch(
+            "<!-- loom:capability=host-sudo -->\n<!-- loom:capability=host-sud -->",
+        );
+        assert_eq!(required, vec!["host-sud".to_string(), "host-sudo".to_string()]);
+        assert!(required_for_launch("no markers").is_empty());
+    }
+
+    #[test]
+    fn the_missing_detail_names_the_capability_the_runtime_and_the_environment() {
+        let detail =
+            missing_detail(LaunchEnvironment::Seat, "codex", &["cloud-profile:x".to_string()]);
+        assert_eq!(
+            detail,
+            "cloud-profile:x not held by codex (seat); the item stays in the pool for a runtime \
+             that holds it"
+        );
+        assert_eq!(LaunchEnvironment::Host.as_str(), "host");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_seat_holds_what_its_runtime_variable_declares_and_nothing_by_default() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            WORKER_CAPABILITIES_ENV,
+            "LOOM_SEAT_CAPABILITIES_CODEX",
+            "LOOM_SEAT_CAPABILITIES_CLAUDE",
+        ])
+        .and_set(WORKER_CAPABILITIES_ENV, Some("cloud-profile:x".as_ref()));
+        // The default: the host's declaration does not reach a seat.
+        assert!(seat_capabilities("codex").is_empty());
+        assert_eq!(
+            missing_from_environment(
+                LaunchEnvironment::Seat,
+                "codex",
+                &["cloud-profile:x".to_string()]
+            ),
+            vec!["cloud-profile:x".to_string()]
+        );
+        assert!(missing_from_environment(
+            LaunchEnvironment::Host,
+            "codex",
+            &["cloud-profile:x".to_string()]
+        )
+        .is_empty());
+        // Declared: a typo'd value in the seat's own list grants nothing,
+        // and `forge-admin-token` is held only when named.
+        std::env::set_var("LOOM_SEAT_CAPABILITIES_CODEX", "cloud-profile:x, host-sud");
+        assert_eq!(seat_capabilities("codex"), held(&["cloud-profile:x"]));
+        assert!(!seat_capabilities("claude").contains("forge-admin-token"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_seats_union_covers_every_declared_seat_on_the_host() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            WORKER_CAPABILITIES_ENV,
+            "LOOM_SEAT_CAPABILITIES_CODEX",
+            "LOOM_SEAT_CAPABILITIES_CLAUDE",
+        ])
+        .and_set(WORKER_CAPABILITIES_ENV, Some("host-sudo".as_ref()))
+        .and_set("LOOM_SEAT_CAPABILITIES_CLAUDE", Some("cloud-profile:prod-aws".as_ref()));
+        let read = HostCapabilities::read();
+        assert_eq!(read.host, held(&["host-sudo"]));
+        assert!(read.seats.contains(&held(&["cloud-profile:prod-aws"])));
     }
 }

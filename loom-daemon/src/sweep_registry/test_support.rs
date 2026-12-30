@@ -15,6 +15,15 @@ use tempfile::tempdir;
 /// POSIX `ESRCH` ("no such process") — 3 on Linux and macOS alike.
 pub(crate) const ESRCH: i32 = 3;
 
+/// Fake `gh api` response for the issue body projection used by dispatch.
+/// Insert after invocation logging, before broader issue endpoint handlers.
+pub(crate) const UNMARKED_ISSUE_BODY_ARM: &str = r#"
+if [[ "$1" == api && "$2" == repos/*/issues/* && "$*" == *'{body: (.body // '* ]]; then
+    printf '%s\n' '{"body":"","author_association":"OWNER","user":{"login":"fixture","type":"User"}}'
+    exit 0
+fi
+"#;
+
 /// The `api graphql` arm of a fake `gh`, answering the open-linked-PR probe.
 ///
 /// Emits the RAW closes-graph payload the probe parses as of #5511 (the
@@ -822,6 +831,7 @@ pub(crate) fn token_selection_failure_registry(ws: &Path) -> (SweepRegistry, Pat
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              printf '%s\\n' '{{\"state\":\"open\",\"is_pr\":false}}'\n\
              exit 0\n\
@@ -895,6 +905,7 @@ pub(crate) fn spawn_bin_missing_registry(ws: &Path) -> (SweepRegistry, PathBuf) 
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              printf '%s\\n' '{{\"state\":\"open\",\"is_pr\":false}}'\n\
              exit 0\n\
@@ -943,6 +954,7 @@ pub(crate) fn crash_before_finish_registry(ws: &Path) -> (SweepRegistry, PathBuf
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              printf '%s\\n' '{{\"state\":\"open\",\"is_pr\":false}}'\n\
              exit 0\n\
@@ -1356,6 +1368,7 @@ pub(crate) fn closed_guard_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              printf '%s\\n' '{state}'\n\
              exit {exit}\n\
@@ -1421,6 +1434,7 @@ pub(crate) fn open_pr_guard_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              printf '%s\\n' '{state}'\n\
              exit 0\n\
@@ -1497,6 +1511,7 @@ pub(crate) fn open_pr_review_stall_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == \"graphql\" ]]; then\n\
              count=$(( $(cat \"{counter}\" 2>/dev/null || echo 0) + 1 ))\n\
              printf '%s' \"$count\" > \"{counter}\"\n\
@@ -1581,6 +1596,7 @@ pub(crate) fn open_pr_guard_rest_fallback_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              {timeline}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              printf '%s\\n' '{state}'\n\
@@ -1667,6 +1683,7 @@ pub(crate) fn open_pr_guard_pulls_recheck_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$*\" == *timeline* ]]; then\n\
              printf 'gh: rate limit exceeded\\n' >&2\n\
              exit 1\n\
@@ -1742,6 +1759,7 @@ pub(crate) fn open_pr_guard_transient_failure_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == \"graphql\" ]]; then\n\
              n=$(( $(cat \"{counter}\" 2>/dev/null || echo 0) + 1 ))\n\
              printf '%s' \"$n\" > \"{counter}\"\n\
@@ -1827,6 +1845,7 @@ pub(crate) fn park_guard_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"issue\" && \"$2\" == \"view\" ]]; then\n\
              printf '%s\\n' \"{blocked}\"\n\
              exit 0\n\
@@ -1916,6 +1935,7 @@ pub(crate) fn collision_dispatch_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"issue\" && \"$2\" == \"view\" ]]; then\n\
              printf '%s\\n' '{preflip_labels}'\n\
              exit 0\n\
@@ -2019,6 +2039,7 @@ pub(crate) fn lease_order_dispatch_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"issue\" && \"$2\" == \"comment\" ]]; then\n\
              body=\"${{@: -1}}\"\n\
              first_line=$(printf '%s' \"$body\" | head -n1)\n\
@@ -2153,6 +2174,7 @@ pub(crate) fn safehouse_down_combined_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"issue\" && \"$2\" == \"comment\" ]]; then\n\
              body=\"${{@: -1}}\"\n\
              first_line=$(printf '%s' \"$body\" | head -n1)\n\

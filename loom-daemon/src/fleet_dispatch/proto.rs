@@ -234,6 +234,8 @@ pub const REFUSE_REASONS: &[&str] = &[
     "runtime_excluded",
     "model_runtime_mismatch",
     "admission_refused",
+    // #17963: no runtime on this host holds what the item declares.
+    crate::capability::CAPABILITY_MISSING_REASON,
     // `step_spawn::give_back` substitutes this for the step's own reason when
     // the local draw could not reserve a seat (#14512).
     crate::session_exec::refusal::SEAT_BUSY_REASON,

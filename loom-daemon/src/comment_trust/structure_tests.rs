@@ -263,6 +263,13 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     // #14938: Gitea claim-probe lease reader; every marker row must pass the
     // Gitea trusted-author check before it can block a claim.
     ("gitea_builder.rs", "lease", "trust.contains("),
+    // #17963: capability declarations; only trusted comments can declare.
+    ("gitea_builder.rs", "declaration_text", "trust.contains("),
+    (
+        "sweep_registry/private_dispatch.rs",
+        "github_declaration_text",
+        "policy.trusted_listing(",
+    ),
     // #17629: the native renewal's listings are filtered before a lease or
     // yield marker is parsed (GitHub and Gitea); the two PATCHes are writes,
     // vetted by `write_target` (`may_write_from_with_connection`).
