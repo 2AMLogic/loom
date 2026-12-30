@@ -2,12 +2,13 @@ use super::*;
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::tokens_pool::private_workspace::job_token::{self, JobDir};
-use crate::tokens_pool::private_workspace::seat_reclaim::{is_step_scratch_dir, STEP_SCRATCH_ENV};
+use crate::tokens_pool::private_workspace::seat_reclaim::STEP_SCRATCH_ENV;
 use crate::tokens_pool::private_workspace::CACHE;
 
 /// Direct children cannot have their PIDs reused until WE reap them. Repeated

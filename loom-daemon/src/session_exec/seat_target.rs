@@ -98,7 +98,7 @@ pub fn step_end_removal_disabled(var: Var<'_>) -> bool {
 ///   `/run/loom-sccache/credentials`) is a readable, non-empty regular file
 ///   with a remote backend configured, OR when `SCCACHE_DIR` sits on
 ///   `/workspace/cache`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[allow(dead_code)]
 #[must_use]
 pub fn compile_cache_shared(var: Var<'_>) -> bool {
     compile_cache_shared_with(var, &readable_nonempty_file)
@@ -167,7 +167,7 @@ impl Outcome {
 
 /// Apply the bound to `target`. The caller holds the seat: no other step may
 /// be building into it. A symlink is never followed.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[allow(dead_code)]
 #[must_use]
 pub fn bound_at_step_end(target: &Path, var: Var<'_>) -> Outcome {
     bound_at_step_end_with(target, var, &readable_nonempty_file)
