@@ -14,7 +14,7 @@ pub(super) const UNKNOWN: &str = "mount boundary could not be verified";
 const NESTED: &str = "root contains a mount point";
 
 #[cfg(target_os = "linux")]
-fn mount_id_at(dir: impl AsFd, path: &Path) -> io::Result<u64> {
+pub(super) fn mount_id_at(dir: impl AsFd, path: &Path) -> io::Result<u64> {
     use fs::StatxFlags;
     // A bind mount can have the same st_dev as its parent, even for a file.
     let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
@@ -25,7 +25,7 @@ fn mount_id_at(dir: impl AsFd, path: &Path) -> io::Result<u64> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn mount_id_at(dir: impl AsFd, path: &Path) -> io::Result<u64> {
+pub(super) fn mount_id_at(dir: impl AsFd, path: &Path) -> io::Result<u64> {
     Ok(fs::statat(dir, path, AtFlags::SYMLINK_NOFOLLOW)?.st_dev as u64)
 }
 
@@ -66,7 +66,7 @@ pub(super) fn tree_size(
 }
 
 #[cfg(unix)]
-const OPEN_DIR: OFlags = OFlags::RDONLY
+pub(super) const OPEN_DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -82,10 +82,23 @@ pub(super) fn remove_root(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn remove_directory(parent: impl AsFd, name: &Path, mount: u64) -> io::Result<()> {
+    let dir = fs::openat(&parent, name, OPEN_DIR, Mode::empty())?;
+    remove_open_directory(parent, name, &dir, mount, None)
+}
+
+/// Remove the directory the caller checked. Leave an ownership marker until
+/// last so an interrupted pass can recognize the tree on its next visit.
+#[cfg(unix)]
+pub(super) fn remove_open_directory(
+    parent: impl AsFd,
+    name: &Path,
+    dir: impl AsFd,
+    mount: u64,
+    marker: Option<&Path>,
+) -> io::Result<()> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let dir = fs::openat(&parent, name, OPEN_DIR, Mode::empty())?;
     if mount_id_at(&dir, Path::new("."))? != mount {
         return Err(io::Error::other(NESTED));
     }
@@ -102,6 +115,9 @@ fn remove_directory(parent: impl AsFd, name: &Path, mount: u64) -> io::Result<()
             continue;
         }
         let child = Path::new(OsStr::from_bytes(bytes));
+        if Some(child) == marker {
+            continue;
+        }
         let stat = fs::statat(&dir, child, AtFlags::SYMLINK_NOFOLLOW)?;
         if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
             remove_directory(&dir, child, mount)?;
@@ -109,6 +125,9 @@ fn remove_directory(parent: impl AsFd, name: &Path, mount: u64) -> io::Result<()
             // unlinkat never follows a symlink and refuses a mounted file.
             fs::unlinkat(&dir, child, AtFlags::empty())?;
         }
+    }
+    if let Some(marker) = marker {
+        fs::unlinkat(&dir, marker, AtFlags::empty())?;
     }
     fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
     Ok(())

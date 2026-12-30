@@ -21,15 +21,14 @@
 //! * [`create`] — `loom-daemon scratch dir <name>`, the one-command form of
 //!   the hand recipe.
 //!
-//! # Creating is harmless; removal stays the hook's decision
+//! # Session cleanup
 //!
-//! Removing an allocated directory goes through the hook. [`create`] reads the session id from
-//! `CLAUDE_CODE_SESSION_ID`, which the *caller's* environment supplies and a
-//! caller can therefore forge — and that costs the forger only a directory it
-//! cannot remove, because the hook still requires the id on ITS stdin to match
-//! the marker. The #8460 decision (a guard carve-out, not a daemon-side
-//! remover) is unchanged: the only identity that authorizes deletion is the
-//! one on the hook's stdin.
+//! A session can request removal through the guard using the identity on the
+//! hook's stdin. The caller controls the environment of [`create`], so its
+//! session id authorizes allocation only. Independently, the host daemon's
+//! scheduled scratch reaper discovers abandoned marked directories. It checks
+//! daemon and roll state, tree-wide idleness, mount boundaries and host process
+//! references before removal. `scratchReclaim.dryRun` defaults to preview.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -292,8 +291,13 @@ pub fn marker_session(dir: &Path) -> Option<String> {
     {
         return None;
     }
+    read_marker_session(std::fs::File::open(marker).ok()?)
+}
+
+/// Read an already opened regular marker with the same bounds as the hook.
+pub(crate) fn read_marker_session(mut marker: impl Read) -> Option<String> {
     let mut buf = vec![0u8; MARKER_READ_LIMIT];
-    let n = std::fs::File::open(marker).ok()?.read(&mut buf).ok()?;
+    let n = marker.read(&mut buf).ok()?;
     String::from_utf8_lossy(&buf[..n])
         .split('\n')
         .find_map(|line| line.strip_prefix("session=").map(str::to_string))
@@ -406,21 +410,17 @@ pub fn create(
         .map_err(CreateError::Root)?;
     let dir = root.join(sid);
     std::fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
-    ensure_dir(&dir)?;
     let child = dir.join(name);
-    if has_marker(&dir, sid)? {
-        ensure_dir(&child)?;
-        return Ok(child);
-    }
-
-    // Coordinate first-time adoption without adding a lock file to the directory.
-    // If marker publication fails, no sibling allocator can have reused our new
-    // child while waiting for the marker.
-    let session_dir = std::fs::File::open(&dir).map_err(|e| io_err(&dir, e))?;
-    session_dir.lock().map_err(|e| io_err(&dir, e))?;
+    let session_dir = lock_session_dir(&dir)?;
     let marked = has_marker(&dir, sid)?;
     let created = ensure_dir(&child)?;
-    if !marked {
+    if marked && !created {
+        // Reusing an existing child changes no directory entries. Record the
+        // allocation before releasing the same lock the reaper takes at unlink.
+        session_dir
+            .set_modified(std::time::SystemTime::now())
+            .map_err(|e| io_err(&dir, e))?;
+    } else if !marked {
         if let Err(err) = write_marker(&dir, sid) {
             if created {
                 std::fs::remove_dir(&child).map_err(|e| io_err(&child, e))?;
@@ -429,6 +429,33 @@ pub fn create(
         }
     }
     Ok(child)
+}
+
+/// Serialize adoption and reuse with reclamation. If cleanup won while we
+/// waited, allocate again in the newly named directory.
+fn lock_session_dir(dir: &Path) -> Result<std::fs::File, CreateError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_DIRECTORY,
+    );
+    loop {
+        ensure_dir(dir)?;
+        let file = match options.open(dir) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(io_err(dir, err)),
+        };
+        file.lock().map_err(|err| io_err(dir, err))?;
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&file.metadata().map_err(|e| io_err(dir, e))?) == 0
+        {
+            continue;
+        }
+        return Ok(file);
+    }
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> CreateError {

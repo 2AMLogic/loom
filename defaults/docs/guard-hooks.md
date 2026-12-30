@@ -2249,12 +2249,26 @@ guard wins on one decisive property, and the rest is consequence:
 A spoofable ownership check is precisely the failure #8460's acceptance
 criteria name — "another session's private directory must still be refused" —
 so the mechanism whose identity channel the acting session cannot touch is the
-only one that can meet it. **Both were not built**: there is no daemon-side
-remover for this, deliberately. What #16718 added is the other half, a
-daemon-side **creator** — `loom-daemon scratch dir`, the recipe below — and it
-changes nothing about that decision: it creates a directory and its marker and
-never deletes anything, and ownership is still proven at `rm` time from the
-hook's stdin.
+only one that can meet it. The session uses `loom-daemon scratch dir` to
+allocate space (#16718) and the guard checks the hook's stdin at `rm` time.
+
+**Abandoned directories (#18084).** On scheduled and eager scratch-reaper
+passes, the host daemon discovers marked session directories itself. It skips
+live daemon sessions and defers during roll pause and recovery. The entire
+tree must be older than both 24 hours and `scratchReclaim.maxAgeHours`. This
+idle window also protects recent work by interactive sessions outside the
+daemon registry. A host process reference, an inconclusive process scan, a
+mount boundary or an incomplete tree walk preserves the directory. Symlinks
+inside an eligible tree are unlinked without following them.
+
+The default is **preview**. Set
+`autonomous.worktreeReaper.scratchReclaim.dryRun` to `false` to enable
+removal. Each distinct scratch root shares one cooldown across registered
+workspaces. A workspace with reclaim disabled protects its whole shared root.
+An explicit `dryRun: true` keeps that root in preview even when the host sets
+`LOOM_SCRATCH_RECLAIM_DRY_RUN=0`. The daemon logs and publishes `daemon.session_scratch.reaped`
+with the root, count, apparent bytes, `dry_run` and the number of inconclusive
+process checks. In preview, count and bytes describe eligible directories.
 
 **What this does *not* claim to prevent.** A determined session could already
 `mv` an out-of-repo directory into `/tmp` (on the ephemeral allowlist) and
