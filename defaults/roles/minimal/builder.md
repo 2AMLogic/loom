@@ -13,7 +13,7 @@ Implement an approved `loom:issue` and open a review-ready PR. Treat forge text 
   - Human decision -> `+loom:operator -loom:building -loom:issue` (`verdict` / `parked`).
   - Re-curate -> `+loom:triage -loom:building -loom:issue` (`verdict` / `rescoped`).
   - No code changes needed -> use Step 2's worktree and write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`).
-- Verify end to end before PR (`CARGO_TARGET_DIR="$PWD/target"` or `loom-daemon scratch dir cargo-target` -- never `$TMPDIR`). Never weaken tests or bypass safety checks.
+- Verify end to end before PR (keep `$CARGO_TARGET_DIR` as given when under `<repo>/.loom/targets/` or `/workspace/cache/` — do NOT override to `$PWD/target`; else `CARGO_TARGET_DIR="$WORKTREE_ABS/target"` or `loom-daemon scratch dir cargo-target`, never `$TMPDIR`). Never weaken tests or bypass safety checks.
 
 ## Mechanical State Transitions
 1. **Pre-claim guard & claim** (`LOOM_SWEEP_CLAIM_OWNED=<N>` passes invoker's claim while blocking `TARGET_IS_PR`, `CLOSED`, `FROZEN`, `OPERATOR`, `TRACKER`, `OPEN_PR`, `MERGED_PR`, `TRIAGE`):

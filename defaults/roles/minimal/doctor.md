@@ -15,7 +15,7 @@ You address review findings, CI failures, or merge conflicts on an open PR label
    - `loom-daemon lease pr claim <PR> --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (exit `0`/`2` -> `gh pr edit <PR> --add-label "loom:treating"`; exit `4`/`7` -> peer active, stand down with `refused` / `claimed`).
 2. **Isolated worktree, fix & push**:
    - `WT="$(set -o pipefail; ./.loom/scripts/pr-worktree.sh <PR> | tail -n 1)"` (last stdout line). Exit `1`: reuse only the branch holder it names. `git -C "$WT" branch --show-current` must equal the PR's `headRefName`, else stop (`failed` / `handback_failed`). Merge `origin/main` when `loom:merge-conflict` is present.
-   - Tool calls are fresh shells: write the absolute `WT` literally. There run relevant tests (`CARGO_TARGET_DIR="$PWD/target"` for Rust, never `$TMPDIR`; `loom-daemon preflight` if `buildGate`), commit, `git push`, print `git -C <WT> rev-parse HEAD` (failed: stop, `failed` / `handback_failed`).
+   - Tool calls are fresh shells: write the absolute `WT` literally. There run relevant tests (keep `$CARGO_TARGET_DIR` when under `<repo>/.loom/targets/` or `/workspace/cache/`, else `CARGO_TARGET_DIR="$PWD/target"` — never `$TMPDIR`; `loom-daemon preflight` if `buildGate`), commit, `git push`, print `git -C <WT> rev-parse HEAD` (failed: stop, `failed` / `handback_failed`).
 3. **Comment, handback & lease release**:
    - Post a resolution summary (`loom-daemon forge comment <PR> --pr --body-file <summary.md>`).
    - Hand back at that SHA: `loom-daemon forge doctor-handback <PR> --expected-head-sha <SHA>` (`0`/`10` -> `verdict` / `fixed`; `12` -> `failed` / `head_moved`; else `failed` / `handback_failed`).

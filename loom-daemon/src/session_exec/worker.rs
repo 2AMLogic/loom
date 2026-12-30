@@ -209,8 +209,11 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     // Entries this invocation can own are created at/after this instant
     // (#14929: the drain's ownership gate).
     let invocation_start = std::time::SystemTime::now();
-    let scratch = StepScratch::named(CACHE, std::env::var(STEP_SCRATCH_ENV).ok().as_deref())
+    let mut scratch = StepScratch::named(CACHE, std::env::var(STEP_SCRATCH_ENV).ok().as_deref())
         .filter(|scratch| scratch.create());
+    if let Some(scratch) = &mut scratch {
+        scratch.prepare_target(&|name| std::env::var(name).ok());
+    }
     // Where the host puts this job's renewed GitHub tokens (#17933). Dropped,
     // so removed, on every return from here.
     let job_tokens = JobDir::create(
@@ -244,15 +247,20 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             // the age-gated seat reclaim stays the backstop for a worker
             // killed before it reaches here. The scratch directory this
             // invocation created goes first, whole (#17174).
-            if let Some(scratch) = &scratch {
-                scratch.remove();
-            }
             drop(job_tokens);
             // Not after a cancel: the host gives the acknowledgement below a
-            // few seconds, and deleting a large tree can take longer. The
-            // next step's end bounds it.
+            // few seconds, and deleting a multi-GiB Cargo target tree can take
+            // longer. On a cancel, remove scratch immediately only when it
+            // holds no target/ tree; otherwise the next non-cancelled step's
+            // end (or the idle seat_reclaim pass) reclaims it.
             if !cancelled {
-                bound_seat_target();
+                seat_target::finish_seat_step_from_env(scratch.as_ref());
+            } else if let Some(scratch) = &scratch {
+                let disabled =
+                    seat_target::step_end_removal_disabled(&|name| std::env::var(name).ok());
+                if !disabled && !scratch.has_target_tree() {
+                    scratch.remove();
+                }
             }
             clean_step_scratch(&crate::forge_etag_store::host_tmp_base(), invocation_start);
             std::io::stderr().write_all(&ack(&args.id))?;
@@ -310,25 +318,11 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     }
 }
 
-/// #18035: bound the seat's shared Cargo target. Only for an exec the host
-/// named a step (it sent a scratch directory) whose session builds there.
-fn bound_seat_target() {
-    let var = |name: &str| std::env::var(name).ok();
-    if var(STEP_SCRATCH_ENV).is_none()
-        || var("CARGO_TARGET_DIR").as_deref() != Some(seat_target::TARGET_DIR)
-    {
-        return;
-    }
-    let target = std::path::Path::new(seat_target::TARGET_DIR);
-    if let Some(line) = seat_target::bound_at_step_end(target, &var).log_line(target) {
-        eprintln!("session-exec: {line}");
-    }
-}
-
 /// The step's process: its command, stdio and process group, and — when the
-/// host named a scratch directory this invocation created — `TMPDIR` pointed
-/// at it. Without one (another seat kind, an older host, a directory that
-/// could not be made) the child inherits the container's own temp base.
+/// host named a scratch directory this invocation created — `TMPDIR` (and,
+/// when step-end removal is enabled, an isolated per-step `CARGO_TARGET_DIR`)
+/// pointed at it. Without one (another seat kind, an older host, a directory
+/// that could not be made) the child inherits the container's own temp base.
 fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
     let mut command = Command::new(&args.command[0]);
     command
@@ -342,78 +336,13 @@ fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
     }
     command.env_remove(COMBINED_LOG);
     if let Some(scratch) = scratch {
-        command.env("TMPDIR", &scratch.dir);
+        scratch.apply_env(&mut command);
     }
     super::worker_env::apply(&mut command);
     command
 }
 
-/// The per-step scratch directory this invocation owns (#17174).
-///
-/// A private-clone seat's `/tmp` is a 512 MB tmpfs that no in-volume pass
-/// sees, and the lease-end drain below knows two name shapes only: scratch a
-/// step made under any other name — `mktemp -t judge497-release.XXXXXX`,
-/// `tmp.XXXXXXXXXX` — stayed there until the container was recreated. So the
-/// host names the step a directory on the seat's cache volume, this worker
-/// creates it and points the step's `TMPDIR` at it, and removes it — contents
-/// whatever their names — once the invocation's process tree is reaped. A
-/// worker killed before that leaves a step-scratch-shaped entry under `cache/`
-/// ([`is_step_scratch_dir`]), which the idle seat pass reclaims past its age
-/// floor. The worker's own environment is left alone, so the drain below
-/// still reads the temp base it always did.
-struct StepScratch {
-    dir: PathBuf,
-}
-
-impl StepScratch {
-    /// The directory the host named for this invocation, when it is one this
-    /// worker may act on: `value` is the entry's value, `root` the cache root
-    /// it has to sit directly below.
-    fn named(root: &str, value: Option<&str>) -> Option<Self> {
-        value
-            .filter(|value| is_step_scratch_dir(root, value))
-            .map(|dir| Self {
-                dir: PathBuf::from(dir),
-            })
-    }
-
-    /// Create the directory. `false`, with the cause on stderr, when it cannot
-    /// be used; the step then keeps the container's own temp base exactly as
-    /// before #17174.
-    fn create(&self) -> bool {
-        // Never adopt a link or a file: the removal below deletes a directory
-        // tree, and the seat's own earlier steps can write under the cache.
-        if std::fs::symlink_metadata(&self.dir).is_ok_and(|meta| !meta.is_dir()) {
-            eprintln!(
-                "session-exec: step scratch {} is not a directory; the step's temp files stay on the container's temp base",
-                self.dir.display()
-            );
-            return false;
-        }
-        match std::fs::create_dir_all(&self.dir) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!(
-                    "session-exec: step scratch {} not created ({error}); the step's temp files stay on the container's temp base",
-                    self.dir.display()
-                );
-                false
-            }
-        }
-    }
-
-    /// Remove the directory with everything the step left in it. Nothing else
-    /// under the cache root is touched, and a link swapped in for the
-    /// directory is left alone rather than followed.
-    fn remove(&self) {
-        if !std::fs::symlink_metadata(&self.dir).is_ok_and(|meta| meta.is_dir()) {
-            return;
-        }
-        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
-            log::debug!("session-exec: step scratch not removed: {}: {error}", self.dir.display());
-        }
-    }
-}
+type StepScratch = seat_target::StepScratch;
 
 /// Backward slack on the ownership gate: filesystem mtimes can trail
 /// `SystemTime::now()` by a few ms (coarse kernel clock). A resident old

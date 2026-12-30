@@ -888,6 +888,11 @@ fn terminal_reply_line<'a>(output: &'a str, format: ReplyFormat<'_>) -> Option<C
 fn is_launcher_trailer(line: &str) -> bool {
     line.starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX.trim_end())
         || line.starts_with(crate::session_exec::journal_relay::DRAIN_FAILURE_PREFIX)
+        || line.starts_with(crate::session_exec::seat_target::STEP_RECLAIMED_PREFIX.trim_end())
+        || line.starts_with("session-exec: removed the seat target ")
+        || line.starts_with("session-exec: seat target ")
+        || line.starts_with("session-exec: stripped ")
+        || line.starts_with("session-exec: worktree target ")
         || (line.starts_with("model alias \"") && line.contains("\" resolved to \""))
 }
 
