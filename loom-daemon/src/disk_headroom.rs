@@ -131,13 +131,19 @@ pub fn worktree_root_free_gb(repo_root: &Path) -> Option<u64> {
 /// measured.
 #[must_use]
 pub fn path_free_gb(path: &Path) -> Option<u64> {
+    free_gb(nearest_existing_ancestor(path), None)
+}
+
+/// Read capacity from the verified handle when available. A mount or pathname
+/// change between verification and measurement must not redirect the probe.
+pub(crate) fn free_gb(path: &Path, file: Option<&File>) -> Option<u64> {
     // audited (#16431): the arm only returns the pinned value
     #[cfg(test)]
     #[allow(clippy::significant_drop_in_scrutinee)]
     if let Some(v) = *FREE_GB_OVERRIDE.lock().unwrap() {
         return Some(v);
     }
-    probe_disk_space(nearest_existing_ancestor(path), None)
+    probe_disk_space(path, file)
         .available_bytes
         .map(bytes_to_whole_gb)
 }

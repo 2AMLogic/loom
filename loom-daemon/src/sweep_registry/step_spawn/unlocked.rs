@@ -405,20 +405,26 @@ mod tests {
         use crate::disk_floor::test_override::{pin, volume};
 
         let dir = tempdir().unwrap();
-        let (mut reg, record) = fixture_registry(dir.path());
+        let (reg, record) = fixture_registry(dir.path());
+        let registry = Arc::new(Mutex::new(reg));
         let request = StepSpawnRequest::new(9_202, StepRole::Doctor);
-        let launch =
-            SweepRegistry::resolve_step_relaunch(&reg.config, &request, None, None).unwrap();
         let _pinned = pin(vec![volume("/", 1, 2, 200)]);
-        assert!(crate::disk_floor::evaluate(dir.path()));
+        crate::sweep_registry::step_issue::ON_PR_READ.set(Some(|root| {
+            assert!(crate::disk_floor::evaluate(root));
+        }));
+        assert!(!crate::disk_floor::is_held());
 
-        let refused = reg
-            .spawn_prepared_step(&request, "sweep-issue-9202-1", launch, true, None)
-            .err()
+        let refused = SweepRegistry::spawn_step_unlocked(&registry, &request)
+            .unwrap_err()
+            .downcast::<StepRefusal>()
             .unwrap();
 
+        assert!(crate::disk_floor::is_held(), "the PR read engaged the hold");
         assert_eq!(refused.reason, crate::step_dispatch::tick::HOLD_DISK_FLOOR);
         assert!(!record.exists(), "no child may start below the floor");
+        let registry = locked(&registry);
+        assert!(registry.entries.is_empty());
+        registry.acquire_pr_lock(request.item, "retry").unwrap();
     }
 
     /// Launch and track a step, then refuse a separate item whose lock is held.

@@ -273,7 +273,7 @@ fn a_disabled_retention_pass_never_runs_docker() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[serial_test::serial]
 fn pressure_removal_stays_on_the_measured_engine() {
     use std::os::unix::fs::PermissionsExt;
@@ -283,7 +283,7 @@ fn pressure_removal_stays_on_the_measured_engine() {
     let write_docker = |endpoint: &str, host: &str| {
         let script = format!(
             r#"#!/bin/sh
-echo "$@" >> '{calls}'
+printf '%s\0' "$#" "$@" >> '{calls}'
 case "$*" in
   "context inspect"*) echo '{endpoint}' ;;
   *info*) printf '%s\n%s\n' '{host}' '{root}' ;;
@@ -298,20 +298,48 @@ esac
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(&calls, "").unwrap();
     };
-    let env = [crate::docker_bin::DOCKER_BIN_ENV, "DOCKER_HOST"];
+    let env = [
+        crate::docker_bin::DOCKER_BIN_ENV,
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+    ];
     let previous = env.map(std::env::var_os);
     std::env::set_var(env[0], &docker);
     std::env::remove_var(env[1]);
+    std::env::remove_var(env[2]);
     crate::disk_headroom::set_free_gb_override(Some(1));
+    // Model the peer's /proc/<pid>/root. Identical absolute paths in
+    // separate mount namespaces can name entirely different directories.
+    let peer = dir.path().join("peer");
+    std::fs::create_dir(&peer).unwrap();
+    let root = peer.join("root");
+    std::fs::create_dir(&root).unwrap();
+    assert!(verified_storage(&peer, dir.path()).is_none(), "no ancestor fallback");
+    let other = root.join(dir.path().strip_prefix("/").unwrap());
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(dir.path(), &other).unwrap();
+    assert!(
+        verified_storage(&peer, dir.path()).is_none(),
+        "an absolute link stays in the peer root"
+    );
+    std::fs::rename(&other, peer.join("link")).unwrap();
+    std::fs::create_dir(&other).unwrap();
     let run = || {
         crate::docker_image_clean::reset_state_for_test();
-        crate::docker_image_clean::run_for(dir.path())
+        crate::docker_image_clean::run_with_engine(dir.path(), || {
+            query_engine_with(|_| Some(peer.clone())).flatten()
+        })
     };
 
     let this_host = crate::watchdog::escalate::hostname();
     // A remote engine forwarded onto the stock socket reports its own name.
     write_docker("unix:///var/run/docker.sock", "another-host");
     let forwarded = run();
+    write_docker("unix:///var/run/docker.sock", &this_host);
+    let other_mount = run();
+    let other_calls = std::fs::read_to_string(&calls).unwrap();
+    std::fs::rename(&root, peer.join("other")).unwrap();
+    std::os::unix::fs::symlink("/", &root).unwrap();
     write_docker("unix:///var/run/docker.sock", &this_host);
     let local = run();
     let local_calls = std::fs::read_to_string(&calls).unwrap();
@@ -331,9 +359,23 @@ esac
 
     assert!(forwarded.removed.is_empty(), "{forwarded:?}");
     assert_eq!(local.removed.len(), 1, "{local_calls}");
-    for call in local_calls.lines().filter(|c| !c.starts_with("context")) {
-        assert!(call.starts_with("--host unix:///var/run/docker.sock "), "{call}");
+    let mut fields = local_calls.split_terminator('\0');
+    let mut saw_info = false;
+    let mut saw_removal = false;
+    while let Some(argc) = fields.next() {
+        let count = argc.parse::<usize>().unwrap();
+        let args: Vec<_> = fields.by_ref().take(count).collect();
+        assert_eq!(args.len(), count);
+        if args.first() == Some(&"context") {
+            continue;
+        }
+        assert_eq!(&args[..2], ["--host", "unix:///var/run/docker.sock"], "{args:?}");
+        saw_info |= args[2..] == ["info", "--format", "{{.Name}}\n{{.DockerRootDir}}"];
+        saw_removal |= args[2] == "rmi";
     }
+    assert!(saw_info && saw_removal, "{local_calls:?}");
+    assert!(other_mount.removed.is_empty(), "{other_calls:?}");
+    assert!(!other_calls.contains("rmi"), "{other_calls:?}");
     assert!(remote.removed.is_empty(), "{remote_calls}");
     assert!(!remote_calls.contains("rmi"), "{remote_calls}");
 }

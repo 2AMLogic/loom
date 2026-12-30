@@ -5448,8 +5448,10 @@ on a host with containerized (session-managed) seats. Paths on one filesystem
 are judged once. A volume that cannot be measured never holds (unknown is not
 zero), a Docker data root this host cannot see is skipped, and so is a
 read-only filesystem. The data root counts only for an engine on a stock system
-or rootless socket: for a Docker VM or remote engine it is neither probed nor
-used by the image reclaim's free-space rule.
+or rootless socket. On Linux, Loom checks that the socket peer is dockerd
+and that its data directory has the same device and inode through the peer's
+process root and through Loom's own filesystem. If verification fails or is
+unavailable, Loom skips this probe and the image reclaim's free-space rule.
 
 **Edges:** a volume goes low below the floor and recovers only **above the
 floor plus 2 GiB** (a fifth of the floor when that is less). A volume no larger

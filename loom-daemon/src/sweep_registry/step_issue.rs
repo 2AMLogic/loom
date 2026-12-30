@@ -14,6 +14,11 @@ use super::step_spawn::failure_facts::{pr_read_of, PrRead, PR_READ_JQ};
 use super::*;
 use crate::observability::lifecycle::StepKeys;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ON_PR_READ: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 impl SweepRegistry {
     /// The issue of a run of `kind`: an issue sweep's issue, an issue
     /// step's item, a PR step's linked issue (best-effort), `None` for a PR set.
@@ -74,6 +79,11 @@ impl SweepRegistry {
     /// forge reads) are off; the issue is also `None` when the body closes
     /// none or several.
     fn pr_facts(&self, pr: u32) -> (Option<u32>, Option<String>) {
+        #[cfg(test)]
+        if let Some(on_read) = ON_PR_READ.take() {
+            on_read(&self.config.workspace_root);
+            return (None, None);
+        }
         if self.config.skip_label_flip {
             return (None, None);
         }

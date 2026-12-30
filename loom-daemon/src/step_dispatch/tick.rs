@@ -219,12 +219,11 @@ fn wait_of_hold(hold: &str) -> CapacityWait {
     }
 }
 
-/// Record a spawn refused by the shared budget (#17548): the row waits for a
-/// later tick, named by the hold, which stops the tick's draws.
-fn note_budget_held(report: &mut TickReport, key: &PriorityCandidate) {
-    resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(HOLD_HOST_BUDGET.to_string()));
-    report.defer(CapacityWait::Slots);
-    report.spawn_hold = Some(HOLD_HOST_BUDGET.to_string());
+/// A host hold can engage during a spawn, after the pre-batch check.
+fn note_spawn_hold(report: &mut TickReport, key: &PriorityCandidate, hold: &str) {
+    resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(hold.to_string()));
+    report.defer(wait_of_hold(hold));
+    report.spawn_hold = Some(hold.to_string());
 }
 
 /// The steps serialised behind a repo's Champion merge (design §6).
@@ -1179,8 +1178,8 @@ pub(crate) fn run_with_role_holds(
                 pending += 1;
             }
             SpawnResult::Refused(reason) => {
-                if reason == HOLD_HOST_BUDGET {
-                    note_budget_held(&mut report, &key);
+                if matches!(reason.as_str(), HOLD_HOST_BUDGET | HOLD_DISK_FLOOR) {
+                    note_spawn_hold(&mut report, &key, &reason);
                     break;
                 }
                 let disposition = disposition_of(&reason);
@@ -1244,7 +1243,6 @@ pub(crate) fn run_with_role_holds(
     let mut free_ci_pending = 0u32;
     let mut free_runtime_excluded = 0u32;
     let mut captain_capped = false;
-    let mut budget_held = false;
     let mut gave_up = 0usize;
     let mut opened = 0usize;
     let mut carry: Option<DrawRecord> = None;
@@ -1253,7 +1251,7 @@ pub(crate) fn run_with_role_holds(
             open.push((0, 0));
             opened += 1;
         }
-        if open.is_empty() || passes >= MAX_PASSES_PER_TICK {
+        if report.spawn_hold.is_some() || open.is_empty() || passes >= MAX_PASSES_PER_TICK {
             break;
         }
         let mut batch: Vec<Pending> = Vec::new();
@@ -1459,13 +1457,11 @@ pub(crate) fn run_with_role_holds(
                     pending += 1;
                 }
                 SpawnResult::Refused(reason) => {
-                    // #17548: a role run took the slot between the tick's
-                    // count and this claim. The budget is full, so the rest
-                    // of the batch and the tick's draws wait for a later tick.
-                    if reason == HOLD_HOST_BUDGET {
-                        note_budget_held(&mut report, &key);
+                    // A role took the last slot or disk admission closed
+                    // between the batch check and the launch.
+                    if matches!(reason.as_str(), HOLD_HOST_BUDGET | HOLD_DISK_FLOOR) {
+                        note_spawn_hold(&mut report, &key, &reason);
                         done.insert(p.slot);
-                        budget_held = true;
                         continue;
                     }
                     let disposition = disposition_of(&reason);
@@ -1577,7 +1573,7 @@ pub(crate) fn run_with_role_holds(
             slot += 1;
             keep
         });
-        if exhausted || budget_held {
+        if exhausted {
             break;
         }
     }

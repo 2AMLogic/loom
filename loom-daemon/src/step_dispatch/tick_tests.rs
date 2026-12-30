@@ -2952,6 +2952,19 @@ fn a_writer_limited_refusal_waits_its_owner_on_the_rate_limit() {
     assert_waits(&tick.report, &[("capacity", 4), ("rate_limited", 19)]);
 }
 
+#[test]
+fn a_disk_refusal_during_launch_stops_redraws() {
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, HOLD_DISK_FLOOR)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(repos(4), concurrent(12, 1), &mut spawner);
+    assert_eq!(spawner.asked.len(), 1);
+    assert_eq!(tick.report.errors, 0);
+    assert_eq!(tick.report.spawn_hold.as_deref(), Some(HOLD_DISK_FLOOR));
+    assert_eq!(tick.report.dispatched, 0);
+}
+
 /// #17721: a breaker that tripped mid-tick holds the drawn batch and the
 /// undrawn rest on the rate limit — none of them on a slot, however many
 /// stayed free — and the tick reads `rate_limit_held`.

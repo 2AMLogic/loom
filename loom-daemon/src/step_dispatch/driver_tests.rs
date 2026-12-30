@@ -1719,4 +1719,13 @@ fn a_disk_floor_hold_engaged_during_the_gather_claims_nothing() {
     assert!(claims.is_empty());
     assert_eq!((report.dispatched, report.errors), (0, 0));
     assert_eq!(report.spawn_hold.as_deref(), Some(crate::step_dispatch::tick::HOLD_DISK_FLOOR));
+    use crate::observability::ops::dispatch::{tick_points, tick_result};
+    use crate::telemetry::ops::{MetricName, MetricValue};
+    assert_eq!(tick_result(&report), "halted_disk_floor");
+    assert_eq!(report.held_roots, fixture.roots.len());
+    assert!(tick_points(&report, 1).iter().any(|point| {
+        point.name == MetricName::DispatchHeld
+            && point.labels["reason"] == "disk_floor"
+            && point.value == MetricValue::Int(1)
+    }));
 }

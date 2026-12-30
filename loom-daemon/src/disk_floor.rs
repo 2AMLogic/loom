@@ -422,6 +422,7 @@ pub fn docker_data_root() -> Option<PathBuf> {
 pub struct LocalEngine {
     pub endpoint: String,
     pub data_root: PathBuf,
+    pub free_gb: Option<u64>,
 }
 
 /// The engine the Docker CLI targets now, when it is on this host. Never
@@ -548,9 +549,54 @@ fn docker_stdout(args: &[&str]) -> Option<String> {
     }
 }
 
+/// A socket path and a hostname can match even across mount namespaces.
+/// Identify the listener and compare the directory as resolved through its
+/// process root with the one we would probe. Proxies and inaccessible peers
+/// provide no evidence for pressure-based deletion.
+#[cfg(target_os = "linux")]
+fn engine_process(endpoint: &str) -> Option<PathBuf> {
+    use std::os::unix::net::UnixStream;
+
+    let socket = UnixStream::connect(endpoint.strip_prefix("unix://")?).ok()?;
+    let peer = rustix::net::sockopt::socket_peercred(&socket).ok()?;
+    let process = PathBuf::from(format!("/proc/{}", peer.pid.as_raw_pid()));
+    let executable = std::fs::read_link(process.join("exe")).ok()?;
+    (executable.file_name()? == "dockerd").then_some(process)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn engine_process(_: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn verified_storage(process: &Path, data_root: &Path) -> Option<std::fs::File> {
+    use rustix::fs::{open, openat2, Mode, OFlags, ResolveFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    // Resolve absolute symlinks under dockerd's root as well. Following them
+    // from /proc/<pid>/root with ordinary stat could escape to Loom's root.
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let root = open(process.join("root"), flags, Mode::empty()).ok()?;
+    let engine = openat2(root, data_root, flags, Mode::empty(), ResolveFlags::IN_ROOT).ok()?;
+    let directory = std::fs::File::from(engine);
+    let storage = directory.metadata().ok()?;
+    let local = data_root.metadata().ok()?;
+    (local.dev() == storage.dev() && local.ino() == storage.ino()).then_some(directory)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verified_storage(_: &Path, _: &Path) -> Option<std::fs::File> {
+    None
+}
+
 /// `None` when Docker could not be asked; `Some(None)` when the engine stores
 /// its images somewhere this host cannot measure.
 fn query_local_engine() -> Option<Option<LocalEngine>> {
+    query_engine_with(engine_process)
+}
+
+fn query_engine_with(peer: impl FnOnce(&str) -> Option<PathBuf>) -> Option<Option<LocalEngine>> {
     // Unit-test builds never ask the host's Docker, only a test double.
     #[cfg(test)]
     std::env::var_os(crate::docker_bin::DOCKER_BIN_ENV)?;
@@ -581,10 +627,17 @@ fn query_local_engine() -> Option<Option<LocalEngine>> {
         return Some(None);
     }
     let data_root = PathBuf::from(data_root.trim());
-    Some(data_root.is_absolute().then_some(LocalEngine {
-        endpoint,
-        data_root,
-    }))
+    if !data_root.is_absolute() {
+        return Some(None);
+    }
+    let engine = peer(&endpoint)
+        .and_then(|process| verified_storage(&process, &data_root))
+        .map(|directory| LocalEngine {
+            endpoint,
+            free_gb: crate::disk_headroom::free_gb(&data_root, Some(&directory)),
+            data_root,
+        });
+    Some(engine)
 }
 
 /// Test-only: pin the volumes [`evaluate`] sees on the current thread.

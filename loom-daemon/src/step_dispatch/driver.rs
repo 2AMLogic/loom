@@ -1239,6 +1239,14 @@ impl StepDriver {
         }
         let draw_total = draw_started.elapsed();
         let mut report = result.report;
+        // The host hold can engage after on_listed recorded the root snapshot.
+        // Export the hold that stopped this draw, even if the latch has cleared.
+        if report.spawn_hold.as_deref() == Some(tick::HOLD_DISK_FLOOR) {
+            report.halted = true;
+            report.held_roots = input.roots.len();
+            report.halt_partial = false;
+            report.halt_causes = vec![HaltCause::DiskFloor];
+        }
         for row in &report.queue {
             if row.step.map(StepRole::from) != Some(StepRole::ChampionMerge) {
                 continue;

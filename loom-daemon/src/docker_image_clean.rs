@@ -219,15 +219,6 @@ const STAGE_IMAGE_INSPECT: &str = "`docker image inspect`";
 /// Stage label for parsing that fetch's JSON.
 const STAGE_IMAGE_INSPECT_PARSE: &str = "parsing `docker image inspect` JSON";
 
-/// Free GB on the volume the engine stores images on (#11195). `None` when the
-/// root is unknown or not on this host: an ancestor's volume says nothing about
-/// the engine's storage, and images must not be removed on its reading.
-fn data_root_free_gb(data_root: Option<&Path>) -> Option<u64> {
-    data_root
-        .filter(|root| root.exists())
-        .and_then(crate::disk_headroom::path_free_gb)
-}
-
 // ============================================================================
 // Config (.loom/config.json → autonomous.dockerImageRetention)
 // ============================================================================
@@ -1207,6 +1198,13 @@ pub fn record_evaluated_for_test(now: DateTime<Utc>) {
 /// The early return is what makes the eager trigger safe: an eagerly-triggered
 /// call inside the window costs one clock read and never reaches `docker`.
 pub fn run_for(repo_root: &Path) -> DockerRetentionReport {
+    run_with_engine(repo_root, crate::disk_floor::local_engine)
+}
+
+pub(crate) fn run_with_engine(
+    repo_root: &Path,
+    discover: impl FnOnce() -> Option<crate::disk_floor::LocalEngine>,
+) -> DockerRetentionReport {
     let config = read_docker_retention_config(repo_root);
     let enabled = resolve_enabled(&config);
     let now = Utc::now();
@@ -1234,16 +1232,18 @@ pub fn run_for(repo_root: &Path) -> DockerRetentionReport {
     // #18036: `docker info`'s data root, so a split Docker volume is the one
     // measured.
     // A disabled pass never queries the engine.
-    let engine = enabled.then(crate::disk_floor::local_engine).flatten();
-    let data_root = engine.as_ref().map(|engine| engine.data_root.as_path());
+    let engine = enabled.then(discover).flatten();
     // The inventory and removals go to the engine that was measured.
     let host = engine.as_ref().map(|engine| engine.endpoint.as_str());
-    let pressure = data_root_free_gb(data_root).map(|free_gb| PressurePolicy {
-        free_gb,
-        floor_gb,
-        unused_max_age_days: resolve_unused_max_age_days(&config),
-        now,
-    });
+    let pressure = engine
+        .as_ref()
+        .and_then(|e| e.free_gb)
+        .map(|free_gb| PressurePolicy {
+            free_gb,
+            floor_gb,
+            unused_max_age_days: resolve_unused_max_age_days(&config),
+            now,
+        });
 
     let inputs = DockerRetentionInputs {
         enabled,
