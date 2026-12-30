@@ -346,7 +346,15 @@ fn adapter_transport_decides_the_placement() {
         preference: None,
         execution: None,
     };
-    assert_eq!(preparer.environment(&admitted("agy", "spawn-agy.sh")), LaunchEnvironment::Host);
+    for (setting, native) in [
+        ("0", LaunchEnvironment::Host),
+        ("1", LaunchEnvironment::Seat),
+    ] {
+        let _containment =
+            crate::env_test_support::EnvGuard::set("LOOM_NATIVE_CONTAINERIZED", setting);
+        assert_eq!(preparer.environment(&admitted("pi", "spawn-worker.sh")), native);
+        assert_eq!(preparer.environment(&admitted("agy", "spawn-agy.sh")), LaunchEnvironment::Host);
+    }
     assert_eq!(
         preparer.environment(&admitted("other", "spawn-other.sh")),
         LaunchEnvironment::Unresolved

@@ -145,7 +145,7 @@ impl SweepRegistry {
     fn declared_capabilities(&self, issue: u32) -> Result<Vec<String>> {
         let root = &self.config.workspace_root;
         let declaration = if crate::gitea_read::on_gitea(root) {
-            crate::gitea_builder::declaration_text(root, issue).ok()
+            crate::gitea_builder::declaration_text(root, None, issue).ok()
         } else {
             self.github_declaration_text(issue)
         };

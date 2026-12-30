@@ -71,6 +71,10 @@ const DECLINE_FOR: Duration = Duration::from_secs(900);
 pub const PLACEMENT_REFUSALS: &[&str] = &[
     crate::capability::CAPABILITY_MISSING_REASON,
     "not_eligible",
+    "pool_exhausted",
+    "no_token_pool",
+    "token_selection_failed",
+    crate::step_dispatch::glm_escalation::WAIT_REASON,
     "runtime_rejected",
     "admission_refused",
 ];

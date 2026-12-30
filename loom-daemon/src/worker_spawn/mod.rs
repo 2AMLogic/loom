@@ -833,20 +833,35 @@ pub fn is_native(runtime: &str) -> bool {
     Harness::parse(runtime).is_some()
 }
 
-/// Where a native `runtime` launched from this process for `root` runs
-/// (#17963): a per-seat OpenCode launch or `runtimes.containment.native` puts
-/// it in a container, else it is on the host.
+/// Where a native harness or a host shell adapter runs when launched from `root`
+/// (#17963). Only a native harness enters native containment.
 #[must_use]
-pub fn native_environment(runtime: &str, root: &Path) -> crate::capability::LaunchEnvironment {
+pub(crate) fn adapter_environment(
+    runtime: &str,
+    adapter: &Path,
+    root: &Path,
+) -> crate::capability::LaunchEnvironment {
     use crate::capability::LaunchEnvironment;
-    let set = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-    if set("LOOM_SPAWN_CONTAINERIZED").is_some() {
+    let native = is_native(runtime);
+    if !native
+        && !matches!(
+            adapter.file_name().and_then(|f| f.to_str()),
+            Some("spawn-agy.sh" | "spawn-aider.sh" | "spawn-gemini.sh" | "spawn-generic.sh")
+        )
+    {
+        return LaunchEnvironment::Unresolved;
+    }
+    if nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_some() {
         return LaunchEnvironment::Seat;
     }
+    // Only the Harness::parse arm of spawn-worker selects native containment.
+    if !native {
+        return LaunchEnvironment::Host;
+    }
     let seated = runtime == crate::tokens_pool::opencode_seat::RUNTIME
-        && set("LOOM_ACCOUNT_PROVIDER").is_some_and(|p| p.eq_ignore_ascii_case(runtime));
+        && nonempty_env("LOOM_ACCOUNT_PROVIDER").is_some_and(|p| p.eq_ignore_ascii_case(runtime));
     let config = crate::config_resolver::resolve_effective_config(root);
-    if seated || containment::resolve(&config).is_some() {
+    if seated || containment::enabled(&config) {
         LaunchEnvironment::Seat
     } else {
         LaunchEnvironment::Host

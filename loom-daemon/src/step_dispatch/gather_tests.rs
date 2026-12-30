@@ -37,6 +37,76 @@ fn thread_reader<'a>(
     }
 }
 
+/// #17963: Gitea uses repository permissions for body and comment authors.
+/// An unavailable permission defers the same revision until it can be read.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn gitea_declarations_follow_writer_permissions_and_retry_an_unread_author() {
+    use crate::env_test_support::EnvGuard;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+
+    const HOST_MARKER: &str = "<!-- loom:capability=host-sudo -->";
+    const COMMENT_MARKER: &str = "<!-- loom:capability=tailnet-access -->";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _env = EnvGuard::set("LOOM_FORGE_TYPE", "gitea")
+        .and_set("GITEA_URL", Some(url.as_ref()))
+        .and_set("GITEA_TOKEN", Some("synthetic-token".as_ref()))
+        .and_set("GITEA_USERNAME", None);
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = ForgeRepo::new(tmp.path(), "fixture/project");
+    let policy = crate::comment_trust::TrustPolicy::default();
+    let trust = policy.digest();
+    let reader = thread_reader(&repo, &policy, &trust);
+    let issue = |number, comments| {
+        json!({
+            "number": number, "body": HOST_MARKER, "user":{"login":"opener"}, "comments":comments
+        })
+    };
+    let server = std::thread::spawn(move || {
+        for (path, status, payload) in [
+            ("issues/7", 200, issue(7, 0)),
+            ("collaborators/opener/permission", 503, json!({})),
+            ("issues/7", 200, issue(7, 0)),
+            ("collaborators/opener/permission", 200, json!({"permission":"write"})),
+            ("issues/8", 200, issue(8, 1)),
+            ("collaborators/opener/permission", 200, json!({"permission":"read"})),
+            (
+                "issues/8/comments",
+                200,
+                json!([{"id":1, "user":{"login":"maintainer"},"body":COMMENT_MARKER}]),
+            ),
+            ("collaborators/maintainer/permission", 200, json!({"permission":"write"})),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert_eq!(line, format!("GET /api/v1/repos/fixture/project/{path} HTTP/1.1\r\n"));
+            let body = payload.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let read = |number, comments| {
+        let mut listed = row(number, &["loom:issue"], HOST_MARKER, false);
+        listed.author = Some("opener".into());
+        listed.author_association = None;
+        listed.comments = Some(comments);
+        declarations::read(&[listed], &reader)
+            .remove(&number)
+            .unwrap()
+    };
+    assert_eq!(read(7, 0), unread_declaration());
+    assert_eq!(read(7, 0), step_item::declared_capability_set(HOST_MARKER));
+    assert_eq!(read(8, 1), step_item::declared_capability_set(COMMENT_MARKER));
+    server.join().unwrap();
+}
+
 pub(crate) fn row(number: u32, labels: &[&str], body: &str, pr: bool) -> RestIssue {
     RestIssue {
         number,

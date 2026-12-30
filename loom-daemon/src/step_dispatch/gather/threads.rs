@@ -133,23 +133,33 @@ impl ForgeRepo {
         (!sha.is_empty()).then_some(sha)
     }
 
-    /// One issue's own representation, for a listing row that carried no
-    /// body. `None` when the read failed or answered without one.
-    pub(super) fn issue(&self, number: u32) -> Option<Value> {
+    pub(super) fn is_github(&self) -> bool {
+        matches!(self.endpoint, Endpoint::GitHub(_))
+    }
+
+    /// Resolve a ready issue's declaration on the forge that supplied the
+    /// listing. An incomplete read is retried, never treated as no marker.
+    pub(super) fn declaration_source(
+        &self,
+        number: u32,
+        policy: &TrustPolicy,
+    ) -> Option<super::declarations::Source> {
+        use super::declarations::Source;
         let _discovery = crate::gh_invocation::purpose::discovery();
-        let path = format!("repos/{}/issues/{number}", self.slug);
-        let issue: Value = match &self.endpoint {
+        match &self.endpoint {
             Endpoint::Gitea(_) => {
-                let (status, value) = crate::gitea_read::read(&self.root, &path).ok()?;
-                (status == 200).then_some(value)?
+                let text =
+                    crate::gitea_builder::declaration_text(&self.root, Some(&self.slug), number)
+                        .ok()?;
+                Some(Source::Declared(crate::capability::extract_capability_markers(&text)))
             }
             Endpoint::GitHub(_) => {
+                let path = format!("repos/{}/issues/{number}", self.slug);
                 let reply = self.github_read("trust.issue_object", &path, false)?;
-                serde_json::from_str(&reply).ok()?
+                Source::github_issue(&serde_json::from_str(&reply).ok()?, policy)
             }
-            Endpoint::Unavailable => return None,
-        };
-        issue.get("body").is_some().then_some(issue)
+            Endpoint::Unavailable => None,
+        }
     }
 
     pub(super) fn review_page(&self, pr: u32, cursor: Option<&Cursor>) -> Option<ReviewPage> {

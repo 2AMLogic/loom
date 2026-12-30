@@ -731,29 +731,9 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
                 &admitted.adapter,
                 None,
             ),
-            // A native runtime (opencode, pi, ...): where `spawn-worker`
-            // puts it, from the same two inputs it reads.
-            runtime if crate::worker_spawn::is_native(runtime) => {
-                crate::worker_spawn::native_environment(runtime, &self.root)
+            runtime => {
+                crate::worker_spawn::adapter_environment(runtime, &admitted.adapter, &self.root)
             }
-            // The `spawn-generic.sh` adapters reserve no seat: `spawn-worker`
-            // runs them on the host unless it containerizes the launch.
-            runtime
-                if admitted.adapter.file_name().is_some_and(|f| {
-                    [
-                        "spawn-agy.sh",
-                        "spawn-aider.sh",
-                        "spawn-gemini.sh",
-                        "spawn-generic.sh",
-                    ]
-                    .iter()
-                    .any(|a| f == *a)
-                }) =>
-            {
-                crate::worker_spawn::native_environment(runtime, &self.root)
-            }
-            // Placement unknown: only what the host and a seat both hold.
-            _ => LaunchEnvironment::Unresolved,
         }
     }
 }
