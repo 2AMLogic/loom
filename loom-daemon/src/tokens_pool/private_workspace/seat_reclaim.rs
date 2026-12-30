@@ -479,9 +479,9 @@ pub struct SeatReclaimOutcome {
     /// has no budget.
     #[serde(default)]
     pub budget_exhausted: bool,
-    /// Positive acknowledgement from a resumable verb. Absent on older images.
-    #[serde(default)]
-    pub pass_complete: bool,
+    /// Whether a resumable verb finished the pass. Absent on older images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_complete: Option<bool>,
     /// A scratch, target, cache, or discovery operation could not finish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_error: Option<String>,
@@ -540,7 +540,7 @@ impl SeatReclaimOutcome {
     }
 
     pub(super) fn completed_pass(&self) -> bool {
-        self.pass_complete && self.checks_finished()
+        self.pass_complete == Some(true) && self.checks_finished()
     }
 
     /// Each linked checkout left in place as one `path: reason` entry
@@ -619,7 +619,10 @@ fn seat_reclaim_in(
     }
     anyhow::ensure!(scratch::real_dir(root), "seat volume root must be a real directory");
     let root = root.canonicalize()?;
-    let mut outcome = SeatReclaimOutcome::default();
+    let mut outcome = SeatReclaimOutcome {
+        pass_complete: Some(false),
+        ..SeatReclaimOutcome::default()
+    };
     if budget.stops(&mut outcome) {
         return Ok(outcome);
     }
@@ -637,7 +640,7 @@ fn seat_reclaim_in(
         Progress::load(&root, checkpoint.as_deref(), args, budget, std::env::var(PASS_ENV).ok())?;
     // This pass already finished; only its report was lost.
     if progress.is_complete() {
-        outcome.pass_complete = true;
+        outcome.pass_complete = Some(true);
         return Ok(outcome);
     }
     let rule = cargo_target::IdleRule {
@@ -768,7 +771,7 @@ fn seat_reclaim_in(
     }
     if !budget.stops(&mut outcome) && outcome.checks_finished() {
         match progress.finish(checkpoint.as_deref()) {
-            Ok(()) => outcome.pass_complete = true,
+            Ok(()) => outcome.pass_complete = Some(true),
             Err(err) => {
                 outcome.cleanup_error =
                     Some(format!("could not retire maintenance progress: {err}"))
@@ -3443,6 +3446,8 @@ pub enum MaintenanceTurn {
     /// that does not is left to finish — the job begins only once the seat
     /// is proven idle again.
     Abandoned,
+    /// The container's version predates a required flag or the verb itself.
+    Unsupported,
     /// The verb could not be driven to a report: an image that refuses the
     /// invocation, another protocol, or a failed exec.
     Failed(SeatSkip),
@@ -3459,7 +3464,7 @@ impl MaintenanceTurn {
             Self::Ran(_) => "reclaimed",
             Self::Abandoned => "abandoned",
             Self::Recent => "skip(recent)",
-            Self::Failed(_) => "skip(image)",
+            Self::Unsupported | Self::Failed(_) => "skip(image)",
         }
     }
 
@@ -3472,6 +3477,8 @@ impl MaintenanceTurn {
 }
 
 const OVERDUE_DEFERRAL: &str = "seat owes a full maintenance pass; job deferred until completion";
+const UNKNOWN_OBLIGATION: &str =
+    "seat maintenance obligation could not be established; job deferred";
 
 /// The maintenance turn a job admission gives its seat (#17486). Called with
 /// the seat's exclusive lease held and its container proven running and
@@ -3480,7 +3487,7 @@ const OVERDUE_DEFERRAL: &str = "seat owes a full maintenance pass; job deferred 
 ///
 /// A due seat gets one turn of the same leased, idle-only reclaim verb the
 /// periodic walk drives, bounded by the window. `deadline` is the window's
-/// end for the whole admission: started by the first seat that takes a turn
+/// end for the whole admission: started by the first obligation lookup
 /// and shared by every seat it tries after that, so a selection that falls
 /// through from one seat to the next is delayed once, not once per seat. A
 /// seat whose turn would begin after that end takes none.
@@ -3493,8 +3500,8 @@ const OVERDUE_DEFERRAL: &str = "seat owes a full maintenance pass; job deferred 
 ///
 /// # Errors
 /// [`super::AccountBusy`] when the seat is not provably idle after its turn;
-/// an inspection that could not answer. An overdue seat also refuses the job
-/// until a verb confirms that its full pass finished.
+/// an inspection that could not answer. A seat with a resumable image also
+/// refuses the job while its overdue pass is incomplete.
 pub(super) fn admission_turn(
     workspace: &Path,
     maintenance: &Maintenance,
@@ -3506,53 +3513,64 @@ pub(super) fn admission_turn(
     let Some(window) = maintenance.window else {
         return Ok(None);
     };
+    let started = Instant::now();
+    let deadline = deadline.get().unwrap_or_else(|| {
+        let end = started + window;
+        deadline.set(Some(end));
+        end
+    });
     let now = Utc::now();
-    let obligation = missed_walks::overdue(dir, now)
-        .context("cannot establish whether this seat owes a full maintenance pass")?;
-    let pass = obligation.map(|owed| owed.pass);
-    // Past the deferral limit the pass is still owed, but no job waits on it.
-    let overdue = obligation.filter(|owed| owed.blocking);
     let image = before["Config"]["Image"].as_str();
-    if overdue.is_none() && !turn_due(dir, now, maintenance.min_interval) {
-        report_turn(&config.account, &MaintenanceTurn::Recent, Duration::ZERO, image, false);
-        return Ok(None);
-    }
     let container_id = before["Id"]
         .as_str()
         .context("container id unavailable before maintenance")?;
-    let started = Instant::now();
-    let deadline = match deadline.get() {
-        Some(deadline) if deadline <= started => {
-            if overdue.is_some() {
-                report_turn(
-                    &config.account,
-                    &MaintenanceTurn::Abandoned,
-                    Duration::ZERO,
-                    image,
-                    true,
-                );
-                return Err(AccountBusy(OVERDUE_DEFERRAL).into());
-            }
-            log::debug!(
-                "private_workspace seat_reclaim: admission turn for {} skipped: the \
-                 admission's maintenance window is spent",
+    let obligation = match missed_walks::overdue(dir, now) {
+        Ok(owed) => owed,
+        Err(error) => {
+            log::warn!(
+                "could not read the maintenance obligation for {}: {error:#}",
                 config.account
             );
-            return Ok(None);
-        }
-        Some(deadline) => deadline,
-        None => {
-            let end = started + window;
-            deadline.set(Some(end));
-            end
+            report_turn(
+                &config.account,
+                &MaintenanceTurn::Abandoned,
+                started.elapsed(),
+                image,
+                true,
+            );
+            return Err(AccountBusy(UNKNOWN_OBLIGATION).into());
         }
     };
+    let pass = obligation.as_ref().map(|owed| owed.pass);
+    let blocking = obligation.is_some_and(|owed| owed.blocks(container_id));
+    if !blocking && !turn_due(dir, now, maintenance.min_interval) {
+        report_turn(&config.account, &MaintenanceTurn::Recent, Duration::ZERO, image, false);
+        return Ok(None);
+    }
+    if Instant::now() >= deadline {
+        if blocking {
+            report_turn(
+                &config.account,
+                &MaintenanceTurn::Abandoned,
+                started.elapsed(),
+                image,
+                true,
+            );
+            return Err(AccountBusy(OVERDUE_DEFERRAL).into());
+        }
+        log::debug!(
+            "private_workspace seat_reclaim: admission turn for {} skipped: the \
+             admission's maintenance window is spent",
+            config.account
+        );
+        return Ok(None);
+    }
     // Reserved before the verb runs: a daemon that dies mid-turn leaves the
     // seat paced, not due a second turn on the next admission. A record that
     // cannot be written leaves the turn untaken — the job is not delayed for
     // maintenance that cannot be paced.
     if record_turn(dir, now).is_err() {
-        if overdue.is_some() {
+        if blocking {
             report_turn(&config.account, &MaintenanceTurn::Abandoned, Duration::ZERO, image, true);
             return Err(AccountBusy(OVERDUE_DEFERRAL).into());
         }
@@ -3563,15 +3581,9 @@ pub(super) fn admission_turn(
         );
         return Ok(None);
     }
-    let mut attempts = 0;
-    if overdue.is_some() {
-        // Orders the next selection's overdue seats and counts toward the
-        // deferral limit; losing it costs fairness and one count.
-        match missed_walks::attempted(dir, now) {
-            Ok(taken) => attempts = taken,
-            Err(error) => {
-                log::warn!("could not record the overdue turn for {}: {error:#}", config.account);
-            }
+    if pass.is_some() {
+        if let Err(error) = missed_walks::attempted(dir, now) {
+            log::warn!("could not record the overdue turn for {}: {error:#}", config.account);
         }
     }
     let turn = run_turn(workspace, maintenance, config, deadline, pass);
@@ -3580,17 +3592,14 @@ pub(super) fn admission_turn(
         super::dirty_seats::maintained(dir, outcome);
     }
     let _ = record_turn(dir, Utc::now());
-    let complete = matches!(&turn, MaintenanceTurn::Ran(outcome) if outcome.completed_pass());
-    let defer = overdue.is_some() && !complete;
+    let (complete, unsupported) = match &turn {
+        MaintenanceTurn::Ran(report) => (report.completed_pass(), report.pass_complete.is_none()),
+        MaintenanceTurn::Unsupported => (false, true),
+        _ => (false, false),
+    };
+    let blocks_after_turn = !unsupported;
+    let defer = pass.is_some() && !complete && blocks_after_turn;
     report_turn(&config.account, &turn, elapsed, image, defer);
-    if defer && attempts == missed_walks::DEFERRAL_LIMIT {
-        log::warn!(
-            "private_workspace seat_reclaim: {} did not complete its overdue pass in {attempts} \
-             turns; later jobs are admitted with the pass still due. Check the session image \
-             version and this seat's cleanup errors (#18082)",
-            config.account
-        );
-    }
 
     let after = docker::inspect(&config.container)?
         .context("private account session is unavailable after its maintenance turn")?;
@@ -3606,22 +3615,37 @@ pub(super) fn admission_turn(
         )
         .into());
     }
-    if defer {
-        return Err(AccountBusy(OVERDUE_DEFERRAL).into());
-    }
     if complete {
         // The job is admissible; a stale record only costs one more pass.
         if let Err(error) = missed_walks::completed(dir) {
             log::warn!("could not clear the overdue pass for {}: {error:#}", config.account);
         }
+    } else if pass.is_some() && blocking != blocks_after_turn {
+        // Remember positive legacy evidence only for the inspected container.
+        // A paced retry that can no longer prove compatibility defers again.
+        if let Err(error) =
+            missed_walks::record_unsupported(dir, unsupported.then_some(container_id))
+        {
+            log::warn!(
+                "could not record maintenance compatibility for {}: {error:#}",
+                config.account
+            );
+        } else if unsupported {
+            log::warn!(
+                "private_workspace seat_reclaim: {} uses a session image without \
+                 full-pass acknowledgement; admitting jobs with the pass still due (#18082)",
+                config.account
+            );
+        }
+    }
+    if defer {
+        return Err(AccountBusy(OVERDUE_DEFERRAL).into());
     }
     Ok(Some(after))
 }
 
-/// One turn: the verb's credential lookup and its single exec share the
-/// `deadline`, so neither can outlast the window. The lookup is charged
-/// first; an exec gets only what remains of the window, and none at all when
-/// nothing does.
+/// Charge credential resolution to the shared window. The reclaim exec and
+/// any version probe get the remaining time.
 fn run_turn(
     workspace: &Path,
     maintenance: &Maintenance,
@@ -3636,7 +3660,8 @@ fn run_turn(
     }
     let windows = &maintenance.windows;
     match docker::seat_reclaim_within(config, windows, &auth, remaining, overdue) {
-        Ok(outcome) => MaintenanceTurn::Ran(Box::new(outcome)),
+        Ok(Some(outcome)) => MaintenanceTurn::Ran(Box::new(outcome)),
+        Ok(None) => MaintenanceTurn::Unsupported,
         Err(error) if error.downcast_ref::<docker_cli::DockerTimedOut>().is_some() => {
             MaintenanceTurn::Abandoned
         }
@@ -3704,11 +3729,11 @@ fn report_turn(
             MaintenanceTurn::Ran(report) if !report.checks_finished() => {
                 "inspection or removal failed"
             }
-            MaintenanceTurn::Ran(_) => "image did not acknowledge completion",
+            MaintenanceTurn::Ran(_) => "maintenance pass incomplete",
             MaintenanceTurn::Failed(_) => "seat-reclaim exec failed",
             _ => "maintenance window or pacing record unavailable",
         };
-        log::info!("{line}; {reason}; {OVERDUE_DEFERRAL}");
+        log::info!("{line}; {reason}; job deferred");
         return;
     }
     if turn.attempted() {

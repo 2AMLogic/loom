@@ -925,6 +925,36 @@ fn a_short_turn_reclaims_cargo_output_before_a_worktree_lookup_spends_the_window
     assert!(path.is_dir(), "the lookup spent the deadline before worktree removal");
 }
 
+#[test]
+fn periodic_reclaim_continues_after_an_undeletable_cargo_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    ignore(&volume, "target/\n");
+    let first = checkout(&volume, "issue-a");
+    let second = checkout(&volume, "issue-b");
+    let blocked = first.join("target/debug/.fingerprint");
+    let independent = second.join("target/debug/.fingerprint/generated");
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let bounded = pass_with(&volume, false, &Budget::parse(Some("60000")), &|_| Some(false));
+    let independent_survived_turn = independent.exists();
+    let periodic = pass_with(&volume, false, &Budget(None), &|_| Some(false));
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(bounded.scratch_scanned, 1, "{bounded:?}");
+    assert!(independent_survived_turn);
+    assert_eq!(periodic.scratch_scanned, 2, "{periodic:?}");
+    assert_eq!(targets_freed(&periodic), 1);
+    assert!(!independent.exists());
+    assert!(blocked.join("generated").exists());
+    for outcome in [bounded, periodic] {
+        assert!(!outcome.completed_pass());
+        assert!(outcome.cleanup_error.unwrap().contains("issue-a/target"));
+    }
+}
+
 /// Each child opens the existing volume and tmpfs checkpoint from scratch.
 /// Its fake PR and activity probes spend the same budget as file sizing.
 #[test]
@@ -1081,7 +1111,7 @@ fn a_deadline_between_worktrees_and_clones_retries_the_clone_with_current_state(
         removal_measured(&budget);
         PrAtHead::Open
     });
-    assert!(first.budget_exhausted && !first.pass_complete);
+    assert!(first.budget_exhausted && first.pass_complete == Some(false));
     assert_eq!(first.worktrees_scanned, 1);
     assert_eq!(first.trees_scanned, 0);
     let draft = put(&clone.join("draft.txt"), "only copy");
@@ -1125,7 +1155,7 @@ fn a_clone_removal_that_fails_after_its_rename_stays_owed_until_the_residue_is_g
     let failed = run();
     std::fs::set_permissions(identity, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(failed.clones_failed, 1, "{failed:?}");
-    assert!(!failed.pass_complete && !clone.exists() && residue.exists());
+    assert!(failed.pass_complete == Some(false) && !clone.exists() && residue.exists());
 
     let retry = run();
     assert!(retry.completed_pass(), "{retry:?}");

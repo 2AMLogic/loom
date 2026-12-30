@@ -12,10 +12,6 @@ use uuid::Uuid;
 const RECORD: &str = "seat-missed-walks.json";
 const LOCK: &str = "seat-missed-walks.lock";
 const OVERDUE: chrono::Duration = chrono::Duration::hours(24);
-/// Overdue turns that may end without a completed pass while the seat's jobs
-/// are deferred. An image that cannot acknowledge completion, or a removal
-/// that always fails, would otherwise refuse the seat's jobs for good.
-pub(in super::super) const DEFERRAL_LIMIT: u32 = 10;
 
 #[derive(Serialize, Deserialize)]
 struct Misses {
@@ -25,26 +21,22 @@ struct Misses {
     /// When this seat last got an overdue turn.
     #[serde(default)]
     attempted: Option<DateTime<Utc>>,
-    /// Overdue turns taken so far; completion removes the record.
+    /// Container proven unable to acknowledge a full pass. A replacement
+    /// container has to prove completion before it takes a job.
     #[serde(default)]
-    attempts: u32,
+    unsupported_container: Option<String>,
 }
 
 /// The pass a seat owes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(in super::super) struct Obligation {
     pub pass: Uuid,
-    /// Whether the seat's jobs wait for it: `false` once [`DEFERRAL_LIMIT`]
-    /// turns have ended without completing it. The pass stays due.
-    pub blocking: bool,
+    unsupported_container: Option<String>,
 }
 
-impl Misses {
-    fn obligation(&self) -> Obligation {
-        Obligation {
-            pass: self.pass,
-            blocking: self.attempts < DEFERRAL_LIMIT,
-        }
+impl Obligation {
+    pub(in super::super) fn blocks(&self, container: &str) -> bool {
+        self.unsupported_container.as_deref() != Some(container)
     }
 }
 
@@ -63,6 +55,13 @@ fn read(dir: &Path) -> Result<Option<Misses>> {
     }
 }
 
+// An admission holds the account lease and shares its window with every seat
+// the selector tries. A periodic writer must never make it wait here.
+fn try_lock(dir: &Path) -> std::io::Result<FileLock> {
+    FileLock::try_lock_exclusive(&dir.join(LOCK))?
+        .ok_or_else(|| std::io::Error::new(ErrorKind::WouldBlock, "missed-walk record is locked"))
+}
+
 pub(in super::super) fn note(dir: &Path, now: DateTime<Utc>) -> Result<()> {
     let _lock = FileLock::lock_exclusive(&dir.join(LOCK))?;
     let misses = match read(dir)? {
@@ -76,7 +75,7 @@ pub(in super::super) fn note(dir: &Path, now: DateTime<Utc>) -> Result<()> {
             stage: Stage::First,
             pass: Uuid::new_v4(),
             attempted: None,
-            attempts: 0,
+            unsupported_container: None,
         },
     };
     super::super::save(&dir.join(RECORD), &misses)
@@ -87,49 +86,57 @@ pub(in super::super) fn note(dir: &Path, now: DateTime<Utc>) -> Result<()> {
 /// cannot admit the job; only the lease owner can clear it.
 pub(in super::super) fn overdue(dir: &Path, now: DateTime<Utc>) -> Result<Option<Obligation>> {
     // A walk that lost the account lease may be writing in `note`.
-    let _lock = FileLock::lock_exclusive(&dir.join(LOCK))?;
+    let _lock = try_lock(dir)?;
     let Some(mut misses) = read(dir)? else {
         return Ok(None);
     };
     match misses.stage {
-        Stage::Required => Ok(Some(misses.obligation())),
+        Stage::Required => {}
         Stage::Repeated if now - misses.first >= OVERDUE => {
             misses.stage = Stage::Required;
             super::super::save(&dir.join(RECORD), &misses)?;
-            Ok(Some(misses.obligation()))
         }
-        _ => Ok(None),
+        _ => return Ok(None),
     }
+    Ok(Some(Obligation {
+        pass: misses.pass,
+        unsupported_container: misses.unsupported_container,
+    }))
 }
 
 /// Without the lease and without latching: whether the seat owes a pass, and
 /// when it last got a turn at it. Selection offers the longest-waiting first.
-/// A seat past [`DEFERRAL_LIMIT`] no longer competes: it takes ordinary turns.
 pub(in super::super) fn waiting(dir: &Path, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
     let misses = read(dir).ok()??;
     let owes = misses.stage == Stage::Required
         || (misses.stage == Stage::Repeated && now - misses.first >= OVERDUE);
-    (owes && misses.obligation().blocking).then_some(misses.attempted)
+    owes.then_some(misses.attempted)
 }
 
-/// Called under the account lease, after [`overdue`] named the obligation.
-/// Returns how many overdue turns the seat has now taken.
-pub(in super::super) fn attempted(dir: &Path, now: DateTime<Utc>) -> Result<u32> {
-    let _lock = FileLock::lock_exclusive(&dir.join(LOCK))?;
-    let Some(mut misses) = read(dir)? else {
-        return Ok(0);
-    };
-    misses.attempted = Some(now);
-    misses.attempts = misses.attempts.saturating_add(1);
-    super::super::save(&dir.join(RECORD), &misses)?;
-    Ok(misses.attempts)
+/// Account-lease owner records which seat had a chance at the shared window.
+pub(in super::super) fn attempted(dir: &Path, now: DateTime<Utc>) -> Result<()> {
+    let _lock = try_lock(dir)?;
+    if let Some(mut misses) = read(dir)? {
+        misses.attempted = Some(now);
+        super::super::save(&dir.join(RECORD), &misses)?;
+    }
+    Ok(())
+}
+
+pub(super) fn record_unsupported(dir: &Path, container: Option<&str>) -> Result<()> {
+    let _lock = try_lock(dir)?;
+    if let Some(mut misses) = read(dir)? {
+        misses.unsupported_container = container.map(str::to_owned);
+        super::super::save(&dir.join(RECORD), &misses)?;
+    }
+    Ok(())
 }
 
 pub(in super::super) fn completed(dir: &Path) -> Result<()> {
     if !dir.join(RECORD).try_exists()? {
         return Ok(());
     }
-    let _lock = FileLock::lock_exclusive(&dir.join(LOCK))?;
+    let _lock = try_lock(dir)?;
     match std::fs::remove_file(dir.join(RECORD)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         result => Ok(result?),
@@ -154,16 +161,11 @@ mod tests {
             .is_none());
         let pass = overdue(dir.path(), threshold).unwrap().unwrap();
         note(dir.path(), threshold).unwrap();
-        assert_eq!(overdue(dir.path(), threshold).unwrap(), Some(pass));
-        assert_eq!(overdue(dir.path(), start).unwrap(), Some(pass));
-        for turn in 1..=DEFERRAL_LIMIT {
-            assert!(overdue(dir.path(), threshold).unwrap().unwrap().blocking);
-            assert!(waiting(dir.path(), threshold).is_some());
-            assert_eq!(attempted(dir.path(), threshold).unwrap(), turn);
-        }
-        let stalled = overdue(dir.path(), threshold).unwrap().unwrap();
-        assert_eq!((stalled.pass, stalled.blocking), (pass.pass, false));
-        assert!(waiting(dir.path(), threshold).is_none());
+        assert_eq!(overdue(dir.path(), threshold).unwrap().as_ref(), Some(&pass));
+        assert_eq!(overdue(dir.path(), start).unwrap().as_ref(), Some(&pass));
+        assert_eq!(waiting(dir.path(), threshold), Some(None));
+        attempted(dir.path(), threshold).unwrap();
+        assert_eq!(waiting(dir.path(), threshold), Some(Some(threshold)));
         assert!(overdue(other.path(), threshold).unwrap().is_none());
         completed(dir.path()).unwrap();
         assert!(overdue(dir.path(), threshold).unwrap().is_none());

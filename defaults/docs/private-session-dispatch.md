@@ -709,10 +709,10 @@ seat one maintenance turn before the job begins.
   never started, exec'd into or removed — a stopped seat fails the
   running-and-idle proof first, and `accounts session recover` remains the
   only way to act on a stopped seat's volume.
-- **Bounded.** The turn's credential lookup and its one exec share the
-  window, and one admission has one window however many seats it tries. The
-  verb is told the share of the window it may keep starting removals in; once
-  spent it finishes the removal in progress and reports what it freed. A turn
+- **Bounded.** The obligation record lookup, credential lookup, reclaim exec
+  and any legacy version probe share one window across the seats an admission
+  tries. The verb can start removals within its share of the window, then
+  finishes the removal in progress and reports what it freed. A turn
   that reaches the window's end without a report is **abandoned**. Either way
   the seat is inspected again and must be the same container, running and
   idle before the job begins; a verb that outlasted its window keeps the seat
@@ -755,14 +755,17 @@ seat one maintenance turn before the job begins.
   Retries resume that pass within the same configured window per admission,
   shared across the seats tried. Only an explicit completion report covering
   all applicable checks, including keep decisions, clears the obligation.
-  A timeout, failed inspection, spent window or older image without that
-  acknowledgement defers this seat's job and leaves it due. Selection can
-  continue with another seat. A successful periodic pass can also clear the
-  obligation. Read-only probes and disabled admission maintenance take no turn.
-  Deferral is bounded: after **10** overdue turns without a completed pass
-  (an image that cannot acknowledge one, or a removal that always fails), the
-  host warns once and admits the seat's jobs again. The pass stays due, its
-  turns follow ordinary pacing, and a completed pass still clears it.
+  A partial report, timeout, failed inspection or spent window defers the
+  job and leaves the pass due, even across many turns. The host also defers
+  if it cannot read the obligation, including when a periodic writer holds
+  the record lock. Admission tries that lock without waiting. Selection
+  can continue with another seat within the shared window.
+  A valid legacy report without the completion field, or a version probe
+  confirming an older image rejected a required flag, allows jobs on that
+  container with the pass still due. That container follows ordinary pacing.
+  A replacement container must prove completion. A successful periodic pass
+  can also clear the obligation. Read-only probes and disabled admission
+  maintenance take no turn.
   Of the seats that owe a pass, selection offers the one longest without an
   overdue turn first, so one seat cannot take every window. A finished pass
   leaves a receipt under its identifier, so a lost report is answered again.

@@ -154,8 +154,9 @@ pub(super) fn free_idle_targets(
                 outcome
                     .trees_preserved
                     .push(format!("build output not removed, {error} ({rel})"));
-                outcome.cleanup_error =
-                    Some(format!("failed to remove Cargo output ({rel}): {error}"));
+                outcome.cleanup_error.get_or_insert_with(|| {
+                    format!("failed to remove Cargo output ({rel}): {error}")
+                });
                 break;
             }
             freed += bytes;
@@ -173,7 +174,10 @@ pub(super) fn free_idle_targets(
                 bytes: Some(freed),
             });
         }
-        if outcome.budget_exhausted || outcome.cleanup_error.is_some() {
+        // Keep the retry position on this target in a bounded turn. A
+        // periodic pass can continue through other independent targets.
+        if outcome.budget_exhausted || (rule.budget.0.is_some() && outcome.cleanup_error.is_some())
+        {
             return;
         }
     }

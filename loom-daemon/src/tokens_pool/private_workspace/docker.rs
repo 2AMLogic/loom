@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::docker_cli;
 use crate::observability::ops::session_image_roll::{Check, RollChecks};
@@ -1466,7 +1466,7 @@ pub(super) fn seat_reclaim(
         SeatVerb::Answered(output) => seat_reclaim_report(&output),
         SeatVerb::Unavailable(error) => Err(error),
         SeatVerb::Rejected => {
-            let probed = in_container_version(config);
+            let probed = in_container_version(config, VERSION_PROBE_TIMEOUT);
             let known = probed.as_ref().and_then(seat_reclaim_fallback);
             match known {
                 None => Err(seat_reclaim_rejected(probed.as_ref())),
@@ -1506,18 +1506,18 @@ pub(super) fn seat_reclaim(
 }
 
 /// Drive the verb **once**, inside the `budget` of a job admission's
-/// maintenance turn (#17486). Unlike [`seat_reclaim`] nothing here outlasts
-/// that budget: the exec is bounded by it, the verb is told the share it may
-/// keep starting removals in ([`super::seat_reclaim::BUDGET_ENV`]), and a
-/// rejected exec is not probed and retried — an image older than a flag is
-/// the periodic pass's to drive, so here it is one failed call.
+/// maintenance turn (#17486). The verb and any version probe share the budget.
+/// A rejection on an overdue pass can return `None` if the probe confirms the
+/// container is older than a required flag. Periodic passes handle fallback
+/// invocations with fewer flags.
 pub(super) fn seat_reclaim_within(
     config: &Config,
     settings: &super::seat_reclaim::VerbWindows,
     auth: &forge_auth::ExecAuth,
     budget: Duration,
     pass: Option<uuid::Uuid>,
-) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
+) -> Result<Option<super::seat_reclaim::SeatReclaimOutcome>> {
+    let started = Instant::now();
     let clone_max_age = settings.clone_max_age_secs.to_string();
     let clone_remove_after = settings.clone_remove_after_secs.to_string();
     let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
@@ -1529,13 +1529,25 @@ pub(super) fn seat_reclaim_within(
         settings.grace_secs,
         Some((budget, pass)),
     ) {
-        SeatVerb::Answered(output) => seat_reclaim_report(&output),
+        SeatVerb::Answered(output) => seat_reclaim_report(&output).map(Some),
         SeatVerb::Unavailable(error) => Err(error),
-        SeatVerb::Rejected => Err(anyhow::anyhow!(
-            "Docker exec failed; the session image refused `private-workspace seat-reclaim` as \
-             the host drives it (an image older than a reclaim flag); the periodic pass names \
-             the daemon it runs"
-        )),
+        SeatVerb::Rejected => {
+            let remaining = budget
+                .saturating_sub(started.elapsed())
+                .min(VERSION_PROBE_TIMEOUT);
+            let version = if pass.is_some() && !remaining.is_zero() {
+                in_container_version(config, remaining)
+            } else {
+                None
+            };
+            let required = DaemonVersion::parse(CLONE_FLAG_SINCE[1].1);
+            if matches!((&version, required), (Some(version), Some(required)) if *version < required)
+            {
+                Ok(None)
+            } else {
+                Err(seat_reclaim_rejected(version.as_ref()))
+            }
+        }
     }
 }
 
@@ -1633,6 +1645,12 @@ fn seat_reclaim_report(output: &str) -> Result<super::seat_reclaim::SeatReclaimO
     if let Some(error) = result["error"].as_str() {
         bail!("private clone seat reclaim refused: {error}");
     }
+    if result["outcome"]
+        .get("pass_complete")
+        .is_some_and(Value::is_null)
+    {
+        bail!("private workspace seat-reclaim returned an invalid completion field");
+    }
     serde_json::from_value(result["outcome"].clone())
         .context("private workspace seat-reclaim returned an invalid report")
 }
@@ -1640,7 +1658,7 @@ fn seat_reclaim_report(output: &str) -> Result<super::seat_reclaim::SeatReclaimO
 /// The `loom-daemon` release inside the session container, from
 /// `loom-daemon --version` there (the probe of #11727): `None` when it did
 /// not answer a version — the container is gone, or its output names none.
-fn in_container_version(config: &Config) -> Option<DaemonVersion> {
+fn in_container_version(config: &Config, timeout: Duration) -> Option<DaemonVersion> {
     let args = [
         "exec",
         "--workdir",
@@ -1649,7 +1667,7 @@ fn in_container_version(config: &Config) -> Option<DaemonVersion> {
         "loom-daemon",
         "--version",
     ];
-    let output = command_with(&args, VERSION_PROBE_TIMEOUT).ok()?;
+    let output = command_with(&args, timeout).ok()?;
     DaemonVersion::from_version_output(&output)
 }
 

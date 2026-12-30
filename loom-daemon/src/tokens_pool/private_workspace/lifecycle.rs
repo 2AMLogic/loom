@@ -2318,9 +2318,9 @@ fn seat_reclaim_one(
         }
         return Err(SeatSkip::NotIdle);
     }
-    if state["Id"].as_str().is_none() {
+    let Some(container_id) = state["Id"].as_str() else {
         return Err(SeatSkip::failed(SeatFailure::ContainerIdentity, "container id unavailable"));
-    }
+    };
     // The seat's maintenance record (#17486) is in play once a job admission
     // has left one or this workspace turns maintenance on; with neither the
     // walk is exactly what it was. A seat turned recently — by an admission
@@ -2332,7 +2332,7 @@ fn seat_reclaim_one(
         // A fresh walk can also repair an unreadable missed-walk record.
         let overdue = track_skips
             && match missed_walks::overdue(&dir, now) {
-                Ok(owed) => owed.is_some_and(|owed| owed.blocking),
+                Ok(owed) => owed.is_some_and(|owed| owed.blocks(container_id)),
                 Err(_) => true,
             };
         if !overdue
