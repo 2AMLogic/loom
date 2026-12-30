@@ -7789,3 +7789,35 @@ mod kept {
         assert_eq!(roles, [EE]);
     }
 }
+
+/// Engages the disk hold while the instructions are being read.
+struct HoldDuringFetch(std::path::PathBuf);
+
+impl InstructionSource for HoldDuringFetch {
+    fn fetch(&self, pin: &crate::role_runner::ratification_lane::Pin) -> Result<String, String> {
+        assert!(crate::disk_floor::evaluate(&self.0));
+        Instr { fail_market: false }.fetch(pin)
+    }
+    fn repo_is_private(&self, repo: &str) -> Option<bool> {
+        Instr { fail_market: false }.repo_is_private(repo)
+    }
+}
+
+/// #18036: a hold that engages during the reads before a session still stops it.
+#[test]
+fn a_disk_floor_hold_engaged_during_preflight_starts_no_reviewer_session() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let prs = Prs {
+        author: "alice",
+        listed: RefCell::new(0),
+    };
+    let (sink, mut r) = (Sink::default(), ok_runner());
+    let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+    let root = tempfile::tempdir().unwrap();
+    let source = HoldDuringFetch(root.path().to_path_buf());
+    run_lane(&cfg(), None, "o/r", &prs, &source, &sink, &mut r);
+    assert!(crate::disk_floor::is_held());
+    assert_eq!(r.calls, 0);
+    assert!(sink.posted.borrow().is_empty());
+}

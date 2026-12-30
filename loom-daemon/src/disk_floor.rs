@@ -80,11 +80,11 @@ pub struct LowVolume {
 }
 
 /// The floor and the free space a low volume must exceed to recover.
-fn thresholds(floor_bytes: u64, total_bytes: Option<u64>) -> (u64, u64) {
+fn thresholds(floor_bytes: u64, usable_bytes: Option<u64>) -> (u64, u64) {
     let resume = |floor: u64| floor.saturating_add(MAX_HYSTERESIS_BYTES.min(floor / 5));
-    let floor = match total_bytes {
+    let floor = match usable_bytes {
         // It could never recover from the configured floor.
-        Some(total) if total <= resume(floor_bytes) => floor_bytes.min(total / 4),
+        Some(usable) if usable <= resume(floor_bytes) => floor_bytes.min(usable / 4),
         _ => floor_bytes,
     };
     (floor, resume(floor))
@@ -122,15 +122,15 @@ impl Latch {
             let name = format!("{} ({})", sample.label, sample.path.display());
             let entry = volumes
                 .entry(key)
-                .or_insert_with(|| (Vec::new(), free, capacity.total_bytes));
+                .or_insert_with(|| (Vec::new(), free, capacity.usable_bytes));
             if !entry.0.contains(&name) {
                 entry.0.push(name);
             }
         }
         let mut low = Vec::new();
         let mut keys = BTreeSet::new();
-        for (key, (paths, free, total)) in volumes {
-            let (floor, resume_above) = thresholds(floor_bytes, total);
+        for (key, (paths, free, usable)) in volumes {
+            let (floor, resume_above) = thresholds(floor_bytes, usable);
             let is_low = if self.low.contains(&key) {
                 free <= resume_above
             } else {
@@ -312,6 +312,12 @@ pub fn request_reclaim() {
     with_state(|state| state.reclaim_requested = state.latch.held());
 }
 
+/// Where a new worktree of `root` would be created: the configured root, or
+/// the default when the shell helper would fall back from an unusable one.
+fn worktree_probe_path(root: &Path) -> PathBuf {
+    crate::worktree_root::worktree_root_readable(root)
+}
+
 #[cfg(not(test))]
 fn gather(fallback_root: &Path) -> Vec<Sample> {
     let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
@@ -327,7 +333,7 @@ fn gather(fallback_root: &Path) -> Vec<Sample> {
         roots
             .iter()
             .filter(|root| root.is_dir())
-            .map(|root| ("worktree root", crate::worktree_root::worktree_root(root))),
+            .map(|root| ("worktree root", worktree_probe_path(root))),
     );
     paths
         .into_iter()
@@ -370,18 +376,20 @@ pub fn docker_data_root() -> Option<PathBuf> {
         .clone()
 }
 
-/// The data root of an engine on this host, for readings that decide what to
-/// delete: the cached answer, else a fresh `docker info`. `None` when unknown
-/// or when the engine stores its images elsewhere. Blocking.
-#[must_use]
-pub fn engine_data_root() -> Option<PathBuf> {
-    docker_data_root().or_else(query_docker_root)
+/// An engine on this host: the endpoint that reaches it and where it stores
+/// images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEngine {
+    pub endpoint: String,
+    pub data_root: PathBuf,
 }
 
-/// Unit-test builds never ask the host's Docker.
-#[cfg(test)]
-fn query_docker_root() -> Option<PathBuf> {
-    None
+/// The engine the Docker CLI targets now, when it is on this host. Never
+/// cached: a pass that deletes must measure, list and remove on one engine, so
+/// it pins every command to the returned endpoint. Blocking.
+#[must_use]
+pub fn local_engine() -> Option<LocalEngine> {
+    query_local_engine().flatten()
 }
 
 /// Whether a Docker endpoint is an engine on this host's own filesystems.
@@ -411,7 +419,7 @@ async fn refresh_docker_root(fallback_root: &Path) {
         }
         let root = fallback_root.to_path_buf();
         let probed = tokio::task::spawn_blocking(move || {
-            docker_seats_enabled(&root).then(query_docker_root)
+            docker_seats_enabled(&root).then(query_local_engine)
         })
         .await;
         let mut cache = DOCKER_ROOT
@@ -420,7 +428,8 @@ async fn refresh_docker_root(fallback_root: &Path) {
         cache.0 = Some(std::time::Instant::now());
         match probed {
             Ok(None) => cache.1 = None,
-            Ok(Some(Some(path))) => cache.1 = Some(path),
+            // Asked and answered: an engine elsewhere clears the old path.
+            Ok(Some(Some(engine))) => cache.1 = engine.map(|engine| engine.data_root),
             Ok(Some(None)) | Err(_) => {}
         }
     }
@@ -446,7 +455,6 @@ fn docker_seats_enabled(fallback_root: &Path) -> bool {
         || !session_seats::seats(fallback_root).is_empty()
 }
 
-#[cfg(not(test))]
 fn docker_stdout(args: &[&str]) -> Option<String> {
     let mut command = std::process::Command::new(crate::docker_bin::resolve().ok()?);
     command.args(args);
@@ -459,8 +467,12 @@ fn docker_stdout(args: &[&str]) -> Option<String> {
     }
 }
 
-#[cfg(not(test))]
-fn query_docker_root() -> Option<PathBuf> {
+/// `None` when Docker could not be asked; `Some(None)` when the engine stores
+/// its images somewhere this host cannot measure.
+fn query_local_engine() -> Option<Option<LocalEngine>> {
+    // Unit-test builds never ask the host's Docker, only a test double.
+    #[cfg(test)]
+    std::env::var_os(crate::docker_bin::DOCKER_BIN_ENV)?;
     // `DOCKER_CONTEXT` overrides `DOCKER_HOST`, as in the Docker CLI.
     let host = std::env::var("DOCKER_HOST")
         .ok()
@@ -474,10 +486,19 @@ fn query_docker_root() -> Option<PathBuf> {
         ])
     })?;
     if !endpoint_is_local(&endpoint) {
-        return None;
+        return Some(None);
     }
-    let path = PathBuf::from(docker_stdout(&["info", "--format", "{{.DockerRootDir}}"])?);
-    path.is_absolute().then_some(path)
+    let data_root = PathBuf::from(docker_stdout(&[
+        "--host",
+        &endpoint,
+        "info",
+        "--format",
+        "{{.DockerRootDir}}",
+    ])?);
+    Some(data_root.is_absolute().then_some(LocalEngine {
+        endpoint,
+        data_root,
+    }))
 }
 
 /// Test-only: pin the volumes [`evaluate`] sees on the current thread.
@@ -500,6 +521,7 @@ pub(crate) mod test_override {
             capacity: Capacity {
                 free_bytes: Some(free_gb * GIB),
                 total_bytes: Some(total_gb * GIB),
+                usable_bytes: Some(total_gb * GIB),
                 device: Some(device),
                 read_only: false,
             },

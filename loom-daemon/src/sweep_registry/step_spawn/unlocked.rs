@@ -340,6 +340,13 @@ impl SweepRegistry {
                     reg.roll_gate
                         .admit(&kind)
                         .map_err(|e| StepRefusal::new("roll_paused", e))?;
+                    // #18036: so can the disk hold.
+                    if crate::disk_floor::is_held() {
+                        return Err(StepRefusal::new(
+                            crate::step_dispatch::tick::HOLD_DISK_FLOOR,
+                            "below the disk admission floor",
+                        ));
+                    }
                     if role == StepRole::Builder {
                         lap(&mut timings.launch);
                         let result = reg.pre_claim_builder_step(item, &sweep_id);

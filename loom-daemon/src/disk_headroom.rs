@@ -41,6 +41,8 @@ use crate::worktree_root::worktree_root;
 struct DiskSpace {
     available_bytes: Option<u64>,
     total_bytes: Option<u64>,
+    /// Blocks only a privileged process may use (ext4's reserved blocks).
+    reserved_bytes: u64,
 }
 
 impl DiskSpace {
@@ -56,7 +58,17 @@ impl DiskSpace {
             available_bytes: Some(available.saturating_mul(block_size)),
             // An all-ones total is the unknown block-count sentinel.
             total_bytes: (total != u64::MAX).then(|| total.saturating_mul(block_size)),
+            reserved_bytes: 0,
         }
+    }
+
+    /// Record the reserved blocks: those free but not available to us.
+    #[cfg(unix)]
+    fn with_reserved(mut self, block_size: u64, free: u64) -> Self {
+        if let Some(available) = self.available_bytes {
+            self.reserved_bytes = free.saturating_mul(block_size).saturating_sub(available);
+        }
+        self
     }
 }
 
@@ -67,7 +79,10 @@ fn probe_disk_space(path: &Path, file: Option<&File>) -> DiskSpace {
         None => rustix::fs::statvfs(path),
     };
     stats
-        .map(|stats| DiskSpace::from_blocks(stats.f_frsize, stats.f_blocks, stats.f_bavail))
+        .map(|stats| {
+            DiskSpace::from_blocks(stats.f_frsize, stats.f_blocks, stats.f_bavail)
+                .with_reserved(stats.f_frsize, stats.f_bfree)
+        })
         .unwrap_or_default()
 }
 
@@ -82,6 +97,7 @@ fn probe_disk_space(path: &Path, file: Option<&File>) -> DiskSpace {
     stats
         .map(|stats| {
             DiskSpace::from_blocks(u64::from(stats.f_bsize), stats.f_blocks, stats.f_bavail)
+                .with_reserved(u64::from(stats.f_bsize), stats.f_bfree)
         })
         .unwrap_or_default()
 }
@@ -242,6 +258,9 @@ pub(crate) struct Capacity {
     pub device: Option<u64>,
     /// Mounted read-only: nothing can be written there, so it cannot run out.
     pub read_only: bool,
+    /// The most `free_bytes` could ever reach: the total less the reserved
+    /// blocks.
+    pub usable_bytes: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -263,6 +282,10 @@ pub(crate) fn probe_capacity(path: &Path) -> Capacity {
     Capacity {
         free_bytes: observation.space.available_bytes,
         total_bytes: observation.space.total_bytes,
+        usable_bytes: observation
+            .space
+            .total_bytes
+            .map(|total| total.saturating_sub(observation.space.reserved_bytes)),
         device: observation.device,
         read_only: is_read_only(probe),
     }

@@ -391,6 +391,10 @@ pub fn admit_root_tick(
     in_progress: &InProgressGuard,
     _config: &RoleRunnerConfig,
 ) -> RootTickDecision {
+    // #18036: the hold can engage after the tick's own check.
+    if crate::disk_floor::is_held() {
+        return RootTickDecision::Skip;
+    }
     let ceiling = in_progress.ceiling();
     let budgets = parse_role_max_concurrent(&role_runner_block(root));
     let budget = resolve_role_max_concurrent(&budgets, role, ceiling);

@@ -223,3 +223,111 @@ fn only_an_engine_on_this_host_has_a_readable_data_root() {
         assert!(!endpoint_is_local(elsewhere), "{elsewhere}");
     }
 }
+
+#[test]
+fn reserved_blocks_do_not_make_recovery_unreachable() {
+    // 12.5 GiB with 5% reserved: at most 11.875 GiB can ever be free.
+    let mut reserved = volume("/", 1, 9, 13);
+    reserved.capacity.usable_bytes = Some(11 * GIB + 7 * GIB / 8);
+    assert!(Latch::default().update(&[reserved], 10).is_empty());
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unusable_worktree_override_probes_the_default_root() {
+    let repo = tempfile::tempdir().unwrap();
+    let file = repo.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let previous = std::env::var_os("LOOM_WORKTREE_ROOT");
+    std::env::set_var("LOOM_WORKTREE_ROOT", file.join("worktrees"));
+    let probed = worktree_probe_path(repo.path());
+    match previous {
+        Some(value) => std::env::set_var("LOOM_WORKTREE_ROOT", value),
+        None => std::env::remove_var("LOOM_WORKTREE_ROOT"),
+    }
+    assert_eq!(probed, repo.path().join(".loom").join("worktrees"));
+}
+
+#[test]
+#[cfg(unix)]
+#[serial_test::serial]
+fn a_disabled_retention_pass_never_runs_docker() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = tempfile::tempdir().unwrap();
+    let calls = repo.path().join("calls");
+    let docker = repo.path().join("docker");
+    std::fs::write(&docker, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display())).unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir(repo.path().join(".loom")).unwrap();
+    std::fs::write(
+        repo.path().join(".loom/config.json"),
+        r#"{"autonomous":{"dockerImageRetention":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    std::env::set_var(crate::docker_bin::DOCKER_BIN_ENV, &docker);
+    let report = crate::docker_image_clean::run_for(repo.path());
+    std::env::remove_var(crate::docker_bin::DOCKER_BIN_ENV);
+    assert!(!report.enabled);
+    assert!(!calls.exists());
+}
+
+#[test]
+#[cfg(unix)]
+#[serial_test::serial]
+fn pressure_removal_stays_on_the_measured_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    let _slots = crate::build_slot::test_support::BuildSlotEnvGuard::isolated();
+    let dir = tempfile::tempdir().unwrap();
+    let (calls, docker) = (dir.path().join("calls"), dir.path().join("docker"));
+    let write_docker = |endpoint: &str| {
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> '{calls}'
+case "$*" in
+  "context inspect"*) echo '{endpoint}' ;;
+  *info*) echo '{root}' ;;
+  *"image ls"*) echo sha256:aaa ;;
+  *"image inspect"*) echo '[{{"Id":"sha256:aaa","RepoTags":["third/party:1"],"Created":"2020-01-01T00:00:00Z","Size":5}}]' ;;
+esac
+"#,
+            calls = calls.display(),
+            root = dir.path().display(),
+        );
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&calls, "").unwrap();
+    };
+    let env = [crate::docker_bin::DOCKER_BIN_ENV, "DOCKER_HOST"];
+    let previous = env.map(std::env::var_os);
+    std::env::set_var(env[0], &docker);
+    std::env::remove_var(env[1]);
+    crate::disk_headroom::set_free_gb_override(Some(1));
+    let run = || {
+        crate::docker_image_clean::reset_state_for_test();
+        crate::docker_image_clean::run_for(dir.path())
+    };
+
+    write_docker("unix:///var/run/docker.sock");
+    let local = run();
+    let local_calls = std::fs::read_to_string(&calls).unwrap();
+    // The context moves to an engine whose storage cannot be measured.
+    write_docker("tcp://10.0.0.2:2376");
+    let remote = run();
+    let remote_calls = std::fs::read_to_string(&calls).unwrap();
+
+    crate::disk_headroom::set_free_gb_override(None);
+    crate::docker_image_clean::reset_state_for_test();
+    for (name, value) in env.into_iter().zip(previous) {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+
+    assert_eq!(local.removed.len(), 1, "{local_calls}");
+    for call in local_calls.lines().filter(|c| !c.starts_with("context")) {
+        assert!(call.starts_with("--host unix:///var/run/docker.sock "), "{call}");
+    }
+    assert!(remote.removed.is_empty(), "{remote_calls}");
+    assert!(!remote_calls.contains("rmi"), "{remote_calls}");
+}
