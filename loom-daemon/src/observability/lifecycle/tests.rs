@@ -2158,3 +2158,19 @@ fn pending_journal_retry_warning_is_rate_limited_per_path_and_cleared_on_drain()
     clear_pending_journal_warn(&journal_a);
     clear_pending_journal_warn(&journal_b);
 }
+
+/// #18045: a seat re-dispatches its role with the host's attempt as
+/// `LOOM_TRACEPARENT`. That `spawn-worker` reuses it and opens no second one.
+#[test]
+#[serial_test::serial] // `inherited_context` reads the process-global trace env
+fn a_worker_dispatched_under_its_own_attempt_reuses_it() {
+    let (dir, span, attempt) = step_worker_attempt("step-champion_merge-18045-1", "champion");
+    let attempt = attempt.expect("a step's worker gets an attempt");
+    let again = {
+        let _inherited = InheritedTrace::of(&attempt);
+        worker_attempt(dir.path(), "champion")
+    }
+    .expect("the seat's worker finds the attempt");
+    assert_eq!(again.context(), attempt.context());
+    assert_eq!(span.journal.active().unwrap().len(), 3, "no second phase or attempt");
+}

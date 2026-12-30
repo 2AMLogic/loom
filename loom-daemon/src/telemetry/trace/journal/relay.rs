@@ -129,14 +129,30 @@ impl Journal {
             return Ok(0);
         }
         let mut file = self.lock()?;
+        // Read before any append: this also cuts off an interrupted write's
+        // unterminated tail, which a new line would otherwise be glued to.
+        let host = Self::entries(&mut file)?;
+        // A span the host knows, open or completed, is the host's: a relayed
+        // completion under its id would close or duplicate it.
+        let mut known: BTreeSet<String> = host
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Started(active) => Some(&active.record.context),
+                Entry::Completed(record) => Some(&record.context),
+                Entry::Owner { .. } | Entry::Supervisor { .. } => None,
+            })
+            .map(|context| context.span_id.as_str().to_owned())
+            .collect();
+        completed.retain(|entry| match entry {
+            Entry::Completed(record) => known.insert(record.context.span_id.as_str().to_owned()),
+            _ => false,
+        });
         let mut entries = Vec::new();
         if !outputs.is_empty() {
-            let attempt = Self::active_entries(Self::entries(&mut file)?)
-                .into_iter()
-                .find(|span| {
-                    span.record.name == SpanName::RoleAttempt
-                        && seed.attempt.as_ref() == Some(&span.record.context)
-                });
+            let attempt = Self::active_entries(host).into_iter().find(|span| {
+                span.record.name == SpanName::RoleAttempt
+                    && seed.attempt.as_ref() == Some(&span.record.context)
+            });
             if let Some(mut attempt) = attempt {
                 forge_output::merge(&mut attempt.record.attributes, &outputs);
                 attempt.record = attempt.record.bounded();

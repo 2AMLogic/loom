@@ -541,3 +541,60 @@ fn a_failed_relay_exec_leaves_the_host_journal_as_it_was() {
     relays.drain("c", parent);
     assert_eq!(std::fs::read(host.journal.path()).unwrap(), before);
 }
+
+/// An interrupted host write leaves a tail: a batch of completions alone must
+/// cut it off, not append to it.
+#[test]
+fn absorbing_completions_recovers_the_host_tail_first() {
+    let host = Host::new();
+    let caller = host.run.record.context.clone();
+    let seed = host.journal.relay_seed(&caller).unwrap();
+    let mut span = host.run.record.clone();
+    span.context = caller.derived_child(&["inner"]);
+    let dir = tempfile::tempdir().unwrap();
+    let copy = Journal::from_path(dir.path().join("copy.jsonl"));
+    copy.append_completed(span.clone()).unwrap();
+    let mut tail = std::fs::OpenOptions::new()
+        .append(true)
+        .open(host.journal.path())
+        .unwrap();
+    std::io::Write::write_all(&mut tail, b"{\"event\":").unwrap();
+
+    let bytes = std::fs::read(copy.path()).unwrap();
+    assert_eq!(host.journal.absorb_relayed(&seed, &bytes).unwrap(), 1);
+    assert_eq!(host.completed().len(), 1);
+    assert_eq!(host.completed()[0].context, span.context);
+}
+
+/// A completion under the id of a span the host holds, seeded or not, is
+/// dropped: it would close or duplicate the host's span.
+#[test]
+fn a_relayed_completion_never_takes_a_host_span_id() {
+    let host = Host::new();
+    let caller = host.run.record.context.clone();
+    let seed = host.journal.relay_seed(&caller).unwrap();
+    let mut sibling = host.run.record.clone();
+    sibling.context = caller.derived_child(&["sibling"]);
+    // Opened after the seed was taken.
+    host.journal
+        .start(
+            sibling.context.clone(),
+            Some(&host.attempt.record.context),
+            SpanName::RuntimeRun,
+            Utc::now(),
+            TraceAttributes::new(),
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let copy = Journal::from_path(dir.path().join("copy.jsonl"));
+    copy.append_completed(sibling.clone()).unwrap();
+
+    let bytes = std::fs::read(copy.path()).unwrap();
+    assert_eq!(host.journal.absorb_relayed(&seed, &bytes).unwrap(), 0);
+    assert!(host
+        .journal
+        .active()
+        .unwrap()
+        .iter()
+        .any(|span| span.record.context == sibling.context));
+}

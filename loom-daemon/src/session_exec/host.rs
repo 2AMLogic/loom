@@ -800,9 +800,11 @@ fn run_supervised(
                 .flatten();
             // #17083: the exec has ended, so the container's journal copies
             // are drained into the host's files before this transport
-            // returns — whatever the acknowledgement below then says.
-            relay.drain(&args.container, parent);
+            // returns. An acknowledged status and reply are delivered first
+            // (#18045): a slow drain must not spend the step's deadline, and a
+            // signal that arrives during it only abandons the drain.
             if outcome.is_none() {
+                relay.drain(&args.container, parent);
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.
                 std::thread::sleep(Duration::from_millis(LEASE_MS) + GRACE);
@@ -814,14 +816,14 @@ fn run_supervised(
             if let Some(timing) = &timing {
                 timing.finish();
             }
-            if stopping.is_some() {
-                return Ok(143);
-            }
             let code = status.code().unwrap_or(128 + status.signal().unwrap_or(1));
-            return match (reply, args.codex_stdout_id.as_deref()) {
+            let delivered = match (reply, args.codex_stdout_id.as_deref()) {
+                _ if stopping.is_some() => Ok(143),
                 (Some(stdout), Some(id)) => stdout.finish(id, code, cancelled),
                 _ => Ok(code),
             };
+            relay.drain(&args.container, parent);
+            return delivered;
         }
         if stopping.is_none() && cancelled() {
             let trigger = if SIGNAL.load(Ordering::Relaxed) != 0 {
