@@ -359,6 +359,17 @@ those hooks, and Loom agents run with `--dangerously-skip-permissions`, which is
 exactly the configuration where the hook is the only thing between an agent and
 a destructive command.
 
+The project launcher resolves `CLAUDE_PROJECT_DIR` (or the working directory)
+through Git and passes the result as `LOOM_PROJECT_ROOT`. In a primary checkout
+this is the checkout's toplevel, including after `git init --separate-git-dir`.
+In a linked worktree it reads `core.worktree` through the explicit common Git
+directory, which Git also uses as the base for relative paths. With no
+recorded path, the launcher uses the parent of a conventional `.git` directory
+or the common directory itself when metadata lives elsewhere. In the latter
+case, set `CLAUDE_PROJECT_DIR` to the primary checkout to reach its hooks.
+Outside Git the launcher uses the project directory directly. A root reached
+through a symlinked ancestor keeps the caller's spelling, not the physical one.
+
 **Every wiring now routes through `defaults/hooks/hook-wiring.sh`**, which
 resolves the hook down a strict ladder — the first rung that can actually RUN it
 wins:
