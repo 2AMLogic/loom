@@ -1094,3 +1094,40 @@ fn a_deadline_between_worktrees_and_clones_retries_the_clone_with_current_state(
     assert_eq!(next.trees_removed, 0);
     assert_eq!(std::fs::read_to_string(draft).unwrap(), "only copy");
 }
+
+#[test]
+fn a_clone_removal_that_fails_after_its_rename_stays_owed_until_the_residue_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (clone, record, _) = volume.additional_clone("idle-01234567");
+    let tmp = tempfile::tempdir().unwrap();
+    let residue = volume.root.join("work/.removing-idle-01234567");
+    let run = || {
+        let mut args = args(86_400, 3600);
+        args.clone_remove_after_secs = 3600;
+        super::super::seat_reclaim_in(
+            &volume.root,
+            tmp.path(),
+            Path::new("__no_uv__"),
+            &args,
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            Utc::now() + Duration::days(10),
+            &Budget::parse(Some("60000")),
+            &|_| Some(false),
+        )
+        .unwrap()
+    };
+    assert_eq!(run().trees_removed, 1);
+    let identity = record.parent().unwrap();
+    std::fs::set_permissions(identity, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = run();
+    std::fs::set_permissions(identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(failed.clones_failed, 1, "{failed:?}");
+    assert!(!failed.pass_complete && !clone.exists() && residue.exists());
+
+    let retry = run();
+    assert!(retry.completed_pass(), "{retry:?}");
+    assert!(!residue.exists(), "completion means the removal finished");
+}

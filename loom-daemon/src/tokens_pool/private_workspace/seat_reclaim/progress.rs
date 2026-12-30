@@ -45,6 +45,9 @@ struct Record {
     windows: [i64; 4],
     pass: Option<String>,
     next: Position,
+    /// The receipt of a finished host-issued pass, kept for a retry.
+    #[serde(default)]
+    complete: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +112,7 @@ impl Progress {
             ],
             pass,
             next: Position::default(),
+            complete: false,
         };
         if let Some(old) = read_small_regular(path, 65536)
             .and_then(|s| serde_json::from_str::<Record>(&s).ok())
@@ -120,6 +124,7 @@ impl Progress {
             })
         {
             record.next = old.next;
+            record.complete = old.complete;
         }
         Ok(Self {
             record: Some((path.to_owned(), record)),
@@ -155,31 +160,43 @@ impl Progress {
             };
             // Failure to save a position costs repetition, never a permission
             // to remove something. The previous atomic record is a safe retry.
-            let result = serde_json::to_vec(record)
-                .map_err(std::io::Error::other)
-                .and_then(|body| {
-                    crate::fs_util::write_atomic_in_existing_dir(
-                        path,
-                        &body,
-                        crate::fs_util::AtomicOpts {
-                            private: true,
-                            ..Default::default()
-                        },
-                    )
-                });
-            if let Err(error) = result {
+            if let Err(error) = save(path, record) {
                 log::warn!("seat_reclaim: could not checkpoint maintenance progress: {error}");
             }
         }
         true
     }
 
-    pub(super) fn finish(path: &Path) -> std::io::Result<()> {
-        match std::fs::remove_file(path) {
+    pub(super) fn is_complete(&self) -> bool {
+        self.record.as_ref().is_some_and(|(_, r)| r.complete)
+    }
+
+    /// Retire the position. A host-issued pass instead leaves a receipt
+    /// under its ID, so a report lost on the way back is answered again.
+    pub(super) fn finish(&mut self, path: Option<&Path>) -> std::io::Result<()> {
+        if let Some((path, record)) = &mut self.record {
+            if record.pass.is_some() {
+                record.complete = true;
+                return save(path, record);
+            }
+        }
+        match path.map_or(Ok(()), std::fs::remove_file) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
         }
     }
+}
+
+fn save(path: &Path, record: &Record) -> std::io::Result<()> {
+    let body = serde_json::to_vec(record).map_err(std::io::Error::other)?;
+    crate::fs_util::write_atomic_in_existing_dir(
+        path,
+        &body,
+        crate::fs_util::AtomicOpts {
+            private: true,
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -228,6 +245,14 @@ mod tests {
         assert!(load(root, &args, None).phase(Phase::Targets));
         std::fs::remove_file(root.join(RECORD)).unwrap();
         assert!(load(root, &args, None).phase(Phase::Targets));
+        let pass = || Some("overdue".to_owned());
+        let mut turn = load(root, &args, pass());
+        assert!(turn.phase(Phase::Uv));
+        turn.finish(Some(&root.join(RECORD))).unwrap();
+        assert!(load(root, &args, pass()).is_complete());
+        assert!(!load(root, &args, Some("later".into())).is_complete());
+        assert!(!load(root, &args, None).is_complete());
+        std::fs::remove_file(root.join(RECORD)).unwrap();
         let outside = other.path().join("draft");
         std::fs::write(&outside, "only copy").unwrap();
         std::os::unix::fs::symlink(&outside, root.join(RECORD)).unwrap();

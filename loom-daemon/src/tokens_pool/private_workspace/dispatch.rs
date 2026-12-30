@@ -654,6 +654,13 @@ impl Selection {
         // until no other seat is left.
         let mut set_aside = std::collections::BTreeSet::new();
         let mut retry_set_aside = false;
+        // One overdue seat must not take every admission's window: of those
+        // that owe a pass, only the longest waiting is offered at a time.
+        let mut overdue = if maintenance.window.is_some() {
+            overdue_seats(root)
+        } else {
+            Vec::new()
+        };
         // For the log only: the identity's URL never carries a credential.
         let repository = logical
             .as_deref()
@@ -676,6 +683,9 @@ impl Selection {
             // routes also prevent a definite routing-miss diagnosis.
             let routing_miss = Cell::new(logical.is_some() && tried.is_empty());
             let host_mode = Cell::new(0);
+            overdue.retain(|seat| {
+                !tried.contains(seat) && (retry_set_aside || !set_aside.contains(seat))
+            });
             let account = codex_guard::select(root, model, role, |account| {
                 if tried.contains(&account.id.name)
                     || (!retry_set_aside && set_aside.contains(&account.id.name))
@@ -693,9 +703,18 @@ impl Selection {
                 if eligible != Some(false) {
                     routing_miss.set(false);
                 }
-                eligible == Some(true)
+                eligible == Some(true) && !overdue.iter().skip(1).any(|s| *s == account.id.name)
             });
             let account = match account {
+                // The longest-waiting overdue seat cannot be offered: the
+                // next one takes its place.
+                Err(error)
+                    if error.is::<super::super::health::NoHealthyAccountError>()
+                        && overdue.len() > 1 =>
+                {
+                    overdue.remove(0);
+                    continue;
+                }
                 // No other seat is left: the remembered ones are still tried,
                 // so a stale memory never parks a repository (#18060).
                 Err(error)
@@ -1183,6 +1202,23 @@ pub(super) fn job_repository(target: &Target) -> String {
 /// a registered additional one. An account that holds neither is refused, never
 /// registered implicitly, and a firewalled repository is refused before any
 /// clone is touched.
+/// Seats that owe a full maintenance pass, longest without a turn first.
+fn overdue_seats(root: &Path) -> Vec<String> {
+    use super::super::account_registry::{account_inventory, AccountProvider};
+    let now = chrono::Utc::now();
+    let mut seats: Vec<_> = account_inventory(root, AccountProvider::Codex)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|account| {
+            let dir = state_dir(&account.credential_reference).ok()?;
+            let attempted = super::seat_reclaim::missed_walks::waiting(&dir, now)?;
+            Some((attempted, account.id.name))
+        })
+        .collect();
+    seats.sort();
+    seats.into_iter().map(|(_, name)| name).collect()
+}
+
 fn select_target(root: &Path, config: &Config) -> Result<Target> {
     let target = logical_repository(root)
         .and_then(|logical| config.target(Some(&logical)).ok())

@@ -635,6 +635,11 @@ fn seat_reclaim_in(
     let checkpoint = Progress::path(tmp, &protected);
     let mut progress =
         Progress::load(&root, checkpoint.as_deref(), args, budget, std::env::var(PASS_ENV).ok())?;
+    // This pass already finished; only its report was lost.
+    if progress.is_complete() {
+        outcome.pass_complete = true;
+        return Ok(outcome);
+    }
     let rule = cargo_target::IdleRule {
         max_age_secs: args.max_age_secs,
         now,
@@ -762,8 +767,8 @@ fn seat_reclaim_in(
         scratch::prune_uv_cache(&root, uv, &protected, budget, &mut outcome);
     }
     if !budget.stops(&mut outcome) && outcome.checks_finished() {
-        match checkpoint.as_deref().map(Progress::finish).transpose() {
-            Ok(_) => outcome.pass_complete = true,
+        match progress.finish(checkpoint.as_deref()) {
+            Ok(()) => outcome.pass_complete = true,
             Err(err) => {
                 outcome.cleanup_error =
                     Some(format!("could not retire maintenance progress: {err}"))
@@ -1765,7 +1770,6 @@ fn sweep_abandoned_removals(
     work: &Path,
     surviving: &BTreeSet<PathBuf>,
     budget: &Budget,
-    progress: &mut Progress,
     outcome: &mut SeatReclaimOutcome,
 ) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(work) {
@@ -1789,9 +1793,6 @@ fn sweep_abandoned_removals(
     }
     candidates.sort();
     for path in candidates {
-        if !progress.unit(Phase::Residue, work, &path) {
-            continue;
-        }
         if budget.stops(outcome) {
             break;
         }
@@ -1843,7 +1844,11 @@ fn evict_idle_trees(
     }
     // Off means off: the residue of a whole-clone removal is only ever
     // touched while the removal itself is enabled.
-    if clone_window > 0 && progress.phase(Phase::Residue) {
+    if clone_window > 0 {
+        // Recorded so the lookups before it are not repeated, but never
+        // skipped: a removal can fail after its rename, leaving residue
+        // behind a clone position already saved.
+        progress.phase(Phase::Residue);
         if budget.stops(outcome) {
             return;
         }
@@ -1851,7 +1856,7 @@ fn evict_idle_trees(
         // behind (#16145); finish it first, so what this pass frees is
         // reported with everything else.
         if let Err(err) =
-            sweep_abandoned_removals(&root.join("work"), surviving_paths, budget, progress, outcome)
+            sweep_abandoned_removals(&root.join("work"), surviving_paths, budget, outcome)
         {
             outcome.cleanup_error = Some(format!("could not finish a whole-clone removal: {err}"));
             if budget.0.is_some() {
@@ -3554,6 +3559,12 @@ pub(super) fn admission_turn(
             config.account
         );
         return Ok(None);
+    }
+    if overdue.is_some() {
+        // Orders the next selection's overdue seats; losing it costs fairness.
+        if let Err(error) = missed_walks::attempted(dir, now) {
+            log::warn!("could not record the overdue turn for {}: {error:#}", config.account);
+        }
     }
     let turn = run_turn(workspace, maintenance, config, deadline, overdue);
     let elapsed = started.elapsed();

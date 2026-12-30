@@ -745,7 +745,8 @@ seat one maintenance turn before the job begins.
   candidate’s checks. Existing `seat-maintenance.json` records still pace turns.
 - **Overdue seats (#18082).** With admission maintenance enabled, the host
   records the first periodic walk skipped for a busy lease, a running seat
-  with a live process, or recent maintenance. A seat becomes overdue after
+  with a live process (including a worker that outlived its host lease), or
+  recent maintenance. A seat becomes overdue after
   at least two such skips and **24 hours of elapsed wall time from the first
   skip** without a completed pass. Further skips and partial turns preserve
   that first timestamp in the seat's lease directory
@@ -758,6 +759,9 @@ seat one maintenance turn before the job begins.
   acknowledgement defers this seat's job and leaves it due. Selection can
   continue with another seat. A successful periodic pass can also clear the
   obligation. Read-only probes and disabled admission maintenance take no turn.
+  Of the seats that owe a pass, selection offers the one longest without an
+  overdue turn first, so one seat cannot take every window. A finished pass
+  leaves a receipt under its identifier, so a lost report is answered again.
 - **Telemetry.** One `loom.seat_reclaim` span per admission turn with
   `loom.seat_reclaim.trigger = admission` (a walk's carry `walk`) and the
   walk's outcome vocabulary plus `abandoned` and `deferred(overdue)`; a turn that ran also publishes

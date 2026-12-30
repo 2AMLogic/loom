@@ -2298,9 +2298,17 @@ fn seat_reclaim_one(
     *image = state["Config"]["Image"].as_str().map(str::to_owned);
     docker::validate(config, &state)
         .map_err(|e| SeatSkip::failed(SeatFailure::Containment, e.to_string()))?;
-    lease
-        .recover(config, Some(&state))
-        .map_err(|e| SeatSkip::failed(SeatFailure::Lease, e.to_string()))?;
+    lease.recover(config, Some(&state)).map_err(|error| {
+        // A worker outliving its host lease, in the job's own container, is
+        // a walk this seat missed. The lease stays retained either way.
+        let survivor = state["State"]["Running"] == true
+            && matches!(lease::read(&lease.dir), Ok(Some(job)) if state["Id"] == job.container_id)
+            && matches!(docker::idle(Some(&state), &config.container), Ok(false));
+        if survivor {
+            missed();
+        }
+        SeatSkip::failed(SeatFailure::Lease, error.to_string())
+    })?;
     if state["State"]["Running"] != true
         || !docker::idle(Some(&state), &config.container)
             .map_err(|e| SeatSkip::failed(SeatFailure::Idle, e.to_string()))?

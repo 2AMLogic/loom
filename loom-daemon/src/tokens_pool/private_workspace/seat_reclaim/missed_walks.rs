@@ -18,6 +18,9 @@ struct Misses {
     first: DateTime<Utc>,
     stage: Stage,
     pass: Uuid,
+    /// When this seat last got an overdue turn.
+    #[serde(default)]
+    attempted: Option<DateTime<Utc>>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -47,6 +50,7 @@ pub(in super::super) fn note(dir: &Path, now: DateTime<Utc>) -> Result<()> {
             first: now,
             stage: Stage::First,
             pass: Uuid::new_v4(),
+            attempted: None,
         },
     };
     super::super::save(&dir.join(RECORD), &misses)
@@ -68,6 +72,25 @@ pub(in super::super) fn overdue(dir: &Path, now: DateTime<Utc>) -> Result<Option
         }
         _ => Ok(None),
     }
+}
+
+/// Without the lease and without latching: whether the seat owes a pass, and
+/// when it last got a turn at it. Selection offers the longest-waiting first.
+pub(in super::super) fn waiting(dir: &Path, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
+    let misses = read(dir).ok()??;
+    let owes = misses.stage == Stage::Required
+        || (misses.stage == Stage::Repeated && now - misses.first >= OVERDUE);
+    owes.then_some(misses.attempted)
+}
+
+/// Called under the account lease, after [`overdue`] named the obligation.
+pub(in super::super) fn attempted(dir: &Path, now: DateTime<Utc>) -> Result<()> {
+    let _lock = FileLock::lock_exclusive(&dir.join(LOCK))?;
+    let Some(mut misses) = read(dir)? else {
+        return Ok(());
+    };
+    misses.attempted = Some(now);
+    super::super::save(&dir.join(RECORD), &misses)
 }
 
 pub(in super::super) fn completed(dir: &Path) -> Result<()> {

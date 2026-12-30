@@ -8675,6 +8675,96 @@ fn a_walk_can_admit_another_seat_when_an_overdue_pass_times_out() {
     assert!(missed_walks::overdue(dir, now).unwrap().is_some());
 }
 
+#[test]
+#[serial]
+fn overdue_seats_take_turns_at_the_shared_window() {
+    use super::seat_reclaim::missed_walks;
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let dirs = walk_env(&env, 2);
+    let (_tokens_dir, _tokens) = token_pool();
+    let now = chrono::Utc::now();
+    for dir in dirs.values() {
+        missed_walks::note(dir, now - chrono::Duration::days(2)).unwrap();
+        missed_walks::note(dir, now).unwrap();
+    }
+    let path = env.workspace.path().join(".loom/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["autonomous"]["worktreeReaper"]["scratchReclaim"] =
+        json!({"maintenanceWindowSecs": 3});
+    save(&path, &settings).unwrap();
+    // Each turn outlives the window, leaving none for a second seat.
+    let engine = env.engine.clone();
+    let turns = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&turns);
+    let _guard = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.contains(&"seat-reclaim") {
+            let seat = WALK_SEATS
+                .into_iter()
+                .find(|name| args.contains(&container_name(name).as_str()));
+            seen.borrow_mut().push(seat.unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(3100));
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        engine.borrow_mut().handle(args).map(|out| (true, out))
+    }));
+    for _ in 0..3 {
+        // The selector's rotation is deliberately kept between selections.
+        let result = dispatch::Selection::prepare_contained(
+            env.workspace.path(),
+            None,
+            JobKind::Role,
+            None,
+            "walk",
+            "builder",
+            dispatch::ForgeNeed::of_role("builder"),
+            false,
+        );
+        assert!(result.map_or(true, |selection| selection.is_none()));
+    }
+    assert_eq!(*turns.borrow(), ["alice", "bob", "alice"]);
+}
+
+#[test]
+#[serial]
+fn a_surviving_worker_counts_as_a_missed_walk() {
+    use super::seat_reclaim::{missed_walks, Maintenance};
+    let name = container_name("alice");
+    admission(
+        Some(20),
+        move |env| env.with(|engine| engine.busy(&name)),
+        |env| {
+            let root = env.workspace.path();
+            let now = chrono::Utc::now();
+            missed_walks::note(&env.dir, now - chrono::Duration::days(2)).unwrap();
+            let held = lease::Lease::acquire(&env.dir).unwrap();
+            held.begin(&lease::Job {
+                owner: "gone".into(),
+                kind: JobKind::Role,
+                issue: None,
+                branch: None,
+                container_id: CONTAINER_ID.into(),
+                base_revision: String::new(),
+                host_pid: 1,
+                control: String::new(),
+                repository: String::new(),
+            })
+            .unwrap();
+            drop(held);
+            let walks = lifecycle::seat_reclaim_paced(root, &Maintenance::resolve(root));
+            assert!(walks[0].result.is_err());
+            assert!(lease::read(&env.dir).unwrap().is_some(), "the lease is retained");
+            assert!(missed_walks::overdue(&env.dir, now).unwrap().is_some());
+        },
+    );
+}
+
 /// AC (#17486): a turn that outlasts its window is abandoned and the job is
 /// admitted — one exec, bounded by the window, no probe, no retry — with
 /// `abandoned` on its span. The verb reports the same token when it stops at
