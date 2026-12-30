@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use super::{
-    claim_predates_merge, comment_once, hold_for_unverified_ac, issue_body_from_json, mk_rec,
+    claim_predates_merge, classify_linked_issue, comment_once, hold_for_unverified_ac, mk_rec,
     AcHold, Forge, MergeRecord, RecordStore,
 };
 use crate::merge_pr::post_merge_bookkeeping as bookkeeping;
@@ -35,6 +35,13 @@ const OPERATOR: &str = "loom:operator";
 const FROZEN: &str = "loom:frozen";
 
 const HOLD_MARKER: &str = "<!-- champion:ac-hold ";
+const ROUTE_MARKER: &str = "<!-- loom:ac-route ";
+
+/// The daemon writes the marker at the start of the comment. An observation
+/// can refer to an earlier notice elsewhere in its body.
+pub(super) fn is_notice(body: &str) -> bool {
+    body.starts_with(HOLD_MARKER) || body.starts_with(ROUTE_MARKER)
+}
 
 /// The three routes, ordered so that the greatest one of several criteria is
 /// the report's route.
@@ -519,16 +526,15 @@ fn apply(
     landed
 }
 
-/// Criterion text as a notice may quote it. A notice is a trusted comment, so
-/// a marker quoted unchanged would be read as the daemon's own, and an
-/// `loom:ac-verified` one as evidence for the criterion (#18089).
+/// Escape markers in quoted criteria. Routing readers and older evidence
+/// readers see the containing notice as a trusted daemon comment (#18089).
 pub(super) fn inert(text: &str) -> String {
     text.replace("<!--", "&lt;!--")
 }
 
 /// The first line of a return or triage notice.
 fn route_marker(route: Route, rec: &MergeRecord) -> String {
-    format!("<!-- loom:ac-route route={} pr={} sha={} -->", route.token(), rec.pr, rec.head)
+    format!("{ROUTE_MARKER}route={} pr={} sha={} -->", route.token(), rec.pr, rec.head)
 }
 
 /// The notice of a return or a triage. It carries the landed-route marker so
@@ -620,15 +626,7 @@ pub(super) fn enforce_pass_limit(
             continue;
         }
         let trusted = f.trusted_evidence(&rec.repo, number, false);
-        let evidence = trusted
-            .iter()
-            .cloned()
-            .chain(f.trusted_evidence(&rec.repo, rec.pr, true))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let Some((rc, report)) =
-            f.classify_ac(&issue_body_from_json(&issue_json), &evidence, &rec.head)
-        else {
+        let Some((rc, report)) = classify_linked_issue(f, rec, &issue_json, &trusted) else {
             continue;
         };
         let Some(verdict) = AcHold::from_rc(rc) else {

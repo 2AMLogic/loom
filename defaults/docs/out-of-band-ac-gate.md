@@ -173,7 +173,9 @@ the out-of-band step actually performed, and against which tree"**.
   and the Circular-Fixture Smell", form (b)) — and it counts only from a
   **trusted author** (#9548: an outsider's marker is prose).
 - **Where**: a comment on the linked issue or the PR, or the PR body when the
-  PR's author is trusted. The classifier searches all three.
+  PR's author is trusted. The classifier skips comments that open with a route
+  or hold marker. Those notices quote the requested work, including in older
+  threads where the notice may contain a literal verification marker.
 - **Form**: the full HTML-comment shape with a **hex** SHA of 7–40 characters,
   `<!-- loom:ac-verified sha=<40-char or abbreviated head> -->`. Anchoring to the
   complete comment form is what stops prose that merely quotes the syntax with a
@@ -248,10 +250,9 @@ check, and is dropped when the issue closes or the gate clears.
 **5. Hold behavior (the operator route).** The hold is, in order (#17154):
 
 1. post one notice per `(PR, head SHA)` hold episode, idempotent on the marker
-   `<!-- champion:ac-hold pr=<N> sha=<head> -->`. It names the unmet criteria
-   verbatim and shows the `loom:ac-verified` marker **shape** with a `<head>`
-   placeholder — never a live `sha=<head>` literal, which the classifier would
-   read as evidence and self-satisfy the hold it just posted (#13900). The
+   `<!-- champion:ac-hold pr=<N> sha=<head> -->`. It quotes the unmet criteria
+   and shows the `loom:ac-verified` marker **shape** with a `<head>`
+   placeholder so a reader must supply the verified revision (#13900). The
    notice comes **first and gates the rest**: a hold whose reason is not on the
    issue is a silent `loom:operator` label that neither the operator nor any
    role can act on;
