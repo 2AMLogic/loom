@@ -4008,7 +4008,12 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str, container: &str) -> 
         // check the index again at removal, then verify the resulting status.
         if status == ["?? .loom-work-plan-receipt"]
             && is_docs_slot(repo, &canonical)
-            && entry.breakage(repo).is_none()
+            // A gitfile naming a sibling's admin directory would have Git
+            // judge these files by the sibling's index.
+            && seat_reclaim::reciprocal_gitdir(&canonical, |gitdir| {
+                gitdir.parent() == Some(repo.join(".git/worktrees").as_path())
+            })
+            .is_some()
             // `core.worktree` can point `git clean` at another directory
             // than the one inspected here (#17693).
             && resolves_to_itself(&canonical)?

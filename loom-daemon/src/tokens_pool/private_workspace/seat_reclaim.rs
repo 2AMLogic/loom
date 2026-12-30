@@ -1143,10 +1143,21 @@ fn unregistered_residue(path: &Path) -> bool {
     }
 }
 
-/// Resolve the checkout's reciprocal Git registration. Check that the
-/// registration belongs to a known clone before opening its back-pointer.
-/// Both gitfiles are bounded regular files, even for an invalid checkout.
+/// The clone among `clones` that owns the checkout's reciprocal registration.
 fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a VolumeClone> {
+    let owned_by = |clone: &VolumeClone, gitdir: &Path| {
+        gitdir.parent() == Some(clone.path.join(".git/worktrees").as_path())
+    };
+    let gitdir =
+        reciprocal_gitdir(checkout, |gitdir| clones.iter().any(|clone| owned_by(clone, gitdir)))?;
+    clones.iter().find(|clone| owned_by(clone, &gitdir))
+}
+
+/// The Git admin directory the checkout's `.git` file names, when that
+/// directory's back-pointer names this same file. `known` must accept the
+/// admin directory before its back-pointer is opened. Both gitfiles are
+/// bounded regular files, even for an invalid checkout.
+pub(super) fn reciprocal_gitdir(checkout: &Path, known: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     if checkout.canonicalize().ok().as_deref() != Some(checkout) {
         return None;
     }
@@ -1159,15 +1170,15 @@ fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a V
         )
         .canonicalize()
         .ok()?;
-    let owner = clones
-        .iter()
-        .find(|clone| gitdir.parent() == Some(clone.path.join(".git/worktrees").as_path()))?;
+    if !known(&gitdir) {
+        return None;
+    }
     let back = read_small_regular(&gitdir.join("gitdir"), 65536)?;
     let registered_gitfile = gitdir
         .join(back.trim_end_matches(['\r', '\n']))
         .canonicalize()
         .ok()?;
-    (registered_gitfile == checkout_git).then_some(owner)
+    (registered_gitfile == checkout_git).then_some(gitdir)
 }
 
 /// Inventory the whole seat before removing any worktree. Git can remove a

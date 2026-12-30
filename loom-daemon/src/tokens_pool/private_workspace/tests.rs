@@ -253,6 +253,18 @@ fn prepare_cleans_only_a_lone_untracked_guide_receipt_in_the_docs_worktree() {
     assert!(elsewhere.join(name).is_file());
     git(&docs, &["config", "--worktree", "--unset", "core.worktree"]);
 
+    // A stale gitfile naming a sibling's admin directory makes Git consult the
+    // sibling's index, where a tracked edit looks like a lone untracked receipt.
+    let other = f.root.join("other");
+    let path = other.to_str().unwrap();
+    git(&repo, &["worktree", "add", "--detach", path]);
+    let gitfile = std::fs::read(docs.join(".git")).unwrap();
+    std::fs::copy(other.join(".git"), docs.join(".git")).unwrap();
+    assert!(dirty().contains("?? .loom-work-plan-receipt"));
+    assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "receipt=current\nrender_hash=abc\n");
+    std::fs::write(docs.join(".git"), gitfile).unwrap();
+    git(&repo, &["worktree", "remove", "--force", path]);
+
     assert_eq!(f.prepare().unwrap(), revision);
     assert!(!receipt.exists());
     assert_eq!(git(&docs, &["status", "--porcelain=v1", "--untracked-files=all"]), "");
