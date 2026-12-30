@@ -116,6 +116,25 @@ fn linked_worktree_receipt_is_private_and_leaves_git_status_clean() {
     git(main.path(), &["worktree", "remove", docs.to_str().unwrap()]);
 }
 
+#[test]
+fn receipt_operations_refuse_an_info_directory_linked_to_another_checkout() {
+    let docs = git_worktree();
+    let other = git_worktree();
+    record_receipt(other.path(), "current", "cafe00112233").unwrap();
+    let original = fs::read(other.path().join(TEST_RECEIPT)).unwrap();
+    let info = docs.path().join(".git/info");
+    if info.exists() {
+        fs::rename(&info, docs.path().join("saved-info")).unwrap();
+    }
+    std::os::unix::fs::symlink(other.path().join(".git/info"), info).unwrap();
+
+    assert!(read_field(docs.path(), "receipt").is_err());
+    assert!(record_receipt(docs.path(), "write-failed", "").is_err());
+    assert_eq!(fs::read(other.path().join(TEST_RECEIPT)).unwrap(), original);
+    assert!(reset_receipt(docs.path()).is_err());
+    assert_eq!(fs::read(other.path().join(TEST_RECEIPT)).unwrap(), original);
+}
+
 /// An installed `docs-worktree.sh` that predates the receipt's move rewrites
 /// the slot marker, resets, cleans and takes the branch again, but leaves the
 /// receipt behind, whether or not the branch name changes (#14015).

@@ -1983,6 +1983,9 @@ jobs:
       - name: skip-labels (#8255)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-skip-labels.sh
+      - name: Guide worktree reuse and receipt ownership (#18059)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-docs-worktree.sh
       # Moved out of shell-suite-tests by #15851: Guide's Step 5 is the verb
       # `loom-daemon guide create-docs-pr`, so what these three suites pin —
       # the docs-PR body with its WORK_PLAN receipt line, the post-stage hook,

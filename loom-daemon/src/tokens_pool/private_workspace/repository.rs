@@ -4010,7 +4010,7 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str, container: &str) -> 
             && is_docs_slot(repo, &canonical)
             // A gitfile naming a sibling's admin directory would have Git
             // judge these files by the sibling's index.
-            && seat_reclaim::reciprocal_gitdir(&canonical, |gitdir| {
+            && crate::git_utils::reciprocal_gitdir(&canonical, |gitdir| {
                 gitdir.parent() == Some(repo.join(".git/worktrees").as_path())
             })
             .is_some()

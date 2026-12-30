@@ -180,10 +180,10 @@ if [[ -d "$WORKTREE_PATH" ]]; then
     if WORKTREE_LISTING="$(git -C "$REPO_ROOT" worktree list --porcelain)" \
         && grep -qxF "worktree $WORKTREE_PATH" <<< "$WORKTREE_LISTING"; then
         print_info "Reusing docs worktree at $WORKTREE_PATH"
+        # Verify the slot owns its Git directory before changing anything.
+        # Step 5 may run without Step 3, so clear the previous receipt here.
+        "${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}" guide work-plan-receipt reset --docs-worktree "$WORKTREE_PATH"
         write_sentinel
-        # Step 5 may run without Step 3. Clear the prior run’s receipt even then.
-        worktree_git_dir="$(git -C "$WORKTREE_PATH" --git-dir=.git rev-parse --absolute-git-dir)"
-        rm -f -- "$worktree_git_dir/info/.loom-work-plan-receipt"
         # Discard whatever a previous tick left behind: this slot is scratch
         # space owned solely by the Guide, never a user's working tree.
         git -C "$WORKTREE_PATH" reset --hard --quiet HEAD 2>/dev/null || true

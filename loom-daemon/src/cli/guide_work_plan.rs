@@ -265,10 +265,20 @@ fn receipt_path(docs_worktree: &Path) -> Result<PathBuf> {
         .stdout
         .strip_suffix(b"\n")
         .context("missing docs worktree Git directory")?;
-    Ok(docs_worktree
-        .join(OsStr::from_bytes(dir))
-        .join("info")
-        .join(RECEIPT_FILE))
+    let checkout = docs_worktree.canonicalize()?;
+    let gitdir = checkout.join(OsStr::from_bytes(dir));
+    let dot_git = checkout.join(".git");
+    // A primary checkout owns its .git directory directly. A linked checkout
+    // must also be the worktree named by the registration Git resolved.
+    if !(gitdir == dot_git && dot_git.symlink_metadata()?.is_dir()) {
+        crate::git_utils::reciprocal_gitdir(&checkout, |candidate| candidate == gitdir)
+            .with_context(|| format!("Git directory does not belong to {}", checkout.display()))?;
+    }
+    let info = gitdir.join("info");
+    if info.is_symlink() {
+        bail!("refusing redirected receipt directory {}", info.display());
+    }
+    Ok(info.join(RECEIPT_FILE))
 }
 
 /// Write the two-line receipt for an outcome the caller classified,

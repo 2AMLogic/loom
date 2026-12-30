@@ -208,6 +208,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::docker_cli;
 use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, Result};
+use crate::git_utils::reciprocal_gitdir;
 use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::{MergedPr, PrAtHead};
 
@@ -1153,34 +1154,6 @@ fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a V
     clones.iter().find(|clone| owned_by(clone, &gitdir))
 }
 
-/// The Git admin directory the checkout's `.git` file names, when that
-/// directory's back-pointer names this same file. `known` must accept the
-/// admin directory before its back-pointer is opened. Both gitfiles are
-/// bounded regular files, even for an invalid checkout.
-pub(super) fn reciprocal_gitdir(checkout: &Path, known: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    if checkout.canonicalize().ok().as_deref() != Some(checkout) {
-        return None;
-    }
-    let checkout_git = checkout.join(".git");
-    let text = read_small_regular(&checkout_git, 65536)?;
-    let gitdir = checkout
-        .join(
-            text.strip_prefix("gitdir: ")?
-                .trim_end_matches(['\r', '\n']),
-        )
-        .canonicalize()
-        .ok()?;
-    if !known(&gitdir) {
-        return None;
-    }
-    let back = read_small_regular(&gitdir.join("gitdir"), 65536)?;
-    let registered_gitfile = gitdir
-        .join(back.trim_end_matches(['\r', '\n']))
-        .canonicalize()
-        .ok()?;
-    (registered_gitfile == checkout_git).then_some(gitdir)
-}
-
 /// Inventory the whole seat before removing any worktree. Git can remove a
 /// clean parent with a linked checkout in an ignored directory, even if the
 /// child is locked or registered to a different clone. A failed listing
@@ -1300,26 +1273,8 @@ fn misdirected_reason(checkout: &Path) -> Option<&'static str> {
     }
 }
 
-/// Follow the bounded control-record read in `export`: a symlink or FIFO
-/// must not turn a read into a read of another resource.
 fn read_small_regular(path: &Path, limit: u64) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > limit {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(crate::fs_util::read_small_regular_file(path, limit)?).ok()
 }
 
 /// Read only the local regular-file sentinel written by `pr-worktree.sh`.

@@ -27,7 +27,7 @@
 #
 # Hermetic: builds a throwaway git repo under mktemp -d, no forge/network calls.
 
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -73,9 +73,15 @@ fi
 # always reports the resolved path. Without this, every expected-path
 # comparison below would compare a `/var/...` string against the script's
 # canonical `/private/var/...` output and spuriously fail.
-SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
+SANDBOX="$(mktemp -d)"
+SANDBOX="$(cd "$SANDBOX" && pwd -P)"
 cleanup() { rm -rf "$SANDBOX"; }
 trap cleanup EXIT
+export TMPDIR="$SANDBOX"
+
+# Reuse calls the receipt verb. Exercise the daemon built from this checkout.
+source "$SCRIPT_DIR/lib/require-daemon-bin.sh"
+loom_test_require_daemon_bin "$SCRIPTS_DIR" "guide work-plan-receipt reset"
 
 # ---------------------------------------------------------------------------
 # Sandbox repo: a bare "origin" plus a clone that stands in for the main
@@ -83,6 +89,7 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 SANDBOX_ORIGIN="$SANDBOX/origin.git"
 SANDBOX_REPO="$SANDBOX/repo"
+export LOOM_WORKTREE_ROOT="$SANDBOX_REPO/.loom/worktrees"
 git init --quiet --bare "$SANDBOX_ORIGIN"
 git clone --quiet "$SANDBOX_ORIGIN" "$SANDBOX_REPO" 2>/dev/null
 git -C "$SANDBOX_REPO" config user.email "test@loom.local"
@@ -96,7 +103,7 @@ git -C "$SANDBOX_REPO" branch -M main
 git -C "$SANDBOX_REPO" push --quiet -u origin main
 git -C "$SANDBOX_REPO" remote set-head origin main
 
-DOCS_WT_EXPECTED="$SANDBOX_REPO/.loom/worktrees/docs-guide"
+DOCS_WT_EXPECTED="$LOOM_WORKTREE_ROOT/repo/docs-guide"
 
 # --- Test 1: creation ------------------------------------------------------
 echo "Test 1: docs-worktree.sh creates the managed docs worktree"
@@ -143,10 +150,24 @@ fi
 # --- Test 2: idempotent reuse + scratch reset -------------------------------
 echo ""
 echo "Test 2: re-running reuses the slot and resets leftover scratch state"
+# Seed only a verified fixture path. A failed lookup or write must fail the
+# suite before an absent file can be counted as a successful reset.
+seed_receipt() {
+    local worktree="$1" git_dir="$SANDBOX_REPO/.git/worktrees/${1##*/}" resolved
+    resolved="$(git -C "$worktree" rev-parse --absolute-git-dir)"
+    if [[ "$resolved" != "$git_dir" ]]; then
+        fail "worktree did not resolve to its fixture-owned Git directory: $worktree"
+        exit 1
+    fi
+    "$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt record --docs-worktree "$worktree" --outcome current
+    FIXTURE_RECEIPT="$git_dir/info/.loom-work-plan-receipt"
+    if [[ ! -s "$FIXTURE_RECEIPT" ]]; then
+        fail "record did not create $FIXTURE_RECEIPT"
+        exit 1
+    fi
+}
+seed_receipt "$DOCS_WT_EXPECTED"
 printf 'leftover\n' > "$DOCS_WT_EXPECTED/stale-scratch-file"
-DOCS_GIT_DIR="$(git -C "$DOCS_WT_EXPECTED" rev-parse --absolute-git-dir)"
-mkdir -p "$DOCS_GIT_DIR/info"
-printf 'receipt=current\nrender_hash=abc\n' > "$DOCS_GIT_DIR/info/.loom-work-plan-receipt"
 STDOUT_2="$(cd "$SANDBOX_REPO" && "$DOCS_WORKTREE_SH" "docs/guide-update-custom" 2>/dev/null)"
 if [[ "$STDOUT_2" == "$DOCS_WT_EXPECTED" ]]; then
     pass "second run reuses the same slot (no accumulation)"
@@ -160,7 +181,7 @@ else
     pass "leftover scratch state discarded on reuse"
 fi
 
-if [[ -e "$DOCS_GIT_DIR/info/.loom-work-plan-receipt" ]]; then
+if [[ -e "$FIXTURE_RECEIPT" ]]; then
     fail "previous tick's WORK_PLAN receipt survived reuse"
 else
     pass "new tick starts without a WORK_PLAN receipt"
@@ -178,6 +199,34 @@ if [[ -f "$DOCS_WT_EXPECTED/.loom-managed" ]]; then
 else
     fail ".loom-managed sentinel lost on reuse"
 fi
+
+# A stale forward pointer still passes the helper's worktree-list check.
+# Neither the CLI nor slot reuse may change the sibling's receipt.
+SIBLING="$SANDBOX/sibling"
+git -C "$SANDBOX_REPO" worktree add --quiet --detach "$SIBLING"
+seed_receipt "$SIBLING"
+cp "$FIXTURE_RECEIPT" "$SANDBOX/receipt-before"
+cp "$DOCS_WT_EXPECTED/.git" "$SANDBOX/docs-gitfile"
+cp "$SIBLING/.git" "$DOCS_WT_EXPECTED/.git"
+
+assert_sibling_preserved() {
+    local operation="$1" rc=0
+    shift
+    cp "$SANDBOX/receipt-before" "$FIXTURE_RECEIPT"
+    (cd "$SANDBOX_REPO" && "$@" >/dev/null 2>&1) || rc=$?
+    if ! cmp -s "$FIXTURE_RECEIPT" "$SANDBOX/receipt-before"; then
+        fail "$operation changed the sibling's receipt"
+    elif [[ "$rc" == 0 ]]; then
+        fail "$operation accepted a sibling's Git directory"
+    else
+        pass "$operation refused and preserved the sibling's receipt byte-for-byte"
+    fi
+}
+receipt_cmd=("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt)
+assert_sibling_preserved record "${receipt_cmd[@]}" record --docs-worktree "$DOCS_WT_EXPECTED" --outcome write-failed
+assert_sibling_preserved reset "${receipt_cmd[@]}" reset --docs-worktree "$DOCS_WT_EXPECTED"
+assert_sibling_preserved "slot reuse" "$DOCS_WORKTREE_SH"
+mv "$SANDBOX/docs-gitfile" "$DOCS_WT_EXPECTED/.git"
 
 # --- Test 3: THE REGRESSION — guard verdicts --------------------------------
 echo ""
