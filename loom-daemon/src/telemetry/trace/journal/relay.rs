@@ -101,7 +101,13 @@ impl Journal {
     /// `seed`: the attempt's forge outputs, then the spans it completed, as
     /// far as [`MAX_JOURNAL_BYTES`] allows. A line that is not a whole entry
     /// is left out. Returns how many entries were appended.
-    pub fn absorb_relayed(&self, seed: &Seed, copy: &[u8]) -> Result<usize> {
+    pub fn absorb_relayed(
+        &self,
+        seed: &Seed,
+        copy: &[u8],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        anyhow::ensure!(!cancelled(), "trace journal collection cancelled");
         let mut outputs = TraceAttributes::new();
         let mut completed = Vec::new();
         for line in copy.split_inclusive(|byte| *byte == b'\n') {
@@ -128,7 +134,7 @@ impl Journal {
         if outputs.is_empty() && completed.is_empty() {
             return Ok(0);
         }
-        let mut file = self.lock()?;
+        let mut file = self.lock_cancellable(cancelled)?;
         // Read before any append: this also cuts off an interrupted write's
         // unterminated tail, which a new line would otherwise be glued to.
         let host = Self::entries(&mut file)?;
@@ -177,6 +183,7 @@ impl Journal {
             appended += 1;
         }
         if appended > 0 {
+            anyhow::ensure!(!cancelled(), "trace journal collection cancelled");
             file.seek(SeekFrom::End(0))?;
             file.write_all(&bytes)?;
             file.sync_data()?;

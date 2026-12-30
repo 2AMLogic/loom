@@ -103,8 +103,8 @@ pub struct HostArgs {
     pub child_env: Vec<(String, String)>,
     #[arg(long, env = "LOOM_SESSION_STDERR_FILE")]
     pub stderr_file: Option<std::path::PathBuf>,
-    /// Stream Codex stdout and publish the terminal line under this launch ID.
-    #[arg(long)]
+    /// Stream Codex stdout and publish the complete reply under this launch ID.
+    #[arg(long, visible_alias = "codex-capture-id")]
     pub codex_stdout_id: Option<String>,
     #[arg(last = true, required = true)]
     pub command: Vec<String>,

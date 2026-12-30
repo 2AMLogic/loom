@@ -14,13 +14,11 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{
-    effective, exec, plain_name, reaches_host_file, repoint, Answer, DRAIN_DEADLINE,
-    PREPARE_DEADLINE,
-};
+use super::{effective, exec, plain_name, reaches_host_file, repoint, Answer, PREPARE_DEADLINE};
 use crate::telemetry::trace::journal::relay::Seed;
 use crate::telemetry::trace::journal::{Journal, MAX_JOURNAL_BYTES};
 use crate::telemetry::trace::store::{CONTEXT_FILE_ENV, TRACEPARENT_ENV};
@@ -46,11 +44,16 @@ pub(crate) struct TraceRelay {
 impl TraceRelay {
     /// Point the exec `args` describes at a container copy of the trace
     /// context file its launch names. `None`, with `args` untouched, when the
-    /// launch is untraced or the container can write the host's file itself.
-    pub(super) fn bind(args: &mut super::super::HostArgs, state: &Value) -> Option<Self> {
+    /// launch is untraced or the container can safely write the host's file.
+    pub(super) fn bind(
+        args: &mut super::super::HostArgs,
+        state: &Value,
+        redispatches_worker: bool,
+    ) -> Option<Self> {
         Self::bind_with(
             args,
             state,
+            redispatches_worker,
             std::env::var_os(CONTEXT_FILE_ENV).as_deref(),
             std::env::var_os(TRACEPARENT_ENV).as_deref(),
         )
@@ -60,6 +63,7 @@ impl TraceRelay {
     fn bind_with(
         args: &mut super::super::HostArgs,
         state: &Value,
+        redispatches_worker: bool,
         own_file: Option<&OsStr>,
         own_parent: Option<&OsStr>,
     ) -> Option<Self> {
@@ -75,7 +79,11 @@ impl TraceRelay {
         } else {
             value
         };
-        if file_name(&host)? != name || reaches_host_file(state, &host) {
+        // A re-dispatched worker must not load the saved execution context in
+        // the workspace and open a second role attempt. Give it a journal
+        // outside the workspace even when the host's file is reachable. The
+        // forge writers need only that journal and the host attempt's parent.
+        if file_name(&host)? != name || (!redispatches_worker && reaches_host_file(state, &host)) {
             return None;
         }
         let in_container = Path::new(CONTAINER_DIR)
@@ -100,9 +108,9 @@ impl TraceRelay {
 
     /// Write the seeded copy into `container`. Best-effort, as for the pick
     /// journal: a failure is named on stderr and the launch goes on.
-    pub(super) fn prepare(&self, container: &str, parent: i32) {
+    pub(super) fn prepare(&self, container: &str, cancelled: &dyn Fn() -> bool) {
         let argv = self.seed_argv(container);
-        if let Answer::Failed { why, .. } = exec(&argv, parent, PREPARE_DEADLINE) {
+        if let Answer::Failed { why, .. } = exec(&argv, PREPARE_DEADLINE, cancelled) {
             eprintln!(
                 "session-exec: trace journal not seeded in {container} ({why}); forge outputs \
                  inside this run are not recorded"
@@ -112,13 +120,15 @@ impl TraceRelay {
 
     /// Merge what the run journaled in `container` into the host's journal,
     /// then drop the copy. Best-effort: whatever was read is relayed.
-    pub(super) fn drain(&self, container: &str, parent: i32) {
+    pub(super) fn drain(&self, container: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) {
         let argv = self.read_back_argv(container);
-        let (stdout, mut failed) = match exec(&argv, parent, DRAIN_DEADLINE) {
+        let (stdout, mut failed) = match exec(&argv, timeout, cancelled) {
             Answer::Done(stdout) => (stdout, None),
             Answer::Failed { why, stdout } => (stdout, Some(why)),
         };
-        if let Err(error) = Journal::for_context(&self.host).absorb_relayed(&self.seed, &stdout) {
+        if let Err(error) =
+            Journal::for_context(&self.host).absorb_relayed(&self.seed, &stdout, cancelled)
+        {
             failed = Some(format!("{error:#}"));
         }
         if let Some(why) = failed {

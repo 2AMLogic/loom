@@ -305,6 +305,10 @@ pub(crate) fn run_with_admission(args: HostArgs, codex: CodexAdmission) -> Resul
 pub(super) trait Seat {
     /// The runtime, for refusal messages (`claude`, `opencode`).
     fn runtime(&self) -> &'static str;
+    /// Whether this seat re-enters the native worker dispatcher.
+    fn redispatches_worker(&self) -> bool {
+        false
+    }
     /// Bind both the launch record and the exec to the inspected instance,
     /// after verifying the container is this kind of seat and mounts the
     /// seat's registered state. A container recreated under the same name
@@ -631,6 +635,12 @@ fn run_supervised(
             bail!("session launcher died before supervision started");
         }
     }
+    let cancelled = || {
+        SIGNAL.load(Ordering::Relaxed) != 0
+            || unsafe { libc::getppid() } != parent
+            || !owner.alive()
+            || shell_cancelled()
+    };
     // Held (shared) from before the first inspect until this function
     // returns, i.e. past the worker exec: a teardown of the container takes
     // it exclusively and defers while any dispatch holds it, including in
@@ -673,7 +683,11 @@ fn run_supervised(
             ) {
                 eprintln!("session-exec: {warning}");
             }
-            super::journal_relay::Relays::bind(&mut args, &state)
+            super::journal_relay::Relays::bind(
+                &mut args,
+                &state,
+                seat.is_some_and(Seat::redispatches_worker),
+            )
         }
         not_ready @ (Preflight::NotRunning | Preflight::Unknown) => {
             if not_ready == Preflight::NotRunning {
@@ -719,11 +733,7 @@ fn run_supervised(
     {
         bail!("session container '{}' requires loom-daemon session-exec protocol {PROTOCOL}; update/recreate the session image before dispatch (no unsupervised fallback)", args.container);
     }
-    if SIGNAL.load(Ordering::Relaxed) != 0
-        || unsafe { libc::getppid() } != parent
-        || !owner.alive()
-        || shell_cancelled()
-    {
+    if cancelled() {
         let trigger = if SIGNAL.load(Ordering::Relaxed) != 0 {
             "host-signal"
         } else if unsafe { libc::getppid() } != parent {
@@ -738,7 +748,7 @@ fn run_supervised(
     }
     // #17083: before anything runs, the container's copies of the journals
     // are in place, so the run's first journal write finds them.
-    relay.prepare(&args.container, parent);
+    relay.prepare(&args.container, &cancelled);
     let id = uuid::Uuid::new_v4().to_string();
     // Seat timing is only for Claude (#14371 AC7) and OpenCode (#14370 AC6).
     let timing = seat.is_some().then(seat_timing::SeatTiming::dispatch);
@@ -783,12 +793,6 @@ fn run_supervised(
         };
         let _ = reader_done.send(result);
     });
-    let cancelled = || {
-        SIGNAL.load(Ordering::Relaxed) != 0
-            || unsafe { libc::getppid() } != parent
-            || !owner.alive()
-            || shell_cancelled()
-    };
     let mut last_beat = Instant::now() - Duration::from_secs(1);
     let mut stopping = None;
     loop {
@@ -798,13 +802,8 @@ fn run_supervised(
                 .ok()
                 .and_then(Result::ok)
                 .flatten();
-            // #17083: the exec has ended, so the container's journal copies
-            // are drained into the host's files before this transport
-            // returns. An acknowledged status and reply are delivered first
-            // (#18045): a slow drain must not spend the step's deadline, and a
-            // signal that arrives during it only abandons the drain.
             if outcome.is_none() {
-                relay.drain(&args.container, parent);
+                relay.drain(&args.container, &cancelled, None);
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.
                 std::thread::sleep(Duration::from_millis(LEASE_MS) + GRACE);
@@ -817,12 +816,30 @@ fn run_supervised(
                 timing.finish();
             }
             let code = status.code().unwrap_or(128 + status.signal().unwrap_or(1));
+            // Finalize the worker's status and write the entire reply before
+            // collection. Cancellation during read-back only abandons the
+            // journal copies, and diagnostics follow the reply's closing fence.
             let delivered = match (reply, args.codex_stdout_id.as_deref()) {
-                _ if stopping.is_some() => Ok(143),
+                _ if stopping.is_some() || cancelled() => Ok(143),
                 (Some(stdout), Some(id)) => stdout.finish(id, code, cancelled),
                 _ => Ok(code),
             };
-            relay.drain(&args.container, parent);
+            // Step dispatch supplies its actual reaper deadline. Leave time
+            // for this host and the launcher to return the acknowledged result.
+            let drain_cutoff = std::env::var(crate::launch_env::STEP_DEADLINE_UTC_ENV)
+                .ok()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+                .map(|deadline| {
+                    let remaining = deadline
+                        .signed_duration_since(chrono::Utc::now())
+                        .to_std()
+                        .unwrap_or_default();
+                    Instant::now()
+                        + remaining
+                            .saturating_sub(Duration::from_secs(1))
+                            .min(super::journal_relay::DRAIN_DEADLINE)
+                });
+            relay.drain(&args.container, &cancelled, drain_cutoff);
             return delivered;
         }
         if stopping.is_none() && cancelled() {

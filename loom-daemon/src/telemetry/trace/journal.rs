@@ -22,7 +22,7 @@ pub mod forge_output;
 pub mod relay;
 
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ENTRY_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_ENTRY_BYTES: usize = 32 * 1024;
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
 
 // Test-only counters for the durability barriers this module issues *besides*
@@ -126,11 +126,14 @@ impl Journal {
     /// from under the descriptor it had just locked (#15911).
     const LINK_RETRIES: usize = 3;
     fn lock(&self) -> Result<File> {
-        let file = self.lock_file()?;
+        self.lock_cancellable(&|| false)
+    }
+    fn lock_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Result<File> {
+        let file = self.lock_file(cancelled)?;
         anyhow::ensure!(file.metadata()?.len() <= MAX_JOURNAL_BYTES, "trace journal full");
         Ok(file)
     }
-    fn lock_file(&self) -> Result<File> {
+    fn lock_file(&self, cancelled: &dyn Fn() -> bool) -> Result<File> {
         let parent = self.path.parent().context("journal has no parent")?;
         std::fs::create_dir_all(parent)?;
         // #15911: `retire_if_drained` unlinks a drained journal while holding
@@ -149,7 +152,7 @@ impl Journal {
                 options.mode(0o600);
             }
             let file = options.open(&self.path)?;
-            Self::try_lock_for(&file, "trace journal busy")?;
+            Self::try_lock_for(&file, "trace journal busy", cancelled)?;
             if !Self::is_at_path(&file, &self.path) {
                 continue;
             }
@@ -826,16 +829,21 @@ impl Journal {
             options.mode(0o600);
         }
         let lock = options.open(self.path.with_extension("drain-lock"))?;
-        Self::try_lock_for(&lock, "trace journal drain busy")?;
+        Self::try_lock_for(&lock, "trace journal drain busy", &|| false)?;
         Ok(lock)
     }
 
     /// Poll `try_lock` for a bounded interval so a lock held only briefly (for
     /// example by a forked child's inherited descriptor until it execs) is
     /// waited out instead of failing at once (Issue #10302).
-    fn try_lock_for(file: &File, context: &'static str) -> Result<()> {
+    fn try_lock_for(
+        file: &File,
+        context: &'static str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
+            anyhow::ensure!(!cancelled(), "trace journal lock cancelled");
             match file.try_lock() {
                 Ok(()) => return Ok(()),
                 Err(error) if std::time::Instant::now() >= deadline => {
@@ -1045,7 +1053,7 @@ impl Journal {
 
         // Even an oversized or empty journal can have a failed batch. Keep
         // the bytes and the cursor together for the full retry window.
-        let file = self.lock_file()?;
+        let file = self.lock_file(&|| false)?;
         if file.metadata()?.modified()?.elapsed().unwrap_or_default() < quarantine_after
             || running_step()
         {

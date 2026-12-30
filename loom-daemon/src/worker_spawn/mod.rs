@@ -1415,7 +1415,7 @@ fn prepare_worker<'a>(
                 opencode_seat::exec_command(&daemon, root, &selection, &args.args, &|name| {
                     nonempty_env(name).is_some()
                 });
-            // #18045: the seat runs under this attempt and opens no second one.
+            // #18045: seed the seat's trace journal from the host attempt.
             if let Some(span) = attempt {
                 span.command(&mut command);
             }

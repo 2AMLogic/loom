@@ -423,6 +423,18 @@ while [ "$1" != fixture ] && [ "$1" != loom-codex-session-fixture ]; do
     esac
 done
 shift
+if [ "$1" = /bin/sh ] && [ "$4" = loom-trace-journal ]; then
+    case "$3" in
+        *'head -c'*)
+            touch draining
+            if [ "$(cat drain-action)" = fail ]; then
+                echo 'read-back failed' >&2
+                exit 125
+            fi
+            exec sleep 20 ;;
+    esac
+    exit 0
+fi
 test "$1" = loom-daemon
 shift
 if [ "$2" = worker ]; then
@@ -492,6 +504,86 @@ fn supervised_codex_cancels_while_the_stdout_pipe_stays_full() {
             .evaluated_head,
         Some("a".repeat(40))
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_launcher_delivers_the_reply_when_trace_collection_fails_or_is_cancelled() {
+    const ID: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    exec_support::write_executable(&dir.join("codex"), "#!/bin/sh\ncat reply\n");
+    fs::write(dir.join("reply"), format!("{HELD} head={HEAD}\n")).unwrap();
+    let profile = dir.join("fixture");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("auth.json"), "{}").unwrap();
+    let log = dir.join("step.log");
+
+    for (action, signal_group) in [
+        ("fail", None),
+        ("group", Some(true)),
+        ("shell", Some(false)),
+        ("deadline", None),
+    ] {
+        let marker = dir.join("draining");
+        if marker.exists() {
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::write(dir.join("drain-action"), action).unwrap();
+        let mut sink = File::create(&log).unwrap();
+        sink.write_all(dispatch_header(ID).as_bytes()).unwrap();
+        let mut launch = fixture_command(script("spawn-codex.sh"), dir);
+        launch
+            .env_remove("LOOM_SPAWN_NO_EXPORT")
+            .env("CODEX_HOME", &profile)
+            .env("LOOM_CODEX_CONTAINER_SANDBOX", "codex")
+            .env("LOOM_CODEX_SESSION_EXEC", "1")
+            .env("LOOM_DOCKER_BIN", dir.join("docker"))
+            .env("TEST_DAEMON", DAEMON)
+            .env("LOOM_TRACE_CONTEXT_FILE", dir.join("trace.json"))
+            .env("LOOM_TRACEPARENT", format!("00-{}-{}-01", "1".repeat(32), "2".repeat(16)))
+            .args(["-p", "/loom:champion --pr 7"])
+            .process_group(0)
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink);
+        let start = Instant::now();
+        let budget = Duration::from_secs(6);
+        if action == "deadline" {
+            let deadline = chrono::Utc::now() + budget;
+            launch.env("LOOM_STEP_DEADLINE_UTC", deadline.to_rfc3339());
+        }
+        let mut child = launch.spawn().unwrap();
+        if let Some(signal_group) = signal_group {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !marker.exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "{}",
+                    fs::read_to_string(&log).unwrap()
+                );
+                assert!(Instant::now() < deadline, "trace drain did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid = child.id() as i32;
+            let target = if signal_group { -pid } else { pid };
+            assert_eq!(unsafe { libc::kill(target, libc::SIGTERM) }, 0);
+        }
+        let status = wait_for_exit(&mut child);
+        let output = fs::read_to_string(&log).unwrap();
+        if action == "deadline" {
+            assert!(start.elapsed() < budget, "{action}: {output}");
+        }
+        assert!(marker.exists(), "{action}: {output}");
+        assert_eq!(status.code(), Some(0), "{action}: {output}");
+        let (outcome, row) = project_log(&log, ID, vec![]);
+        assert_eq!(outcome.evaluated_head.as_deref(), Some(HEAD), "{action}: {output}");
+        assert_eq!(row.reason.as_deref(), Some("held"), "{action}: {output}");
+        let fence = output.find("# LOOM_CODEX_STDOUT_END ").unwrap();
+        let diagnostic = output.find("trace journal not relayed").unwrap();
+        assert!(fence < diagnostic, "{action}: {output}");
+    }
 }
 
 fn project_log(

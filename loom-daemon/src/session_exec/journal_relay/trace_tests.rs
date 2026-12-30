@@ -251,11 +251,10 @@ fn writes_inside_the_container_reach_the_completed_host_span_on_every_launch_pat
         let host = Host::new();
         let _env = host.env();
         let _docker = host.docker(FAKE_DOCKER);
-        let parent = unsafe { libc::getppid() };
 
         let mut args = launch(path);
-        let relays = Relays::bind(&mut args, &serde_json::json!({ "Mounts": [] }));
-        relays.prepare("c", parent);
+        let relays = Relays::bind(&mut args, &serde_json::json!({ "Mounts": [] }), false);
+        relays.prepare("c", &|| false);
         let inside = enter_container(&host, &args);
         write_outputs();
         set_test_ambient(None, None);
@@ -263,7 +262,7 @@ fn writes_inside_the_container_reach_the_completed_host_span_on_every_launch_pat
             outputs(&host.open_attempt()).is_empty(),
             "{path:?}: nothing reaches the host before the drain"
         );
-        relays.drain("c", parent);
+        relays.drain("c", &|| false, None);
 
         let completed = host.finish_attempt();
         assert_eq!(outputs(&completed), outputs(&control), "{path:?}");
@@ -281,7 +280,8 @@ fn no_host_path_crosses_and_no_mount_is_added() {
         let host = Host::new();
         let _env = host.env();
         let mut args = launch(path);
-        let relay = TraceRelay::bind(&mut args, &serde_json::json!({ "Mounts": [] })).unwrap();
+        let relay =
+            TraceRelay::bind(&mut args, &serde_json::json!({ "Mounts": [] }), false).unwrap();
         assert_eq!(relay.host, host.context_file, "{path:?}");
         let host_dir = host.dir.path().display().to_string();
         let command = crate::session_exec::exec_command(&args, "id-1");
@@ -313,7 +313,7 @@ fn only_an_unreachable_journal_is_relayed_and_each_launch_has_its_own_copy() {
     ] });
     for path in [LaunchPath::CodexShared, LaunchPath::Seat] {
         let mut args = launch(path);
-        assert!(TraceRelay::bind(&mut args, &mounted).is_none(), "{path:?}");
+        assert!(TraceRelay::bind(&mut args, &mounted, false).is_none(), "{path:?}");
         let env = container_env(&args);
         assert_eq!(env[CONTEXT_FILE_ENV], host.context_file.display().to_string());
         assert_eq!(env[TRACEPARENT_ENV], host.run.record.context.traceparent());
@@ -322,7 +322,7 @@ fn only_an_unreachable_journal_is_relayed_and_each_launch_has_its_own_copy() {
     let unmounted = serde_json::json!({ "Mounts": [] });
     let copies: Vec<_> = (0..2)
         .map(|_| {
-            TraceRelay::bind(&mut launch(LaunchPath::Seat), &unmounted)
+            TraceRelay::bind(&mut launch(LaunchPath::Seat), &unmounted, false)
                 .unwrap()
                 .in_container
         })
@@ -332,7 +332,7 @@ fn only_an_unreachable_journal_is_relayed_and_each_launch_has_its_own_copy() {
     let _untraced = EnvGuard::clear(&[TRACEPARENT_ENV]);
     let mut args = launch(LaunchPath::Seat);
     let before = args.env.clone();
-    assert!(TraceRelay::bind(&mut args, &unmounted).is_none());
+    assert!(TraceRelay::bind(&mut args, &unmounted, false).is_none());
     assert_eq!(args.env, before);
 }
 
@@ -346,10 +346,9 @@ fn spans_completed_inside_the_container_are_relayed() {
     let host = Host::new();
     let _env = host.env();
     let _docker = host.docker(FAKE_DOCKER);
-    let parent = unsafe { libc::getppid() };
     let mut args = launch(LaunchPath::CodexPrivate);
-    let relays = Relays::bind(&mut args, &serde_json::json!({ "Mounts": [] }));
-    relays.prepare("c", parent);
+    let relays = Relays::bind(&mut args, &serde_json::json!({ "Mounts": [] }), false);
+    relays.prepare("c", &|| false);
 
     let env = container_env(&args);
     let inside = enter_container(&host, &args);
@@ -431,7 +430,7 @@ fn spans_completed_inside_the_container_are_relayed() {
 
     let written = Journal::for_context(&inside).completed().unwrap();
     assert!(written.len() >= 5, "{written:?}");
-    relays.drain("c", parent);
+    relays.drain("c", &|| false, None);
 
     let relayed = host.completed();
     assert_eq!(relayed.len(), written.len());
@@ -452,10 +451,9 @@ fn the_drain_merges_with_what_the_host_wrote_meanwhile() {
     let host = Host::new();
     let _env = host.env();
     let _docker = host.docker(FAKE_DOCKER);
-    let parent = unsafe { libc::getppid() };
     let mut args = launch(LaunchPath::Seat);
-    let relays = Relays::bind(&mut args, &serde_json::json!({ "Mounts": [] }));
-    relays.prepare("c", parent);
+    let relays = Relays::bind(&mut args, &serde_json::json!({ "Mounts": [] }), false);
+    relays.prepare("c", &|| false);
     let caller = host.run.record.context.clone();
 
     enter_container(&host, &args);
@@ -480,7 +478,7 @@ fn the_drain_merges_with_what_the_host_wrote_meanwhile() {
             }
         })
     };
-    relays.drain("c", parent);
+    relays.drain("c", &|| false, None);
     writer.join().unwrap();
 
     let completed = host.finish_attempt();
@@ -509,18 +507,43 @@ fn absorbing_keeps_the_size_cap_and_takes_only_whole_foreign_completions() {
     let mut bytes = std::fs::read(copy.path()).unwrap();
     bytes.extend_from_slice(b"{\"event\":\"Completed\",\"span\":");
 
+    use crate::telemetry::trace::journal::MAX_ENTRY_BYTES;
+    use std::io::{BufWriter, Write};
+
     let full = std::fs::OpenOptions::new()
-        .write(true)
+        .append(true)
         .open(host.journal.path())
         .unwrap();
     let length = full.metadata().unwrap().len();
-    // Room for nothing: pad the journal with blank space up to the cap.
-    full.set_len(MAX_JOURNAL_BYTES).unwrap();
-    assert_eq!(host.journal.absorb_relayed(&seed, &bytes).unwrap(), 0);
+    // Fill to the cap with complete JSON entries. Trailing JSON whitespace
+    // lets the fixture use the remaining bytes without exceeding the line cap.
+    let room = (MAX_JOURNAL_BYTES - length) as usize;
+    let count = room.div_ceil(MAX_ENTRY_BYTES);
+    let mut record = seed.lines().lines().next().unwrap().as_bytes().to_vec();
+    record.resize(MAX_ENTRY_BYTES - 1, b' ');
+    let mut writer = BufWriter::new(&full);
+    for index in 0..count {
+        let size = room / count + usize::from(index < room % count);
+        writer.write_all(&record[..size - 1]).unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+    writer.flush().unwrap();
+    assert_eq!(full.metadata().unwrap().len(), MAX_JOURNAL_BYTES);
+    assert_eq!(
+        host.journal
+            .absorb_relayed(&seed, &bytes, &|| false)
+            .unwrap(),
+        0
+    );
     assert_eq!(full.metadata().unwrap().len(), MAX_JOURNAL_BYTES);
     full.set_len(length).unwrap();
 
-    assert_eq!(host.journal.absorb_relayed(&seed, &bytes).unwrap(), 1);
+    assert_eq!(
+        host.journal
+            .absorb_relayed(&seed, &bytes, &|| false)
+            .unwrap(),
+        1
+    );
     let completed = host.completed();
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].context, caller.derived_child(&["inner"]));
@@ -534,11 +557,11 @@ fn a_failed_relay_exec_leaves_the_host_journal_as_it_was() {
     let host = Host::new();
     let _env = host.env();
     let _docker = host.docker("echo 'container c is not running' >&2; exit 1");
-    let parent = unsafe { libc::getppid() };
     let before = std::fs::read(host.journal.path()).unwrap();
-    let relays = Relays::bind(&mut launch(LaunchPath::Seat), &serde_json::json!({ "Mounts": [] }));
-    relays.prepare("c", parent);
-    relays.drain("c", parent);
+    let relays =
+        Relays::bind(&mut launch(LaunchPath::Seat), &serde_json::json!({ "Mounts": [] }), false);
+    relays.prepare("c", &|| false);
+    relays.drain("c", &|| false, None);
     assert_eq!(std::fs::read(host.journal.path()).unwrap(), before);
 }
 
@@ -561,7 +584,12 @@ fn absorbing_completions_recovers_the_host_tail_first() {
     std::io::Write::write_all(&mut tail, b"{\"event\":").unwrap();
 
     let bytes = std::fs::read(copy.path()).unwrap();
-    assert_eq!(host.journal.absorb_relayed(&seed, &bytes).unwrap(), 1);
+    assert_eq!(
+        host.journal
+            .absorb_relayed(&seed, &bytes, &|| false)
+            .unwrap(),
+        1
+    );
     assert_eq!(host.completed().len(), 1);
     assert_eq!(host.completed()[0].context, span.context);
 }
@@ -590,7 +618,12 @@ fn a_relayed_completion_never_takes_a_host_span_id() {
     copy.append_completed(sibling.clone()).unwrap();
 
     let bytes = std::fs::read(copy.path()).unwrap();
-    assert_eq!(host.journal.absorb_relayed(&seed, &bytes).unwrap(), 0);
+    assert_eq!(
+        host.journal
+            .absorb_relayed(&seed, &bytes, &|| false)
+            .unwrap(),
+        0
+    );
     assert!(host
         .journal
         .active()

@@ -37,12 +37,10 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::SIGNAL;
 use crate::observability::pick_journal::{self, PICK_JOURNAL_ENV};
 
 pub(crate) mod trace;
@@ -58,9 +56,8 @@ const READ_BACK_ARG0: &str = "loom-pick-journal";
 /// the transport's other pre-exec probes.
 const PREPARE_DEADLINE: Duration = Duration::from_secs(3);
 
-/// The step's end waits this long for the read-back: well past a loaded
-/// engine's `docker exec` round trip, short enough never to hold the end.
-const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+/// Upper bound for collecting both journals after the worker exits.
+pub(super) const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: pick journal not relayed from ";
 
@@ -72,30 +69,42 @@ pub(super) struct Relays {
 }
 
 impl Relays {
-    /// Point the exec `args` describes at the container's copy of each
-    /// journal its launch names and the container cannot reach.
-    pub(super) fn bind(args: &mut super::HostArgs, state: &Value) -> Self {
+    /// Point the worker at container copies for the journals it must relay.
+    pub(super) fn bind(
+        args: &mut super::HostArgs,
+        state: &Value,
+        redispatches_worker: bool,
+    ) -> Self {
         Self {
             pick: Relay::bind(args, state),
-            trace: trace::TraceRelay::bind(args, state),
+            trace: trace::TraceRelay::bind(args, state, redispatches_worker),
         }
     }
 
-    pub(super) fn prepare(&self, container: &str, parent: i32) {
+    pub(super) fn prepare(&self, container: &str, cancelled: &dyn Fn() -> bool) {
         if let Some(relay) = &self.pick {
-            relay.prepare(container, parent);
+            relay.prepare(container, cancelled);
         }
         if let Some(relay) = &self.trace {
-            relay.prepare(container, parent);
+            relay.prepare(container, cancelled);
         }
     }
 
-    pub(super) fn drain(&self, container: &str, parent: i32) {
+    pub(super) fn drain(
+        &self,
+        container: &str,
+        cancelled: &dyn Fn() -> bool,
+        step_cutoff: Option<Instant>,
+    ) {
+        let cutoff = Instant::now() + DRAIN_DEADLINE;
+        let cutoff = cutoff.min(step_cutoff.unwrap_or(cutoff));
+        let remaining = || cutoff.saturating_duration_since(Instant::now());
+        let stopped = || cancelled() || remaining().is_zero();
         if let Some(relay) = &self.pick {
-            relay.drain(container, parent);
+            relay.drain(container, remaining(), &stopped);
         }
         if let Some(relay) = &self.trace {
-            relay.drain(container, parent);
+            relay.drain(container, remaining(), &stopped);
         }
     }
 }
@@ -145,9 +154,9 @@ impl Relay {
     /// Create the copy's directory in `container`, so the run's first
     /// journal write finds it. Best-effort: a failure is named on stderr and
     /// the launch goes on.
-    pub(super) fn prepare(&self, container: &str, parent: i32) {
+    pub(super) fn prepare(&self, container: &str, cancelled: &dyn Fn() -> bool) {
         let argv = prepare_argv(container);
-        if let Answer::Failed { why, .. } = exec(&argv, parent, PREPARE_DEADLINE) {
+        if let Answer::Failed { why, .. } = exec(&argv, PREPARE_DEADLINE, cancelled) {
             eprintln!(
                 "session-exec: pick journal directory not created in {container} ({why}); \
                  journal writes inside this run are lost"
@@ -158,9 +167,9 @@ impl Relay {
     /// Append what the run journaled in `container` to the host's file, then
     /// drop the copy. Best-effort: the complete lines that were read are
     /// relayed whatever else happened, and a failure is named on stderr.
-    pub(super) fn drain(&self, container: &str, parent: i32) {
+    pub(super) fn drain(&self, container: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) {
         let argv = read_back_argv(container, &self.in_container);
-        let (stdout, failed) = match exec(&argv, parent, DRAIN_DEADLINE) {
+        let (stdout, failed) = match exec(&argv, timeout, cancelled) {
             Answer::Done(stdout) => (stdout, None),
             Answer::Failed { why, stdout } => (stdout, Some(why)),
         };
@@ -300,16 +309,17 @@ impl Answer {
     }
 }
 
-/// Run `docker exec <argv>` under `deadline`, giving up early once the host
-/// is being signalled or the launcher `parent` is gone.
-fn exec(argv: &[String], parent: i32, deadline: Duration) -> Answer {
+/// Run `docker exec <argv>` under the worker's cancellation and a deadline.
+fn exec(argv: &[String], deadline: Duration, cancelled: &dyn Fn() -> bool) -> Answer {
+    if deadline.is_zero() || cancelled() {
+        return Answer::failed("execution cancelled before journal exec");
+    }
     let Ok(program) = super::host::probe_program() else {
         return Answer::failed("docker CLI could not be resolved");
     };
     let mut command = Command::new(program);
     command.arg("exec").args(argv).stdin(Stdio::null());
-    let gone = || SIGNAL.load(Ordering::Relaxed) != 0 || unsafe { libc::getppid() } != parent;
-    match crate::proc_exec::run_bounded_cancellable(command, deadline, gone) {
+    match crate::proc_exec::run_bounded_cancellable(command, deadline, cancelled) {
         Ok(crate::proc_exec::Completion::Exited(output)) => {
             if output.status.success() {
                 return Answer::Done(output.stdout);

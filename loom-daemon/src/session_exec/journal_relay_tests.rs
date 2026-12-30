@@ -269,9 +269,8 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
     std::fs::create_dir_all(host.parent().unwrap()).unwrap();
     let relay = journal_launch(&host);
     assert_eq!(relay.host, host);
-    let parent = unsafe { libc::getppid() };
 
-    relay.prepare("c", parent);
+    relay.prepare("c", &|| false);
     let in_container = container_root
         .join("tmp/loom-pick-journal")
         .join("step-judge-31-1.jsonl");
@@ -294,7 +293,7 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
     pick_journal::set_test_journal(None);
     assert!(!host.exists(), "nothing of the container's has reached the host yet");
 
-    relay.drain("c", parent);
+    relay.drain("c", DRAIN_DEADLINE, &|| false);
     assert!(!in_container.exists(), "the copy is dropped once read");
     let entries = pick_journal::parse(&std::fs::read_to_string(&host).unwrap());
     let wrote = |index: usize, number: u32, action: &str, writer: &str| {
@@ -380,9 +379,8 @@ fn a_run_that_journaled_nothing_relays_nothing() {
         .join("step-builder-7-1.jsonl");
     std::fs::create_dir_all(host.parent().unwrap()).unwrap();
     let relay = journal_launch(&host);
-    let parent = unsafe { libc::getppid() };
-    relay.prepare("c", parent);
-    relay.drain("c", parent);
+    relay.prepare("c", &|| false);
+    relay.drain("c", DRAIN_DEADLINE, &|| false);
     assert!(!host.exists(), "an unobserved run leaves no file behind");
 }
 
@@ -394,7 +392,6 @@ fn a_run_that_journaled_nothing_relays_nothing() {
 #[serial]
 fn a_failed_relay_exec_is_named_and_keeps_what_it_printed() {
     let root = tempfile::tempdir().unwrap();
-    let parent = unsafe { libc::getppid() };
     for (body, stdout, why) in [
         (
             "echo 'Error response from daemon: container c is not running' >&2; exit 1",
@@ -407,7 +404,7 @@ fn a_failed_relay_exec_is_named_and_keeps_what_it_printed() {
         let docker = fake_docker(root.path(), None, body);
         let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &docker);
         assert_eq!(
-            exec(&prepare_argv("c"), parent, Duration::from_secs(1)),
+            exec(&prepare_argv("c"), Duration::from_secs(1), &|| false),
             Answer::Failed {
                 why: why.into(),
                 stdout: stdout.as_bytes().to_vec(),
@@ -421,7 +418,7 @@ fn a_failed_relay_exec_is_named_and_keeps_what_it_printed() {
     let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &docker);
     let started = std::time::Instant::now();
     let Answer::Failed { why, stdout } =
-        exec(&prepare_argv("c"), parent + 1, Duration::from_secs(30))
+        exec(&prepare_argv("c"), Duration::from_secs(30), &|| true)
     else {
         panic!("a gone launcher must not be waited out");
     };
@@ -440,7 +437,7 @@ fn a_failed_relay_exec_is_named_and_keeps_what_it_printed() {
         .join("step-judge-31-1.jsonl");
     std::fs::create_dir_all(host.parent().unwrap()).unwrap();
     let relay = journal_launch(&host);
-    relay.prepare("c", parent);
+    relay.prepare("c", &|| false);
     pick_journal::set_test_journal(Some(
         container_root
             .join("tmp/loom-pick-journal")
@@ -449,6 +446,6 @@ fn a_failed_relay_exec_is_named_and_keeps_what_it_printed() {
     pick_journal::record_verdict(31, "approved", Some("aaa111"));
     pick_journal::set_test_journal(None);
     fake_docker(root.path(), None, "exit 1");
-    relay.drain("c", parent);
+    relay.drain("c", DRAIN_DEADLINE, &|| false);
     assert!(!host.exists(), "a failed read-back relays nothing");
 }

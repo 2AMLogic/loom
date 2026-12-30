@@ -83,7 +83,7 @@ pub(super) fn run(runtime: Runtime, args: Args) -> Result<i32> {
     thread::Builder::new().spawn(move || {
         let result = relay_output(readers, runtime, monitor).and_then(|line| {
             if exited.recv() == Ok(true) {
-                line.publish(prefix, &args.id, true)?;
+                line.publish(prefix, &args.id)?;
             }
             Ok(())
         });
@@ -183,7 +183,8 @@ fn supervise(
 }
 
 /// The session host supervises the worker while this thread forwards stdout.
-/// Only the adapter that observes host success may close the reply fence.
+/// The host observes the worker's cleanup acknowledgement and publishes the
+/// complete reply before any journal drain can add diagnostics or be cancelled.
 pub(super) struct SessionStdout {
     result: mpsc::Receiver<Result<TerminalLine>>,
     input: Weak<File>,
@@ -222,7 +223,7 @@ impl SessionStdout {
                 Ok(result) => {
                     let line = result?;
                     if code == 0 {
-                        line.publish("LOOM_CODEX_STDOUT", id, false)?;
+                        line.publish("LOOM_CODEX_STDOUT", id)?;
                     }
                     return Ok(code);
                 }
@@ -313,13 +314,11 @@ struct TerminalLine {
 }
 
 impl TerminalLine {
-    fn publish(&self, prefix: &str, id: &str, close: bool) -> io::Result<()> {
+    fn publish(&self, prefix: &str, id: &str) -> io::Result<()> {
         let mut record = format!("\n# {prefix}_BEGIN {id}\n").into_bytes();
         record.extend_from_slice(&self.last);
         record.push(b'\n');
-        if close {
-            writeln!(record, "# {prefix}_END {id}")?;
-        }
+        writeln!(record, "# {prefix}_END {id}")?;
         io::stderr().write_all(&record)
     }
 

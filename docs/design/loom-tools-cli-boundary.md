@@ -1676,20 +1676,26 @@ each bypass to the exact attempt that ran it.
 
 ### 18.3 Session containers (#18045)
 
-A session container that cannot reach the host's journal (a private-clone seat,
-or any container that does not bind the workspace at its own path) is given a
-copy under `/tmp/loom-trace-journal/`, and `LOOM_TRACE_CONTEXT_FILE` names it.
-`LOOM_TRACEPARENT` crosses unchanged. The relay is
+A session container that cannot reach the host's journal gets a copy under
+`/tmp/loom-trace-journal/`, and `LOOM_TRACE_CONTEXT_FILE` names it. This covers
+private-clone seats and containers without a writable same-path workspace bind.
+OpenCode seats also use a copy with a writable bind. The host passes the role
+attempt as `LOOM_TRACEPARENT`, and the in-seat dispatcher sees only the
+relayed journal, outside the workspace's saved execution contexts. The host
+therefore owns the one role attempt with existing seat binaries. The relay is
 `session_exec::journal_relay::trace`, beside the pick journal's (#17083):
 
 - **Seed.** Before the exec the copy gets the ancestor chain from the caller's
   span to its open `loom.role_attempt` (ids, names, start times; no attribute),
   so the in-container writers need no change.
 - **Absorb.** After the exec the host folds the copy's `loom.output.*` values
-  into its current attempt and appends the spans the container completed, under
-  the host journal's lock and size cap.
+  into the original attempt if it is still open. It appends the spans the
+  container completed under the same host journal lock and size cap.
 
-A container that binds the workspace read-write writes the host's journal
-directly. A failed relay is named on stderr and changes no exit code. A span
-left open inside the container is not relayed, and a transport killed with
-SIGKILL drains nothing.
+Other containers with a writable same-path bind write directly to the host
+journal. The Codex transport publishes the acknowledged worker's complete
+reply before collecting either journal. A failed relay is named on stderr
+after the reply and preserves the worker status. When a step has a deadline,
+collection stops early enough for the launcher to return the worker status.
+A span still open when the container exec exits cannot be collected, and
+SIGKILL prevents the drain.

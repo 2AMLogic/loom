@@ -526,14 +526,12 @@ pub fn worker_attempt(root: &Path, role: &str) -> Option<Span> {
         return None;
     }
     let (journal, root_context, launcher) = inherited_context(root)?;
-    // Already inside an attempt: a role tick's root, or (#18045) the attempt
-    // the host opened before re-dispatching this role into a session seat.
-    if let Some(active) = journal.active().ok()?.into_iter().find(|a| {
-        a.record.name == SpanName::RoleAttempt
-            && (a.record.context == root_context
-                || (a.record.context == launcher
-                    && a.record.attributes.get("loom.role").map(String::as_str) == Some(role)))
-    }) {
+    if let Some(active) = journal
+        .active()
+        .ok()?
+        .into_iter()
+        .find(|a| a.record.context == root_context && a.record.name == SpanName::RoleAttempt)
+    {
         return Some(Span { journal, active });
     }
     let mut metadata = attributes(&[
