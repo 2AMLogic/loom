@@ -627,10 +627,30 @@ fn a_multiline_reason_survives_xpg_echo() {
 }
 
 /// The timer's `sleep` is waited for by the hook, not left to an orphan reaper.
-/// This process becomes a subreaper, so one that is left behind lands here.
+/// The check runs in a child of the test binary that becomes a subreaper, so one
+/// left behind lands there. The setting is process-wide: in the shared test
+/// runner it would also adopt, and never reap, the other tests' killed workers.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_deadline_timer_is_reaped_by_the_hook() {
+    const CHILD_ENV: &str = "LOOM_TEST_SUBREAPER_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "the_deadline_timer_is_reaped_by_the_hook",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        // A filter that matches no test also exits zero.
+        assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
+        return;
+    }
     // SAFETY: prctl with this option takes plain integers.
     assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
     let host = Host::new();
