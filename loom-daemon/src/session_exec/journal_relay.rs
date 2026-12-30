@@ -63,35 +63,47 @@ pub(super) const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: pick journal not relayed from ";
 
-/// What a host write always gets, even past the cutoff, before it is left
-/// behind: the lines already read are still relayed.
-const HOST_WRITE_GRACE: Duration = Duration::from_millis(250);
+/// Leave time for the launcher to return. In the last two seconds, keep
+/// half the remaining budget available for a healthy journal relay.
+fn relay_budget(limit: Duration) -> Duration {
+    let Some(deadline) = std::env::var(crate::launch_env::STEP_DEADLINE_UTC_ENV)
+        .ok()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+    else {
+        return limit;
+    };
+    let left = deadline
+        .signed_duration_since(chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    limit.min(left - (left / 2).min(Duration::from_secs(1)))
+}
 
-/// Run a write to the host's journal, waiting for it only until `stopped`.
-/// A blocked write or sync (#18045) must not hold the worker's acknowledged
-/// status past the step deadline, so it runs on its own thread and `None`
-/// says it was left behind. That thread ends with this process, so nothing is
-/// appended after the launch has returned and the journal's order holds; a
-/// tail it leaves unterminated is cut off by the next reader. The flag it is
-/// given turns true once nobody waits, so it starts no further write.
-fn write_host<T: Send + 'static>(
+/// A filesystem operation may block inside the kernel. Wait only until the
+/// relay cutoff. An unfinished operation ends with this adapter process, and
+/// the flag lets it stop before taking a lock or writing again.
+fn host_io<T: Send + 'static>(
     stopped: &dyn Fn() -> bool,
-    write: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+    operation: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
 ) -> Option<T> {
+    if stopped() {
+        return None;
+    }
     let abandoned = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&abandoned);
     let (done, result) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done.send(write(&|| flag.load(Ordering::Relaxed)));
-    });
-    let started = Instant::now();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = done.send(operation(&|| flag.load(Ordering::Relaxed)));
+        })
+        .ok()?;
     loop {
         match result.recv_timeout(Duration::from_millis(10)) {
             Ok(value) => return Some(value),
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if started.elapsed() >= HOST_WRITE_GRACE && stopped() {
+        if stopped() {
             abandoned.store(true, Ordering::Relaxed);
             return None;
         }
@@ -127,14 +139,8 @@ impl Relays {
         }
     }
 
-    pub(super) fn drain(
-        &self,
-        container: &str,
-        cancelled: &dyn Fn() -> bool,
-        step_cutoff: Option<Instant>,
-    ) {
-        let cutoff = Instant::now() + DRAIN_DEADLINE;
-        let cutoff = cutoff.min(step_cutoff.unwrap_or(cutoff));
+    pub(super) fn drain(&self, container: &str, cancelled: &dyn Fn() -> bool) {
+        let cutoff = Instant::now() + relay_budget(DRAIN_DEADLINE);
         let remaining = || cutoff.saturating_duration_since(Instant::now());
         let stopped = || cancelled() || remaining().is_zero();
         if let Some(relay) = &self.pick {
@@ -211,7 +217,7 @@ impl Relay {
             Answer::Failed { why, stdout } => (stdout, Some(why)),
         };
         let host = self.host.clone();
-        let written = write_host(cancelled, move |_| {
+        let written = host_io(cancelled, move |_| {
             pick_journal::append_relayed(&host, &stdout);
         });
         let pending = written

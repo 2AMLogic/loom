@@ -262,7 +262,7 @@ fn writes_inside_the_container_reach_the_completed_host_span_on_every_launch_pat
             outputs(&host.open_attempt()).is_empty(),
             "{path:?}: nothing reaches the host before the drain"
         );
-        relays.drain("c", &|| false, None);
+        relays.drain("c", &|| false);
 
         let completed = host.finish_attempt();
         assert_eq!(outputs(&completed), outputs(&control), "{path:?}");
@@ -430,7 +430,7 @@ fn spans_completed_inside_the_container_are_relayed() {
 
     let written = Journal::for_context(&inside).completed().unwrap();
     assert!(written.len() >= 5, "{written:?}");
-    relays.drain("c", &|| false, None);
+    relays.drain("c", &|| false);
 
     let relayed = host.completed();
     assert_eq!(relayed.len(), written.len());
@@ -478,7 +478,7 @@ fn the_drain_merges_with_what_the_host_wrote_meanwhile() {
             }
         })
     };
-    relays.drain("c", &|| false, None);
+    relays.drain("c", &|| false);
     writer.join().unwrap();
 
     let completed = host.finish_attempt();
@@ -495,7 +495,7 @@ fn the_drain_merges_with_what_the_host_wrote_meanwhile() {
 fn absorbing_keeps_the_size_cap_and_takes_only_whole_foreign_completions() {
     let host = Host::new();
     let caller = host.run.record.context.clone();
-    let seed = host.journal.relay_seed(&caller).unwrap();
+    let seed = host.journal.relay_seed(&caller, &|| false).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let copy = Journal::from_path(dir.path().join("copy.jsonl"));
     std::fs::write(copy.path(), seed.lines()).unwrap();
@@ -561,7 +561,7 @@ fn a_failed_relay_exec_leaves_the_host_journal_as_it_was() {
     let relays =
         Relays::bind(&mut launch(LaunchPath::Seat), &serde_json::json!({ "Mounts": [] }), false);
     relays.prepare("c", &|| false);
-    relays.drain("c", &|| false, None);
+    relays.drain("c", &|| false);
     assert_eq!(std::fs::read(host.journal.path()).unwrap(), before);
 }
 
@@ -571,7 +571,7 @@ fn a_failed_relay_exec_leaves_the_host_journal_as_it_was() {
 fn absorbing_completions_recovers_the_host_tail_first() {
     let host = Host::new();
     let caller = host.run.record.context.clone();
-    let seed = host.journal.relay_seed(&caller).unwrap();
+    let seed = host.journal.relay_seed(&caller, &|| false).unwrap();
     let mut span = host.run.record.clone();
     span.context = caller.derived_child(&["inner"]);
     let dir = tempfile::tempdir().unwrap();
@@ -600,7 +600,7 @@ fn absorbing_completions_recovers_the_host_tail_first() {
 fn a_relayed_completion_never_takes_a_host_span_id() {
     let host = Host::new();
     let caller = host.run.record.context.clone();
-    let seed = host.journal.relay_seed(&caller).unwrap();
+    let seed = host.journal.relay_seed(&caller, &|| false).unwrap();
     let mut sibling = host.run.record.clone();
     sibling.context = caller.derived_child(&["sibling"]);
     // Opened after the seed was taken.
@@ -671,29 +671,36 @@ fn a_later_launch_reclaims_abandoned_copies_but_not_live_ones() {
         .unwrap();
     let mut worker = std::process::Command::new("sleep")
         .arg("60")
-        .env(CONTEXT_FILE_ENV, live.join("0a1b.json"))
+        .env(CONTEXT_FILE_ENV, live.join("trace.json"))
         .spawn()
         .unwrap();
+    // A UUID-shaped sibling with a plausible journal still does not belong
+    // to the relay. A real abandoned relay can also contain other files.
+    let sibling = root.join("a".repeat(32));
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(sibling.join("trace.jsonl"), "unrelated").unwrap();
+    let extra = abandoned[0].join("keep/other.jsonl");
+    std::fs::create_dir(extra.parent().unwrap()).unwrap();
+    std::fs::write(&extra, "keep").unwrap();
     // A first sight only marks: the launch may be about to be read back.
-    launch_one().drain("c", &|| false, None);
-    let after_first = copies();
+    launch_one().drain("c", &|| false);
+    assert!(!sibling.join(".loom-relay").exists());
+    assert!(!live.join(".loom-relay/idle").exists());
     // Age the marks, then a healthy launch reclaims.
-    for dir in &after_first {
-        let mark = dir.join(".idle");
-        if mark.exists() {
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
-            std::fs::File::options()
-                .write(true)
-                .open(mark)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
-        }
+    for dir in &abandoned {
+        assert!(dir.join("trace.jsonl").is_file());
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::open(dir.join(".loom-relay/idle"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
     }
-    launch_one().drain("c", &|| false, None);
-    let left = copies();
+    launch_one().drain("c", &|| false);
     worker.kill().unwrap();
     worker.wait().unwrap();
-    assert_eq!(after_first.len(), 4, "{after_first:?}");
-    assert_eq!(left, vec![live]);
+    assert!(live.join("trace.jsonl").is_file());
+    assert_eq!(std::fs::read_to_string(sibling.join("trace.jsonl")).unwrap(), "unrelated");
+    assert_eq!(std::fs::read_to_string(extra).unwrap(), "keep");
+    assert!(!abandoned[0].join("trace.jsonl").exists());
+    assert!(abandoned[1..].iter().all(|dir| !dir.exists()));
 }

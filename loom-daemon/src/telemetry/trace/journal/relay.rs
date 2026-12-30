@@ -55,13 +55,21 @@ impl Seed {
 impl Journal {
     /// The [`Seed`] for a launch whose writers parent on `caller`. A journal
     /// that does not exist is not created.
-    pub fn relay_seed(&self, caller: &TraceContext) -> Result<Seed> {
+    pub fn relay_seed(&self, caller: &TraceContext, cancelled: &dyn Fn() -> bool) -> Result<Seed> {
         let mut seed = Seed::empty(caller.clone());
-        if !self.path.exists() {
-            return Ok(seed);
-        }
-        let mut file = self.lock()?;
-        let entries = Self::entries(&mut file)?;
+        // Take a snapshot of complete records. A seed has nothing to append:
+        // creating the journal or repairing and syncing its tail would hold
+        // the launch and other writers behind a durability barrier.
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(seed),
+            Err(error) => return Err(error.into()),
+        };
+        Self::try_lock_for(|| file.try_lock_shared(), "trace journal busy", cancelled)?;
+        anyhow::ensure!(Self::is_at_path(&file, &self.path), "trace journal retired during seed");
+        anyhow::ensure!(file.metadata()?.len() <= MAX_JOURNAL_BYTES, "trace journal full");
+        let (entries, _) = Self::read_entries(&mut file)?;
+        drop(file);
         let records: BTreeMap<String, SpanRecord> = entries
             .iter()
             .filter_map(|entry| match entry {

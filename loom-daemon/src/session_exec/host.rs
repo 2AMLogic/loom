@@ -803,7 +803,7 @@ fn run_supervised(
                 .and_then(Result::ok)
                 .flatten();
             if outcome.is_none() {
-                relay.drain(&args.container, &cancelled, None);
+                relay.drain(&args.container, &cancelled);
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.
                 std::thread::sleep(Duration::from_millis(LEASE_MS) + GRACE);
@@ -824,22 +824,7 @@ fn run_supervised(
                 (Some(stdout), Some(id)) => stdout.finish(id, code, cancelled),
                 _ => Ok(code),
             };
-            // Step dispatch supplies its actual reaper deadline. Leave time
-            // for this host and the launcher to return the acknowledged result.
-            let drain_cutoff = std::env::var(crate::launch_env::STEP_DEADLINE_UTC_ENV)
-                .ok()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-                .map(|deadline| {
-                    let remaining = deadline
-                        .signed_duration_since(chrono::Utc::now())
-                        .to_std()
-                        .unwrap_or_default();
-                    Instant::now()
-                        + remaining
-                            .saturating_sub(Duration::from_secs(1))
-                            .min(super::journal_relay::DRAIN_DEADLINE)
-                });
-            relay.drain(&args.container, &cancelled, drain_cutoff);
+            relay.drain(&args.container, &cancelled);
             return delivered;
         }
         if stopping.is_none() && cancelled() {

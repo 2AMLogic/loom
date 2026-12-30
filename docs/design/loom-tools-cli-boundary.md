@@ -1687,7 +1687,9 @@ therefore owns the one role attempt with existing seat binaries. The relay is
 
 - **Seed.** Before the exec the copy gets the ancestor chain from the caller's
   span to its open `loom.role_attempt` (ids, names, start times; no attribute),
-  so the in-container writers need no change.
+  so the in-container writers need no change. The host reads complete records
+  under a shared lock. If the read exceeds 250 ms or its step budget, the
+  worker starts with an empty seed and can still record completed spans.
 - **Absorb.** After the exec the host folds the copy's `loom.output.*` values
   into the original attempt if it is still open. It appends the spans the
   container completed under the same host journal lock and size cap.
@@ -1696,6 +1698,9 @@ Other containers with a writable same-path bind write directly to the host
 journal. The Codex transport publishes the acknowledged worker's complete
 reply before collecting either journal. A failed relay is named on stderr
 after the reply and preserves the worker status. When a step has a deadline,
-collection stops early enough for the launcher to return the worker status.
+collection gives the pick journal first use of the remaining time and
+reserves time for the launcher to return the worker status. Later launches
+can reclaim an idle copy identified by its launch directory, ownership
+marker and journal filename. They remove the directory once it is empty.
 A span still open when the container exec exits cannot be collected, and
 SIGKILL prevents the drain.

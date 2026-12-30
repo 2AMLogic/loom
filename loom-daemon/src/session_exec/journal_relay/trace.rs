@@ -15,12 +15,13 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::{
-    effective, exec, plain_name, reaches_host_file, repoint, write_host, Answer, PREPARE_DEADLINE,
+    effective, exec, host_io, plain_name, reaches_host_file, relay_budget, repoint, Answer,
+    PREPARE_DEADLINE,
 };
 use crate::telemetry::trace::journal::relay::Seed;
 use crate::telemetry::trace::journal::{Journal, MAX_JOURNAL_BYTES};
@@ -37,6 +38,9 @@ pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: trace journal not r
 /// `$0` of the two relay scripts.
 const ARG0: &str = "loom-trace-journal";
 
+/// Limit the time spent reading the host journal before launching the worker.
+const HOST_SEED_WAIT: Duration = Duration::from_millis(250);
+
 /// How long abandoned copies are told from live ones: see [`SEED_SCRIPT`].
 /// The argument of `find -mmin`, far above [`super::DRAIN_DEADLINE`].
 const IDLE_MINUTES: &str = "+1";
@@ -50,17 +54,35 @@ const IDLE_MINUTES: &str = "+1";
 /// environment belongs to a running launch. One that none names may be a
 /// launch about to start or about to be read back, so it is only marked
 /// idle, and removed by a later pass that finds the mark old.
-const SEED_SCRIPT: &str = r#"mkdir -p -- "$1" && printf %s "$3" > "$1/$2"
-status=$?
-for dir in "${1%/*}"/*/; do
-  dir=${dir%/}
-  [ -d "$dir" ] && [ "$dir" != "$1" ] || continue
-  if grep -qsaF -- "$dir/" /proc/[0-9]*/environ; then rm -f -- "$dir/.idle"
-  elif [ ! -e "$dir/.idle" ]; then : > "$dir/.idle"
-  elif [ -n "$(find "$dir/.idle" -mmin "$4")" ]; then rm -rf -- "$dir"
+const SEED_SCRIPT: &str = r#"umask 077
+[ ! -L "${1%/*}" ] && mkdir -p -- "${1%/*}" && mkdir -- "$1" && mkdir -- "$1/.loom-relay" &&
+  printf %s "$3" > "$1/$2" || exit 1
+for dir in "${1%/*}"/*; do
+  id=${dir##*/}
+  case "$id" in *[!0-9a-f]*) continue ;; esac
+  [ "${#id}" -eq 32 ] && [ "$dir" != "$1" ] && [ ! -L "$dir" ] &&
+    [ -d "$dir/.loom-relay" ] && [ ! -L "$dir/.loom-relay" ] &&
+    [ -f "$dir/$2" ] && [ ! -L "$dir/$2" ] || continue
+  idle=$dir/.loom-relay/idle
+  if grep -qsaF -- "$dir/" /proc/[0-9]*/environ; then
+    rmdir -- "$idle"
+  elif [ ! -e "$idle" ]; then
+    mkdir -- "$idle"
+  elif [ -d "$idle" ] && [ ! -L "$idle" ] && [ -n "$(find "$idle" -maxdepth 0 -mmin "$4")" ]; then
+    rmdir -- "$idle" && rm -- "$dir/$2" && rmdir -- "$dir/.loom-relay" "$dir"
   fi
 done 2>/dev/null
-exit "$status""#;
+exit 0"#;
+
+/// Read only the regular journal from a directory the relay marked at seed
+/// time. Both ordinary and abandoned cleanup remove directories only if empty.
+const READ_BACK_SCRIPT: &str = r#"dir=${1%/*}
+[ ! -L "${dir%/*}" ] && [ ! -L "$dir" ] && [ ! -L "$dir/.loom-relay" ] && [ ! -L "$1" ] || exit 1
+[ -f "$1" ] || exit 0
+[ -d "$dir/.loom-relay" ] && head -c "$2" -- "$1" && rm -- "$1" || exit 1
+rmdir -- "$dir/.loom-relay/idle" 2>/dev/null
+rmdir -- "$dir/.loom-relay" "$dir" 2>/dev/null
+exit 0"#;
 
 /// One launch's trace journal: the host's context file, the container's copy
 /// of it, and what that copy starts from.
@@ -115,19 +137,26 @@ impl TraceRelay {
         if file_name(&host)? != name || (!redispatches_worker && reaches_host_file(state, &host)) {
             return None;
         }
+        // A fixed basename lets each later launch recognize the journal it
+        // can reclaim inside a relay-owned directory.
         let in_container = Path::new(CONTAINER_DIR)
             .join(uuid::Uuid::new_v4().simple().to_string())
-            .join(&name);
+            .join("trace.json");
         repoint(args, CONTEXT_FILE_ENV, &in_container.display().to_string());
-        let seed = Journal::for_context(&host)
-            .relay_seed(&caller)
-            .unwrap_or_else(|error| {
-                eprintln!(
-                    "session-exec: trace journal not read ({error:#}); forge outputs inside this \
+        let journal = Journal::for_context(&host);
+        let seed_parent = caller.clone();
+        let cutoff = Instant::now() + relay_budget(HOST_SEED_WAIT);
+        let seed = host_io(&|| Instant::now() >= cutoff, move |stopped| {
+            journal.relay_seed(&seed_parent, stopped)
+        })
+        .unwrap_or_else(|| Err(anyhow::anyhow!("host journal read did not finish")))
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "session-exec: trace journal not read ({error:#}); forge outputs inside this \
                      run are not recorded"
-                );
-                Seed::empty(caller)
-            });
+            );
+            Seed::empty(caller)
+        });
         Some(Self {
             host,
             in_container,
@@ -156,9 +185,8 @@ impl TraceRelay {
             Answer::Failed { why, stdout } => (stdout, Some(why)),
         };
         let (host, seed) = (self.host.clone(), Arc::clone(&self.seed));
-        let skip = cancelled();
-        let written = write_host(cancelled, move |abandoned| {
-            Journal::for_context(&host).absorb_relayed(&seed, &stdout, &|| skip || abandoned())
+        let written = host_io(cancelled, move |stopped| {
+            Journal::for_context(&host).absorb_relayed(&seed, &stdout, stopped)
         });
         match written {
             Some(Ok(_)) => {}
@@ -202,12 +230,10 @@ impl TraceRelay {
             container.into(),
             "/bin/sh".into(),
             "-c".into(),
-            format!(
-                "if [ -f \"$1\" ]; then head -c {cap} -- \"$1\" && \
-                 rm -f -- \"$1\" \"${{1%/*}}/.idle\" && {{ rmdir -- \"${{1%/*}}\" 2>/dev/null || :; }}; fi"
-            ),
+            READ_BACK_SCRIPT.into(),
             ARG0.into(),
             self.journal_copy().display().to_string(),
+            cap.to_string(),
         ]
     }
 }
