@@ -388,6 +388,47 @@ fn rules_that_cannot_be_checked_deny_every_command() {
     }
 }
 
+/// No command text means no rule can match: such an event keeps the verdict it
+/// has without the rule. An event that cannot be read is still denied.
+#[test]
+fn an_event_without_a_command_is_not_a_broken_rule() {
+    let host = Host::new();
+    let plain = host.repo("plain", &json!({}));
+    let ruled = host.repo("ruled", &rule_config());
+    let raw = |repo: &Path, engine: Engine, event: &str| {
+        let out = run(host.command("guard-destructive.sh", repo, engine), event);
+        assert!(out.status.success(), "{engine:?} {event}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let commandless = [
+        json!({"tool_name": "Bash", "tool_input": {"command": null}}),
+        json!({"tool_name": "Bash", "tool_input": {}}),
+        json!({"tool_name": "Bash"}),
+        json!({"tool_name": "BashOutput", "tool_input": {"bash_id": "bg1"}}),
+    ];
+    for engine in ENGINES {
+        for mut event in commandless.clone() {
+            event["cwd"] = json!(plain.to_str().unwrap());
+            let baseline = raw(&plain, engine, &event.to_string());
+            event["cwd"] = json!(ruled.to_str().unwrap());
+            let with_rule = raw(&ruled, engine, &event.to_string());
+            assert_eq!(with_rule, baseline, "{engine:?} {event}");
+        }
+    }
+    let unreadable = [
+        "",
+        "not json",
+        "[]",
+        "{} {}",
+        r#"{"tool_input": "git status"}"#,
+        r#"{"tool_input": {"command": ["git", "status"]}}"#,
+    ];
+    for event in unreadable {
+        let stdout = raw(&ruled, Engine::Rust, event);
+        assert!(stdout.contains("could not be read and matched"), "{event:?}: {stdout}");
+    }
+}
+
 /// A directory to put first on `PATH`, holding one stand-in program.
 fn shadow_program(host: &Host, dir: &str, name: &str, body: &str) -> std::ffi::OsString {
     let dir = host.base.join(dir);

@@ -199,12 +199,16 @@ _local_deny_load() {
 # Prints "allow", or "deny <index>" for the first rule that matches the command
 # on stdin's hook event; prints nothing when it cannot tell. Each line of the
 # command is matched on its own, after backslash-newline continuations are
-# joined. grep -E without backreferences does not backtrack.
+# joined. grep -E without backreferences does not backtrack. An event object
+# with no tool_input.command (absent or null) has no text for a rule to match,
+# so it is allowed; an event that cannot be read is not the same thing.
 _local_deny_match() {
     local command pattern i=0 rc
-    command="$(printf '%s' "$INPUT" | jq -rs 'select(length == 1) | .[0].tool_input.command
-        | strings | split("\\\n") | join("") | "x" + .' 2>/dev/null)" || return 0
+    command="$(printf '%s' "$INPUT" | jq -rs 'select(length == 1) | .[0] | objects
+        | .tool_input.command
+        | if . == null then "-" else strings | split("\\\n") | join("") | "x" + . end' 2>/dev/null)" || return 0
     [[ -n "$command" ]] || return 0
+    [[ "$command" != "-" ]] || { echo allow; return 0; }
     command="${command#x}"
     while IFS= read -r pattern; do
         rc=0
