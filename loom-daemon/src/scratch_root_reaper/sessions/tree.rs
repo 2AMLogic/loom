@@ -12,7 +12,9 @@ use rustix::fd::{AsFd, BorrowedFd};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 
 use super::super::mount_boundary::{mount_id_at, remove_open_directory, OPEN_DIR};
-use crate::session_scratch::{read_marker_session, restore_quarantined, MARKER, QUARANTINE_PREFIX};
+use crate::session_scratch::{
+    read_marker_session, try_restore_quarantined, MARKER, QUARANTINE_PREFIX,
+};
 
 pub(super) struct IdleTree {
     directory: Metadata,
@@ -80,7 +82,8 @@ impl IdleTree {
             Ok(unused)
         });
         if !matches!(removed, Ok(true)) {
-            restore_quarantined(&root.join(id))?;
+            // A busy directory is being restored by its returning session.
+            try_restore_quarantined(&root.join(id))?;
         }
         removed
     }
@@ -104,7 +107,11 @@ impl IdleTree {
         {
             return Err(io::Error::other("session directory changed during scan"));
         }
-        rename_noreplace(parent, id, held)
+        // The allocator holds this while it decides what `id` names.
+        parent.try_lock().map_err(io::Error::from)?;
+        let renamed = rename_noreplace(parent, id, held);
+        parent.unlock()?;
+        renamed
     }
 
     fn unlink(
@@ -137,7 +144,7 @@ impl IdleTree {
             return Err(io::Error::other("session directory was restored during scan"));
         }
         let current = dir.metadata()?;
-        // The rename itself moved ctime.
+        // The rename itself moved this directory's ctime.
         let identity = |m: &Metadata| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec());
         if identity(&current) != identity(&self.directory)
             || complete_idle_size(&dir, mount, cutoff) != Some(self.bytes)
@@ -156,7 +163,8 @@ fn complete_idle_size(dir: &File, mount: u64, cutoff: i64) -> Option<u64> {
     })
 }
 
-/// None includes a recent write, nested mount, exhausted directory budget,
+/// None includes a recent write or inode change (a timestamp-preserving copy
+/// leaves only ctime behind), nested mount, exhausted directory budget,
 /// and every I/O error. Only a complete idle tree supplies a byte count.
 fn idle_bytes(
     dir: BorrowedFd<'_>,
@@ -181,7 +189,8 @@ fn idle_bytes(
             return None;
         }
         let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        if stat.st_mtime >= cutoff {
+        // Not asked of `dir` itself: the quarantine rename changes its ctime.
+        if stat.st_mtime >= cutoff || stat.st_ctime >= cutoff {
             return None;
         }
         let size = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
@@ -213,7 +222,7 @@ mod tests {
         tree.quarantine(&parent, id, &held, mount, i64::MAX)
             .unwrap();
         let dir = marked_directory(&parent, &held, id, mount).unwrap();
-        restore_quarantined(&issued).unwrap();
+        assert!(try_restore_quarantined(&issued).unwrap().is_none());
         assert!(tree
             .unlink_opened(&parent, dir, &held, mount, i64::MAX)
             .is_err());

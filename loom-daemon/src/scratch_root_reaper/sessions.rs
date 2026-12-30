@@ -12,7 +12,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rustix::fs::{self, Mode};
 use serde_json::Value;
 
@@ -34,8 +34,10 @@ struct Policy {
 }
 
 /// One physical scratch directory: every path the workspaces configure for it
-/// (bind mounts keep distinct canonical names) and their merged policy.
+/// (bind mounts keep distinct canonical names), who configures it, and their
+/// merged policy.
 struct SharedRoot {
+    workspaces: BTreeSet<PathBuf>,
     paths: BTreeSet<PathBuf>,
     policy: Policy,
 }
@@ -99,6 +101,7 @@ fn policies(
         policies
             .entry(identity(&root)?)
             .and_modify(|shared| {
+                shared.workspaces.insert(ws.clone());
                 shared.paths.insert(root.clone());
                 shared.policy.enabled &= policy.enabled;
                 shared.policy.dry_run |= policy.dry_run;
@@ -106,6 +109,7 @@ fn policies(
                 shared.policy.interval_secs = shared.policy.interval_secs.max(policy.interval_secs);
             })
             .or_insert_with(|| SharedRoot {
+                workspaces: BTreeSet::from([ws.clone()]),
                 paths: BTreeSet::from([root.clone()]),
                 policy,
             });
@@ -163,14 +167,16 @@ fn daemon_holds_session(workspaces: &[PathBuf], id: &str) -> Result<bool> {
 }
 
 pub(super) fn run_for(workspace: &Path, bus: &EventBus) -> Result<()> {
-    run_with(workspace, bus, &process_activity::directory_in_use)
+    run_with(workspace, bus, Utc::now(), &process_activity::directory_in_use)
 }
 
 fn run_with(
     workspace: &Path,
     bus: &EventBus,
+    now: DateTime<Utc>,
     directory_in_use: &dyn Fn(&Path) -> Option<bool>,
 ) -> Result<()> {
+    let trigger = workspace.canonicalize()?;
     let workspaces = WorkspaceRegistry::load_default()?
         .effective_roots(workspace)
         .into_iter()
@@ -184,12 +190,14 @@ fn run_with(
     if !roll_clear(&manifest) {
         return Ok(());
     }
-    let now = Utc::now();
     for (identity, shared) in &roots {
         let (Some(key), policy) = (shared.paths.first(), shared.policy) else {
             continue;
         };
-        if !policy.enabled
+        // The tick was admitted by the triggering workspace's reaper switches,
+        // which say nothing about a root only other workspaces configure.
+        if !shared.workspaces.contains(&trigger)
+            || !policy.enabled
             || COOLDOWN
                 .active_since_secs(key, now, policy.interval_secs)
                 .is_some()
@@ -277,7 +285,10 @@ fn sweep(
             .and_then(|n| n.strip_prefix(session_scratch::QUARANTINE_PREFIX))
             .filter(|id| session_scratch::plausible_session_id(id))
         {
-            session_scratch::restore_quarantined(&root.join(id))?;
+            // A busy or unreadable entry is deferred; the others still run.
+            if let Err(err) = session_scratch::try_restore_quarantined(&root.join(id)) {
+                log::warn!("session scratch recovery of {id} deferred: {err}");
+            }
             return Ok(());
         }
         let Some(id) = name

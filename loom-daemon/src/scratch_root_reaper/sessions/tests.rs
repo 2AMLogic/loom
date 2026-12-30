@@ -29,6 +29,16 @@ fn age_allocation(child: &Path) {
     }
 }
 
+/// ctime cannot be backdated, so let everything written so far fall behind a
+/// cutoff that later writes will reach.
+fn settle() -> i64 {
+    std::thread::sleep(Duration::from_millis(1100));
+    let cutoff = Utc::now().timestamp();
+    // File times come from a coarser clock that may trail this one.
+    std::thread::sleep(Duration::from_millis(20));
+    cutoff
+}
+
 #[test]
 fn recheck_preserves_reallocated_or_newly_written_tree() {
     let tmp = tempfile::tempdir().unwrap();
@@ -37,10 +47,10 @@ fn recheck_preserves_reallocated_or_newly_written_tree() {
     let child = allocate(&root, id);
     let parent = File::open(&root).unwrap();
     let mount = mount_boundary::mount_id(&root).unwrap();
-    let cutoff = Utc::now().timestamp() - IDLE_WINDOW_SECS;
-    let inspect = || tree::IdleTree::inspect(&parent, id, mount, cutoff).unwrap();
+    let inspect = |cutoff| tree::IdleTree::inspect(&parent, id, mount, cutoff).unwrap();
     age_allocation(&child);
-    let idle = inspect();
+    let cutoff = settle();
+    let idle = inspect(cutoff);
     let lock = File::open(root.join(id)).unwrap();
     lock.lock().unwrap();
     assert!(idle
@@ -54,7 +64,8 @@ fn recheck_preserves_reallocated_or_newly_written_tree() {
     assert!(tree::IdleTree::inspect(&parent, id, mount, cutoff).is_none());
 
     age_allocation(&child);
-    let idle = inspect();
+    let cutoff = settle();
+    let idle = inspect(cutoff);
     std::fs::write(child.join("artifact"), b"new work").unwrap();
     assert!(idle
         .remove(&root, &parent, id, mount, cutoff, &mut |_| Ok(true))
@@ -276,7 +287,7 @@ fn shared_and_configured_roots_get_distinct_policies_and_one_pass_each() {
     let bus = EventBus::new();
     let mut events = bus.subscribe([EVENT_TOPIC]);
     for ws in &workspaces {
-        run_with(ws, &bus, &|_| Some(false)).unwrap();
+        run_with(ws, &bus, Utc::now() + chrono::Duration::hours(48), &|_| Some(false)).unwrap();
     }
     let mut reports = BTreeMap::new();
     while let Ok(Event::Generic { payload, .. }) = events.try_recv() {
@@ -438,7 +449,9 @@ fn recovery_and_removal_require_the_directory_the_evidence_names() {
         if let Some(marker) = marker {
             std::fs::write(held.join(session_scratch::MARKER), marker).unwrap();
         }
-        session_scratch::restore_quarantined(&root.join(id)).unwrap();
+        assert!(session_scratch::try_restore_quarantined(&root.join(id))
+            .unwrap()
+            .is_none());
         assert!(held.is_dir(), "{id}");
         assert!(!root.join(id).exists(), "{id}");
     }
@@ -484,4 +497,127 @@ fn a_host_root_keeps_the_preview_of_a_peer_with_a_malformed_root() {
     let roots =
         policies(&workspaces, Some(&home), Some(root.as_os_str()), &directory_identity).unwrap();
     assert!(roots[&directory_identity(&root).unwrap()].policy.dry_run);
+}
+
+#[test]
+fn an_allocation_spanning_the_rename_keeps_the_issued_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scratch");
+    let id = "returning-session";
+    let child = allocate(&root, id);
+    std::fs::write(child.join("artifact"), b"keep").unwrap();
+    let parent = File::open(&root).unwrap();
+    let mount = mount_boundary::mount_id(&root).unwrap();
+    let tree = tree::IdleTree::inspect(&parent, id, mount, i64::MAX).unwrap();
+
+    // While an allocation is deciding what the name refers to, no rename.
+    let names = File::open(&root).unwrap();
+    names.lock().unwrap();
+    assert!(tree
+        .remove(&root, &parent, id, mount, i64::MAX, &mut |_| Ok(true))
+        .is_err());
+    assert_eq!(std::fs::read(child.join("artifact")).unwrap(), b"keep");
+
+    // And the allocation waits for a rename in progress, then undoes it.
+    let held = root.join(format!("{}{id}", session_scratch::QUARANTINE_PREFIX));
+    std::thread::scope(|scope| {
+        let returning = scope.spawn(|| allocate(&root, id));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!returning.is_finished());
+        std::fs::rename(root.join(id), &held).unwrap();
+        names.unlock().unwrap();
+        assert_eq!(returning.join().unwrap(), child);
+    });
+    assert_eq!(std::fs::read(child.join("artifact")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_timestamp_preserving_update_is_not_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scratch");
+    let id = "returning-session";
+    let child = allocate(&root, id);
+    std::fs::create_dir(child.join("nested")).unwrap();
+    let artifact = child.join("nested/artifact");
+    std::fs::write(&artifact, b"old").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+    let backdate = |path: &Path| File::open(path).unwrap().set_modified(old).unwrap();
+    backdate(&artifact);
+    backdate(&child.join("nested"));
+    age_allocation(&child);
+    let cutoff = settle();
+    let parent = File::open(&root).unwrap();
+    let mount = mount_boundary::mount_id(&root).unwrap();
+    assert!(tree::IdleTree::inspect(&parent, id, mount, cutoff).is_some());
+    std::fs::write(&artifact, b"new").unwrap();
+    backdate(&artifact);
+    assert!(tree::IdleTree::inspect(&parent, id, mount, cutoff).is_none());
+}
+
+#[test]
+#[serial]
+fn a_tick_leaves_roots_that_only_other_workspaces_configure() {
+    use crate::workspace_registry::REGISTRY_PATH_ENV;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let registry_file = home.join("workspaces.json");
+    let _env = EnvGuard::clear(&[
+        session_scratch::ROOT_ENV,
+        scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV,
+        scratch_reclaim::SCRATCH_RECLAIM_DRY_RUN_ENV,
+    ])
+    .and_set("HOME", Some(home.as_os_str()))
+    .and_set(crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV, Some(home.as_os_str()))
+    .and_set(REGISTRY_PATH_ENV, Some(registry_file.as_os_str()))
+    .and_set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, Some(OsStr::new("")));
+    let mut registry = WorkspaceRegistry::default();
+    let [a, b] = [("a", true), ("b", false)].map(|(name, triggers)| {
+        let (ws, root) = (home.join(name), home.join(format!("scratch-{name}")));
+        std::fs::create_dir_all(ws.join(".loom")).unwrap();
+        let config = json!({"guards":{"scratchRoot":root}, "autonomous":{"worktreeReaper":{
+            "enabled":triggers, "eagerReclaim":{"enabled":triggers},
+            "scratchReclaim":{"dryRun":false}}}});
+        std::fs::write(ws.join(".loom/config.json"), config.to_string()).unwrap();
+        allocate(&root, "dead-session");
+        (ws, root)
+    });
+    for (ws, _) in [&a, &b] {
+        registry.add(ws, None).unwrap();
+    }
+    registry.save(&registry_file).unwrap();
+    let later = Utc::now() + chrono::Duration::hours(48);
+    run_with(&a.0, &EventBus::new(), later, &|_| Some(false)).unwrap();
+    assert!(!a.1.join("dead-session").exists());
+    assert!(b.1.join("dead-session").is_dir());
+}
+
+#[test]
+fn incompatible_and_busy_quarantine_entries_do_not_stop_the_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scratch");
+    let held = |id: &str| root.join(format!("{}{id}", session_scratch::QUARANTINE_PREFIX));
+    let dead = allocate(&root, "dead-session");
+    // A regular file under a live name's quarantine name.
+    std::fs::write(held("reused-session"), b"unrelated").unwrap();
+    allocate(&root, "reused-session");
+    allocate(&root, "reused-session");
+    // A quarantined tree whose lock someone else holds.
+    allocate(&root, "busy-session");
+    std::fs::rename(root.join("busy-session"), held("busy-session")).unwrap();
+    let busy = File::open(held("busy-session")).unwrap();
+    busy.lock().unwrap();
+    sweep(
+        directory_identity(&root).unwrap(),
+        std::slice::from_ref(&root),
+        live_policy(),
+        Utc::now().timestamp() + 48 * 3600,
+        &[],
+        &tmp.path().join("roll-manifest"),
+        &|_| Some(false),
+        &EventBus::new(),
+    )
+    .unwrap();
+    assert!(!dead.exists());
+    assert!(held("busy-session").is_dir());
+    assert_eq!(std::fs::read(held("reused-session")).unwrap(), b"unrelated");
 }

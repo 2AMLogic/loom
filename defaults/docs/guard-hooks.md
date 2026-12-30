@@ -2256,7 +2256,9 @@ allocate space (#16718) and the guard checks the hook's stdin at `rm` time.
 passes, the host daemon discovers marked session directories itself. It skips
 sessions of live issue and PR claims, including a surviving process group (a
 live claim that names no session holds every directory), and defers during roll pause and recovery. The entire
-tree must be older than both 24 hours and `scratchReclaim.maxAgeHours`. This
+tree must be older than both 24 hours and `scratchReclaim.maxAgeHours`, judged
+by mtime and, below the session directory, by ctime (which a
+timestamp-preserving copy cannot hold back). This
 idle window also protects recent work by interactive sessions outside the
 daemon registry. A host process reference, an inconclusive process scan, a
 mount boundary or an incomplete tree walk preserves the directory. Symlinks
@@ -2267,10 +2269,14 @@ seen and none can arrive through the old path. A veto restores the name, and so
 does `scratch dir` when the session asks for its directory again. Only a
 `.reaping-` directory whose marker names that session is restored, and removal
 rechecks under the directory lock that it still has the quarantine name.
+`scratch dir` and the rename share a lock on the scratch root, so an allocation
+cannot put a replacement in the place of a tree being moved. A busy `.reaping-`
+directory, or any other entry under such a name, does not stop the pass.
 
 The default is **preview**. Set
 `autonomous.worktreeReaper.scratchReclaim.dryRun` to `false` to enable
-removal. Each distinct scratch root shares one cooldown across registered
+removal. A tick handles only the roots its own workspace configures, so a
+workspace with both reapers disabled keeps a root nobody else shares. Each distinct scratch root shares one cooldown across registered
 workspaces. Paths naming one directory (bind mounts) are one root. A root that is
 no longer the directory its policy was read for waits for the next pass. A workspace
 whose config cannot be read stops the whole pass. A workspace with reclaim

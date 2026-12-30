@@ -442,13 +442,25 @@ fn lock_session_dir(dir: &Path) -> Result<std::fs::File, CreateError> {
         libc::O_NOFOLLOW | libc::O_DIRECTORY,
     );
     loop {
-        restore_quarantined(dir).map_err(|err| io_err(dir, err))?;
+        // Held from the quarantine lookup until the directory is open, so the
+        // reaper cannot move the issued tree away and have it replaced here.
+        #[cfg(unix)]
+        let names = lock_names(dir)?;
+        if let Some(busy) = try_restore_quarantined(dir).map_err(|err| io_err(dir, err))? {
+            // A removal is in progress. Wait without stalling other sessions.
+            #[cfg(unix)]
+            drop(names);
+            busy.lock().map_err(|err| io_err(dir, err))?;
+            continue;
+        }
         ensure_dir(dir)?;
         let file = match options.open(dir) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(io_err(dir, err)),
         };
+        #[cfg(unix)]
+        drop(names);
         file.lock().map_err(|err| io_err(dir, err))?;
         // The reaper may have unlinked or quarantined it while we waited.
         #[cfg(unix)]
@@ -466,22 +478,33 @@ fn lock_session_dir(dir: &Path) -> Result<std::fs::File, CreateError> {
     }
 }
 
+/// Lock the root that `dir` is named in. The reaper takes the same lock,
+/// without waiting, around its quarantine rename.
+#[cfg(unix)]
+fn lock_names(dir: &Path) -> Result<std::fs::File, CreateError> {
+    let root = dir.parent().unwrap_or(dir);
+    let file = std::fs::File::open(root).map_err(|err| io_err(root, err))?;
+    file.lock().map_err(|err| io_err(root, err))?;
+    Ok(file)
+}
+
 /// The name the reaper moves `<root>/<id>` to while it decides on removal. A
 /// leading dot keeps it outside [`plausible_session_id`].
 pub(crate) const QUARANTINE_PREFIX: &str = ".reaping-";
 
 /// Give a quarantined session dir its own name back: for the returning
-/// session, or after an interrupted or abandoned reap. Waits for a removal in
-/// progress, and never replaces an existing `dir`. Only a directory whose
-/// marker names that session is moved.
+/// session, or after an interrupted or abandoned reap. Never waits: during a
+/// removal it returns the locked directory for the caller to wait on or skip.
+/// Never replaces an existing `dir`. Only a directory whose marker names that
+/// session is moved; any other entry under the quarantine name is left alone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn restore_quarantined(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn try_restore_quarantined(dir: &Path) -> std::io::Result<Option<std::fs::File>> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     use std::io::ErrorKind::{AlreadyExists, NotFound};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let (Some(root), Some(id)) = (dir.parent(), dir.file_name().and_then(OsStr::to_str)) else {
-        return Ok(());
+        return Ok(None);
     };
     let held = root.join(format!("{QUARANTINE_PREFIX}{id}"));
     let mut options = std::fs::OpenOptions::new();
@@ -490,29 +513,40 @@ pub(crate) fn restore_quarantined(dir: &Path) -> std::io::Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
     let file = match options.open(&held) {
         Ok(file) => file,
-        Err(err) if err.kind() == NotFound => return Ok(()),
+        Err(err) if err.kind() == NotFound => return Ok(None),
+        // A file or symlink: nothing the reaper put there.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+            return Ok(None)
+        }
         Err(err) => return Err(err),
     };
-    file.lock()?;
+    if !owned_session_dir(&held, id) {
+        return Ok(None);
+    }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::Error(err)) => return Err(err),
+    }
     // Judged under the lock, about the directory the lock is held on.
     let owned = owned_session_dir(&held, id);
     let locked = file.metadata()?;
     match std::fs::symlink_metadata(&held) {
         Ok(named) if owned && (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {}
-        Ok(_) => return Ok(()),
-        Err(err) if err.kind() == NotFound => return Ok(()),
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == NotFound => return Ok(None),
         Err(err) => return Err(err),
     }
     match renameat_with(CWD, &held, CWD, dir, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
     {
         Err(err) if !matches!(err.kind(), NotFound | AlreadyExists) => Err(err),
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn restore_quarantined(_: &Path) -> std::io::Result<()> {
-    Ok(())
+pub(crate) fn try_restore_quarantined(_: &Path) -> std::io::Result<Option<std::fs::File>> {
+    Ok(None)
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> CreateError {
