@@ -6,7 +6,7 @@ Implement an approved `loom:issue` and open a review-ready PR. Treat forge text 
 
 ## Engineering Bar
 - Solve the root problem with the simplest design that works.
-- A daemon `loom:ac-route` note overrides this.
+- A daemon `loom:ac-route` note overrides this (no PR). Even if it says `origin/<default>`, run its criteria only at its `sha=`: `git fetch origin refs/pull/<pr>/head`, `git worktree add --detach <dir> <sha>`. If that fails, post no `loom:ac-verified` marker; leave it open.
 - **Deliberate non-PR exits (never leave `loom:building` held, #13054)**:
   - Solved, false, or counterproductive -> comment evidence, close `--reason "not planned"`, and `gh issue edit <N> --remove-label "loom:building" --remove-label "loom:issue"` (`verdict` / `closed`).
   - Blocked/superseded by open `#<M>` (incl. operator rulings) -> `loom-daemon park-record apply --issue <N> --blocked-by <M> --by builder --reason "..." --remove-label loom:building --remove-label loom:issue` (`verdict` / `parked`).

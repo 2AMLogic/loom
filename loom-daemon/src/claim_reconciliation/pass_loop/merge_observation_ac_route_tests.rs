@@ -406,3 +406,20 @@ fn a_notice_alone_never_verifies_the_criterion_it_quotes() {
     let criterion = format!("{BATCH}, ending with `{marker}`");
     assert_eq!(classify(&criterion, &criterion, HEAD), Some(11));
 }
+
+/// A notice posted before an upgrade is never rewritten, and still says to run
+/// at the branch tip. The role text its reader follows has to override that.
+#[test]
+fn the_builder_contracts_override_a_queued_notice_that_names_a_branch_tip() {
+    let minimal = include_str!("../../../../defaults/roles/minimal/builder.md");
+    let full = include_str!("../../../../defaults/.claude/commands/loom/builder-pr-checks.md");
+    for text in [
+        "Even if it says `origin/<default>`",
+        "run its criteria only at its `sha=`",
+        "git fetch origin refs/pull/<pr>/head",
+        "post no `loom:ac-verified` marker; leave it open",
+    ] {
+        assert!(minimal.contains(text), "{text}");
+    }
+    assert!(full.contains("These steps replace any checkout the\nnotice itself gives"));
+}

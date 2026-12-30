@@ -641,7 +641,9 @@ A named live criterion remains open until a trusted author posts the observation
 
 A daemon comment opening `<!-- loom:ac-route ... -->` means the PR merged and
 the quoted criteria are still unmet. Do not stop because the PR is merged, and
-do not rebuild it or open a PR for it.
+do not rebuild it or open a PR for it. These steps replace any checkout the
+notice itself gives: an older one says `origin/<default>`, which you must not
+use.
 
 1. Read the PR number and full merged PR head SHA from the route notice.
    Fetch the PR head with `git fetch origin refs/pull/<PR>/head`, which works
