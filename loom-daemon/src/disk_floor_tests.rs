@@ -219,6 +219,7 @@ fn only_an_engine_on_this_host_has_a_readable_data_root() {
         "ssh://user@builder",
         "unix:///home/u/.docker/desktop/docker.sock",
         "unix:///Users/u/.colima/default/docker.sock",
+        "unix:///run/user/1000/forwarded/docker.sock",
     ] {
         assert!(!endpoint_is_local(elsewhere), "{elsewhere}");
     }
@@ -279,13 +280,13 @@ fn pressure_removal_stays_on_the_measured_engine() {
     let _slots = crate::build_slot::test_support::BuildSlotEnvGuard::isolated();
     let dir = tempfile::tempdir().unwrap();
     let (calls, docker) = (dir.path().join("calls"), dir.path().join("docker"));
-    let write_docker = |endpoint: &str| {
+    let write_docker = |endpoint: &str, host: &str| {
         let script = format!(
             r#"#!/bin/sh
 echo "$@" >> '{calls}'
 case "$*" in
   "context inspect"*) echo '{endpoint}' ;;
-  *info*) echo '{root}' ;;
+  *info*) printf '%s\n%s\n' '{host}' '{root}' ;;
   *"image ls"*) echo sha256:aaa ;;
   *"image inspect"*) echo '[{{"Id":"sha256:aaa","RepoTags":["third/party:1"],"Created":"2020-01-01T00:00:00Z","Size":5}}]' ;;
 esac
@@ -307,11 +308,15 @@ esac
         crate::docker_image_clean::run_for(dir.path())
     };
 
-    write_docker("unix:///var/run/docker.sock");
+    let this_host = crate::watchdog::escalate::hostname();
+    // A remote engine forwarded onto the stock socket reports its own name.
+    write_docker("unix:///var/run/docker.sock", "another-host");
+    let forwarded = run();
+    write_docker("unix:///var/run/docker.sock", &this_host);
     let local = run();
     let local_calls = std::fs::read_to_string(&calls).unwrap();
     // The context moves to an engine whose storage cannot be measured.
-    write_docker("tcp://10.0.0.2:2376");
+    write_docker("tcp://10.0.0.2:2376", &this_host);
     let remote = run();
     let remote_calls = std::fs::read_to_string(&calls).unwrap();
 
@@ -324,10 +329,40 @@ esac
         }
     }
 
+    assert!(forwarded.removed.is_empty(), "{forwarded:?}");
     assert_eq!(local.removed.len(), 1, "{local_calls}");
     for call in local_calls.lines().filter(|c| !c.starts_with("context")) {
         assert!(call.starts_with("--host unix:///var/run/docker.sock "), "{call}");
     }
     assert!(remote.removed.is_empty(), "{remote_calls}");
     assert!(!remote_calls.contains("rmi"), "{remote_calls}");
+}
+
+#[test]
+fn an_older_docker_lookup_cannot_replace_a_newer_answer() {
+    let mut cache = DockerRootCache::new();
+    let older = cache.begin();
+    let newer = cache.begin();
+    // The newer lookup found an engine elsewhere.
+    cache.publish(newer, Some(None));
+    cache.publish(older, Some(Some("/var/lib/docker".into())));
+    assert_eq!(cache.root, None);
+}
+
+#[test]
+#[serial_test::serial]
+fn ephemeral_containment_puts_a_host_on_docker() {
+    let previous = std::env::var_os("LOOM_NATIVE_CONTAINERIZED");
+    std::env::remove_var("LOOM_NATIVE_CONTAINERIZED");
+    let none = serde_json::json!({});
+    let claude = serde_json::json!({"runtimes": {"containment": {"enabled": true}}});
+    let native = serde_json::json!({"runtimes": {"containment": {"native": "ephemeral"}}});
+    assert!(!launches_in_containers(None, &none));
+    assert!(launches_in_containers(None, &claude));
+    assert!(launches_in_containers(None, &native));
+    assert!(launches_in_containers(Some("1"), &none));
+    assert!(!launches_in_containers(Some("0"), &claude));
+    if let Some(value) = previous {
+        std::env::set_var("LOOM_NATIVE_CONTAINERIZED", value);
+    }
 }

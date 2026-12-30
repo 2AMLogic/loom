@@ -342,10 +342,7 @@ impl SweepRegistry {
                         .map_err(|e| StepRefusal::new("roll_paused", e))?;
                     // #18036: so can the disk hold.
                     if crate::disk_floor::is_held() {
-                        return Err(StepRefusal::new(
-                            crate::step_dispatch::tick::HOLD_DISK_FLOOR,
-                            "below the disk admission floor",
-                        ));
+                        return Err(super::disk_floor_refusal());
                     }
                     if role == StepRole::Builder {
                         lap(&mut timings.launch);
@@ -400,6 +397,29 @@ mod tests {
     use crate::sweep_registry::test_support::{assert_child_wrote, fixture_registry};
     use serial_test::serial;
     use tempfile::tempdir;
+
+    /// #18036: a hold that engages after the claim still stops the child.
+    #[test]
+    #[serial]
+    fn a_disk_floor_hold_refuses_the_step_at_the_launch_itself() {
+        use crate::disk_floor::test_override::{pin, volume};
+
+        let dir = tempdir().unwrap();
+        let (mut reg, record) = fixture_registry(dir.path());
+        let request = StepSpawnRequest::new(9_202, StepRole::Doctor);
+        let launch =
+            SweepRegistry::resolve_step_relaunch(&reg.config, &request, None, None).unwrap();
+        let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+        assert!(crate::disk_floor::evaluate(dir.path()));
+
+        let refused = reg
+            .spawn_prepared_step(&request, "sweep-issue-9202-1", launch, true, None)
+            .err()
+            .unwrap();
+
+        assert_eq!(refused.reason, crate::step_dispatch::tick::HOLD_DISK_FLOOR);
+        assert!(!record.exists(), "no child may start below the floor");
+    }
 
     /// Launch and track a step, then refuse a separate item whose lock is held.
     #[test]

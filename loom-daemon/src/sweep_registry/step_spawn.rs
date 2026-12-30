@@ -775,6 +775,11 @@ pub(crate) fn launch_refusal(
     }
 }
 
+/// The refusal of a step launch while the disk floor holds (#18036).
+fn disk_floor_refusal() -> StepRefusal {
+    StepRefusal::new(crate::step_dispatch::tick::HOLD_DISK_FLOOR, "below the disk admission floor")
+}
+
 impl SweepRegistry {
     fn note_command_resolution(
         &mut self,
@@ -817,6 +822,10 @@ impl SweepRegistry {
         request.resumed = resume.is_some();
         let request = &request;
         let spawn = |reg: &Self| {
+            // #18036: the last check, past both launch staggers and the claim.
+            if crate::disk_floor::is_held() {
+                return Err(anyhow::Error::new(disk_floor_refusal()));
+            }
             reg.spawn_child_process_for(
                 &kind,
                 &log_path,
@@ -854,7 +863,9 @@ impl SweepRegistry {
                 grant_refusal: None,
                 _mid_spawn: self.roll_gate.enter(),
             }),
-            Err(e) => Err(StepRefusal::new("spawn_failed", format!("{e:#}"))),
+            Err(e) => Err(e
+                .downcast::<StepRefusal>()
+                .unwrap_or_else(|e| StepRefusal::new("spawn_failed", format!("{e:#}")))),
         }
     }
 

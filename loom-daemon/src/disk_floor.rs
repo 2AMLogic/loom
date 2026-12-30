@@ -9,8 +9,8 @@
 //! # What is probed
 //!
 //! The worktree root of every registered repo, `/`, `/tmp`, and Docker's data
-//! root (`docker info`'s `DockerRootDir`) when this host has containerized
-//! (session-managed) seats. Paths on one filesystem are judged once. A volume
+//! root (`docker info`'s `DockerRootDir`) when this host has session-managed
+//! seats or any registered repo launches in ephemeral containers. Paths on one filesystem are judged once. A volume
 //! that cannot be measured never holds (unknown is not zero, #4164), and a
 //! read-only filesystem is skipped: nothing can fill it.
 //!
@@ -363,8 +363,48 @@ fn gather(_fallback_root: &Path) -> Vec<Sample> {
 #[cfg(not(test))]
 const DOCKER_ROOT_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
-static DOCKER_ROOT: std::sync::Mutex<(Option<std::time::Instant>, Option<PathBuf>)> =
-    std::sync::Mutex::new((None, None));
+/// The discovered data root. Lookups run concurrently and can outlive a Docker
+/// context change, so only a reply newer than the published one is applied.
+#[derive(Debug)]
+struct DockerRootCache {
+    checked_at: Option<std::time::Instant>,
+    root: Option<PathBuf>,
+    issued: u64,
+    published: u64,
+}
+
+impl DockerRootCache {
+    const fn new() -> Self {
+        Self {
+            checked_at: None,
+            root: None,
+            issued: 0,
+            published: 0,
+        }
+    }
+
+    /// A ticket taken before a lookup starts.
+    fn begin(&mut self) -> u64 {
+        self.issued += 1;
+        self.issued
+    }
+
+    /// `answer` is `None` when Docker could not be asked, which keeps the
+    /// previous path; `Some(None)` clears it.
+    fn publish(&mut self, ticket: u64, answer: Option<Option<PathBuf>>) {
+        if ticket < self.published {
+            return;
+        }
+        self.published = ticket;
+        self.checked_at = Some(std::time::Instant::now());
+        if let Some(root) = answer {
+            self.root = root;
+        }
+    }
+}
+
+static DOCKER_ROOT: std::sync::Mutex<DockerRootCache> =
+    std::sync::Mutex::new(DockerRootCache::new());
 
 /// The cached `DockerRootDir`, when containerized seats are configured.
 #[must_use]
@@ -372,7 +412,7 @@ pub fn docker_data_root() -> Option<PathBuf> {
     DOCKER_ROOT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .1
+        .root
         .clone()
 }
 
@@ -392,18 +432,24 @@ pub fn local_engine() -> Option<LocalEngine> {
     query_local_engine().flatten()
 }
 
-/// Whether a Docker endpoint is an engine on this host's own filesystems.
+/// Whether a Docker endpoint can be an engine on this host's own filesystems.
 /// Only the stock system and rootless sockets qualify: a remote engine or a
-/// Docker Desktop VM can report a path that also exists here.
+/// Docker Desktop VM can report a path that also exists here. A socket can
+/// still be forwarded onto one of these paths, so [`query_local_engine`] also
+/// requires the engine to report this host's name.
 fn endpoint_is_local(endpoint: &str) -> bool {
     endpoint.strip_prefix("unix://").is_some_and(|socket| {
         matches!(socket, "/var/run/docker.sock" | "/run/docker.sock")
-            || (socket.starts_with("/run/user/") && socket.ends_with("/docker.sock"))
+            || socket
+                .strip_prefix("/run/user/")
+                .and_then(|rest| rest.strip_suffix("/docker.sock"))
+                .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
     })
 }
 
 /// Refresh the cached `DockerRootDir` when it is stale. A failed `docker info`
-/// keeps the previous path (its free space is still read live).
+/// keeps the previous path (its free space is still read live). A disabled
+/// floor asks Docker nothing.
 async fn refresh_docker_root(fallback_root: &Path) {
     #[cfg(test)]
     let _ = fallback_root;
@@ -412,27 +458,62 @@ async fn refresh_docker_root(fallback_root: &Path) {
         let fresh = DOCKER_ROOT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
+            .checked_at
             .is_some_and(|at| at.elapsed() < DOCKER_ROOT_TTL);
-        if fresh {
+        if fresh || resolve_floor_gb(fallback_root) == 0 {
             return;
         }
-        let root = fallback_root.to_path_buf();
-        let probed = tokio::task::spawn_blocking(move || {
-            docker_seats_enabled(&root).then(query_local_engine)
-        })
-        .await;
-        let mut cache = DOCKER_ROOT
+        let ticket = DOCKER_ROOT
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.0 = Some(std::time::Instant::now());
-        match probed {
-            Ok(None) => cache.1 = None,
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin();
+        let root = fallback_root.to_path_buf();
+        let probed =
+            tokio::task::spawn_blocking(move || docker_in_use(&root).then(query_local_engine))
+                .await;
+        let answer = match probed {
+            Ok(None) => Some(None),
             // Asked and answered: an engine elsewhere clears the old path.
-            Ok(Some(Some(engine))) => cache.1 = engine.map(|engine| engine.data_root),
-            Ok(Some(None)) | Err(_) => {}
-        }
+            Ok(Some(Some(engine))) => Some(engine.map(|engine| engine.data_root)),
+            Ok(Some(None)) | Err(_) => None,
+        };
+        DOCKER_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish(ticket, answer);
     }
+}
+
+/// Whether launches from a workspace with this config run in a new container:
+/// Claude's `runtimes.containment.enabled` (as `spawn-claude.sh` reads it) or
+/// the native harnesses' own switch.
+fn launches_in_containers(claude_env: Option<&str>, config: &serde_json::Value) -> bool {
+    let claude = match claude_env.filter(|value| !value.is_empty()) {
+        Some(value) => Some(value.to_string()),
+        None => {
+            crate::config_resolver::get_path(config, "runtimes.containment.enabled").map(|value| {
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string)
+            })
+        }
+    };
+    matches!(claude.as_deref(), Some("1" | "true" | "yes"))
+        || crate::worker_spawn::containment::enabled(config)
+}
+
+/// Whether this host puts work on a Docker engine: ephemeral containment in
+/// any registered root, or a session-managed seat.
+#[cfg(not(test))]
+fn docker_in_use(fallback_root: &Path) -> bool {
+    let claude_env = std::env::var("LOOM_SWEEP_CONTAINERIZED").ok();
+    crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root)
+        .iter()
+        .any(|root| {
+            let config = crate::config_resolver::resolve_effective_config(root);
+            launches_in_containers(claude_env.as_deref(), &config)
+        })
+        || docker_seats_enabled(fallback_root)
 }
 
 /// Whether this host runs containerized seats: a session-managed Codex account
@@ -488,13 +569,18 @@ fn query_local_engine() -> Option<Option<LocalEngine>> {
     if !endpoint_is_local(&endpoint) {
         return Some(None);
     }
-    let data_root = PathBuf::from(docker_stdout(&[
+    let info = docker_stdout(&[
         "--host",
         &endpoint,
         "info",
         "--format",
-        "{{.DockerRootDir}}",
-    ])?);
+        "{{.Name}}\n{{.DockerRootDir}}",
+    ])?;
+    let (name, data_root) = info.split_once('\n')?;
+    if name.trim() != crate::watchdog::escalate::hostname() {
+        return Some(None);
+    }
+    let data_root = PathBuf::from(data_root.trim());
     Some(data_root.is_absolute().then_some(LocalEngine {
         endpoint,
         data_root,
