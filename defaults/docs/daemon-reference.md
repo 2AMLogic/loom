@@ -5416,13 +5416,15 @@ ruled back in after #12406.
 Docker's data root (`docker info`'s `DockerRootDir`, re-asked every 10 minutes)
 on a host with containerized (session-managed) seats. Paths on one filesystem
 are judged once. A volume that cannot be measured never holds (unknown is not
-zero), a Docker data root this host cannot see (a Docker VM or remote engine)
-is skipped, and so is a read-only filesystem.
+zero), a Docker data root this host cannot see is skipped, and so is a
+read-only filesystem. The data root counts only for an engine on a stock system
+or rootless socket: for a Docker VM or remote engine it is neither probed nor
+used by the image reclaim's free-space rule.
 
 **Edges:** a volume goes low below the floor and recovers only **above the
-floor plus 2 GiB** (a fifth of the floor when that is less). A volume smaller
-than four floors is judged against a quarter of its own size, so an 8 GiB tmpfs
-`/tmp` holds below 2 GiB rather than always.
+floor plus 2 GiB** (a fifth of the floor when that is less). A volume no larger
+than that recovery threshold is judged against at most a quarter of its own
+size, so an 8 GiB tmpfs `/tmp` holds below 2 GiB rather than always.
 
 **While it holds:**
 
@@ -5430,12 +5432,13 @@ than four floors is judged against a quarter of its own size, so an 8 GiB tmpfs
   causes, red-main fix lanes included), `loom.dispatch.held{reason="disk_floor"}`
   is `1`, and a tick that dispatched nothing reads `halted_disk_floor`. A fleet
   worker reports no free slot to its captain.
+- No ratification reviewer session starts.
 - The role runner starts no interval or idle-edge role tick. Role runs share the
   host budget with steps (#17548) and write to the same volumes.
 - `disk_floor:` log lines name the low volumes when the hold starts, and say
   when it lifts.
 - Entering the hold runs an [eager reclaim](#eager-out-of-cycle-reclaim-from-the-dispatch-loop-7512) pass in the
-  same work-finder tick (the next one if the role runner noticed first),
+  same work-finder tick (or from the role runner's tick, if it noticed first),
   inside that pass's cooldown and empty-pass backoff if need be. Each sub-pass
   still keeps its own cooldown. If a reclaim pass is already running (the
   scheduled reaper's included), no second one starts and the request is kept

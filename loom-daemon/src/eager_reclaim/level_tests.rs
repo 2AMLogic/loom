@@ -627,3 +627,14 @@ async fn a_hold_entry_that_finds_a_pass_running_keeps_its_request() {
     assert!(crate::disk_floor::take_reclaim_request());
     drop(running);
 }
+
+/// #18036: the hold can engage between a tick's healthy check and its take of
+/// the request; the taken request must still get its pass.
+#[test]
+fn a_taken_hold_entry_request_runs_a_pass_even_on_a_healthy_reading() {
+    use super::level_trigger::wants_pass;
+    let healthy = reading(Some(500));
+    assert!(wants_pass(false, true, &healthy));
+    assert!(wants_pass(true, false, &healthy));
+    assert!(!wants_pass(false, false, &healthy));
+}

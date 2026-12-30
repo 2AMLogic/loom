@@ -48,7 +48,7 @@ pub async fn tick(root: &Path) -> Option<super::EagerReclaimReport> {
             free_gb: None,
             floor_gb: 0,
         });
-    if !held && !pass_due(&reading) {
+    if !wants_pass(held, hold_entry, &reading) {
         return None;
     }
     let pass_root = root.to_path_buf();
@@ -62,6 +62,13 @@ pub async fn tick(root: &Path) -> Option<super::EagerReclaimReport> {
         crate::disk_floor::request_reclaim();
     }
     report
+}
+
+/// Whether [`tick`] runs a pass. A taken hold-entry request always does: the
+/// hold can engage (a role loop noticing) after this tick read `held`, and
+/// returning then would drop the request.
+pub(super) fn wants_pass(held: bool, hold_entry: bool, reading: &TickReading) -> bool {
+    held || hold_entry || pass_due(reading)
 }
 
 /// Free GB on `root`'s worktree volume and the floor. Blocking (`df`, config

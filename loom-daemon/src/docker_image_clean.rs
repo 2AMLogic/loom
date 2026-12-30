@@ -210,10 +210,14 @@ const STAGE_IMAGE_INSPECT: &str = "`docker image inspect`";
 /// Stage label for parsing that fetch's JSON.
 const STAGE_IMAGE_INSPECT_PARSE: &str = "parsing `docker image inspect` JSON";
 
-/// Default Docker data root, used until [`crate::disk_floor::docker_data_root`]
-/// knows the real one; its nearest existing ancestor's filesystem is the volume
-/// the free-space floor is measured against (#11195).
-const DOCKER_DATA_ROOT: &str = "/var/lib/docker";
+/// Free GB on the volume the engine stores images on (#11195). `None` when the
+/// root is unknown or not on this host: an ancestor's volume says nothing about
+/// the engine's storage, and images must not be removed on its reading.
+fn data_root_free_gb(data_root: Option<&Path>) -> Option<u64> {
+    data_root
+        .filter(|root| root.exists())
+        .and_then(crate::disk_headroom::path_free_gb)
+}
 
 // ============================================================================
 // Config (.loom/config.json → autonomous.dockerImageRetention)
@@ -1216,11 +1220,10 @@ pub fn run_for(repo_root: &Path) -> DockerRetentionReport {
     // no pressure rule (unknown != low).
     let reaper_config = crate::worktree_reaper::read_worktree_reaper_config(repo_root);
     let floor_gb = crate::worktree_reaper::resolve_disk_warn_free_gb(&reaper_config);
-    // #18036: `docker info`'s data root when known, so a split Docker volume
-    // is the one measured.
-    let data_root =
-        crate::disk_floor::docker_data_root().unwrap_or_else(|| PathBuf::from(DOCKER_DATA_ROOT));
-    let pressure = crate::disk_headroom::path_free_gb(&data_root).map(|free_gb| PressurePolicy {
+    // #18036: `docker info`'s data root, so a split Docker volume is the one
+    // measured.
+    let data_root = crate::disk_floor::engine_data_root();
+    let pressure = data_root_free_gb(data_root.as_deref()).map(|free_gb| PressurePolicy {
         free_gb,
         floor_gb,
         unused_max_age_days: resolve_unused_max_age_days(&config),

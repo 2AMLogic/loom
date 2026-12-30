@@ -1044,3 +1044,11 @@ fn read_config_soft_fails_to_defaults_on_a_repo_with_no_block() {
     let config = read_docker_retention_config(tmp.path());
     assert_eq!(config, DockerRetentionConfig::default());
 }
+
+#[test]
+fn a_data_root_that_is_not_on_this_host_gives_no_pressure_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(data_root_free_gb(None), None);
+    assert_eq!(data_root_free_gb(Some(&tmp.path().join("docker"))), None);
+    assert!(data_root_free_gb(Some(tmp.path())).is_some());
+}

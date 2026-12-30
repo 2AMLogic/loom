@@ -17,10 +17,11 @@
 //! # Floor and hysteresis
 //!
 //! `autonomous.diskAdmissionFloorGb` (env `LOOM_DISK_ADMISSION_FLOOR_GB`),
-//! default 10 GiB, `0` disables. A volume smaller than four floors is judged
-//! against a quarter of its own size instead, so a small tmpfs `/tmp` cannot
-//! hold the host while empty. A volume goes low below the floor and recovers
-//! only above the floor plus a fifth of it, at most 2 GiB.
+//! default 10 GiB, `0` disables. A volume goes low below the floor and
+//! recovers only above the floor plus a fifth of it, at most 2 GiB. A volume
+//! too small ever to exceed that recovery threshold is judged against at most
+//! a quarter of its own size instead, so a small tmpfs `/tmp` cannot hold the
+//! host while empty.
 //!
 //! # Reclaim
 //!
@@ -80,8 +81,13 @@ pub struct LowVolume {
 
 /// The floor and the free space a low volume must exceed to recover.
 fn thresholds(floor_bytes: u64, total_bytes: Option<u64>) -> (u64, u64) {
-    let floor = total_bytes.map_or(floor_bytes, |total| floor_bytes.min(total / 4));
-    (floor, floor.saturating_add(MAX_HYSTERESIS_BYTES.min(floor / 5)))
+    let resume = |floor: u64| floor.saturating_add(MAX_HYSTERESIS_BYTES.min(floor / 5));
+    let floor = match total_bytes {
+        // It could never recover from the configured floor.
+        Some(total) if total <= resume(floor_bytes) => floor_bytes.min(total / 4),
+        _ => floor_bytes,
+    };
+    (floor, resume(floor))
 }
 
 fn name_paths(paths: &[String]) -> String {
@@ -154,9 +160,29 @@ impl Latch {
 struct State {
     latch: Latch,
     reclaim_requested: bool,
+    /// Tickets handed to readings, and the newest one published.
+    issued: u64,
+    published: u64,
 }
 
 impl State {
+    /// A ticket taken before a reading starts.
+    fn begin(&mut self) -> u64 {
+        self.issued += 1;
+        self.issued
+    }
+
+    /// Apply a reading unless one started after it has already been applied:
+    /// callers measure concurrently, and an older healthy reading must not
+    /// clear a newer hold.
+    fn publish(&mut self, ticket: u64, samples: &[Sample], floor_gb: u64) -> bool {
+        if ticket < self.published {
+            return self.latch.held();
+        }
+        self.published = ticket;
+        self.apply(samples, floor_gb)
+    }
+
     fn apply(&mut self, samples: &[Sample], floor_gb: u64) -> bool {
         let was_held = self.latch.held();
         let low = self.latch.update(samples, floor_gb);
@@ -238,8 +264,9 @@ fn measure(fallback_root: &Path) -> (u64, Vec<Sample>) {
 
 /// Probe every volume and return whether new dispatch is held. Blocking.
 pub fn evaluate(fallback_root: &Path) -> bool {
+    let ticket = with_state(State::begin);
     let (floor_gb, samples) = measure(fallback_root);
-    with_state(|state| state.apply(&samples, floor_gb))
+    with_state(|state| state.publish(ticket, &samples, floor_gb))
 }
 
 /// The async callers' [`evaluate`]: refreshes Docker's data root and takes the
@@ -248,6 +275,7 @@ pub fn evaluate(fallback_root: &Path) -> bool {
 pub async fn check(fallback_root: &Path) -> bool {
     refresh_docker_root(fallback_root).await;
     let root = fallback_root.to_path_buf();
+    let ticket = with_state(State::begin);
     #[cfg(not(test))]
     let measured = tokio::task::spawn_blocking(move || measure(&root))
         .await
@@ -256,7 +284,7 @@ pub async fn check(fallback_root: &Path) -> bool {
     #[cfg(test)]
     let measured = Some(measure(&root));
     match measured {
-        Some((floor_gb, samples)) => with_state(|state| state.apply(&samples, floor_gb)),
+        Some((floor_gb, samples)) => with_state(|state| state.publish(ticket, &samples, floor_gb)),
         None => is_held(),
     }
 }
@@ -342,6 +370,30 @@ pub fn docker_data_root() -> Option<PathBuf> {
         .clone()
 }
 
+/// The data root of an engine on this host, for readings that decide what to
+/// delete: the cached answer, else a fresh `docker info`. `None` when unknown
+/// or when the engine stores its images elsewhere. Blocking.
+#[must_use]
+pub fn engine_data_root() -> Option<PathBuf> {
+    docker_data_root().or_else(query_docker_root)
+}
+
+/// Unit-test builds never ask the host's Docker.
+#[cfg(test)]
+fn query_docker_root() -> Option<PathBuf> {
+    None
+}
+
+/// Whether a Docker endpoint is an engine on this host's own filesystems.
+/// Only the stock system and rootless sockets qualify: a remote engine or a
+/// Docker Desktop VM can report a path that also exists here.
+fn endpoint_is_local(endpoint: &str) -> bool {
+    endpoint.strip_prefix("unix://").is_some_and(|socket| {
+        matches!(socket, "/var/run/docker.sock" | "/run/docker.sock")
+            || (socket.starts_with("/run/user/") && socket.ends_with("/docker.sock"))
+    })
+}
+
 /// Refresh the cached `DockerRootDir` when it is stale. A failed `docker info`
 /// keeps the previous path (its free space is still read live).
 async fn refresh_docker_root(fallback_root: &Path) {
@@ -395,17 +447,37 @@ fn docker_seats_enabled(fallback_root: &Path) -> bool {
 }
 
 #[cfg(not(test))]
-fn query_docker_root() -> Option<PathBuf> {
+fn docker_stdout(args: &[&str]) -> Option<String> {
     let mut command = std::process::Command::new(crate::docker_bin::resolve().ok()?);
-    command.args(["info", "--format", "{{.DockerRootDir}}"]);
+    command.args(args);
     let timeout = std::time::Duration::from_secs(10);
     match crate::proc_exec::run_bounded(command, timeout) {
         Ok(crate::proc_exec::Completion::Exited(output)) if output.status.success() => {
-            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-            path.is_absolute().then_some(path)
+            Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
         }
         _ => None,
     }
+}
+
+#[cfg(not(test))]
+fn query_docker_root() -> Option<PathBuf> {
+    // `DOCKER_CONTEXT` overrides `DOCKER_HOST`, as in the Docker CLI.
+    let host = std::env::var("DOCKER_HOST")
+        .ok()
+        .filter(|host| !host.is_empty() && std::env::var_os("DOCKER_CONTEXT").is_none());
+    let endpoint = host.or_else(|| {
+        docker_stdout(&[
+            "context",
+            "inspect",
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+        ])
+    })?;
+    if !endpoint_is_local(&endpoint) {
+        return None;
+    }
+    let path = PathBuf::from(docker_stdout(&["info", "--format", "{{.DockerRootDir}}"])?);
+    path.is_absolute().then_some(path)
 }
 
 /// Test-only: pin the volumes [`evaluate`] sees on the current thread.

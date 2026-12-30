@@ -197,6 +197,10 @@ pub const HOLD_RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
 /// and the tick span's `loom.dispatch.spawn_hold`.
 pub const HOLD_HOST_BUDGET: &str = "host_budget";
 
+/// The spawn hold of the disk admission floor (#18036): a hold that engaged
+/// after the tick read its halt causes.
+pub const HOLD_DISK_FLOOR: &str = "disk_floor";
+
 /// The [`CapacityWait`] a spawn hold names (#17721): the breaker's is a rate
 /// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`,
 /// the shared budget's a full cap (a role run or a newer step holds the
@@ -207,6 +211,7 @@ fn wait_of_hold(hold: &str) -> CapacityWait {
         HOLD_RATE_LIMIT_BREAKER => CapacityWait::RateLimited,
         HOLD_SPAWN_WAIT => CapacityWait::SpawnWait,
         HOLD_HOST_BUDGET => CapacityWait::Slots,
+        HOLD_DISK_FLOOR => CapacityWait::DrawStopped,
         other => {
             log::error!("work_finder: unclassified spawn hold {other:?}");
             CapacityWait::DrawStopped
@@ -657,6 +662,7 @@ pub fn disposition_of(reason: &str) -> Qd {
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
         // #17548: the shared budget filled since the tick counted its slots.
         HOLD_HOST_BUDGET => Qd::DeferredCapacity,
+        HOLD_DISK_FLOOR => Qd::DeferredCapacity,
         // #16802: a Builder draw escalated to Codex that found no Codex seat
         // waits for headroom; it never falls back to Claude.
         crate::step_dispatch::glm_escalation::WAIT_REASON => Qd::DeferredCapacity,

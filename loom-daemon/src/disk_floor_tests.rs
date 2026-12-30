@@ -181,3 +181,45 @@ fn still_held_never_engages_a_hold() {
     assert!(!still_held(dir.path()));
     assert!(!is_held() && !take_reclaim_request());
 }
+
+#[test]
+fn a_floor_the_volume_can_recover_from_is_kept_whole() {
+    // 32 GiB can exceed 12 GiB free, so the 10 GiB floor stands.
+    let low = Latch::default().update(&[volume("/", 1, 9, 32)], 10);
+    assert_eq!(low[0].floor_bytes, 10 * GIB);
+    // 12 GiB never can, so it is judged against a quarter.
+    assert!(Latch::default()
+        .update(&[volume("/", 1, 9, 12)], 10)
+        .is_empty());
+}
+
+#[test]
+fn an_older_healthy_reading_cannot_clear_a_newer_hold() {
+    let mut state = State::default();
+    let older = state.begin();
+    let newer = state.begin();
+    assert!(state.publish(newer, &[volume("/", 1, 2, 200)], 10));
+    assert!(state.publish(older, &[volume("/", 1, 40, 200)], 10));
+    assert!(state.latch.held() && state.reclaim_requested);
+    let next = state.begin();
+    assert!(!state.publish(next, &[volume("/", 1, 40, 200)], 10));
+}
+
+#[test]
+fn only_an_engine_on_this_host_has_a_readable_data_root() {
+    for local in [
+        "unix:///var/run/docker.sock",
+        "unix:///run/docker.sock",
+        "unix:///run/user/1000/docker.sock",
+    ] {
+        assert!(endpoint_is_local(local), "{local}");
+    }
+    for elsewhere in [
+        "tcp://10.0.0.2:2376",
+        "ssh://user@builder",
+        "unix:///home/u/.docker/desktop/docker.sock",
+        "unix:///Users/u/.colima/default/docker.sock",
+    ] {
+        assert!(!endpoint_is_local(elsewhere), "{elsewhere}");
+    }
+}

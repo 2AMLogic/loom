@@ -307,6 +307,9 @@ fn refusal_reason(e: &anyhow::Error) -> String {
 
 impl StepSpawner for RegistrySpawner {
     fn held(&mut self) -> Option<&'static str> {
+        if crate::disk_floor::is_held() {
+            return Some(tick::HOLD_DISK_FLOOR);
+        }
         let now = Utc::now();
         if crate::rate_limit_breaker::global()
             .is_some_and(|rl| rl.skip_if_suppressed("work_finder", now))
@@ -445,6 +448,10 @@ impl SpawnContext {
         let Some(registry) = self.registries.get(idx) else {
             return (SpawnResult::Refused("spawn_failed".to_string()), parts);
         };
+        // #18036: the tick's snapshot can predate the hold.
+        if crate::disk_floor::is_held() {
+            return (SpawnResult::Refused(tick::HOLD_DISK_FLOOR.to_string()), parts);
+        }
         // #17548: the spawn's final admission, under the shared budget's one
         // lock, against the steps the registries run now, the spawns still
         // pending and the role runs — never the tick's earlier count. The
@@ -1172,7 +1179,8 @@ impl StepDriver {
         let _spawning = crate::gh_invocation::read_deadline::suspend();
         let draw_started = Instant::now();
         // #18036: a host held for low disk asks a captain for no work.
-        let disk_held = input.halt_causes.contains(&Some(HaltCause::DiskFloor));
+        let disk_held =
+            input.halt_causes.contains(&Some(HaltCause::DiskFloor)) || crate::disk_floor::is_held();
         let free_slots = if disk_held {
             0
         } else {

@@ -1697,3 +1697,26 @@ fn an_adopted_run_counts_through_the_daemons_step_sampler() {
         .into_guard()
         .is_some());
 }
+
+/// #18036: a hold that engages after the tick read its halt causes still
+/// stops the draw before any claim.
+#[test]
+#[serial_test::serial]
+fn a_disk_floor_hold_engaged_during_the_gather_claims_nothing() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let case = FleetCapacityCase::default();
+    let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    let root = fixture.roots[0].clone();
+    let on_listed = move |_: &TickReport| {
+        assert!(crate::disk_floor::evaluate(&root));
+    };
+    let report = fixture.tick(&case, 1, Some(&on_listed));
+    let claims = fixture
+        .captain
+        .requests_to(crate::fleet_dispatch::proto::CLAIM_PATH);
+    assert!(claims.is_empty());
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+    assert_eq!(report.spawn_hold.as_deref(), Some(crate::step_dispatch::tick::HOLD_DISK_FLOOR));
+}

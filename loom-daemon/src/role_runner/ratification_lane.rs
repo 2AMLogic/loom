@@ -2779,6 +2779,11 @@ pub fn run_lane_stats_with(
                 };
                 let mut dispatched = Dispatched::default();
                 for key in run {
+                    // #18036: no reviewer session starts below the disk floor.
+                    // Nothing is reserved or counted; a later pass takes it.
+                    if crate::disk_floor::is_held() {
+                        continue;
+                    }
                     let pin = if key == Key::Ee { ee } else { market };
                     let claim = requests.available(key).map(|id| Reservation::new(id, key));
                     let attempt =
@@ -4764,6 +4769,10 @@ pub fn spawn_step_ticks(roots: &[std::path::PathBuf]) {
     static LAST: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
     > = std::sync::OnceLock::new();
+    // #18036: held for low disk. The cadence is not consumed.
+    if crate::disk_floor::is_held() {
+        return;
+    }
     let last = LAST.get_or_init(Default::default);
     for root in roots {
         let due = {

@@ -238,6 +238,33 @@ fn marker_carries_selected_head_so_a_push_mid_review_is_reselected() {
     assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7").len(), 2);
 }
 
+/// #18036: a due reviewer does not start while the disk admission floor holds,
+/// and starts once it lifts.
+#[test]
+fn a_disk_floor_hold_starts_no_reviewer_session() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let prs = Prs {
+        author: "alice",
+        listed: RefCell::new(0),
+    };
+    let sink = Sink::default();
+    let mut r = ok_runner();
+    let run = |r: &mut Runner| {
+        run_lane(&cfg(), None, "o/r", &prs, &Instr { fail_market: false }, &sink, r)
+    };
+    let pinned = pin(vec![volume("/", 1, 2, 200)]);
+    let root = tempfile::tempdir().unwrap();
+    assert!(crate::disk_floor::evaluate(root.path()));
+    run(&mut r);
+    assert_eq!(r.calls, 0);
+    assert!(sink.posted.borrow().is_empty());
+
+    drop(pinned);
+    run(&mut r);
+    assert_eq!(r.calls, 2);
+}
+
 #[test]
 fn disabled_lane_dispatches_and_posts_nothing() {
     let (prs, sink, mut r) = (

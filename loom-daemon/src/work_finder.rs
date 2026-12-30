@@ -1142,7 +1142,8 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                     &role_in_progress,
                     root,
                     idle_now,
-                    draining || disk_held,
+                    // Read again: a hold can engage during the step tick.
+                    draining || disk_held || crate::disk_floor::is_held(),
                 );
             }
             // #12222: time from daemon start to the first completed tick.

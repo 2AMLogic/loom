@@ -1945,6 +1945,12 @@ async fn test_disk_floor_stops_role_ticks_from_starting() {
 
     let _env = LoopEnv::new();
     let ws = loop_ticked_workspace();
+    // The hold's pass must not reclaim anything on the host running the test.
+    write_config(
+        ws.path(),
+        r#"{"autonomous":{"roleRunner":{"enabled":true},
+            "worktreeReaper":{"eagerReclaim":{"enabled":false}}}}"#,
+    );
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let spec = RoleSpec {
         name: "champion",
@@ -1969,6 +1975,8 @@ async fn test_disk_floor_stops_role_ticks_from_starting() {
         0,
         "no role tick may start below the disk floor"
     );
+    // No work finder runs here: the role loop takes the reclaim request.
+    assert!(!crate::disk_floor::take_reclaim_request());
 
     drop(pinned);
     wait_for_calls(&calls, 1, Duration::from_secs(2)).await;

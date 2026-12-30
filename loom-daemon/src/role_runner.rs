@@ -3495,6 +3495,12 @@ pub(crate) fn spawn_multi_role_task_with(
             // with steps (#17548) and writes to the same volumes, so no role
             // tick starts while the floor holds. A running one finishes.
             if crate::disk_floor::check(&primary_root).await {
+                // The work finder may be off: run the reclaim the hold asks
+                // for from here too. One pass at a time, with cooldowns.
+                let root = primary_root.clone();
+                tokio::spawn(async move {
+                    crate::eager_reclaim::tick(&root).await;
+                });
                 log::debug!(
                     "role_runner: {} multi-workspace tick skipped — below the disk admission floor",
                     spec.name
