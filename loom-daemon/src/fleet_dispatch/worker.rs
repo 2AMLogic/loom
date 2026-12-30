@@ -123,9 +123,9 @@ use serde_json::Value;
 use super::client::{self, CallError, CallFacts};
 use super::fallback::{self, Hysteresis, Mode, Transition};
 use super::proto::{
-    self, AckResponse, ClaimRequest, ClaimResponse, HeartbeatRequest, HeartbeatResponse, LiveStep,
-    NextRequest, NextResponse, ParkEndCause, ParkEndedRequest, RefusalReason, RefuseRequest,
-    ReleaseRequest,
+    self, AckResponse, ClaimRequest, ClaimResponse, HeartbeatRequest, HeartbeatResponse,
+    HeldRequest, HeldState, LiveStep, NextRequest, NextResponse, ParkEndCause, ParkEndedRequest,
+    RefusalReason, RefuseRequest, ReleaseRequest,
 };
 use super::table::Inputs;
 use crate::fleet_burst::overlay;
@@ -964,6 +964,108 @@ pub fn park_ended(root: &Path, item: u32, cause: ParkEndCause) {
         ..CallFacts::default()
     };
     send_detached::<_, AckResponse>(&url, proto::PARK_ENDED_PATH, body, facts);
+}
+
+/// What the captain's record says about one item ([`held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// A row stands for it: the host that row names (`None` for a held row,
+    /// whose owner is outside fleet mode), the step, and the row's state.
+    Row {
+        host: Option<String>,
+        step: String,
+        state: HeldState,
+    },
+    /// No row stands, and the captain was past its start-up grace window.
+    Free,
+    /// No row stands, but the captain was still rebuilding its table after
+    /// a start: a holder may simply not have heartbeated yet.
+    Rebuilding,
+}
+
+impl Held {
+    /// Whether the captain said outright that nobody holds the item.
+    #[must_use]
+    pub fn is_free(&self) -> bool {
+        matches!(self, Self::Free)
+    }
+}
+
+/// Ask the captain's record who holds `item` in the repo at `root` (#18047):
+/// the first reader of the assignment table in place of a lease comment.
+/// Blocks for at most about [`client::CALL_TIMEOUT`].
+///
+/// `Some` is the captain's answer, whatever it is; `None` means it could
+/// not say: this host is not in fleet mode, it is in fallback (the captain
+/// is not answering, so the heartbeat probes it and nothing else asks), the
+/// call failed, or a captain from before the read answered `404`. A caller
+/// falls back to the forge lease on `None` and on [`Held::Rebuilding`]. The
+/// read feeds no hysteresis: a reconciler's question must not flip the
+/// host's dispatch mode, and it renews nothing, so a reader cannot keep an
+/// item held.
+#[must_use]
+pub fn held(root: &Path, item: u32) -> Option<Held> {
+    let url = host_endpoint(root)?;
+    if mode() == Mode::Fallback {
+        return None;
+    }
+    let request = HeldRequest {
+        host_id: host_id(),
+        repo: repo_of(root),
+        item: u64::from(item),
+    };
+    let started = Instant::now();
+    let answer = client::read_held(&url, &request);
+    let mut facts = CallFacts {
+        endpoint: proto::HELD_PATH,
+        latency: started.elapsed(),
+        repo: Some(request.repo.clone()),
+        item: Some(request.item),
+        ..CallFacts::default()
+    };
+    let held = match &answer {
+        Ok(r) => {
+            facts.status = Some(200);
+            facts.result = client::RESULT_OK;
+            facts.server_epoch = Some(r.server_epoch.clone());
+            if !r.held {
+                facts.reason = Some("free".to_string());
+                Some(if r.grace {
+                    Held::Rebuilding
+                } else {
+                    Held::Free
+                })
+            } else {
+                facts.reason = Some("held".to_string());
+                match (r.step.as_deref(), r.state) {
+                    (Some(step), Some(state)) => {
+                        facts.held_by.clone_from(&r.host);
+                        facts.step = Some(step.to_string());
+                        Some(Held::Row {
+                            host: r.host.clone(),
+                            step: step.to_string(),
+                            state,
+                        })
+                    }
+                    // A held answer naming no step or state is malformed:
+                    // read as no answer, like a grant with no id.
+                    _ => None,
+                }
+            }
+        }
+        Err(e) => {
+            facts.status = e.status();
+            facts.result = client::RESULT_ERROR;
+            facts.reason = Some(e.token().to_string());
+            log::debug!(
+                "fleet_dispatch: held read of {} #{item} got no answer ({e}); unknown",
+                request.repo
+            );
+            None
+        }
+    };
+    client::record(&facts);
+    held
 }
 
 /// This host is being lost (#12876): release every assignment it holds with

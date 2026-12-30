@@ -1086,7 +1086,7 @@ pub fn lease_comments_query_suffix(now: DateTime<Utc>, ttl_minutes: f64) -> Stri
 #[must_use]
 pub fn issue_lease_comments_jq() -> String {
     format!(
-        r#".[] | select(.body != null and ((.body | startswith("{LEASE_MARKER_PREFIX}")) or (.body | startswith("{YIELD_MARKER_PREFIX}")))) | {{updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#
+        r#".[] | select(.body != null and ((.body | startswith("{LEASE_MARKER_PREFIX}")) or (.body | startswith("{YIELD_MARKER_PREFIX}")))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#
     )
 }
 
