@@ -423,5 +423,115 @@ fn a_failing_or_stuck_matcher_denies_within_its_bound() {
     let start = Instant::now();
     let stdout = run_with(stuck);
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
-    assert!(stdout.contains("could not be read and matched within 5s"), "{stdout}");
+    assert!(stdout.contains("did not finish within 5s"), "{stdout}");
+}
+
+/// The deadline covers reading the rules, not only matching them, and nothing
+/// the check started outlives the hook.
+#[test]
+fn a_stuck_check_is_stopped_at_the_deadline_and_leaves_no_worker() {
+    let host = Host::new();
+    let repo = host.repo("repo", &rule_config());
+    let event = json!({"tool_name": "Bash", "tool_input": {"command": "git status"},
+        "cwd": repo.to_str().unwrap()})
+    .to_string();
+    // `jq` loads the rules; `grep` matches them.
+    for program in ["jq", "grep"] {
+        let pidfile = host.base.join(format!("{program}.pid"));
+        let body = format!("echo $$ >'{}'\nexec sleep 30", pidfile.display());
+        let mut cmd = host.command("guard-destructive.sh", &repo, Engine::Rust);
+        cmd.env("PATH", shadow_program(&host, &format!("slow-{program}"), program, &body));
+        let start = Instant::now();
+        let out = run(cmd, &event);
+        let elapsed = start.elapsed();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(elapsed < Duration::from_secs(20), "{program}: {elapsed:?}");
+        assert!(stdout.contains(r#""permissionDecision":"deny""#), "{program}: {stdout}");
+        assert!(stdout.contains("did not finish within 5s"), "{program}: {stdout}");
+
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        // The kill is sent before the hook returns; give the reaper a moment.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "{program} {pid} outlived the hook");
+    }
+}
+
+/// A policy file that is there and cannot be read is not the same as no rules.
+#[test]
+fn an_unreadable_policy_denies_until_the_way_out_is_set() {
+    let host = Host::new();
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let denied = |repo: &Path, context: &str| {
+        for engine in ENGINES {
+            let verdict = host.claude(repo, engine, "git status");
+            assert_eq!(verdict.0, "deny", "{context} {engine:?}: {verdict:?}");
+            assert!(verdict.1.contains("cannot be read"), "{context}: {verdict:?}");
+        }
+    };
+
+    let repo = host.repo("file", &rule_config());
+    let config = repo.join(".loom/config.json");
+    mode(&config, 0o000);
+    // Root reads through any mode, so there is nothing to observe then.
+    if std::fs::read(&config).is_err() {
+        denied(&repo, "file");
+        let mut cmd = host.command("guard-destructive.sh", &repo, Engine::Rust);
+        cmd.env("LOOM_GUARD_WIRING_FAILOPEN", "1");
+        let event = json!({"tool_name": "Bash", "tool_input": {"command": "git status"},
+            "cwd": repo.to_str().unwrap()});
+        let out = run(cmd, &event.to_string());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(r#""deny""#));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("BROKEN LOCAL GUARD RULES"));
+
+        mode(&config, 0o644);
+        mode(&repo.join(".loom"), 0o000);
+        denied(&repo, "directory");
+        mode(&repo.join(".loom"), 0o755);
+    }
+    mode(&config, 0o644);
+
+    let dangling = host.repo("dangling", &json!({}));
+    std::fs::remove_file(dangling.join(".loom/config.json")).unwrap();
+    std::os::unix::fs::symlink("no-such-file", dangling.join(".loom/config.json")).unwrap();
+    denied(&dangling, "dangling link");
+
+    let absent = host.repo("absent", &json!({}));
+    std::fs::remove_file(absent.join(".loom/config.json")).unwrap();
+    assert_eq!(host.claude(&absent, Engine::Rust, "git status").0, "allow");
+}
+
+#[test]
+fn the_rule_is_read_from_a_checkout_whose_git_directory_is_elsewhere() {
+    let host = Host::new();
+    let repo = host.base.join("checkout");
+    let store = host.base.join("metadata/store.git");
+    std::fs::create_dir_all(repo.join(".loom")).unwrap();
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    let separate = format!("--separate-git-dir={}", store.display());
+    git(&repo, &["init", "-q", "-b", "main", &separate]);
+    std::fs::write(repo.join(".loom/config.json"), rule_config().to_string()).unwrap();
+    // The directory holding the metadata is not the repository.
+    let decoy = host.base.join("metadata/.loom");
+    std::fs::create_dir_all(&decoy).unwrap();
+    let other = json!({"guards": {"denyCommands": [{"pattern": "git", "reason": "decoy"}]}});
+    std::fs::write(decoy.join("config.json"), other.to_string()).unwrap();
+
+    for engine in ENGINES {
+        assert_local_deny(&host.claude(&repo, engine, TARGET), &format!("{engine:?}"));
+    }
+    let status = host.claude(&repo, Engine::Rust, "git status");
+    assert_eq!(status.0, "allow", "{status:?}");
 }
