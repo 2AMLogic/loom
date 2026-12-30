@@ -90,8 +90,13 @@ fn targets_freed(outcome: &SeatReclaimOutcome) -> usize {
 /// Two passes leave `files` as they are, free no target, and say `reason`.
 fn assert_kept(volume: &Volume, merged: bool, files: &[PathBuf], reason: &str) {
     let before: Vec<_> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
-    for round in 1..=2 {
-        let outcome = pass(volume, merged);
+    // The short turn examines these targets before the worktree reap. Run
+    // its gates on the original fixture as well as both periodic passes.
+    for (round, budget) in [Budget::parse(Some("3600000")), Budget(None), Budget(None)]
+        .iter()
+        .enumerate()
+    {
+        let outcome = pass_with(volume, merged, budget, &open_handles);
         assert_eq!(targets_freed(&outcome), 0, "{reason}, pass {round}: {outcome:?}");
         if !reason.is_empty() {
             let said = outcome.trees_preserved.join("\n");
@@ -716,7 +721,14 @@ fn free_directly(clone: &Path, entry: repository::WorktreeEntry) -> String {
         in_use: &open_handles,
     };
     let mut outcome = SeatReclaimOutcome::default();
-    free_idle_targets(&root, &volume, &BTreeSet::new(), &rule, &mut outcome);
+    free_idle_targets(
+        &root,
+        &volume,
+        &BTreeSet::new(),
+        &rule,
+        &mut Progress::default(),
+        &mut outcome,
+    );
     match targets_freed(&outcome) {
         0 => outcome.trees_preserved.join("\n"),
         _ => "freed".into(),
@@ -886,4 +898,266 @@ fn preserved_detached_pr_worktrees_lose_idle_cargo_targets_and_keep_checkouts_an
             }
         }
     }
+}
+
+#[test]
+fn a_short_turn_reclaims_cargo_output_before_a_worktree_lookup_spends_the_window() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let budget = spent_while_measuring(100);
+    let lookup = |_: &Path, _: &str, _: &str, _: &str| {
+        assert!(!path.join("target/debug/deps").exists());
+        SCRIPTED_BUDGET.set(Some((budget.0.unwrap(), 0)));
+        PrAtHead::Merged(merged_days_ago(30))
+    };
+    let outcome = seat_reclaim_with(
+        &volume.root,
+        &args(86400, 3600),
+        &lookup,
+        &no_pr,
+        later(),
+        &budget,
+        &|_| Some(false),
+    )
+    .unwrap();
+    assert_eq!(targets_freed(&outcome), 1, "{outcome:?}");
+    assert!(outcome.budget_exhausted && !outcome.completed_pass());
+    assert!(path.is_dir(), "the lookup spent the deadline before worktree removal");
+}
+
+#[test]
+fn periodic_reclaim_continues_after_an_undeletable_cargo_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    ignore(&volume, "target/\n");
+    let first = checkout(&volume, "issue-a");
+    let second = checkout(&volume, "issue-b");
+    let blocked = first.join("target/debug/.fingerprint");
+    let independent = second.join("target/debug/.fingerprint/generated");
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let bounded = pass_with(&volume, false, &Budget::parse(Some("60000")), &|_| Some(false));
+    let independent_survived_turn = independent.exists();
+    let periodic = pass_with(&volume, false, &Budget(None), &|_| Some(false));
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(bounded.scratch_scanned, 1, "{bounded:?}");
+    assert!(independent_survived_turn);
+    assert_eq!(periodic.scratch_scanned, 2, "{periodic:?}");
+    assert_eq!(targets_freed(&periodic), 1);
+    assert!(!independent.exists());
+    assert!(blocked.join("generated").exists());
+    for outcome in [bounded, periodic] {
+        assert!(!outcome.completed_pass());
+        assert!(outcome.cleanup_error.unwrap().contains("issue-a/target"));
+    }
+}
+
+/// Each child opens the existing volume and tmpfs checkpoint from scratch.
+/// Its fake PR and activity probes spend the same budget as file sizing.
+#[test]
+fn resume_verb_child() {
+    let Some(fixture) = std::env::var_os("LOOM_TEST_RECLAIM_RESUME_VOLUME") else {
+        return;
+    };
+    let fixture = Path::new(&fixture);
+    let root = fixture.join("volume");
+    let budget = spent_while_measuring(2);
+    let mode = std::env::var("LOOM_TEST_RECLAIM_MODE").unwrap();
+    let outcome = super::super::seat_reclaim_in(
+        &root,
+        &fixture.join("tmp"),
+        &fixture.join("uv"),
+        &args(86_400, 3600),
+        &|_, _, _, _| {
+            removal_measured(&budget);
+            PrAtHead::Open
+        },
+        &no_pr,
+        Utc::now() + Duration::days(10),
+        &budget,
+        &|target| {
+            if mode == "interrupt" && target.ends_with("issue-b/target") {
+                std::process::exit(75);
+            }
+            removal_measured(&budget);
+            Some(true)
+        },
+    )
+    .unwrap();
+    println!("RECLAIM_REPORT {}", serde_json::to_string(&outcome).unwrap());
+}
+
+fn resume_verb(fixture: &Path, mode: &str) -> Option<SeatReclaimOutcome> {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["::cargo_target::resume_verb_child", "--nocapture"])
+        .env("LOOM_TEST_RECLAIM_RESUME_VOLUME", fixture)
+        .env("LOOM_TEST_RECLAIM_MODE", mode)
+        .output()
+        .unwrap();
+    if child.status.code() == Some(75) {
+        return None;
+    }
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    let stdout = String::from_utf8(child.stdout).unwrap();
+    Some(
+        serde_json::from_str(
+            stdout
+                .split_once("RECLAIM_REPORT ")
+                .unwrap()
+                .1
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn fresh_short_verbs_reach_every_phase_and_retry_a_lost_report_with_live_gates() {
+    use std::os::unix::fs::PermissionsExt;
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let fixture = volume._temp.path();
+    let tmp = fixture.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    ignore(&volume, "target/\n");
+    let first = checkout(&volume, "issue-a");
+    let second = checkout(&volume, "issue-b");
+    let last = checkout(&volume, "issue-c");
+    let scratch = put(&volume.root.join("cache/judge-7"), "step");
+    let pytest = put(&tmp.join("pytest-of-loom/pytest-1/test/output"), "pytest");
+    let (clone, _, _) = volume.additional_clone("idle-01234567");
+    let leftover = put(&volume.root.join("work/.removing-gone/output"), "residue");
+    let cache = volume.root.join("cache/uv");
+    put(&cache.join("CACHEDIR.TAG"), TAG);
+    let cached = put(&cache.join("wheels-v1/wheel"), "wheel");
+    let uv = put(&fixture.join("uv"), "#!/bin/sh\nunlink \"$5/wheels-v1/wheel\"\n");
+    std::fs::set_permissions(uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(resume_verb(fixture, "interrupt").is_none());
+    raw_git(&volume.repo(), &["worktree", "lock", second.to_str().unwrap()]);
+    let draft = put(&last.join("draft"), "uncommitted");
+    let mut inspected = Vec::new();
+    let mut reports = Vec::new();
+    for _ in 0..16 {
+        let report = resume_verb(fixture, "continue").unwrap();
+        inspected.extend(report.trees_preserved.iter().cloned());
+        let complete = report.completed_pass();
+        assert!(complete || report.budget_exhausted, "{report:?}");
+        reports.push(report);
+        if complete {
+            break;
+        }
+    }
+    assert!(reports.len() > 1 && reports.last().unwrap().completed_pass(), "{reports:?}");
+    assert!(
+        !inspected.iter().any(|reason| reason.contains("issue-a")),
+        "completed before timeout: {inspected:?}"
+    );
+    assert!(
+        inspected
+            .iter()
+            .any(|reason| reason.contains("issue-b") && reason.contains("locked")),
+        "{inspected:?}"
+    );
+    assert!(
+        inspected
+            .iter()
+            .any(|reason| reason.contains("issue-c") && reason.contains("process")),
+        "{inspected:?}"
+    );
+    assert_eq!(reports.iter().map(|r| r.worktrees_scanned).sum::<usize>(), 3);
+    assert!(reports
+        .iter()
+        .flat_map(|r| &r.preserved)
+        .any(|r| r.contains("uncommitted changes")));
+    for checkout in [first, second, last] {
+        assert!(checkout.join("target/debug/deps/generated").exists());
+    }
+    assert_eq!(std::fs::read_to_string(draft).unwrap(), "uncommitted");
+    for removed in [scratch, pytest, leftover, cached] {
+        assert!(!removed.exists(), "{removed:?}");
+    }
+    assert!(repository::is_tree_evicted(&clone));
+}
+
+#[test]
+fn a_deadline_between_worktrees_and_clones_retries_the_clone_with_current_state() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    volume.worktree("last", true);
+    let (clone, _, _) = volume.additional_clone("idle-01234567");
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |budget: &Budget, lookup: &PrLookup<'_>| {
+        super::super::seat_reclaim_in(
+            &volume.root,
+            tmp.path(),
+            Path::new("__no_uv__"),
+            &args(86_400, 3600),
+            lookup,
+            &no_pr,
+            Utc::now() + Duration::days(10),
+            budget,
+            &|_| Some(false),
+        )
+        .unwrap()
+    };
+    let budget = spent_while_measuring(1);
+    let first = run(&budget, &|_, _, _, _| {
+        removal_measured(&budget);
+        PrAtHead::Open
+    });
+    assert!(first.budget_exhausted && first.pass_complete == Some(false));
+    assert_eq!(first.worktrees_scanned, 1);
+    assert_eq!(first.trees_scanned, 0);
+    let draft = put(&clone.join("draft.txt"), "only copy");
+    let next = run(&Budget::parse(Some("60000")), &|_, _, _, _| {
+        panic!("completed worktree lookup ran twice")
+    });
+    assert!(next.completed_pass(), "{next:?}");
+    assert_eq!(next.worktrees_scanned, 0);
+    assert_eq!(next.trees_scanned, 1);
+    assert_eq!(next.trees_removed, 0);
+    assert_eq!(std::fs::read_to_string(draft).unwrap(), "only copy");
+}
+
+#[test]
+fn a_clone_removal_that_fails_after_its_rename_stays_owed_until_the_residue_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (clone, record, _) = volume.additional_clone("idle-01234567");
+    let tmp = tempfile::tempdir().unwrap();
+    let residue = volume.root.join("work/.removing-idle-01234567");
+    let run = || {
+        let mut args = args(86_400, 3600);
+        args.clone_remove_after_secs = 3600;
+        super::super::seat_reclaim_in(
+            &volume.root,
+            tmp.path(),
+            Path::new("__no_uv__"),
+            &args,
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            Utc::now() + Duration::days(10),
+            &Budget::parse(Some("60000")),
+            &|_| Some(false),
+        )
+        .unwrap()
+    };
+    assert_eq!(run().trees_removed, 1);
+    let identity = record.parent().unwrap();
+    std::fs::set_permissions(identity, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = run();
+    std::fs::set_permissions(identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(failed.clones_failed, 1, "{failed:?}");
+    assert!(failed.pass_complete == Some(false) && !clone.exists() && residue.exists());
+
+    let retry = run();
+    assert!(retry.completed_pass(), "{retry:?}");
+    assert!(!residue.exists(), "completion means the removal finished");
 }

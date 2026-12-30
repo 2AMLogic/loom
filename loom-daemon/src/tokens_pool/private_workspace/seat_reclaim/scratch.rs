@@ -45,8 +45,8 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 
 use super::{
-    is_step_scratch_name, is_tmp_step_name, read_small_regular, relative, Budget, RemovedItem,
-    SeatReclaimOutcome, MARKER_READ_LIMIT,
+    is_step_scratch_name, is_tmp_step_name, read_small_regular, relative, Budget, Phase, Progress,
+    RemovedItem, SeatReclaimOutcome, MARKER_READ_LIMIT,
 };
 use crate::proc_exec::{run_bounded, Completion};
 use crate::step_role::StepRole;
@@ -399,7 +399,14 @@ pub(super) fn remove_idle(
     now: DateTime<Utc>,
     budget: &Budget,
 ) -> Option<u64> {
-    remove_idle_kind(path, ScratchKind::Step, max_age_secs, now, budget)
+    remove_idle_kind(
+        path,
+        ScratchKind::Step,
+        max_age_secs,
+        now,
+        budget,
+        &mut SeatReclaimOutcome::default(),
+    )
 }
 
 fn remove_idle_kind(
@@ -408,6 +415,7 @@ fn remove_idle_kind(
     max_age_secs: i64,
     now: DateTime<Utc>,
     budget: &Budget,
+    outcome: &mut SeatReclaimOutcome,
 ) -> Option<u64> {
     let bytes = idle_removal_bytes(path, kind, max_age_secs, now, budget)?;
     #[cfg(test)]
@@ -422,7 +430,7 @@ fn remove_idle_kind(
         fs::remove_file(path)
     };
     if let Err(error) = result {
-        log::debug!("seat_reclaim: could not remove {}: {error}", path.display());
+        outcome.cleanup_error = Some(format!("could not remove {}: {error}", path.display()));
         return None;
     }
     Some(bytes)
@@ -434,6 +442,7 @@ pub(super) fn reclaim_scratch(
     max_age_secs: i64,
     now: DateTime<Utc>,
     budget: &Budget,
+    progress: &mut Progress,
     outcome: &mut SeatReclaimOutcome,
 ) {
     let cache = root.join("cache");
@@ -442,12 +451,19 @@ pub(super) fn reclaim_scratch(
         if !scannable(root, dir) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        let entries: Vec<_> = entries.flatten().collect();
+        let mut entries =
+            match fs::read_dir(dir).and_then(|entries| entries.collect::<io::Result<Vec<_>>>()) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    outcome.cleanup_error =
+                        Some(format!("could not list scratch directory {}: {err}", dir.display()));
+                    return;
+                }
+            };
+        entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
             if budget.stops(outcome) {
+                progress.unit(Phase::Scratch, dir, &entry.path());
                 return;
             }
             let Ok(ty) = entry.file_type() else {
@@ -465,12 +481,15 @@ pub(super) fn reclaim_scratch(
                 continue;
             }
             let path = entry.path();
+            if !progress.unit(Phase::Scratch, dir, &path) {
+                continue;
+            }
             if overlaps_checkout(&path, protected) || (ty.is_dir() && !git_metadata_absent(&path)) {
                 continue;
             }
             outcome.scratch_scanned += 1;
             if let Some(bytes) =
-                remove_idle_kind(&path, ScratchKind::Step, max_age_secs, now, budget)
+                remove_idle_kind(&path, ScratchKind::Step, max_age_secs, now, budget, outcome)
             {
                 outcome.scratch_removed += 1;
                 outcome.scratch_bytes += bytes;
@@ -482,7 +501,7 @@ pub(super) fn reclaim_scratch(
                     tip: None,
                     bytes: Some(bytes),
                 });
-            } else if budget.stops(outcome) {
+            } else if budget.stops(outcome) || outcome.cleanup_error.is_some() {
                 return;
             }
         }
@@ -546,69 +565,6 @@ fn has_pytest_layout(root: &Path, budget: &Budget) -> bool {
     has_run
 }
 
-/// Discover `pytest-of-<user>` roots under `cache/`, `work/`, and `tmp` (up to
-/// depth 3), never descending into symlinks, protected checkouts, or Git
-/// repositories.
-fn pytest_roots(
-    root: &Path,
-    tmp: Option<&Path>,
-    protected: &[PathBuf],
-    budget: &Budget,
-) -> Vec<PathBuf> {
-    let mut roots: Vec<(PathBuf, usize)> = [root.join("cache"), root.join("work")]
-        .into_iter()
-        .filter(|dir| scannable(root, dir))
-        .filter_map(|dir| dir.canonicalize().ok().map(|dir| (dir, 0)))
-        .collect();
-    if let Some(tmp) = tmp {
-        roots.push((tmp.to_path_buf(), 0));
-    }
-    let mut found = Vec::new();
-    let mut visited = 0usize;
-    'walk: while let Some((dir, depth)) = roots.pop() {
-        if protected.iter().any(|checkout| dir.starts_with(checkout)) || !git_metadata_absent(&dir)
-        {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let entries: Vec<_> = entries.flatten().collect();
-        for entry in entries {
-            visited += 1;
-            if visited > PYTEST_DISCOVERY_MAX_ENTRIES || budget.exhausted() {
-                break 'walk;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if !file_type.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if PYTEST_DISCOVERY_SKIP.contains(&name.as_str()) {
-                continue;
-            }
-            let path = entry.path();
-            if name
-                .strip_prefix(PYTEST_ROOT_PREFIX)
-                .is_some_and(|user| !user.is_empty())
-            {
-                if !overlaps_checkout(&path, protected)
-                    && git_metadata_absent(&path)
-                    && has_pytest_layout(&path, budget)
-                {
-                    found.push(path);
-                }
-            } else if depth + 1 < PYTEST_DISCOVERY_MAX_DEPTH {
-                roots.push((path, depth + 1));
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
 fn pytest_record_path(root: &Path, tmp: Option<&Path>, path: &Path) -> String {
     if path.starts_with(root) {
         relative(root, path)
@@ -619,48 +575,126 @@ fn pytest_record_path(root: &Path, tmp: Option<&Path>, path: &Path) -> String {
     }
 }
 
+pub(super) fn scannable_tmp(tmp: &Path, protected: &[PathBuf]) -> Option<PathBuf> {
+    (real_dir(tmp) && git_metadata_absent(tmp))
+        .then(|| tmp.canonicalize().ok())
+        .flatten()
+        .filter(|canonical| !overlaps_checkout(canonical, protected))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reap_pytest_trees(
     root: &Path,
-    tmp: &Path,
+    tmp: Option<&Path>,
     protected: &[PathBuf],
+    max_age_secs: i64,
+    now: DateTime<Utc>,
+    budget: &Budget,
+    progress: &mut Progress,
+    outcome: &mut SeatReclaimOutcome,
+) {
+    let mut roots: Vec<_> = [root.join("cache"), root.join("work")]
+        .into_iter()
+        .filter(|dir| scannable(root, dir))
+        .collect();
+    roots.extend(tmp.map(Path::to_owned));
+    roots.sort();
+    let mut visited = 0;
+    for base in roots {
+        let mut pending = vec![(base.clone(), 0)];
+        while let Some((path, depth)) = pending.pop() {
+            if !progress.include_subtree(Phase::Pytest, &base, &path) {
+                continue;
+            }
+            if budget.exhausted() || visited >= PYTEST_DISCOVERY_MAX_ENTRIES {
+                // The current entry has not been inspected. Never move a
+                // cursor backwards while retracing its ancestors.
+                progress.unit(Phase::Pytest, &base, &path);
+                if !budget.stops(outcome) {
+                    outcome.cleanup_error = Some("pytest discovery reached its entry limit".into());
+                }
+                return;
+            }
+            visited += 1;
+            if !real_dir(&path) || protected.iter().any(|checkout| path.starts_with(checkout)) {
+                continue;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if depth > 0 && PYTEST_DISCOVERY_SKIP.contains(&name.as_ref()) {
+                continue;
+            }
+            if !git_metadata_absent(&path) {
+                continue;
+            }
+            if depth > 0
+                && name
+                    .strip_prefix(PYTEST_ROOT_PREFIX)
+                    .is_some_and(|user| !user.is_empty())
+            {
+                if !progress.unit(Phase::Pytest, &base, &path)
+                    || overlaps_checkout(&path, protected)
+                {
+                    continue;
+                }
+                reap_pytest_tree(root, tmp, &path, max_age_secs, now, budget, outcome);
+                if budget.stops(outcome) || outcome.cleanup_error.is_some() {
+                    return;
+                }
+            } else if depth < PYTEST_DISCOVERY_MAX_DEPTH {
+                progress.unit(Phase::Pytest, &base, &path);
+                let mut paths = match fs::read_dir(&path).and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|e| e.path()))
+                        .collect::<io::Result<Vec<_>>>()
+                }) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        outcome.cleanup_error = Some(format!(
+                            "could not list pytest search directory {}: {err}",
+                            path.display()
+                        ));
+                        return;
+                    }
+                };
+                paths.sort_unstable();
+                pending.extend(paths.into_iter().rev().map(|p| (p, depth + 1)));
+            }
+        }
+    }
+}
+
+fn reap_pytest_tree(
+    root: &Path,
+    tmp: Option<&Path>,
+    path: &Path,
     max_age_secs: i64,
     now: DateTime<Utc>,
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    let scannable_tmp = (real_dir(tmp) && git_metadata_absent(tmp))
-        .then(|| tmp.canonicalize().ok())
-        .flatten()
-        .filter(|canonical| !overlaps_checkout(canonical, protected));
-    let candidates = pytest_roots(root, scannable_tmp.as_deref(), protected, budget);
-    if budget.stops(outcome) {
+    if !has_pytest_layout(path, budget) {
         return;
     }
-    for path in candidates {
-        if budget.stops(outcome) {
-            return;
-        }
-        outcome.pytest_scanned += 1;
-        if let Some(bytes) = remove_idle_kind(&path, ScratchKind::Pytest, max_age_secs, now, budget)
-        {
-            outcome.pytest_removed += 1;
-            if path.starts_with(root) {
-                outcome.pytest_bytes += bytes;
-                outcome.bytes += bytes;
-            } else {
-                outcome.tmp_pytest_bytes += bytes;
-            }
-            outcome.removed.push(RemovedItem {
-                kind: "pytest".into(),
-                path: pytest_record_path(root, scannable_tmp.as_deref(), &path),
-                branch: None,
-                tip: None,
-                bytes: Some(bytes),
-            });
-        } else if budget.stops(outcome) {
-            return;
-        }
+    outcome.pytest_scanned += 1;
+    let Some(bytes) =
+        remove_idle_kind(path, ScratchKind::Pytest, max_age_secs, now, budget, outcome)
+    else {
+        return;
+    };
+    outcome.pytest_removed += 1;
+    if path.starts_with(root) {
+        outcome.pytest_bytes += bytes;
+        outcome.bytes += bytes;
+    } else {
+        outcome.tmp_pytest_bytes += bytes;
     }
+    outcome.removed.push(RemovedItem {
+        kind: "pytest".into(),
+        path: pytest_record_path(root, tmp, path),
+        branch: None,
+        tip: None,
+        bytes: Some(bytes),
+    });
 }
 
 fn is_uv_bucket_dir(name: &str) -> bool {
@@ -897,6 +931,9 @@ pub(super) fn prune_uv_cache(
             false
         }
     };
+    if !ran {
+        outcome.cleanup_error = Some("uv cache prune did not finish successfully".into());
+    }
     if budget.stops(outcome) || !ran {
         return;
     }

@@ -8246,12 +8246,18 @@ type ReclaimCalls = Rc<RefCell<Vec<(Vec<String>, std::time::Duration)>>>;
 /// How a `private-workspace seat-reclaim` exec answers the fake engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reclaim {
-    /// The verb ran and freed nothing.
+    /// An older verb ran and freed nothing, without a completion field.
     Answer,
+    /// Current image positively acknowledged every phase.
+    Complete,
+    /// A report with an inspection error cannot acknowledge completion.
+    Incomplete,
     /// The verb stopped at the budget it was given, and says so.
     Spent,
     /// The session image refuses the invocation.
     Reject,
+    /// A version probe confirms that an older image rejected a reclaim flag.
+    RejectOldFlag,
     /// The exec reaches its deadline before the verb answers.
     Timeout,
 }
@@ -8292,14 +8298,35 @@ fn reclaim_engine(env: &Env, behavior: Reclaim) -> (docker::fake::Guard, Reclaim
                 .push((args.iter().map(ToString::to_string).collect(), timeout));
             return match behavior {
                 Reclaim::Answer => Ok((true, reclaim_report(false))),
-                Reclaim::Spent => Ok((true, reclaim_report(true))),
-                Reclaim::Reject => Ok((false, String::new())),
+                Reclaim::Complete | Reclaim::Incomplete | Reclaim::Spent => {
+                    let mut report: Value =
+                        serde_json::from_str(&reclaim_report(behavior == Reclaim::Spent)).unwrap();
+                    report["outcome"]["pass_complete"] = json!(behavior != Reclaim::Spent);
+                    if behavior == Reclaim::Incomplete {
+                        report["outcome"]["inspection_error"] = json!("worktree listing stopped");
+                    }
+                    if behavior == Reclaim::Spent {
+                        report["outcome"]["worktrees_scanned"] = json!(1);
+                        let batch = record.borrow().len();
+                        report["outcome"]["preserved"] = json!([format!("batch {batch} kept")]);
+                    }
+                    Ok((true, report.to_string()))
+                }
+                Reclaim::Reject | Reclaim::RejectOldFlag => Ok((false, String::new())),
                 Reclaim::Timeout => Err(docker_cli::DockerTimedOut {
                     subcommand: "exec".into(),
                     secs: timeout.as_secs(),
                 }
                 .into()),
             };
+        }
+        if args.first() == Some(&"exec") && args.ends_with(&["loom-daemon", "--version"]) {
+            let version = if behavior == Reclaim::RejectOldFlag {
+                "0.20.66"
+            } else {
+                "0.20.208"
+            };
+            return Ok((true, format!("loom-daemon {version}")));
         }
         engine
             .borrow_mut()
@@ -8551,6 +8578,358 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_the_t
                 .position(|call| call.contains("prepare"))
                 .unwrap();
             assert!(turn < job, "{calls:?}");
+        },
+    );
+}
+
+#[test]
+#[serial]
+fn an_overdue_seat_waits_for_positive_completion_even_after_a_recent_turn() {
+    use super::seat_reclaim::{missed_walks, Maintenance, SeatSkip, PASS_ENV};
+    use crate::observability::ops::capture;
+    admission(
+        Some(20),
+        |env| {
+            let controls = tempfile::tempdir().unwrap();
+            let trusted = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
+            for file in bundle::PROFILE_CONTROLS {
+                std::fs::copy(trusted.join(file), env.config.profile.join(file)).unwrap();
+            }
+        },
+        |env| {
+            let root = env.workspace.path();
+            let now = chrono::Utc::now();
+            missed_walks::note(&env.dir, now - chrono::Duration::days(1)).unwrap();
+            // The real periodic walk records its second skip without taking or
+            // preempting a live job lease.
+            let held = lease::Lease::acquire(&env.dir).unwrap();
+            let walks = lifecycle::seat_reclaim_paced(root, &Maintenance::resolve(root));
+            assert_eq!(walks[0].result.as_ref().unwrap_err(), &SeatSkip::Busy);
+            drop(held);
+            seat_reclaim::record_turn(&env.dir, now).unwrap();
+            let pass = missed_walks::overdue(&env.dir, now).unwrap().unwrap();
+            {
+                let (_guard, seen) = reclaim_engine(env, Reclaim::Reject);
+                let probe = dispatch::Selection::prepare_contained(
+                    root,
+                    None,
+                    JobKind::Role,
+                    None,
+                    "probe",
+                    "curator",
+                    dispatch::ForgeNeed::of_role("curator"),
+                    true,
+                )
+                .unwrap();
+                assert!(probe.is_some());
+                assert!(seen.borrow().is_empty());
+                assert_eq!(missed_walks::overdue(&env.dir, now).unwrap().as_ref(), Some(&pass));
+            }
+            let prepared_before_turns = prepared_seats(env);
+            for behavior in [
+                Reclaim::Timeout,
+                Reclaim::Spent,
+                Reclaim::Reject,
+                Reclaim::Incomplete,
+                Reclaim::Complete,
+            ] {
+                let (_guard, seen) = reclaim_engine(env, behavior);
+                let (result, captured) = capture::capture(|| prepare(root, &env.config));
+                assert_eq!(seen.borrow().len(), 1);
+                let (argv, timeout) = &seen.borrow()[0];
+                assert!(argv.contains(&format!("{PASS_ENV}={}", pass.pass)));
+                assert!(*timeout <= std::time::Duration::from_secs(20));
+                if behavior == Reclaim::Complete {
+                    let selection = result.unwrap().unwrap();
+                    assert!(selection.lease().is_some());
+                    assert!(missed_walks::overdue(&env.dir, now).unwrap().is_none());
+                    assert_eq!(seat_spans(&captured.spans), ["admission reclaimed"]);
+                } else {
+                    let error = result.err().expect("the seat must defer its job");
+                    assert!(error.is::<AccountBusy>(), "{error:#}");
+                    assert!(error.to_string().contains("job deferred"));
+                    assert_eq!(missed_walks::overdue(&env.dir, now).unwrap().as_ref(), Some(&pass));
+                    assert_eq!(
+                        prepared_seats(env),
+                        prepared_before_turns,
+                        "the deferral began no new job"
+                    );
+                    assert_eq!(seat_spans(&captured.spans), ["admission deferred(overdue)"]);
+                }
+            }
+        },
+    );
+}
+
+#[test]
+#[serial]
+fn an_overdue_pass_keeps_blocking_while_the_current_image_advances_across_many_windows() {
+    use super::seat_reclaim::{missed_walks, PASS_ENV};
+    admission(
+        Some(20),
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            let now = chrono::Utc::now();
+            missed_walks::note(&env.dir, now - chrono::Duration::days(2)).unwrap();
+            missed_walks::note(&env.dir, now).unwrap();
+            let pass = missed_walks::overdue(&env.dir, now).unwrap().unwrap().pass;
+            {
+                let (_guard, seen) = reclaim_engine(env, Reclaim::Spent);
+                for batch in 1..=12 {
+                    let error = prepare(root, &env.config).err().expect("still overdue");
+                    assert!(error.is::<AccountBusy>(), "batch {batch}: {error:#}");
+                    assert_eq!(seen.borrow().len(), batch);
+                    assert!(seen.borrow()[batch - 1]
+                        .0
+                        .contains(&format!("{PASS_ENV}={pass}")));
+                }
+                assert!(prepared_seats(env).is_empty());
+            }
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Complete);
+            let selection = prepare(root, &env.config).unwrap().unwrap();
+            assert!(selection.lease().is_some());
+            assert!(seen.borrow()[0].0.contains(&format!("{PASS_ENV}={pass}")));
+            assert_eq!(prepared_seats(env), ["alice"]);
+            assert!(missed_walks::overdue(&env.dir, now).unwrap().is_none());
+        },
+    );
+}
+
+#[test]
+#[serial]
+fn proven_older_images_keep_the_pass_due_and_admit_jobs_at_ordinary_pacing() {
+    use super::seat_reclaim::{missed_walks, PASS_ENV};
+    admission(
+        Some(20),
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            let now = chrono::Utc::now();
+            missed_walks::note(&env.dir, now - chrono::Duration::days(2)).unwrap();
+            missed_walks::note(&env.dir, now).unwrap();
+            let pass = missed_walks::overdue(&env.dir, now).unwrap().unwrap().pass;
+            for (container, behavior) in [
+                (CONTAINER_ID, Reclaim::Answer),
+                (OTHER_ID, Reclaim::RejectOldFlag),
+            ] {
+                env.seed_container(container, true);
+                let (_guard, seen) = reclaim_engine(env, behavior);
+                let first = prepare(root, &env.config).unwrap().unwrap();
+                assert!(first.lease().is_some());
+                drop(first);
+                let second = prepare(root, &env.config).unwrap().unwrap();
+                assert!(second.lease().is_some());
+                drop(second);
+                assert_eq!(seen.borrow().len(), 1, "a proven legacy image follows pacing");
+                let owed = missed_walks::overdue(&env.dir, now).unwrap().unwrap();
+                assert_eq!(owed.pass, pass);
+                assert!(!owed.blocks(container));
+            }
+            env.seed_container(&"c".repeat(64), true);
+            {
+                let (_guard, seen) = reclaim_engine(env, Reclaim::Spent);
+                let error = prepare(root, &env.config)
+                    .err()
+                    .expect("replacement owes a pass");
+                assert!(error.is::<AccountBusy>(), "{error:#}");
+                assert!(seen.borrow()[0].0.contains(&format!("{PASS_ENV}={pass}")));
+            }
+            let (_guard, _) = reclaim_engine(env, Reclaim::Complete);
+            let selection = prepare(root, &env.config).unwrap().unwrap();
+            assert!(selection.lease().is_some());
+            assert!(missed_walks::overdue(&env.dir, now).unwrap().is_none());
+        },
+    );
+}
+
+#[test]
+#[serial]
+fn a_walk_can_admit_another_seat_when_an_overdue_pass_times_out() {
+    use super::seat_reclaim::missed_walks;
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let dirs = walk_env(&env, 2);
+    let (_tokens_dir, _tokens) = token_pool();
+    let order = walk_order(&env, &WALK_SEATS[..2]);
+    let dir = &dirs[order[0]];
+    let now = chrono::Utc::now();
+    missed_walks::note(dir, now - chrono::Duration::days(2)).unwrap();
+    missed_walks::note(dir, now).unwrap();
+    let path = env.workspace.path().join(".loom/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["autonomous"]["worktreeReaper"]["scratchReclaim"] =
+        json!({"maintenanceWindowSecs": 20});
+    save(&path, &settings).unwrap();
+    let (_guard, calls) = reclaim_engine(&env, Reclaim::Timeout);
+    let (result, prepared) = contained_walk(&env, &[]);
+    assert_eq!(result.unwrap().unwrap().name, order[1]);
+    assert_eq!(prepared, order[1..]);
+    assert!(calls.borrow()[0].0.contains(&container_name(order[0])));
+    assert!(missed_walks::overdue(dir, now).unwrap().is_some());
+}
+
+#[test]
+fn hold_missed_walks_record_lock_child() {
+    let Some(dir) = std::env::var_os("LOOM_TEST_MISSED_WALKS_LOCK_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let _lock =
+        crate::fs_util::FileLock::lock_exclusive(&dir.join("seat-missed-walks.lock")).unwrap();
+    // Bound the test even if the parent regresses to blocking on our lock.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        std::process::exit(1);
+    });
+    std::fs::write(dir.join("test-lock-held"), []).unwrap();
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+}
+
+#[test]
+#[serial]
+fn a_contended_missed_walks_record_cannot_spend_another_seats_window() {
+    use super::seat_reclaim::missed_walks;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let dirs = walk_env(&env, 2);
+    let (_tokens_dir, _tokens) = token_pool();
+    let order = walk_order(&env, &WALK_SEATS[..2]);
+    let dir = &dirs[order[0]];
+    let now = chrono::Utc::now();
+    missed_walks::note(dir, now - chrono::Duration::days(2)).unwrap();
+    missed_walks::note(dir, now).unwrap();
+    seat_reclaim::record_turn(dir, now).unwrap();
+    let path = env.workspace.path().join(".loom/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["autonomous"]["worktreeReaper"]["scratchReclaim"] = json!({
+        "maintenanceWindowSecs": 3,
+        "maintenanceMinIntervalSecs": 3600,
+    });
+    save(&path, &settings).unwrap();
+    let (_guard, calls) = reclaim_engine(&env, Reclaim::Complete);
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .arg("::recover_tests::hold_missed_walks_record_lock_child")
+        .env("LOOM_TEST_MISSED_WALKS_LOCK_DIR", dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready_by = Instant::now() + Duration::from_secs(5);
+    while !dir.join("test-lock-held").is_file() {
+        assert!(Instant::now() < ready_by, "child did not acquire the missed-walk lock");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ((result, prepared), captured) =
+        crate::observability::ops::capture::capture(|| contained_walk(&env, &[]));
+    let still_holding = holder.try_wait().unwrap().is_none();
+    drop(holder.stdin.take());
+    assert!(holder.wait().unwrap().success(), "selection waited for the lock holder");
+    assert!(still_holding, "selection finished while the record was locked");
+    assert_eq!(result.unwrap().unwrap().name, order[1]);
+    assert_eq!(prepared, order[1..]);
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.contains(&container_name(order[1])));
+    assert_eq!(
+        seat_spans(&captured.spans),
+        ["admission deferred(overdue)", "admission reclaimed"]
+    );
+}
+
+#[test]
+#[serial]
+fn overdue_seats_take_turns_at_the_shared_window() {
+    use super::seat_reclaim::missed_walks;
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let dirs = walk_env(&env, 2);
+    let (_tokens_dir, _tokens) = token_pool();
+    let now = chrono::Utc::now();
+    for dir in dirs.values() {
+        missed_walks::note(dir, now - chrono::Duration::days(2)).unwrap();
+        missed_walks::note(dir, now).unwrap();
+    }
+    let path = env.workspace.path().join(".loom/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["autonomous"]["worktreeReaper"]["scratchReclaim"] =
+        json!({"maintenanceWindowSecs": 3});
+    save(&path, &settings).unwrap();
+    // Each turn outlives the window, leaving none for a second seat.
+    let engine = env.engine.clone();
+    let turns = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&turns);
+    let _guard = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.contains(&"seat-reclaim") {
+            let seat = WALK_SEATS
+                .into_iter()
+                .find(|name| args.contains(&container_name(name).as_str()));
+            seen.borrow_mut().push(seat.unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(3100));
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        engine.borrow_mut().handle(args).map(|out| (true, out))
+    }));
+    for _ in 0..3 {
+        // The selector's rotation is deliberately kept between selections.
+        let result = dispatch::Selection::prepare_contained(
+            env.workspace.path(),
+            None,
+            JobKind::Role,
+            None,
+            "walk",
+            "builder",
+            dispatch::ForgeNeed::of_role("builder"),
+            false,
+        );
+        assert!(result.map_or(true, |selection| selection.is_none()));
+    }
+    assert_eq!(*turns.borrow(), ["alice", "bob", "alice"]);
+}
+
+#[test]
+#[serial]
+fn a_surviving_worker_counts_as_a_missed_walk() {
+    use super::seat_reclaim::{missed_walks, Maintenance};
+    let name = container_name("alice");
+    admission(
+        Some(20),
+        move |env| env.with(|engine| engine.busy(&name)),
+        |env| {
+            let root = env.workspace.path();
+            let now = chrono::Utc::now();
+            missed_walks::note(&env.dir, now - chrono::Duration::days(2)).unwrap();
+            let held = lease::Lease::acquire(&env.dir).unwrap();
+            held.begin(&lease::Job {
+                owner: "gone".into(),
+                kind: JobKind::Role,
+                issue: None,
+                branch: None,
+                container_id: CONTAINER_ID.into(),
+                base_revision: String::new(),
+                host_pid: 1,
+                control: String::new(),
+                repository: String::new(),
+            })
+            .unwrap();
+            drop(held);
+            let walks = lifecycle::seat_reclaim_paced(root, &Maintenance::resolve(root));
+            assert!(walks[0].result.is_err());
+            assert!(lease::read(&env.dir).unwrap().is_some(), "the lease is retained");
+            assert!(missed_walks::overdue(&env.dir, now).unwrap().is_some());
         },
     );
 }

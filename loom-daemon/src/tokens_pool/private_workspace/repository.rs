@@ -3079,50 +3079,6 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
     std::fs::remove_dir_all(&removing)
 }
 
-/// Finish a whole-clone removal an earlier pass left behind (#16145): delete
-/// every `work/.removing-<slug>` directory under `work`. Such a directory is
-/// only ever written by `remove_idle_clone`, after the clone passed every
-/// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed, and a surviving registered
-/// checkout protects its containing directory. A directory that still cannot
-/// be deleted is left for the next pass. Returns the bytes freed.
-pub(super) fn sweep_abandoned_removals(
-    work: &Path,
-    protected_paths: &std::collections::BTreeSet<PathBuf>,
-) -> u64 {
-    let mut freed = 0;
-    let Ok(entries) = std::fs::read_dir(work) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(slug) = name.strip_prefix(REMOVING_PREFIX) else {
-            continue;
-        };
-        if !safe_segment(slug) || slug.contains("..") || protected_paths.contains(&entry.path()) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let bytes = crate::fs_util::dir_size_bytes(&entry.path()).unwrap_or(0);
-        match std::fs::remove_dir_all(entry.path()) {
-            Ok(()) => freed += bytes,
-            Err(error) => log::debug!(
-                "seat_reclaim: could not finish removing {}: {error}",
-                entry.path().display()
-            ),
-        }
-    }
-    freed
-}
-
 /// Evict `repo`'s checked-out working tree while keeping `.git` intact
 /// (#16005). Writes [`TREE_EVICTED_MARKER`] first so an interrupted removal is
 /// recovered cleanly by the next `seat-reclaim` or `prepare` pass rather than

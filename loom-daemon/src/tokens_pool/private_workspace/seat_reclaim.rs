@@ -190,6 +190,11 @@
 //! not each delayed. Nothing here reaches a stopped seat: it fails the
 //! running-and-idle proof first, as it always did.
 //!
+//! Bounded turns prioritize Cargo output and checkpoint each pending unit in
+//! the container tmpfs (#18082). After repeated missed walks spanning 24 h
+//! since the first miss, admission requires a fresh pass. Further bounded
+//! attempts resume it, and may defer this seat until it confirms completion.
+//!
 //! # Safety
 //!
 //! Liveness is structural, not probed: the verb only ever runs while the
@@ -212,6 +217,9 @@ use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::{MergedPr, PrAtHead};
 
 mod cargo_target;
+pub(super) mod missed_walks;
+mod progress;
+use progress::{Phase, Progress};
 mod scratch;
 
 // ============================================================================
@@ -471,6 +479,12 @@ pub struct SeatReclaimOutcome {
     /// has no budget.
     #[serde(default)]
     pub budget_exhausted: bool,
+    /// Whether a resumable verb finished the pass. Absent on older images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_complete: Option<bool>,
+    /// A scratch, target, cache, or discovery operation could not finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
 }
 
 impl SeatReclaimOutcome {
@@ -513,6 +527,20 @@ impl SeatReclaimOutcome {
                 self.inspection_phase(),
                 Some(InspectionPhase::Reclaim | InspectionPhase::Unknown)
             )
+    }
+
+    fn checks_finished(&self) -> bool {
+        !self.budget_exhausted
+            && self.inspection_error.is_none()
+            && self.cleanup_error.is_none()
+            && self.clone_inspection_error.is_none()
+            && self.worktrees_failed == 0
+            && self.clones_failed == 0
+            && self.trees_failed == 0
+    }
+
+    pub(super) fn completed_pass(&self) -> bool {
+        self.pass_complete == Some(true) && self.checks_finished()
     }
 
     /// Each linked checkout left in place as one `path: reason` entry
@@ -591,7 +619,10 @@ fn seat_reclaim_in(
     }
     anyhow::ensure!(scratch::real_dir(root), "seat volume root must be a real directory");
     let root = root.canonicalize()?;
-    let mut outcome = SeatReclaimOutcome::default();
+    let mut outcome = SeatReclaimOutcome {
+        pass_complete: Some(false),
+        ..SeatReclaimOutcome::default()
+    };
     if budget.stops(&mut outcome) {
         return Ok(outcome);
     }
@@ -604,20 +635,78 @@ fn seat_reclaim_in(
         }
     };
     let protected = volume.scratch_protected_paths();
-    let can_sweep_scratch = !volume.has_unresolved_locked_checkout;
-    if can_sweep_scratch {
-        scratch::reclaim_scratch(&root, &protected, args.max_age_secs, now, budget, &mut outcome);
-        scratch::reap_pytest_trees(
+    let checkpoint = Progress::path(tmp, &protected);
+    let mut progress =
+        Progress::load(&root, checkpoint.as_deref(), args, budget, std::env::var(PASS_ENV).ok())?;
+    // This pass already finished; only its report was lost.
+    if progress.is_complete() {
+        outcome.pass_complete = Some(true);
+        return Ok(outcome);
+    }
+    let rule = cargo_target::IdleRule {
+        max_age_secs: args.max_age_secs,
+        now,
+        budget,
+        in_use: target_in_use,
+    };
+    let bounded = budget.0.is_some();
+    if bounded && progress.phase(Phase::Targets) {
+        if budget.stops(&mut outcome) {
+            return Ok(outcome);
+        }
+        let registered = protected
+            .iter()
+            .flat_map(|path| path.ancestors().map(Path::to_path_buf))
+            .collect();
+        cargo_target::free_idle_targets(
             &root,
-            tmp,
+            &volume,
+            &registered,
+            &rule,
+            &mut progress,
+            &mut outcome,
+        );
+        if outcome.budget_exhausted || outcome.cleanup_error.is_some() {
+            return Ok(outcome);
+        }
+    }
+    let can_sweep_scratch = !volume.has_unresolved_locked_checkout;
+    if can_sweep_scratch && progress.phase(Phase::Scratch) {
+        if budget.stops(&mut outcome) {
+            return Ok(outcome);
+        }
+        scratch::reclaim_scratch(
+            &root,
             &protected,
             args.max_age_secs,
             now,
             budget,
+            &mut progress,
             &mut outcome,
         );
+        if outcome.budget_exhausted || (bounded && outcome.cleanup_error.is_some()) {
+            return Ok(outcome);
+        }
     }
-    match reap_merged_worktrees(
+    if can_sweep_scratch && progress.phase(Phase::Pytest) {
+        if budget.stops(&mut outcome) {
+            return Ok(outcome);
+        }
+        scratch::reap_pytest_trees(
+            &root,
+            scratch::scannable_tmp(tmp, &protected).as_deref(),
+            &protected,
+            args.max_age_secs,
+            now,
+            budget,
+            &mut progress,
+            &mut outcome,
+        );
+        if outcome.budget_exhausted || (bounded && outcome.cleanup_error.is_some()) {
+            return Ok(outcome);
+        }
+    }
+    let (volume, surviving_paths) = match reap_merged_worktrees(
         &root,
         volume,
         args,
@@ -625,43 +714,68 @@ fn seat_reclaim_in(
         pr_by_number,
         now,
         budget,
+        &mut progress,
         &mut outcome,
     ) {
-        Ok(None) => {}
-        Ok(Some((volume, surviving_paths))) => {
-            let rule = cargo_target::IdleRule {
-                max_age_secs: args.max_age_secs,
-                now,
-                budget,
-                in_use: target_in_use,
-            };
-            cargo_target::free_idle_targets(&root, &volume, &surviving_paths, &rule, &mut outcome);
-            // An unattributed checkout may borrow a clone's objects (#17848).
-            // Its working tree may still go: Git restores that.
-            let clone_remove_after_secs = if volume.unattributed.is_empty() {
-                args.clone_remove_after_secs
-            } else {
-                0
-            };
-            evict_idle_trees(
-                &root,
-                &volume.clones,
-                &surviving_paths,
-                &SeatReclaimArgs {
-                    clone_remove_after_secs,
-                    ..args.clone()
-                },
-                now,
-                budget,
-                &mut outcome,
-            );
-            if can_sweep_scratch && !budget.stops(&mut outcome) {
-                scratch::prune_uv_cache(&root, uv, &protected, budget, &mut outcome);
-            }
-        }
+        Ok(Some(result)) => result,
+        Ok(None) => return Ok(outcome),
         Err(error) => {
             outcome.inspection_error = Some(error);
             outcome.inspection_error_phase = Some(InspectionPhase::Reap);
+            return Ok(outcome);
+        }
+    };
+    if !bounded {
+        cargo_target::free_idle_targets(
+            &root,
+            &volume,
+            &surviving_paths,
+            &rule,
+            &mut progress,
+            &mut outcome,
+        );
+    }
+    // An unattributed checkout may borrow a clone's objects (#17848).
+    let clone_remove_after_secs = if volume.unattributed.is_empty() {
+        args.clone_remove_after_secs
+    } else {
+        0
+    };
+    evict_idle_trees(
+        &root,
+        &volume.clones,
+        &surviving_paths,
+        &SeatReclaimArgs {
+            clone_remove_after_secs,
+            ..args.clone()
+        },
+        now,
+        budget,
+        &mut progress,
+        &mut outcome,
+    );
+    if outcome.budget_exhausted
+        || (bounded && outcome.clone_inspection_error.is_some())
+        || (bounded
+            && (outcome.trees_failed > 0
+                || outcome.clones_failed > 0
+                || outcome.cleanup_error.is_some()))
+    {
+        return Ok(outcome);
+    }
+    if can_sweep_scratch && progress.phase(Phase::Uv) {
+        if budget.stops(&mut outcome) {
+            return Ok(outcome);
+        }
+        scratch::prune_uv_cache(&root, uv, &protected, budget, &mut outcome);
+    }
+    if !budget.stops(&mut outcome) && outcome.checks_finished() {
+        match progress.finish(checkpoint.as_deref()) {
+            Ok(()) => outcome.pass_complete = Some(true),
+            Err(err) => {
+                outcome.cleanup_error =
+                    Some(format!("could not retire maintenance progress: {err}"))
+            }
         }
     }
     Ok(outcome)
@@ -679,6 +793,10 @@ fn seat_reclaim_in(
 /// by the host. The periodic pass never sets it, and a session image that
 /// predates it ignores it.
 pub(super) const BUDGET_ENV: &str = "LOOM_SEAT_RECLAIM_BUDGET_MS";
+
+/// A host-issued identifier for one overdue pass. Its first turn ignores
+/// progress from ordinary maintenance and from earlier missed walks.
+pub(super) const PASS_ENV: &str = "LOOM_SEAT_RECLAIM_PASS";
 
 /// How much longer the verb may keep starting removals (#17486). `None`
 /// when no budget was handed down: the periodic pass runs to completion.
@@ -1186,8 +1304,13 @@ fn reap_merged_worktrees(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
     budget: &Budget,
+    progress: &mut Progress,
     outcome: &mut SeatReclaimOutcome,
 ) -> Result<Option<(VolumeInventory, BTreeSet<PathBuf>)>, String> {
+    let inspecting = progress.phase(Phase::Worktrees);
+    if budget.stops(outcome) {
+        return Ok(None);
+    }
     outcome
         .checkouts
         .extend(volume.unattributed.iter().cloned());
@@ -1199,7 +1322,7 @@ fn reap_merged_worktrees(
     let mut checkout_ancestors = surviving_paths.clone();
     let mut inventory = Vec::new();
     for clone in &volume.clones {
-        let checkouts: Vec<_> = clone
+        let mut checkouts: Vec<_> = clone
             .entries
             .iter()
             .enumerate()
@@ -1215,6 +1338,7 @@ fn reap_merged_worktrees(
                 checkout
             })
             .collect();
+        checkouts.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
         inventory.push((clone, checkouts));
     }
     for (recorded, checkouts) in inventory {
@@ -1225,16 +1349,31 @@ fn reap_merged_worktrees(
             checkout_ancestors: &checkout_ancestors,
         };
         for checkout in checkouts {
-            if budget.exhausted() {
-                // The checkouts not yet evaluated have not joined
-                // `surviving_paths`, so it is incomplete: hand back no clone
-                // to evict rather than one an unevaluated checkout may own.
-                outcome.budget_exhausted = true;
-                return Ok(None);
+            let mut removed = false;
+            let linked = checkout.canonical.as_deref() != Some(recorded.path.as_path());
+            if inspecting
+                && linked
+                && progress.unit(Phase::Worktrees, &recorded.path, &checkout.entry.path)
+            {
+                if budget.stops(outcome) {
+                    return Ok(None);
+                }
+                removed = inspect_entry(
+                    &clone,
+                    &checkout,
+                    args,
+                    pr_at_head,
+                    pr_by_number,
+                    now,
+                    budget,
+                    outcome,
+                )
+                .map_err(|error| stopped_at(&checkout.id, error))?;
+                if outcome.budget_exhausted || (budget.0.is_some() && outcome.worktrees_failed > 0)
+                {
+                    return Ok(None);
+                }
             }
-            let removed =
-                inspect_entry(&clone, &checkout, args, pr_at_head, pr_by_number, now, outcome)
-                    .map_err(|error| stopped_at(&checkout.id, error))?;
             if !removed {
                 checkout.add_ancestors(&mut surviving_paths);
                 if checkout.entry.path != recorded.path {
@@ -1412,6 +1551,7 @@ fn unmerged_reason(
 /// is recorded there with its failure; an `Err` is a Git inspection failure,
 /// which stops the whole pass. Return `true` only when Git removed the
 /// registration, so later clone eviction protects all surviving worktrees.
+#[allow(clippy::too_many_arguments)]
 fn inspect_entry(
     clone: &CloneUnderInspection<'_>,
     checkout: &RegisteredCheckout<'_>,
@@ -1419,6 +1559,7 @@ fn inspect_entry(
     pr_at_head: &PrLookup<'_>,
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) -> anyhow::Result<bool> {
     let (root, repo, path) = (clone.root, clone.path, &checkout.entry.path);
@@ -1593,6 +1734,9 @@ fn inspect_entry(
         return Ok(false);
     }
     let held = crate::fs_util::dir_size_bytes(canonical).unwrap_or(0);
+    if budget.stops(outcome) {
+        return Ok(false);
+    }
     match repository::git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
         Ok(_) => {
             outcome.worktrees_removed += 1;
@@ -1622,6 +1766,55 @@ fn inspect_entry(
 // Idle clone eviction: working tree (#16005), then the whole clone (#16145)
 // ============================================================================
 
+/// Finish idle clones already renamed out of their ready paths (#16145).
+/// A survivor registered under the residue still protects it. Measuring a
+/// large residue can consume the turn, just like measuring a live clone.
+fn sweep_abandoned_removals(
+    work: &Path,
+    surviving: &BTreeSet<PathBuf>,
+    budget: &Budget,
+    outcome: &mut SeatReclaimOutcome,
+) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(work) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|n| n.strip_prefix(repository::REMOVING_PREFIX))
+            .is_some_and(|slug| super::safe_segment(slug) && !slug.contains(".."))
+            && entry.file_type()?.is_dir()
+            && !surviving.contains(&entry.path())
+        {
+            candidates.push(entry.path());
+        }
+    }
+    candidates.sort();
+    for path in candidates {
+        if budget.stops(outcome) {
+            break;
+        }
+        let bytes = crate::fs_util::dir_size_bytes(&path).unwrap_or(0);
+        if budget.stops(outcome) {
+            break;
+        }
+        std::fs::remove_dir_all(&path)?;
+        outcome.clone_bytes += bytes;
+        outcome.bytes += bytes;
+        log::debug!(
+            "seat_reclaim: finished an earlier whole-clone removal under {}, freed {}",
+            work.display(),
+            crate::fs_util::human_size(bytes)
+        );
+    }
+    Ok(())
+}
+
 /// Evict the checked-out working trees of idle additional clones (`work/<slug>`)
 /// while keeping `.git` intact (#16005), and remove whole the clones that stay
 /// evicted past a second, longer window (#16145). Runs after
@@ -1636,6 +1829,7 @@ fn inspect_entry(
 /// Each window is independent: a `clone_max_age_secs` of `0` turns the
 /// working-tree eviction off, a `clone_remove_after_secs` of `0` the whole
 /// clone removal, and with both off this half of the pass does nothing.
+#[allow(clippy::too_many_arguments)]
 fn evict_idle_trees(
     root: &Path,
     clones: &[VolumeClone],
@@ -1643,33 +1837,44 @@ fn evict_idle_trees(
     args: &SeatReclaimArgs,
     now: DateTime<Utc>,
     budget: &Budget,
+    progress: &mut Progress,
     outcome: &mut SeatReclaimOutcome,
 ) {
     let tree_window = args.clone_max_age_secs;
     let clone_window = args.clone_remove_after_secs;
-    if (tree_window <= 0 && clone_window <= 0) || budget.exhausted() {
-        outcome.budget_exhausted |= budget.exhausted();
+    if tree_window <= 0 && clone_window <= 0 {
         return;
     }
     // Off means off: the residue of a whole-clone removal is only ever
     // touched while the removal itself is enabled.
     if clone_window > 0 {
+        // Recorded so the lookups before it are not repeated, but never
+        // skipped: a removal can fail after its rename, leaving residue
+        // behind a clone position already saved.
+        progress.phase(Phase::Residue);
+        if budget.stops(outcome) {
+            return;
+        }
         // A removal whose last step failed left `work/.removing-<slug>`
         // behind (#16145); finish it first, so what this pass frees is
         // reported with everything else.
-        let swept = repository::sweep_abandoned_removals(&root.join("work"), surviving_paths);
-        if swept > 0 {
-            log::debug!(
-                "seat_reclaim: finished an earlier whole-clone removal under {}, freed {}",
-                root.join("work").display(),
-                crate::fs_util::human_size(swept)
-            );
-            outcome.clone_bytes += swept;
-            outcome.bytes += swept;
+        if let Err(err) =
+            sweep_abandoned_removals(&root.join("work"), surviving_paths, budget, outcome)
+        {
+            outcome.cleanup_error = Some(format!("could not finish a whole-clone removal: {err}"));
+            if budget.0.is_some() {
+                return;
+            }
+        }
+        if outcome.budget_exhausted {
+            return;
         }
     }
+    if !progress.phase(Phase::Clones) || budget.stops(outcome) {
+        return;
+    }
     for clone in clones {
-        if clone.is_primary {
+        if clone.is_primary || !progress.unit(Phase::Clones, root, &clone.path) {
             continue;
         }
         if budget.exhausted() {
@@ -1768,6 +1973,9 @@ fn evict_idle_trees(
             remove_clone(&canonical, &clone.identity_record, &rel, bytes, outcome);
         } else {
             evict_tree(&canonical, &entries, &rel, bytes, outcome);
+        }
+        if budget.0.is_some() && (outcome.trees_failed > 0 || outcome.clones_failed > 0) {
+            return;
         }
     }
 }
@@ -2563,7 +2771,7 @@ pub(super) fn report_seat(
             bytes: outcome.scratch_bytes + outcome.tree_bytes + outcome.clone_bytes + cache_bytes,
             backed_up: 0,
             backup_refs: Vec::new(),
-            incomplete: outcome.clone_inspection_incomplete(),
+            incomplete: outcome.clone_inspection_incomplete() || outcome.cleanup_error.is_some(),
         },
     );
     for item in &outcome.removed {
@@ -2584,6 +2792,9 @@ pub(super) fn report_seat(
             note.path.escape_debug(),
             note.reason.escape_debug()
         );
+    }
+    if let Some(error) = &outcome.cleanup_error {
+        log::warn!("private_workspace seat_reclaim: seat {account} cleanup incomplete: {error:?}");
     }
     if let Some(error) = &outcome.clone_inspection_error {
         log::warn!(
@@ -3235,6 +3446,8 @@ pub enum MaintenanceTurn {
     /// that does not is left to finish — the job begins only once the seat
     /// is proven idle again.
     Abandoned,
+    /// The container's version predates a required flag or the verb itself.
+    Unsupported,
     /// The verb could not be driven to a report: an image that refuses the
     /// invocation, another protocol, or a failed exec.
     Failed(SeatSkip),
@@ -3251,7 +3464,7 @@ impl MaintenanceTurn {
             Self::Ran(_) => "reclaimed",
             Self::Abandoned => "abandoned",
             Self::Recent => "skip(recent)",
-            Self::Failed(_) => "skip(image)",
+            Self::Unsupported | Self::Failed(_) => "skip(image)",
         }
     }
 
@@ -3263,6 +3476,10 @@ impl MaintenanceTurn {
     }
 }
 
+const OVERDUE_DEFERRAL: &str = "seat owes a full maintenance pass; job deferred until completion";
+const UNKNOWN_OBLIGATION: &str =
+    "seat maintenance obligation could not be established; job deferred";
+
 /// The maintenance turn a job admission gives its seat (#17486). Called with
 /// the seat's exclusive lease held and its container proven running and
 /// idle, **before** the job is begun: nothing in flight can be preempted, and
@@ -3270,7 +3487,7 @@ impl MaintenanceTurn {
 ///
 /// A due seat gets one turn of the same leased, idle-only reclaim verb the
 /// periodic walk drives, bounded by the window. `deadline` is the window's
-/// end for the whole admission: started by the first seat that takes a turn
+/// end for the whole admission: started by the first obligation lookup
 /// and shared by every seat it tries after that, so a selection that falls
 /// through from one seat to the next is delayed once, not once per seat. A
 /// seat whose turn would begin after that end takes none.
@@ -3283,7 +3500,8 @@ impl MaintenanceTurn {
 ///
 /// # Errors
 /// [`super::AccountBusy`] when the seat is not provably idle after its turn;
-/// an inspection that could not answer.
+/// an inspection that could not answer. A seat with a resumable image also
+/// refuses the job while its overdue pass is incomplete.
 pub(super) fn admission_turn(
     workspace: &Path,
     maintenance: &Maintenance,
@@ -3295,38 +3513,67 @@ pub(super) fn admission_turn(
     let Some(window) = maintenance.window else {
         return Ok(None);
     };
+    let started = Instant::now();
+    let deadline = deadline.get().unwrap_or_else(|| {
+        let end = started + window;
+        deadline.set(Some(end));
+        end
+    });
     let now = Utc::now();
-    if !turn_due(dir, now, maintenance.min_interval) {
-        report_turn(
-            &config.account,
-            &MaintenanceTurn::Recent,
-            Duration::ZERO,
-            before["Config"]["Image"].as_str(),
+    let image = before["Config"]["Image"].as_str();
+    let container_id = before["Id"]
+        .as_str()
+        .context("container id unavailable before maintenance")?;
+    let obligation = match missed_walks::overdue(dir, now) {
+        Ok(owed) => owed,
+        Err(error) => {
+            log::warn!(
+                "could not read the maintenance obligation for {}: {error:#}",
+                config.account
+            );
+            report_turn(
+                &config.account,
+                &MaintenanceTurn::Abandoned,
+                started.elapsed(),
+                image,
+                true,
+            );
+            return Err(AccountBusy(UNKNOWN_OBLIGATION).into());
+        }
+    };
+    let pass = obligation.as_ref().map(|owed| owed.pass);
+    let blocking = obligation.is_some_and(|owed| owed.blocks(container_id));
+    if !blocking && !turn_due(dir, now, maintenance.min_interval) {
+        report_turn(&config.account, &MaintenanceTurn::Recent, Duration::ZERO, image, false);
+        return Ok(None);
+    }
+    if Instant::now() >= deadline {
+        if blocking {
+            report_turn(
+                &config.account,
+                &MaintenanceTurn::Abandoned,
+                started.elapsed(),
+                image,
+                true,
+            );
+            return Err(AccountBusy(OVERDUE_DEFERRAL).into());
+        }
+        log::debug!(
+            "private_workspace seat_reclaim: admission turn for {} skipped: the \
+             admission's maintenance window is spent",
+            config.account
         );
         return Ok(None);
     }
-    let started = Instant::now();
-    let deadline = match deadline.get() {
-        Some(deadline) if deadline <= started => {
-            log::debug!(
-                "private_workspace seat_reclaim: admission turn for {} skipped: the \
-                 admission's maintenance window is spent",
-                config.account
-            );
-            return Ok(None);
-        }
-        Some(deadline) => deadline,
-        None => {
-            let end = started + window;
-            deadline.set(Some(end));
-            end
-        }
-    };
     // Reserved before the verb runs: a daemon that dies mid-turn leaves the
     // seat paced, not due a second turn on the next admission. A record that
     // cannot be written leaves the turn untaken — the job is not delayed for
     // maintenance that cannot be paced.
     if record_turn(dir, now).is_err() {
+        if blocking {
+            report_turn(&config.account, &MaintenanceTurn::Abandoned, Duration::ZERO, image, true);
+            return Err(AccountBusy(OVERDUE_DEFERRAL).into());
+        }
         log::debug!(
             "private_workspace seat_reclaim: admission turn for {} skipped: its maintenance \
              record could not be written",
@@ -3334,17 +3581,29 @@ pub(super) fn admission_turn(
         );
         return Ok(None);
     }
-    let turn = run_turn(workspace, maintenance, config, deadline);
+    if pass.is_some() {
+        if let Err(error) = missed_walks::attempted(dir, now) {
+            log::warn!("could not record the overdue turn for {}: {error:#}", config.account);
+        }
+    }
+    let turn = run_turn(workspace, maintenance, config, deadline, pass);
     let elapsed = started.elapsed();
     if let MaintenanceTurn::Ran(outcome) = &turn {
         super::dirty_seats::maintained(dir, outcome);
     }
     let _ = record_turn(dir, Utc::now());
-    report_turn(&config.account, &turn, elapsed, before["Config"]["Image"].as_str());
+    let (complete, unsupported) = match &turn {
+        MaintenanceTurn::Ran(report) => (report.completed_pass(), report.pass_complete.is_none()),
+        MaintenanceTurn::Unsupported => (false, true),
+        _ => (false, false),
+    };
+    let blocks_after_turn = !unsupported;
+    let defer = pass.is_some() && !complete && blocks_after_turn;
+    report_turn(&config.account, &turn, elapsed, image, defer);
 
     let after = docker::inspect(&config.container)?
         .context("private account session is unavailable after its maintenance turn")?;
-    if after["Id"] != before["Id"] {
+    if after["Id"].as_str() != Some(container_id) {
         bail!(
             "private account session was replaced during its maintenance turn; workspace was \
              not claimed"
@@ -3356,18 +3615,43 @@ pub(super) fn admission_turn(
         )
         .into());
     }
+    if complete {
+        // The job is admissible; a stale record only costs one more pass.
+        if let Err(error) = missed_walks::completed(dir) {
+            log::warn!("could not clear the overdue pass for {}: {error:#}", config.account);
+        }
+    } else if pass.is_some() && blocking != blocks_after_turn {
+        // Remember positive legacy evidence only for the inspected container.
+        // A paced retry that can no longer prove compatibility defers again.
+        if let Err(error) =
+            missed_walks::record_unsupported(dir, unsupported.then_some(container_id))
+        {
+            log::warn!(
+                "could not record maintenance compatibility for {}: {error:#}",
+                config.account
+            );
+        } else if unsupported {
+            log::warn!(
+                "private_workspace seat_reclaim: {} uses a session image without \
+                 full-pass acknowledgement; admitting jobs with the pass still due (#18082)",
+                config.account
+            );
+        }
+    }
+    if defer {
+        return Err(AccountBusy(OVERDUE_DEFERRAL).into());
+    }
     Ok(Some(after))
 }
 
-/// One turn: the verb's credential lookup and its single exec share the
-/// `deadline`, so neither can outlast the window. The lookup is charged
-/// first; an exec gets only what remains of the window, and none at all when
-/// nothing does.
+/// Charge credential resolution to the shared window. The reclaim exec and
+/// any version probe get the remaining time.
 fn run_turn(
     workspace: &Path,
     maintenance: &Maintenance,
     config: &Config,
     deadline: Instant,
+    overdue: Option<uuid::Uuid>,
 ) -> MaintenanceTurn {
     let auth = forge_auth::ExecAuth::resolve(workspace, &config.repository);
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3375,16 +3659,9 @@ fn run_turn(
         return MaintenanceTurn::Abandoned;
     }
     let windows = &maintenance.windows;
-    match docker::seat_reclaim_within(
-        config,
-        windows.max_age_secs,
-        windows.clone_max_age_secs,
-        windows.clone_remove_after_secs,
-        windows.grace_secs,
-        &auth,
-        remaining,
-    ) {
-        Ok(outcome) => MaintenanceTurn::Ran(Box::new(outcome)),
+    match docker::seat_reclaim_within(config, windows, &auth, remaining, overdue) {
+        Ok(Some(outcome)) => MaintenanceTurn::Ran(Box::new(outcome)),
+        Ok(None) => MaintenanceTurn::Unsupported,
         Err(error) if error.downcast_ref::<docker_cli::DockerTimedOut>().is_some() => {
             MaintenanceTurn::Abandoned
         }
@@ -3396,7 +3673,13 @@ fn run_turn(
 /// that ran — the `reaper.pass` pair, a `reaper.removal` span and a log line
 /// per removal — then the turn's `loom.seat_reclaim` span, tagged as an
 /// admission's, and one completion line.
-fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: Option<&str>) {
+fn report_turn(
+    account: &str,
+    turn: &MaintenanceTurn,
+    elapsed: Duration,
+    image: Option<&str>,
+    defer: bool,
+) {
     use crate::observability::ops::reaper;
 
     let outcome = match turn {
@@ -3406,9 +3689,14 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
         }
         _ => None,
     };
+    let token = if defer {
+        "deferred(overdue)"
+    } else {
+        turn.token()
+    };
     reaper::publish_seat_reclaim([reaper::SeatAttempt {
         account,
-        outcome: turn.token(),
+        outcome: token,
         error: None,
         image,
         bytes: outcome.map_or(0, |o| o.bytes),
@@ -3432,10 +3720,22 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
         None => "nothing ran".to_owned(),
     };
     let line = format!(
-        "private_workspace seat_reclaim: admission turn for {account} {} in {} — {summary} (#17486)",
-        turn.token(),
+        "private_workspace seat_reclaim: admission turn for {account} {token} in {} — {summary} (#17486)",
         secs_fmt(elapsed),
     );
+    if defer {
+        let reason = match turn {
+            MaintenanceTurn::Ran(report) if report.budget_exhausted => "verb budget exhausted",
+            MaintenanceTurn::Ran(report) if !report.checks_finished() => {
+                "inspection or removal failed"
+            }
+            MaintenanceTurn::Ran(_) => "maintenance pass incomplete",
+            MaintenanceTurn::Failed(_) => "seat-reclaim exec failed",
+            _ => "maintenance window or pacing record unavailable",
+        };
+        log::info!("{line}; {reason}; job deferred");
+        return;
+    }
     if turn.attempted() {
         log::info!("{line}");
     } else {
@@ -6533,6 +6833,7 @@ mod tests {
             86_400,
             Utc::now() + Duration::days(2),
             &Budget(None),
+            &mut Progress::default(),
             &mut outcome,
         );
         assert_eq!(outcome.scratch_removed, names.len());
@@ -11067,6 +11368,7 @@ mod tests {
             &no_pr,
             now,
             &Budget::parse(None),
+            &mut Progress::default(),
             &mut outcome,
         )
         .unwrap()
@@ -11078,6 +11380,7 @@ mod tests {
             &args,
             now,
             budget,
+            &mut Progress::default(),
             &mut outcome,
         );
         outcome

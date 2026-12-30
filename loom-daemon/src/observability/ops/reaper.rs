@@ -296,8 +296,8 @@ pub struct SeatAttempt<'a> {
     /// verb ran to a usable report, whether or not it freed anything), a
     /// fixed `skip(<class>)` (`skip(image)`, `skip(busy)`, `skip(stopped)`,
     /// `skip(not-idle)`, `skip(recent)`), `abandoned` (a job admission's
-    /// maintenance turn ended at its window, #17486), or `error`. Never the
-    /// skip's free-text reason.
+    /// maintenance turn ended at its window, #17486), `deferred(overdue)`
+    /// (the seat still owes a complete pass, #18082), or `error`.
     pub outcome: &'a str,
     /// For an `error` outcome, the step that failed the seat as a fixed
     /// token (`containment`, `container-identity`, …; #17485): the bounded
