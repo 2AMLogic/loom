@@ -2,6 +2,10 @@
 //! the inventory comes from Git again. Cursor bytes only compare positions
 //! in that inventory; they are never opened as paths or used as keep/remove
 //! decisions. An interrupted inspection therefore starts from its first gate.
+//!
+//! The checkpoint and pass identifier are visible inside the session, so an
+//! agent there can forge a receipt and skip its own seat's cleanup. That only
+//! defers cleanup; it never widens a removal.
 
 use super::{read_small_regular, Budget, SeatReclaimArgs};
 use serde::{Deserialize, Serialize};

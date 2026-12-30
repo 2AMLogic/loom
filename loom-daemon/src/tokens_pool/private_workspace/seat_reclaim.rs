@@ -3507,8 +3507,11 @@ pub(super) fn admission_turn(
         return Ok(None);
     };
     let now = Utc::now();
-    let overdue = missed_walks::overdue(dir, now)
+    let obligation = missed_walks::overdue(dir, now)
         .context("cannot establish whether this seat owes a full maintenance pass")?;
+    let pass = obligation.map(|owed| owed.pass);
+    // Past the deferral limit the pass is still owed, but no job waits on it.
+    let overdue = obligation.filter(|owed| owed.blocking);
     let image = before["Config"]["Image"].as_str();
     if overdue.is_none() && !turn_due(dir, now, maintenance.min_interval) {
         report_turn(&config.account, &MaintenanceTurn::Recent, Duration::ZERO, image, false);
@@ -3560,13 +3563,18 @@ pub(super) fn admission_turn(
         );
         return Ok(None);
     }
+    let mut attempts = 0;
     if overdue.is_some() {
-        // Orders the next selection's overdue seats; losing it costs fairness.
-        if let Err(error) = missed_walks::attempted(dir, now) {
-            log::warn!("could not record the overdue turn for {}: {error:#}", config.account);
+        // Orders the next selection's overdue seats and counts toward the
+        // deferral limit; losing it costs fairness and one count.
+        match missed_walks::attempted(dir, now) {
+            Ok(taken) => attempts = taken,
+            Err(error) => {
+                log::warn!("could not record the overdue turn for {}: {error:#}", config.account);
+            }
         }
     }
-    let turn = run_turn(workspace, maintenance, config, deadline, overdue);
+    let turn = run_turn(workspace, maintenance, config, deadline, pass);
     let elapsed = started.elapsed();
     if let MaintenanceTurn::Ran(outcome) = &turn {
         super::dirty_seats::maintained(dir, outcome);
@@ -3575,6 +3583,14 @@ pub(super) fn admission_turn(
     let complete = matches!(&turn, MaintenanceTurn::Ran(outcome) if outcome.completed_pass());
     let defer = overdue.is_some() && !complete;
     report_turn(&config.account, &turn, elapsed, image, defer);
+    if defer && attempts == missed_walks::DEFERRAL_LIMIT {
+        log::warn!(
+            "private_workspace seat_reclaim: {} did not complete its overdue pass in {attempts} \
+             turns; later jobs are admitted with the pass still due. Check the session image \
+             version and this seat's cleanup errors (#18082)",
+            config.account
+        );
+    }
 
     let after = docker::inspect(&config.container)?
         .context("private account session is unavailable after its maintenance turn")?;
@@ -3594,7 +3610,10 @@ pub(super) fn admission_turn(
         return Err(AccountBusy(OVERDUE_DEFERRAL).into());
     }
     if complete {
-        missed_walks::completed(dir)?;
+        // The job is admissible; a stale record only costs one more pass.
+        if let Err(error) = missed_walks::completed(dir) {
+            log::warn!("could not clear the overdue pass for {}: {error:#}", config.account);
+        }
     }
     Ok(Some(after))
 }

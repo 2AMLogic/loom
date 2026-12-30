@@ -759,6 +759,10 @@ seat one maintenance turn before the job begins.
   acknowledgement defers this seat's job and leaves it due. Selection can
   continue with another seat. A successful periodic pass can also clear the
   obligation. Read-only probes and disabled admission maintenance take no turn.
+  Deferral is bounded: after **10** overdue turns without a completed pass
+  (an image that cannot acknowledge one, or a removal that always fails), the
+  host warns once and admits the seat's jobs again. The pass stays due, its
+  turns follow ordinary pacing, and a completed pass still clears it.
   Of the seats that owe a pass, selection offers the one longest without an
   overdue turn first, so one seat cannot take every window. A finished pass
   leaves a receipt under its identifier, so a lost report is answered again.

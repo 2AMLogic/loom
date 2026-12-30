@@ -8623,7 +8623,7 @@ fn an_overdue_seat_waits_for_positive_completion_even_after_a_recent_turn() {
                 let (result, captured) = capture::capture(|| prepare(root, &env.config));
                 assert_eq!(seen.borrow().len(), 1);
                 let (argv, timeout) = &seen.borrow()[0];
-                assert!(argv.contains(&format!("{PASS_ENV}={pass}")));
+                assert!(argv.contains(&format!("{PASS_ENV}={}", pass.pass)));
                 assert!(*timeout <= std::time::Duration::from_secs(20));
                 if behavior == Reclaim::Complete {
                     let selection = result.unwrap().unwrap();
@@ -8643,6 +8643,34 @@ fn an_overdue_seat_waits_for_positive_completion_even_after_a_recent_turn() {
                     assert_eq!(seat_spans(&captured.spans), ["admission deferred(overdue)"]);
                 }
             }
+        },
+    );
+}
+
+/// An image that never acknowledges completion must not refuse jobs for good.
+#[test]
+#[serial]
+fn an_overdue_seat_on_an_older_image_is_admitted_after_the_deferral_limit() {
+    use super::seat_reclaim::missed_walks;
+    admission(
+        Some(20),
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            let now = chrono::Utc::now();
+            missed_walks::note(&env.dir, now - chrono::Duration::days(2)).unwrap();
+            missed_walks::note(&env.dir, now).unwrap();
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            for _ in 0..missed_walks::DEFERRAL_LIMIT {
+                let error = prepare(root, &env.config).err().expect("deferred");
+                assert!(error.is::<AccountBusy>(), "{error:#}");
+            }
+            let selection = prepare(root, &env.config).unwrap().unwrap();
+            assert!(selection.lease().is_some());
+            // The job waited for no further turn, and the pass is still owed.
+            assert_eq!(seen.borrow().len(), missed_walks::DEFERRAL_LIMIT as usize);
+            let owed = missed_walks::overdue(&env.dir, now).unwrap().unwrap();
+            assert!(!owed.blocking);
         },
     );
 }

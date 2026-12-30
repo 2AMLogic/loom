@@ -2330,7 +2330,11 @@ fn seat_reclaim_one(
     if let Some(maintenance) = pacing {
         let now = chrono::Utc::now();
         // A fresh walk can also repair an unreadable missed-walk record.
-        let overdue = track_skips && !matches!(missed_walks::overdue(&dir, now), Ok(None));
+        let overdue = track_skips
+            && match missed_walks::overdue(&dir, now) {
+                Ok(owed) => owed.is_some_and(|owed| owed.blocking),
+                Err(_) => true,
+            };
         if !overdue
             && (recorded || track_skips)
             && !super::seat_reclaim::turn_due(&dir, now, maintenance.min_interval)
