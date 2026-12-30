@@ -5454,6 +5454,7 @@ mod bound {
         use crate::role_runner::ratification_lane::no_verdict::{
             DIAGNOSTIC_MISSING, KEY_DIAGNOSTIC, KEY_EXECUTION, KEY_LOG_ANCHOR, KEY_REVIEW_LINES,
         };
+        use crate::role_runner::ratification_lane::RunnerRef;
         const SENTINEL: &str = "SENTINEL-18088";
 
         let bench = Bench::new();
@@ -5465,11 +5466,17 @@ mod bound {
             calls: Vec::new(),
         };
         let spans = lane_spans_of(|| {
-            bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(0));
+            bench.run(
+                &thread,
+                &bench.instr,
+                &thread,
+                &mut RunnerRef(&mut r as &mut dyn RoleInvocationRunner),
+                &move || mins(0),
+            );
         });
         assert_eq!(std::mem::take(&mut r.calls), [EE, MARKET]);
 
-        let key_span_of = |key: &str| {
+        let key_span_of = |spans: &[crate::telemetry::trace::SpanRecord], key: &str| {
             spans
                 .iter()
                 .find(|s| {
@@ -5480,7 +5487,7 @@ mod bound {
                 .clone()
                 .bounded()
         };
-        let ee = key_span_of("ee");
+        let ee = key_span_of(&spans, "ee");
         let carried = |k: &str| ee.attributes.get(k).map(String::as_str);
         assert_eq!(carried(KEY_OUTCOME), Some("no_verdict"));
         assert_eq!(carried(KEY_DIAGNOSTIC), Some(DIAGNOSTIC_MISSING));
@@ -5488,7 +5495,7 @@ mod bound {
         assert_eq!(carried(KEY_EXECUTION), Some("role-ratification-ee-fixture"));
         assert_eq!(carried(KEY_LOG_ANCHOR), Some("2026-12-29T23:00:00.2Z"));
 
-        let market = key_span_of("market");
+        let market = key_span_of(&spans, "market");
         assert_eq!(market.attributes[KEY_OUTCOME], "verdict_invalid");
         for key in [
             KEY_DIAGNOSTIC,
@@ -5510,8 +5517,24 @@ mod bound {
         let records = bench.records();
         let classes: Vec<_> = records.iter().map(|r| r.class.as_str()).collect();
         assert_eq!(classes, ["no_verdict", "verdict_invalid"], "{records:?}");
-        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(23 * 60));
+        r.market = format!("## Market-key review: b\nNo verdict: {SENTINEL}.\n");
+        let spans = lane_spans_of(|| {
+            bench.run(
+                &thread,
+                &bench.instr,
+                &thread,
+                &mut RunnerRef(&mut r as &mut dyn RoleInvocationRunner),
+                &move || mins(23 * 60),
+            );
+        });
         assert_eq!(r.calls, [MARKET], "ee is held for the window");
+        let market = key_span_of(&spans, "market");
+        let carried = |k: &str| market.attributes.get(k).map(String::as_str);
+        assert_eq!(carried(KEY_OUTCOME), Some("no_verdict"));
+        assert_eq!(carried(KEY_DIAGNOSTIC), Some(DIAGNOSTIC_MISSING));
+        assert_eq!(carried(KEY_REVIEW_LINES), Some("2"));
+        assert_eq!(carried(KEY_EXECUTION), Some("role-ratification-market-fixture"));
+        assert_eq!(carried(KEY_LOG_ANCHOR), Some("2026-12-29T23:00:00.6Z"));
     }
 
     /// #17499: a dispatched key's `ratification_lane.key` span carries what

@@ -4628,7 +4628,7 @@ impl CommentSink for GhCommentSink<'_> {
 }
 
 /// Adapts a (possibly unsized) runner reference to the sized `dyn` the lane takes.
-struct RunnerRef<'r, R: super::RoleInvocationRunner + ?Sized>(&'r mut R);
+pub(super) struct RunnerRef<'r, R: super::RoleInvocationRunner + ?Sized>(pub(super) &'r mut R);
 
 impl<R: super::RoleInvocationRunner + ?Sized> super::RoleInvocationRunner for RunnerRef<'_, R> {
     fn invoke(&mut self, role: &str, prompt: &str) -> super::RoleTickOutcome {
@@ -4636,6 +4636,9 @@ impl<R: super::RoleInvocationRunner + ?Sized> super::RoleInvocationRunner for Ru
     }
     fn last_output(&self) -> Option<String> {
         self.0.last_output()
+    }
+    fn log_anchor(&self) -> Option<String> {
+        self.0.log_anchor()
     }
     fn unlaunched_failure(&self) -> Option<crate::observability::lifecycle::RoleFailure> {
         self.0.unlaunched_failure()
