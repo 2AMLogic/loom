@@ -31,6 +31,8 @@ fn drift() -> Changes {
         changed: vec![".loom/scripts/a.sh".to_string()],
         removed: Vec::new(),
         pruned: Vec::new(),
+        floor: None,
+        stamp_pending: false,
     }
 }
 
@@ -147,6 +149,65 @@ fn a_second_run_writes_nothing_at_all() {
         assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
         assert!(report.render(&ws).contains("already in sync with 0.19.881"));
     }
+}
+
+/// #17974: files equal to the payload under a lower recorded floor. The dry
+/// run names the raise and exits drift; the run writes the metadata alone,
+/// names it, and the next run is in sync.
+#[test]
+fn a_stale_floor_alone_is_named_previewed_written_and_then_in_sync() {
+    let tmp = TempDir::new().unwrap();
+    let (ws, payload) = drifted(&tmp, "0.19.880", "0.19.881");
+    run_with(&payload, &ws, false).unwrap();
+    let mut meta = meta_json(&ws);
+    meta["requires_daemon"] = "0.19.700".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let expect = Changes {
+        floor: Some("0.19.772".to_string()),
+        ..Changes::default()
+    };
+
+    let before = freeze(&ws);
+    let report = run_with(&payload, &ws, true).unwrap();
+    assert_eq!(report.verdict, Verdict::WouldChange(expect.clone()));
+    assert_eq!(report.exit_code(), EXIT_DRIFT);
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
+    let text = report.render(&ws);
+    assert!(text.contains("  would raise requires_daemon to 0.19.772"), "{text}");
+
+    let before = freeze(&ws);
+    let report = run_with(&payload, &ws, false).unwrap();
+    assert_eq!(report.verdict, Verdict::Applied(expect));
+    assert_eq!(report.exit_code(), EXIT_OK);
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+    assert_eq!(meta_json(&ws)["requires_daemon"], "0.19.772");
+    assert_eq!(meta_json(&ws)["loom_version"], "0.19.881", "no version change");
+    let text = report.render(&ws);
+    assert!(
+        text.contains("no installed file changed; requires_daemon raised to 0.19.772"),
+        "{text}"
+    );
+
+    let report = run_with(&payload, &ws, false).unwrap();
+    assert_eq!(report.verdict, Verdict::InSync);
+}
+
+#[test]
+fn a_stale_floor_dry_run_also_names_the_pending_version_stamp() {
+    let tmp = TempDir::new().unwrap();
+    let (ws, payload) = drifted(&tmp, "0.19.880", "0.19.881");
+    run_with(&payload, &ws, false).unwrap();
+    let mut meta = meta_json(&ws);
+    meta["loom_version"] = "0.19.880".into();
+    meta["requires_daemon"] = "0.19.700".into();
+    meta["resync_pending"] = "0.19.881".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+
+    let report = run_with(&payload, &ws, true).unwrap();
+    let text = report.render(&ws);
+    assert!(text.contains("would raise requires_daemon to 0.19.772"), "{text}");
+    assert!(text.contains("the install would be stamped 0.19.881"), "{text}");
+    assert_eq!(meta_json(&ws), meta, "dry run leaves the stamp intact");
 }
 
 /// Never a downgrade: both "repo ahead of daemon" shapes are refused on this

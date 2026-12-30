@@ -10,6 +10,7 @@ pub mod containment;
 #[cfg(test)]
 mod containment_tests;
 mod control;
+mod dirty_seats;
 pub mod dispatch;
 mod docker;
 pub mod export;
@@ -39,6 +40,7 @@ mod unbound_mirror_tests;
 mod volume_usage;
 mod worker_setup;
 
+pub(crate) use dirty_seats::take_skips as take_dirty_seat_skips;
 pub(crate) use docker::kept_checks;
 pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;

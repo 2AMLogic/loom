@@ -342,6 +342,26 @@ pub(crate) fn agent_from_owner(raw: &str, pause_root: &Path) -> Option<InFlightA
     })
 }
 
+/// Whether the live claim in this `owner.json` may own `session_id`, by the
+/// liveness rules startup adoption uses: the identity-paired owner pid, or a
+/// recorded process group that still has members. A live owner naming no
+/// session may own any. `None` when the record cannot be parsed.
+pub(crate) fn live_owner_may_hold(raw: &str, pause_root: &Path, session_id: &str) -> Option<bool> {
+    use super::reaper::{group_has_members, pid_identity};
+    let owner: LockOwner = serde_json::from_str(raw).ok()?;
+    let alive = pid_identity::owner_pid_alive_since(owner.owner_pid, &owner.acquired_at)
+        || owner.pgid.is_some_and(|pgid| {
+            !pid_identity::pgid_number_was_recycled(pgid) && group_has_members(pgid)
+        });
+    if !alive {
+        return Some(false);
+    }
+    let held = agent_from_owner(raw, pause_root)?
+        .resume_handle
+        .and_then(|h| h.session_id);
+    Some(held.is_none_or(|held| held == session_id))
+}
+
 impl SweepRegistry {
     /// Stamp a dispatch's resume identity into its claim lock. Best-effort: a
     /// failure only costs the roll this agent's resume handle (it would then

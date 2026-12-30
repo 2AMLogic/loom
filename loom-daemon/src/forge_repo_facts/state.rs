@@ -44,6 +44,9 @@ pub(super) struct State {
     /// Credential keys whose latest snapshot revalidation failed (one warn
     /// line per streak).
     pub(super) snapshot_failing: HashSet<String>,
+    /// Per credential key, the `verified_at` of the old listing last reported
+    /// as standing in (one log line per listing, #18042).
+    pub(super) recent_logged: HashMap<String, i64>,
 }
 
 #[cfg(not(test))]

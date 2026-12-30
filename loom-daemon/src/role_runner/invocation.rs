@@ -335,6 +335,7 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
             });
         self.trace_context = context;
         self.unlaunched_failure = unlaunched;
+        self.log_anchor = output.anchor().map(str::to_string);
         self.last_output = output.finish(&log_path, log_start);
         if let Some(launch) = &mut self.resolved_launch {
             // #14664/#16148: the session ids and the evidence of a session at
@@ -347,6 +348,10 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
 
     fn last_output(&self) -> Option<String> {
         self.last_output.clone()
+    }
+
+    fn log_anchor(&self) -> Option<String> {
+        self.log_anchor.clone()
     }
 
     fn resolved_launch(&self) -> Option<crate::role_tick_telemetry::ResolvedLaunch> {

@@ -745,6 +745,38 @@ pub(crate) fn run_start(argv: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// Guard the whole read-modify-write, including cached relists and retries.
+/// A late release can post a separate yield without waiting for the forge.
+pub(crate) fn renew_for_key(
+    store: &Store,
+    key: &Key,
+    request: &OnceRequest,
+    forge: &mut dyn RenewForge,
+    notes: &mut Vec<String>,
+) -> Outcome {
+    use lease_renewer::Renewal;
+
+    if key.host.is_empty() || key.sweep.is_empty() {
+        return renew_once(request, forge, Utc::now(), notes);
+    }
+    let tracked = match store.begin_builder_renewal(key) {
+        Ok(Renewal::Stop) => return Outcome::Yielded,
+        Ok(Renewal::Tracked) => true,
+        Ok(Renewal::Untracked) => false,
+        Err(e) => {
+            notes.push(format!("cannot guard renewal for issue #{}: {e:#}", key.issue));
+            return Outcome::Failed;
+        }
+    };
+    let outcome = renew_once(request, forge, Utc::now(), notes);
+    if tracked && outcome != Outcome::Failed {
+        if let Err(e) = store.finish_builder_renewal(key) {
+            notes.push(format!("cannot clear renewal for issue #{}: {e:#}", key.issue));
+        }
+    }
+    outcome
+}
+
 /// The `renew-once` verb: one cycle, every diagnostic on stderr, the
 /// contract's exit status.
 pub(crate) fn run_renew_once(argv: &[String]) -> anyhow::Result<()> {
@@ -757,7 +789,22 @@ pub(crate) fn run_renew_once(argv: &[String]) -> anyhow::Result<()> {
     }
     let mut forge = forge::CheckoutForge::new();
     let mut notes = Vec::new();
-    let outcome = renew_once(&request, &mut forge, Utc::now(), &mut notes);
+    let outcome = match (&request.host, &request.sweep_id) {
+        (Some(host), Some(sweep)) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let key = Key {
+                repo: lease_renewer::repo_identity(
+                    std::env::var("LOOM_REPO").ok().as_deref(),
+                    &cwd,
+                ),
+                host: host.clone(),
+                sweep: sweep.clone(),
+                issue: request.issue,
+            };
+            renew_for_key(&Store::from_env(), &key, &request, &mut forge, &mut notes)
+        }
+        _ => renew_once(&request, &mut forge, Utc::now(), &mut notes),
+    };
     for note in &notes {
         eprintln!("{note}");
     }
@@ -1052,7 +1099,7 @@ pub(crate) fn run_loop_with<Fg: RenewForge>(
             sweep_id: (!plan.sweep_id.is_empty()).then(|| plan.sweep_id.clone()),
             cached: state.cache.clone(),
         };
-        let outcome = renew_once(&request, &mut forge, Utc::now(), &mut notes);
+        let outcome = renew_for_key(&store, &key, &request, &mut forge, &mut notes);
         let code = OnceRequest::code(&outcome);
         match &outcome {
             Outcome::Renewed { cache } => {

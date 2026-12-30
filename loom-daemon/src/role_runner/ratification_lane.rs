@@ -176,6 +176,8 @@ use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
 
+pub mod no_verdict;
+
 /// Where an instruction set is pinned (fetched in step 2, only parsed here).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
@@ -946,6 +948,19 @@ impl std::fmt::Display for ReviewError {
     }
 }
 
+/// The output from the last `heading` on: where that is in `output`, its
+/// lines, and how many of them are the review's own — those before the first
+/// launcher/wrapper line. `None` when `output` never holds the heading.
+fn review_region<'a>(heading: &str, output: &'a str) -> Option<(usize, Vec<&'a str>, usize)> {
+    let at = output.rfind(heading)?;
+    let lines: Vec<&str> = output[at..].lines().collect();
+    let end = lines
+        .iter()
+        .position(|line| is_wrapper_line(line))
+        .unwrap_or(lines.len());
+    Some((at, lines, end))
+}
+
 /// The pinned verdict label, as it appears in error reasons.
 const VERDICT_LINE: &str = "**Overall verdict:**";
 
@@ -1002,14 +1017,9 @@ const VERDICT_LINE: &str = "**Overall verdict:**";
 pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError> {
     use ReviewError::{Invalid, NoVerdict, Placeholder};
     let heading = key.review_heading();
-    let Some(at) = output.rfind(heading) else {
+    let Some((at, lines, end)) = review_region(heading, output) else {
         return Err(Invalid(format!("no {heading} heading in session output")));
     };
-    let lines: Vec<&str> = output[at..].lines().collect();
-    let end = lines
-        .iter()
-        .position(|line| is_wrapper_line(line))
-        .unwrap_or(lines.len());
     let joined = lines[..end].join("\n");
     let review = joined.trim_end();
     // The template's own heading (`<block name / class>`) is never a review,
@@ -2532,6 +2542,7 @@ pub fn run_lane_stats_with(
                             key,
                             OUTCOME_STALE,
                             None,
+                            None,
                         );
                     }
                 }
@@ -2621,10 +2632,10 @@ pub fn run_lane_stats_with(
                             .is_some()
                     {
                         pass.capped += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED, None);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED, None, None);
                     } else if lock(state.memory).deferred(&slot(key), now) {
                         pass.deferred += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED, None);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED, None, None);
                     } else {
                         run.push(key);
                     }
@@ -2691,7 +2702,15 @@ pub fn run_lane_stats_with(
                                 .is_some()
                             {
                                 pass.capped += 1;
-                                record_key(target_repo, pr, &head_sha, *key, OUTCOME_CAPPED, None);
+                                record_key(
+                                    target_repo,
+                                    pr,
+                                    &head_sha,
+                                    *key,
+                                    OUTCOME_CAPPED,
+                                    None,
+                                    None,
+                                );
                             } else if passed_over {
                                 decided.push((
                                     *key,
@@ -2734,7 +2753,7 @@ pub fn run_lane_stats_with(
                                         "ratification_lane: PR #{pr} key {} kept review dropped: {stale}",
                                         key.wire()
                                     );
-                                    record_key(target_repo, pr, &head_sha, *key, OUTCOME_STALE, None);
+                                    record_key(target_repo, pr, &head_sha, *key, OUTCOME_STALE, None, None);
                                 }
                             }
                             kept_dirty |= kept.reviews.len() != before;
@@ -2912,7 +2931,10 @@ fn account_posts(
     use ratification_attempts::{backoff_for, counts_toward_cap, lock, AttemptRecord, KeySlot};
     let mut dirty = false;
     for (key, post) in posts {
-        record_key(target_repo, pr, head_sha, *key, post.wire(), dispatched.rubric(*key));
+        let found = matches!(post, KeyPost::Withheld(WithheldClass::NoVerdict, _))
+            .then(|| no_verdict::NoVerdictFound::of(*key, dispatched));
+        let rubric = dispatched.rubric(*key);
+        record_key(target_repo, pr, head_sha, *key, post.wire(), rubric, found.as_ref());
         let KeyPost::Withheld(class, _) = post else {
             continue;
         };
@@ -3241,17 +3263,14 @@ fn record_key(
     key: Key,
     outcome: &str,
     rubric: Option<&super::ratification_dispatch::RubricFound>,
+    no_verdict: Option<&no_verdict::NoVerdictFound>,
 ) {
     if crate::observability::ops::spans_exported() {
-        crate::observability::ops::emit_span(key_span(
-            repo,
-            pr,
-            head_sha,
-            key,
-            outcome,
-            rubric,
-            chrono::Utc::now(),
-        ));
+        let mut span = key_span(repo, pr, head_sha, key, outcome, rubric, chrono::Utc::now());
+        if let Some(found) = no_verdict {
+            found.stamp(&mut span.attributes);
+        }
+        crate::observability::ops::emit_span(span);
     }
 }
 
@@ -3401,13 +3420,18 @@ pub const KEY_RUBRIC_CENTRAL_BLOB: &str = "loom.ratification.rubric.central_blob
 /// `bounded_attributes()`; bare keys are dropped at export. The first two
 /// are on `ratification_lane.key` and on `ratification_lane.post_failed`
 /// ([`post_failed_span`]); the three rubric keys are on `ratification_lane.key`
-/// alone, for a dispatched key.
-pub const KEY_SPAN_KEYS: [&str; 5] = [
+/// alone, for a dispatched key, and the four [`no_verdict`] keys on a
+/// `no_verdict` one alone.
+pub const KEY_SPAN_KEYS: [&str; 9] = [
     KEY_REVIEW_KEY,
     KEY_OUTCOME,
     KEY_RUBRIC,
     KEY_RUBRIC_TARGET_BLOB,
     KEY_RUBRIC_CENTRAL_BLOB,
+    no_verdict::KEY_DIAGNOSTIC,
+    no_verdict::KEY_REVIEW_LINES,
+    no_verdict::KEY_EXECUTION,
+    no_verdict::KEY_LOG_ANCHOR,
 ];
 /// The selection decision on a `ratification_lane.select` span (#17492): a
 /// [`Decision::token`].
@@ -3432,7 +3456,9 @@ pub const OUTCOME_STALE: &str = "stale";
 /// one key of one PR at one head — an instant, its own root, keyed by repo,
 /// PR, head, key, outcome and the instant (`trace-identity.md`). It carries
 /// what the tick's counts cannot say: which PR, at which head, was minted,
-/// superseded, capped or withheld for which key. Review text and the
+/// superseded, capped or withheld for which key. A `no_verdict` outcome also
+/// carries what the parser saw and where the session's output is
+/// ([`no_verdict::NoVerdictFound`]). Review text and the
 /// withheld reason stay off the span; the host is the resource attributes
 /// the ops sink stamps on every envelope.
 ///
@@ -4602,7 +4628,7 @@ impl CommentSink for GhCommentSink<'_> {
 }
 
 /// Adapts a (possibly unsized) runner reference to the sized `dyn` the lane takes.
-struct RunnerRef<'r, R: super::RoleInvocationRunner + ?Sized>(&'r mut R);
+pub(super) struct RunnerRef<'r, R: super::RoleInvocationRunner + ?Sized>(pub(super) &'r mut R);
 
 impl<R: super::RoleInvocationRunner + ?Sized> super::RoleInvocationRunner for RunnerRef<'_, R> {
     fn invoke(&mut self, role: &str, prompt: &str) -> super::RoleTickOutcome {
@@ -4610,6 +4636,9 @@ impl<R: super::RoleInvocationRunner + ?Sized> super::RoleInvocationRunner for Ru
     }
     fn last_output(&self) -> Option<String> {
         self.0.last_output()
+    }
+    fn log_anchor(&self) -> Option<String> {
+        self.0.log_anchor()
     }
     fn unlaunched_failure(&self) -> Option<crate::observability::lifecycle::RoleFailure> {
         self.0.unlaunched_failure()

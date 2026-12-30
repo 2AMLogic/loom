@@ -1234,6 +1234,14 @@ impl StepDriver {
                 log::info!("work_finder: {repo}: #{pr} {gate}");
             });
         }
+        report.dirty_seats_skipped = crate::tokens_pool::private_workspace::take_dirty_seat_skips();
+        if report.dirty_seats_skipped > 0 {
+            log::info!(
+                "work_finder: step tick: {} seat(s) skipped as remembered dirty since the last \
+                 tick (#18060)",
+                report.dirty_seats_skipped
+            );
+        }
         report.gather = Some(gather);
         report.discovery = Some(snapshot.stats());
         report.phases = Some(TickPhases {

@@ -2,6 +2,39 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-29
+
+- **PR #13283**: feat: project Judge CI-gate refusals as pass.verdict telemetry
+- **PR #13278**: docs: delete superseded Champion tier-cap and promotion-slice text
+- **PR #13267**: fix: warn on identity-less Judge lease claims and release lease after verdict
+- **Issue #13274** (closed): Telemetry: emit Judge CI-incomplete refusals (post-verdict exit 5/6) as daemon spans (#10486, flow review slice A)
+- **Issue #13272** (closed): Simplify: delete the superseded Champion tier-cap and promotion-slice text (#10759, flow review slice C)
+- **Issue #13264** (closed): Sweep Judge leases: claim without --watch-pid breaks post-verdict, backstop blocks the retry, lease not released after verdict
+- **PR #13300**: chore(harness): track latest CLIs — codex 0.165.0→0.166.0
+- **PR #13271**: test: cross-tool guard test for Champion pin/facts commands
+- **PR #13188**: fix: hold ratification requests under ratification/** in the champion ratification hold
+- **PR #13147**: feat: add --repo to forge verdict-equivalent and name forge-read failures
+- **PR #13144**: fix: add loom marker to judge-ci-red flake note template
+- **PR #13113**: feat(merge-pr): port the stale-mergeable recheck loop to Rust (#8191 slice)
+- **Issue #13269** (closed): Cross-tool guard test: Champion pin/facts writes must pass both Loom and Repo Skills hooks
+- **Issue #13185** (closed): Champion ratification hold misses ratification/requests/** — a key-review request PR auto-merged with no key reviews
+- **Issue #13146** (closed): verdict-equivalent: 'could not read PR's base branch' re-arms human-released holds after every Doctor merge (5 PRs, 10-23/24); failure reason not in telemetry
+- **Issue #13140** (closed): judge-ci-red flake note has no Loom marker, so it trips post-verdict.sh's stale-read gate on the Judge's own verdict
+- **PR #13295**: refactor: remove dead GraphQL path from ci_telemetry poller
+- **Issue #13292** (closed): Remove dead GraphQL path in ci_telemetry poller (story.rs caller deleted)
+- **PR #13208**: build(deps): Bump the github-actions group across 1 directory with 6 updates
+- **PR #13288**: fix: attribute step-launched role sessions to their issue's completion tokens and record each narration
+- **Issue #13287** (closed): completion-v1 narration carries no tokens since ~2026-10-16; narration emits no telemetry
+- **Issue #13238** (closed): [ci-daily] Flake Detection (Rust)
+- **PR #13282**: refactor: retire the default-off pipeline-empty idle gate
+- **PR #13279**: feat: reap agent process residue after agent exit (ships dark)
+- **PR #13277**: feat: raise a Critical resync alert when a refused push leaves a resync PR open
+- **Issue #13273** (closed): Simplify: delete the default-off Hermit/Architect idle gate (#10821, flow review slice D)
+- **Issue #13270** (closed): Resync PR fallback must raise a loom:important attention item (interim for #13268)
+- **Issue #10802** (closed): General cleanup: reap agent process residue (dev servers, orphaned children) after any agent exit
+- **Issue #11708** (closed): Review merged flow changes (09-29 → 10-13) with evidence; revert or simplify per change
+- **PR #13262**: build(deps): Bump @hono/node-server from 2.0.12 to 2.1.5 in /mcp-loom
+
 ### 2026-10-28
 
 - **PR #13260**: test: share assert_grep/assert_no_grep via tests/lib/assert.sh

@@ -1974,8 +1974,8 @@ workspace's default branch (never the working tree) and classifies it:
 
 | State | Meaning | What the pass does |
 |---|---|---|
-| `W0` | the installed files equal this daemon's payload | nothing |
-| `W1` | compatible, but the files differ | tries the claim |
+| `W0` | nothing is owed: the installed files equal this daemon's payload, and the recorded `requires_daemon` covers the payload's | nothing |
+| `W1` | compatible, and a write is owed: the files differ, or only `requires_daemon` is below the payload's | tries the claim |
 | `W3` | too old for this daemon or the floor, and the files differ | as `W1`, first. Dispatch is held only if nothing vouches for the files (see "Dispatch holds") |
 | `W4` | the installed files need a newer daemon, or record a version that cannot be ordered | reports only |
 | `repo-ahead` | installed by a newer daemon, and still compatible with this one | reports only |
@@ -1994,10 +1994,32 @@ workspace's default branch (never the working tree) and classifies it:
   over it either way; `install.sh --link` repairs it. Its marker holds no
   dispatch; a checkout whose links dangle on this host is still held
   `link-root-missing` (#16408, see "Dispatch holds").
-- **An empty payload diff is `W0`, whatever the stamp says.** A resync that
-  changes no installed file writes nothing, so a daemon-only release makes no
-  claim and no commit, and a stamp that is old or lacks `requires_daemon` over
-  matching files is left alone.
+- **Matching files and a sufficient floor are `W0` once any pending resync
+  is complete.** A daemon-only release makes no claim or commit for that
+  workspace. An old `loom_version` over matching files stays in place.
+- **The floor travels with the files (#17974).** The one field a resync
+  writes over matching files is `requires_daemon`. Installed files that equal
+  the payload need exactly the payload's
+  [`REQUIRES_DAEMON`](release-cadence.md#compatibility-contract-10716),
+  whoever wrote the stamp: a workspace copied together with a stale floor, or
+  stamped by a resync that predates the contract (no `requires_daemon` at
+  all), is otherwise `W0` for good while a daemon between the recorded floor
+  and the payload's can clear the compatibility check and be dispatched into
+  files it cannot run, a possible cause of #17966. When no installed file
+  differs, no payload tree is held and the recorded floor is absent or below the
+  payload's, the workspace is `W1` and the pass makes one metadata-only
+  commit: `requires_daemon` is raised to the payload's, no installed file is
+  touched, and any retired manifest entries are pruned in the same commit.
+  The version stamp advances only when completing an interrupted resync.
+  The next pass finds nothing owed. A floor above the payload's is the
+  repo's own claim and stays. Check mode names the repair and writes
+  nothing. The repair is never a hold on this host, whose payload the files
+  already are; it holds daemons *below* the floor. The one gap: a repo whose
+  ignore rules exclude a payload file that differs from the payload has a
+  non-empty diff and no floor repair until that file matches again. Where the
+  default branch refuses a direct push, the repair is proposed from
+  `chore/loom-resync-v<version>-floor`, so a branch left behind by a squash
+  merge never blocks that version's file resync.
 - **Never a downgrade.** `W4` and `repo-ahead` are never claimed or written.
   `W4` holds dispatch and asks for a host roll; `repo-ahead` does neither,
   except that an interrupted resync to a newer release is held (and asks for
@@ -2041,6 +2063,7 @@ cannot work with this daemon. The checkout copy is
 | installed by a newer daemon, `requires_daemon` at or below this one (`repo-ahead`) | not held | | no |
 | a linked consumer (metadata `"mode": "linked"`, #16392): its files are the host's, not this payload's, and no resync of this daemon's would ever clear a hold on it. Its links are judged first (`link-root-missing`, above) | not held by its metadata, layout intact or not | | no |
 | compatible, or a resync owed (no `requires_daemon`) | not held | | no |
+| files equal to the payload and `requires_daemon` below it (`W1`, the floor repair of #17974 is owed) | not held: this daemon runs these files; the floor it raises holds daemons below it | | no |
 | could not be read this pass | the previous verdict stands | | as before |
 
 - **`maintain-only` is the operator's hold (#11186).** A workspace whose
@@ -2285,7 +2308,11 @@ The record is the default branch itself: the last 300 commits are searched for
 `Loom-Resync-Version`. A workspace that is stale again at a version it was
 already resynced to is left alone, reported as `resync-loop`, and alerted once.
 The next release resyncs it. There is no wait between resyncs to different
-versions: a host never installs a version older than the repo's.
+versions: a host never installs a version older than the repo's. The floor
+repair (#17974) is bound the same way, once per version: its commit carries
+`Loom-Resync-Floor` as well, a stamp put back by hand is not repaired again
+at that version, and the version's file resync is still made after it, since
+the floor commit installed no file.
 
 | Outcome | Result |
 |---|---|
@@ -2313,7 +2340,10 @@ does that.
 One table in the daemon (`loom-daemon/src/init/payload/surfaces.rs`) names every
 surface. All of them are diffed against the default branch together, so a
 release that changes none of them makes no claim and no commit in any repo, and
-a second resync at the same release writes nothing.
+a second resync at the same release writes nothing. The one exception is the
+recorded floor (#17974, under "Workspace resync"): a workspace whose
+`requires_daemon` is below what those unchanged files need gets one
+metadata-only commit, and nothing more at that release.
 
 | Surface | Rule |
 |---|---|
@@ -9656,7 +9686,18 @@ flips spend. A read never goes to it, whatever its class or cause:
   `GET repos/<o>/<r>`); otherwise the read is shed, never read as "absent".
   The installation snapshot's telemetry reads (visibility, story key) use
   the reader's snapshot only; with no reader they answer unavailable, which
-  visibility maps to private.
+  visibility maps to private. The write-scope probe's read of the writer's
+  snapshot has one bounded fallback (#18042): when a timeout, a tick deadline,
+  a 5xx or a connection error keeps the listing from being read, repos on a
+  listing verified within ten minutes stay writable (also across the forget a
+  restart or re-mint performs). It never answers "not listed", the WRITE is not
+  cached, and authentication failures, explicit refusals, and rate limits
+  rule out fallback. A timed-out page is retried once. A read stopped at the
+  tick deadline sets no backoff. The daemon logs "from the old listing verified
+  Ns ago" when it uses fallback. One caller per credential reads the listing at
+  a time. A re-mint invalidates reads already in flight. The first successful
+  page identifies the installation, so a later page failure can return
+  `Unknown` without a per-repo read even on an empty cache.
 - **Read-your-write rides the readers too (#12555, #12584).** The read-back helpers
   that pinned the writer (`gh_call::read_own_write`,
   `SweepRegistry::gh_read_own_write`) are removed. The writer bought a read
@@ -10833,7 +10874,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` | env > config > default | `168` (7 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours` | env > config > default | `720` (30 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
-| `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
+| `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default; explicit config `true` always previews session scratch | `true` (preview for ticket and session scratch roots) |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
 | `LOOM_SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.seatWalkIntervalSecs` | env > config > default; floored at `minIntervalSecs`, capped at `604800` (7 days) | `21600` (6 h) |
@@ -10978,6 +11019,11 @@ the scan runs. The eager report shows the pending scan. The worker publishes
 each eligible-root event and logs a summary when the scan finishes.
 
 See `loom-daemon/src/scratch_root_reaper.rs`.
+
+The host worker also scans marked session directories under the default
+`~/.cache/loom/session-scratch` or a configured scratch root. See
+[session scratch cleanup](guard-hooks.md#session-owned-scratch-directories-8460)
+for the shared-root policy, eligibility checks and preview event.
 
 #### Aborted-fetch `.git/objects` temp-file reclaim (#10995)
 

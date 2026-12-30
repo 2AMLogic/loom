@@ -578,6 +578,53 @@ runs its own lane and ledger, so each may hold the key with one session, and
 together they post one notice. The second query is grouped by host for that
 reason.
 
+#### Diagnosing a `no_verdict` (#18088)
+
+A `no_verdict` key span says what the parser detected and where the session's
+output is. It carries no review text, and nothing on it says what the reviewer
+meant to do. The parser reads from the **last** heading of the key to the first
+wrapper line, and `loom.ratification.no_verdict.diagnostic` is one of:
+
+| Value | What the parser detected |
+|---|---|
+| `verdict_line_missing` | No recognized verdict line in what it read, and no filled one elsewhere in the captured output. This does not rule out a verdict written in a form without the `Overall verdict:` label. |
+| `filled_verdict_after_boundary` | A filled verdict line sits after the wrapper line that ended the review. Wins over the next value when both hold. |
+| `filled_verdict_before_heading` | A filled verdict line sits above the last heading, where reading started. |
+| `region_unavailable` | The output could not be re-read. Not expected. |
+
+A filled line is a recognized label followed by one of the key's words, never
+the template's placeholder. The two `filled_verdict_*` values are candidates
+for a parser miss, not proof of one: the text outside the review can quote an
+earlier review.
+
+To read the review itself, go to the host that emitted the span
+(`resources_string['host.id']`). In the checkout of the repo the span names, the
+session's section of `.loom/logs/role-ratification-<ee|market>.log` opens with
+the line `==== loom-daemon role_runner: <log_anchor> role=ratification-<key> …`
+and runs to the next such header. The text stays on that host: it may hold the
+disclosure the reviewer stopped for, so do not copy it into an issue or a PR.
+A rotated or removed log is a coverage gap, not evidence either way. The
+`execution` value joins the key span to the session's `loom.role_attempt` span.
+
+```sql
+SELECT timestamp,
+       resources_string['host.id'] AS host,
+       attributes_string['loom.repo'] AS repo,
+       attributes_string['loom.pr_number'] AS pr,
+       attributes_string['loom.head_sha'] AS head,
+       attributes_string['loom.ratification.key'] AS key,
+       attributes_string['loom.ratification.no_verdict.diagnostic'] AS diagnostic,
+       attributes_string['loom.ratification.no_verdict.review_lines'] AS review_lines,
+       attributes_string['loom.ratification.no_verdict.log_anchor'] AS log_anchor,
+       attributes_string['loom.ratification.no_verdict.execution'] AS execution
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.key'
+  AND attributes_string['loom.ratification.outcome'] = 'no_verdict'
+  AND timestamp >= now() - INTERVAL 1 DAY
+ORDER BY timestamp DESC
+LIMIT 10
+```
+
 A PR no row of the sheet is in scope for has a verdict of its own since
 #17857: a market [`not-applicable`](#a-market-not-applicable-17857), which
 the lane's contract offers from that release on. A reviewer who cannot write
@@ -923,6 +970,10 @@ through the ops sink, carrying
 | `loom.ratification.rubric` | a dispatched key only: `mismatch`, `match`, `absent` or `failed` — what the [rubric check](#stale-target-rubric-17448) found before its session (#17499) |
 | `loom.ratification.rubric.target_blob` | a `mismatch` only: the stale rubric's blob SHA in the PR's tree at that head |
 | `loom.ratification.rubric.central_blob` | a `mismatch` only: the pinned central rubric's blob SHA it was compared with |
+| `loom.ratification.no_verdict.diagnostic` | a `no_verdict` outcome only: what the parser detected ([diagnosing](#diagnosing-a-no_verdict-18088)) |
+| `loom.ratification.no_verdict.review_lines` | a `no_verdict` outcome only: how many lines the parser read as the review, heading included |
+| `loom.ratification.no_verdict.execution` | a `no_verdict` outcome only: the session's `loom.sweep_id` on its `loom.role_attempt` span, when it had one |
+| `loom.ratification.no_verdict.log_anchor` | a `no_verdict` outcome only: the timestamp in the header of the session's role log section, when it wrote one |
 
 The outcome is `posted`, `superseded`, or a withheld class
 (`pre_launch_failed`, `invocation_failed`, `output_missing`,

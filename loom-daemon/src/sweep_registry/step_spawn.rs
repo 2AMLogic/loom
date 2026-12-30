@@ -944,7 +944,17 @@ impl SweepRegistry {
         let (loss, refusal) = match comment {
             LeaseWrite::Written => {
                 match self.resolve_lease_order_strict(item, sweep_id, episode_start) {
-                    LeaseOrderDecision::Proceed => return Ok(()),
+                    LeaseOrderDecision::Proceed => {
+                        let key = self.builder_lease_key(item, sweep_id);
+                        if let Err(e) =
+                            crate::cli::lease_renewer::Store::from_env().record_builder_claim(&key)
+                        {
+                            log::warn!(
+                                "Builder step {sweep_id} on #{item}: could not record claim: {e:#}"
+                            );
+                        }
+                        return Ok(());
+                    }
                     LeaseOrderDecision::Unverified => (
                         Loss::Unverified,
                         StepRefusal::new(
