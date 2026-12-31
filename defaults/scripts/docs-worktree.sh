@@ -166,6 +166,7 @@ EOF
 # tracked. Resolve the linked slot from Git in both directions before cleanup.
 reset_slot_receipt() {
     local git_dir registrations registered_gitfile registered_worktree
+    local legacy_receipt="$WORKTREE_PATH/.loom-work-plan-receipt"
     [[ -f "$WORKTREE_PATH/.loom-managed" && ! -L "$WORKTREE_PATH/.loom-managed" &&
         -f "$WORKTREE_PATH/.git" && ! -L "$WORKTREE_PATH/.git" ]] || return 1
     git_dir="$(git -C "$WORKTREE_PATH" rev-parse --resolve-git-dir .git)" || return 1
@@ -189,9 +190,13 @@ reset_slot_receipt() {
         "$(git -C "$WORKTREE_PATH" rev-parse --show-toplevel)" == "$WORKTREE_PATH" ]] || return 1
 
     rm -f -- "$git_dir/info/.loom-work-plan-receipt" || return 1
-    # An older Guide may have written an ignored receipt. Let Git protect
-    # tracked namesakes and leave directories to the ordinary slot clean.
-    if [[ -f "$WORKTREE_PATH/.loom-work-plan-receipt" && ! -L "$WORKTREE_PATH/.loom-work-plan-receipt" ]]; then
+    # Ordinary clean preserves ignored files. Only make an exception for
+    # the older writer's two-line receipt; Git still protects tracked files.
+    if [[ -f "$legacy_receipt" && ! -L "$legacy_receipt" ]] &&
+        awk 'NR == 1 && /^receipt=./ { next }
+             NR == 2 && /^render_hash=/ { next }
+             { invalid = 1; exit }
+             END { exit (invalid || NR != 2) }' "$legacy_receipt"; then
         git -C "$WORKTREE_PATH" clean -qfx -- .loom-work-plan-receipt || return 1
     fi
 }

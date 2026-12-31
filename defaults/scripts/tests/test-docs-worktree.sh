@@ -168,7 +168,7 @@ seed_receipt() {
 }
 seed_receipt "$DOCS_WT_EXPECTED"
 printf '/.loom-work-plan-receipt\n' >> "$SANDBOX_REPO/.git/info/exclude"
-printf 'receipt=current\n' > "$DOCS_WT_EXPECTED/.loom-work-plan-receipt"
+printf 'receipt=current\nrender_hash=\n' > "$DOCS_WT_EXPECTED/.loom-work-plan-receipt"
 printf 'leftover\n' > "$DOCS_WT_EXPECTED/stale-scratch-file"
 STDOUT_2="$(cd "$SANDBOX_REPO" && "$DOCS_WORKTREE_SH" "docs/guide-update-custom" 2>/dev/null)"
 if [[ "$STDOUT_2" == "$DOCS_WT_EXPECTED" ]]; then
@@ -219,6 +219,16 @@ fi
 exit 2
 STUB
 chmod +x "$legacy_daemon"
+
+printf 'consumer data\n' > "$SANDBOX/ignored-data"
+cp "$SANDBOX/ignored-data" "$DOCS_WT_EXPECTED/.loom-work-plan-receipt"
+(cd "$SANDBOX_REPO" && LOOM_DAEMON_SELF_BIN="$legacy_daemon" "$DOCS_WORKTREE_SH" "docs/guide-update-custom" >/dev/null)
+if cmp -s "$SANDBOX/ignored-data" "$DOCS_WT_EXPECTED/.loom-work-plan-receipt"; then
+    pass "reuse preserves unrelated ignored data with the legacy name"
+else
+    fail "reuse changed unrelated ignored data with the legacy name"
+fi
+mv "$DOCS_WT_EXPECTED/.loom-work-plan-receipt" "$SANDBOX/ignored-after-reuse"
 
 # Removing the marker hands the slot back to the user.
 seed_receipt "$DOCS_WT_EXPECTED"
