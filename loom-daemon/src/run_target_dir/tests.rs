@@ -433,3 +433,70 @@ fn the_sweep_end_reclaim_removes_a_dead_owners_dir_only() {
         .unwrap();
     assert!(live.join("debug/deps/lib.rlib").exists(), "a live owner's dir is never touched");
 }
+
+#[test]
+fn sweep_end_strips_worktree_cargo_target_unless_keep_build_artifacts_is_set() {
+    let repo = cargo_repo();
+    std::fs::create_dir_all(repo.path().join(".loom/worktrees")).unwrap();
+    let wt = repo.path().join(".loom/worktrees/issue-42");
+    std::fs::create_dir_all(&wt).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "T"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(wt.join(".gitignore"), "/target/\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["add", ".gitignore"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["commit", "-q", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
+
+    let populate = |wt: &Path| {
+        std::fs::create_dir_all(wt.join("target/debug/deps")).unwrap();
+        std::fs::write(wt.join("target/.rustc_info.json"), "{}").unwrap();
+        std::fs::write(wt.join("target/debug/deps/lib.rlib"), vec![0u8; 2048]).unwrap();
+        std::fs::write(wt.join("target/debug/my-bin"), vec![1u8; 256]).unwrap();
+    };
+    populate(&wt);
+
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+
+    // When clean.keepBuildArtifacts is true, no worktree target strip is scheduled.
+    std::fs::write(
+        repo.path().join(".loom/config.json"),
+        r#"{"clean":{"keepBuildArtifacts":true}}"#,
+    )
+    .unwrap();
+    assert!(sweep_end::reclaim_at_sweep_end(repo.path(), "step-builder-42-1", dead, None).is_none());
+    assert!(wt.join("target/debug/deps/lib.rlib").exists());
+
+    // With default config, generated profile folders are stripped and bytes reported.
+    std::fs::remove_file(repo.path().join(".loom/config.json")).unwrap();
+    let reclaim = sweep_end::reclaim_at_sweep_end(repo.path(), "step-builder-42-1", dead, None)
+        .expect("worktree target scheduled for strip");
+    let reported = reclaim.reclaimed_within(std::time::Duration::from_secs(5));
+    reclaim.join().unwrap();
+    assert_eq!(reported.and_then(|r| r.run_target_bytes), Some(2048));
+    assert!(!wt.join("target/debug/deps").exists());
+    assert!(wt.join("target/debug/my-bin").exists());
+}

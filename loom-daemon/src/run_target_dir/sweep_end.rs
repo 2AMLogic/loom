@@ -136,6 +136,8 @@ pub enum DirKind {
     RunTarget,
     /// A step's scratch dir ([`crate::step_scratch`]).
     Scratch,
+    /// Regenerable Cargo profile folders inside `<worktree>/target`.
+    WorktreeTarget,
 }
 
 impl DirKind {
@@ -143,6 +145,7 @@ impl DirKind {
         match self {
             Self::RunTarget => "sweep_end_run_dir",
             Self::Scratch => "sweep_end_step_scratch",
+            Self::WorktreeTarget => "sweep_end_worktree_target",
         }
     }
 }
@@ -164,29 +167,98 @@ pub fn reclaim_all(
     probes: &SweepEndProbes<'_>,
     report: &Sender<Reclaimed>,
 ) {
+    use crate::step_scratch::worktree_target::{
+        execute_plan, plan_strip, StripOutcome, StripPlan, StripProbes,
+    };
+
+    enum PendingAction<'a> {
+        WholeDir(DirKind, &'a Path, u64),
+        WorktreeStrip(StripPlan, PathBuf),
+    }
+
     let mut planned = Reclaimed::default();
-    let mut removable = Vec::new();
+    let mut actions = Vec::new();
+    let euid = crate::target_orphan_reclaim::current_euid();
+    let wt_in_use = |target: &Path| {
+        if !crate::worktree_ops::safety::find_processes_executing_within(target).is_empty() {
+            return Some(true);
+        }
+        (probes.open_handles)(target)
+    };
+    let strip_probes = StripProbes {
+        euid,
+        in_use: &wt_in_use,
+    };
+
     for (kind, dir) in dirs {
+        if *kind == DirKind::WorktreeTarget {
+            let target_dir = dir.join("target");
+            if let Some(pgid) = pgid.filter(|&g| (probes.group_alive)(g)) {
+                log_outcome(
+                    label,
+                    *kind,
+                    &target_dir,
+                    0,
+                    &Removal::Kept(format!("process group {pgid} still has a live member")),
+                );
+                continue;
+            }
+            match plan_strip(dir, &strip_probes) {
+                Ok(None) => {}
+                Ok(Some(plan)) => {
+                    planned.run_target_bytes =
+                        Some(planned.run_target_bytes.unwrap_or(0) + plan.bytes);
+                    actions.push(PendingAction::WorktreeStrip(plan, target_dir));
+                }
+                Err(why) => log_outcome(label, *kind, &target_dir, 0, &Removal::Kept(why)),
+            }
+            continue;
+        }
         let size = crate::fs_util::tree_size_bytes(dir);
         if let Some(why) = kept_because(dir, pgid, probes) {
             log_outcome(label, *kind, dir, size, &Removal::Kept(why));
             continue;
         }
         let total = match kind {
-            DirKind::RunTarget => &mut planned.run_target_bytes,
+            DirKind::RunTarget | DirKind::WorktreeTarget => &mut planned.run_target_bytes,
             DirKind::Scratch => &mut planned.scratch_bytes,
         };
         *total = Some(total.unwrap_or(0) + size);
-        removable.push((*kind, dir, size));
+        actions.push(PendingAction::WholeDir(*kind, dir, size));
     }
     // Nobody waits for a sweep that is not a step.
     let _ = report.send(planned);
-    for (kind, dir, size) in removable {
-        let outcome = remove_with(dir, probes);
-        if kind == DirKind::Scratch && outcome == Removal::Removed {
-            crate::step_scratch::unlink(dir);
+    for action in actions {
+        match action {
+            PendingAction::WholeDir(kind, dir, size) => {
+                let outcome = remove_with(dir, probes);
+                if kind == DirKind::Scratch && outcome == Removal::Removed {
+                    crate::step_scratch::unlink(dir);
+                }
+                log_outcome(label, kind, dir, size, &outcome);
+            }
+            PendingAction::WorktreeStrip(plan, target_dir) => match execute_plan(&plan, euid) {
+                StripOutcome::Stripped { bytes, .. } => {
+                    log_outcome(
+                        label,
+                        DirKind::WorktreeTarget,
+                        &target_dir,
+                        bytes,
+                        &Removal::Removed,
+                    );
+                }
+                StripOutcome::Failed { freed_bytes, error } => {
+                    log_outcome(
+                        label,
+                        DirKind::WorktreeTarget,
+                        &target_dir,
+                        freed_bytes,
+                        &Removal::Failed(error),
+                    );
+                }
+                StripOutcome::Absent | StripOutcome::Kept(_) => {}
+            },
         }
-        log_outcome(label, kind, dir, size, &outcome);
     }
 }
 
@@ -277,6 +349,29 @@ fn scratch_owned_by(repo_root: &Path, pid: u32) -> Vec<(DirKind, PathBuf)> {
         .collect()
 }
 
+fn keep_build_artifacts(repo_root: &Path) -> bool {
+    let effective = crate::config_resolver::resolve_effective_config(repo_root);
+    crate::config_resolver::get_path(
+        &effective,
+        crate::worktree_ops::clean::KEEP_BUILD_ARTIFACTS_KEY,
+    )
+    .and_then(serde_json::Value::as_bool)
+    .unwrap_or(false)
+}
+
+/// Candidate worktrees for `sweep_id` whose `target/` holds regenerable Cargo
+/// profile folders, unless step-end removal is off or `clean.keepBuildArtifacts`
+/// is `true`.
+fn worktree_targets_for_sweep(repo_root: &Path, sweep_id: &str) -> Vec<(DirKind, PathBuf)> {
+    if !crate::step_scratch::removal_enabled(repo_root) || keep_build_artifacts(repo_root) {
+        return Vec::new();
+    }
+    crate::step_scratch::worktree_target::candidate_worktrees_for_sweep(repo_root, sweep_id)
+        .into_iter()
+        .map(|wt| (DirKind::WorktreeTarget, wt))
+        .collect()
+}
+
 /// Remove the step scratch and run dir(s) of the sweep `sweep_id` that just
 /// ended, on a detached thread. Returns `None` (and spawns nothing) when the
 /// sweep left neither. Scratch goes first: it is small, and its removal then
@@ -293,6 +388,7 @@ pub fn reclaim_at_sweep_end(
             .into_iter()
             .map(|dir| (DirKind::RunTarget, dir)),
     );
+    dirs.extend(worktree_targets_for_sweep(repo_root, sweep_id));
     spawn_reclaim(sweep_id, dirs, pgid)
 }
 
@@ -319,7 +415,8 @@ impl ScratchAtEnd {
 
 impl Drop for ScratchAtEnd {
     fn drop(&mut self) {
-        let dirs = scratch_owned_by(&self.repo_root, self.pid);
+        let mut dirs = scratch_owned_by(&self.repo_root, self.pid);
+        dirs.extend(worktree_targets_for_sweep(&self.repo_root, &self.label));
         let _ = spawn_reclaim(&self.label, dirs, Some(self.pid));
     }
 }

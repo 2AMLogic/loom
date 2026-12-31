@@ -1232,9 +1232,17 @@ fn reap_merged_worktrees(
                 outcome.budget_exhausted = true;
                 return Ok(None);
             }
-            let removed =
-                inspect_entry(&clone, &checkout, args, pr_at_head, pr_by_number, now, outcome)
-                    .map_err(|error| stopped_at(&checkout.id, error))?;
+            let removed = inspect_entry(
+                &clone,
+                &checkout,
+                args,
+                pr_at_head,
+                pr_by_number,
+                now,
+                budget,
+                outcome,
+            )
+            .map_err(|error| stopped_at(&checkout.id, error))?;
             if !removed {
                 checkout.add_ancestors(&mut surviving_paths);
                 if checkout.entry.path != recorded.path {
@@ -1406,12 +1414,64 @@ fn unmerged_reason(
     Some(kept.map_or("PR status unknown", |(_, reason)| reason))
 }
 
+/// Past-grace merged PR final heads that are currently missing from `path`'s
+/// local object store (#18062).
+fn past_grace_missing_heads(
+    path: &Path,
+    tip: &str,
+    merges: &[MergedPr],
+    grace_secs: i64,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for merge in merges {
+        let Ok(merged) = DateTime::parse_from_rfc3339(&merge.merged_at) else {
+            continue;
+        };
+        if !check_grace_period(merged.with_timezone(&Utc), grace_secs, now).0 {
+            continue;
+        }
+        let Some(head) = merge.head.as_deref() else {
+            continue;
+        };
+        if repository::merged_history(path, tip, head) == repository::MergedHistory::MissingHead
+            && !missing.iter().any(|h| h == head)
+        {
+            missing.push(head.to_owned());
+        }
+    }
+    missing
+}
+
+/// Past-grace merged PR final heads whose local history contains `tip` (#18062).
+fn verified_merged_heads<'a>(
+    path: &Path,
+    tip: &str,
+    merges: &'a [MergedPr],
+    grace_secs: i64,
+    now: DateTime<Utc>,
+) -> Vec<&'a str> {
+    merges
+        .iter()
+        .filter_map(|merge| {
+            let merged = DateTime::parse_from_rfc3339(&merge.merged_at).ok()?;
+            if !check_grace_period(merged.with_timezone(&Utc), grace_secs, now).0 {
+                return None;
+            }
+            let head = merge.head.as_deref()?;
+            (repository::merged_history(path, tip, head) == repository::MergedHistory::Within)
+                .then_some(head)
+        })
+        .collect()
+}
+
 /// One worktree's gates and, when every gate passes, its removal. Preserve
 /// decisions land in `outcome.preserved`, each with the checkout it belongs
 /// to in `outcome.checkouts`; a removal the pass decided on and Git refused
 /// is recorded there with its failure; an `Err` is a Git inspection failure,
 /// which stops the whole pass. Return `true` only when Git removed the
 /// registration, so later clone eviction protects all surviving worktrees.
+#[allow(clippy::too_many_arguments)]
 fn inspect_entry(
     clone: &CloneUnderInspection<'_>,
     checkout: &RegisteredCheckout<'_>,
@@ -1419,6 +1479,7 @@ fn inspect_entry(
     pr_at_head: &PrLookup<'_>,
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) -> anyhow::Result<bool> {
     let (root, repo, path) = (clone.root, clone.path, &checkout.entry.path);
@@ -1478,28 +1539,53 @@ fn inspect_entry(
         }
     };
     let head = repository::head_commit(path)?;
-    let mut origin = repository::LiveOrigin::new(repo, clone.repository, None);
-    let kept =
-        match repository::unpublished_root_work(path, &admin_dir, head.as_deref(), &mut origin)? {
-            None => None,
-            Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
-                Some("Git operation in progress".into())
+    let fetch_window = |limit: Duration| {
+        (!budget.exhausted())
+            .then(|| budget.cap(limit))
+            .filter(|d| !d.is_zero())
+    };
+    let mut origin =
+        repository::LiveOrigin::with_fetch_window(repo, clone.repository, None, &fetch_window);
+    let mut deferred_root_work: Option<String> = None;
+    match repository::unpublished_root_work(path, &admin_dir, head.as_deref(), &mut origin)? {
+        None => {}
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
+            preserve(outcome, id, "Git operation in progress");
+            return Ok(false);
+        }
+        Some(repository::RootWork::OriginUnreadable) => {
+            preserve(outcome, id, "clone origin unreadable");
+            return Ok(false);
+        }
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
+            preserve(outcome, id, &format!("worktree metadata unreadable ({name}: {reason})"));
+            return Ok(false);
+        }
+        Some(repository::RootWork::Reference(name)) => {
+            let reason = format!("unpublished work in worktree root ref {name}");
+            // Detached checkouts only match exact-tip merges, so a detached
+            // draft never reaches the forge (#17513). On a branch checkout, an
+            // ORIG_HEAD commit may belong to a merged PR whose source branch was
+            // deleted on origin (#18062); defer until `MergedBeyond` is checked.
+            if branch.is_none() {
+                preserve(outcome, id, &reason);
+                return Ok(false);
             }
-            Some(repository::RootWork::OriginUnreadable) => Some("clone origin unreadable".into()),
-            Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
-                Some(format!("worktree metadata unreadable ({name}: {reason})"))
+            deferred_root_work = Some(reason);
+        }
+        Some(repository::RootWork::Reflog) => {
+            let reason = "unpublished work in worktree reflog".to_owned();
+            if branch.is_none() {
+                preserve(outcome, id, &reason);
+                return Ok(false);
             }
-            Some(repository::RootWork::Reference(name)) => {
-                Some(format!("unpublished work in worktree root ref {name}"))
-            }
-            Some(repository::RootWork::Reflog) => {
-                Some("unpublished work in worktree reflog".into())
-            }
-        };
-    if let Some(reason) = kept {
-        preserve(outcome, id, &reason);
-        return Ok(false);
+            deferred_root_work = Some(reason);
+        }
     }
+
+    let keep_or = |outcome: &mut SeatReclaimOutcome, fallback: &str| {
+        preserve(outcome, id, deferred_root_work.as_deref().unwrap_or(fallback));
+    };
 
     enum PrTarget<'a> {
         Branch(&'a str),
@@ -1507,7 +1593,7 @@ fn inspect_entry(
     }
     let target = if let Some(branch) = branch.as_deref() {
         if repository::ahead_of_origin(path, "HEAD")? > 0 {
-            preserve(outcome, id, "unpushed commits on HEAD");
+            keep_or(outcome, "unpushed commits on HEAD");
             return Ok(false);
         }
         PrTarget::Branch(branch)
@@ -1525,15 +1611,15 @@ fn inspect_entry(
         PrTarget::Number(pr)
     };
     if let Some(reason) = misdirected_reason(canonical) {
-        preserve(outcome, id, reason);
+        keep_or(outcome, reason);
         return Ok(false);
     }
     if !repository::worktree_status(path)?.is_empty() {
-        preserve(outcome, id, "uncommitted changes in worktree");
+        keep_or(outcome, "uncommitted changes in worktree");
         return Ok(false);
     }
     if repository::index_hides_tracked_paths(path)? {
-        preserve(outcome, id, INDEX_FLAGS_REASON);
+        keep_or(outcome, INDEX_FLAGS_REASON);
         return Ok(false);
     }
     let tip = repository::git(path, &["rev-parse", "HEAD"])?
@@ -1549,17 +1635,16 @@ fn inspect_entry(
     // not take, published or not.
     let merges = match state {
         PrAtHead::Open => {
-            preserve(outcome, id, "PR still open");
+            keep_or(outcome, "PR still open");
             return Ok(false);
         }
         PrAtHead::ClosedNoMerge => {
-            preserve(outcome, id, "PR closed without merging (not merged)");
+            keep_or(outcome, "PR closed without merging (not merged)");
             return Ok(false);
         }
         PrAtHead::NoPr => {
-            preserve(
+            keep_or(
                 outcome,
-                id,
                 if matches!(target, PrTarget::Number(_)) {
                     "no merged PR at this commit"
                 } else {
@@ -1569,7 +1654,7 @@ fn inspect_entry(
             return Ok(false);
         }
         PrAtHead::Unknown => {
-            preserve(outcome, id, "PR status unknown");
+            keep_or(outcome, "PR status unknown");
             return Ok(false);
         }
         PrAtHead::Merged(merged_at) => vec![MergedPr {
@@ -1578,11 +1663,43 @@ fn inspect_entry(
         }],
         PrAtHead::MergedBeyond(merges) => merges,
     };
-    if let Some(reason) = unmerged_reason(path, &tip, &merges, args.grace_secs, now) {
+    let mut reason = unmerged_reason(path, &tip, &merges, args.grace_secs, now);
+    if reason.is_some() {
+        let missing = past_grace_missing_heads(path, &tip, &merges, args.grace_secs, now);
+        if !missing.is_empty() {
+            let pr_hint = match target {
+                PrTarget::Number(pr) => Some(pr),
+                PrTarget::Branch(_) => None,
+            };
+            if repository::fetch_merged_heads(
+                repo,
+                clone.repository,
+                &missing,
+                pr_hint,
+                origin.relay(),
+                &fetch_window,
+            ) {
+                reason = unmerged_reason(path, &tip, &merges, args.grace_secs, now);
+            } else if budget.exhausted() {
+                outcome.budget_exhausted = true;
+            }
+        }
+    }
+    if let Some(reason) = reason {
         // A checkout the pass cannot place is kept on its own: the pass goes
         // on to the next one.
-        preserve(outcome, id, reason);
+        keep_or(outcome, reason);
         return Ok(false);
+    }
+    if let Some(root_reason) = &deferred_root_work {
+        let mut anchors: Vec<&str> = head.as_deref().into_iter().collect();
+        anchors.extend(verified_merged_heads(path, &tip, &merges, args.grace_secs, now));
+        if repository::unpublished_root_work_with_anchors(path, &admin_dir, &anchors, &mut origin)?
+            .is_some()
+        {
+            preserve(outcome, id, root_reason);
+            return Ok(false);
+        }
     }
     // What status cannot see (#17651): a repository under an ignored
     // directory is deleted with the checkout and exists nowhere
@@ -11284,5 +11401,230 @@ mod tests {
         assert_eq!(SeatSkip::Recent.token(), "recent");
         assert!(SeatSkip::Recent.is_benign());
         assert_eq!(SeatSkip::Recent.failure_token(), None);
+    }
+
+    // ===================================================================
+    // #18062: bounded fetch of missing merged-PR final heads and unfetched
+    // advertised origin refs for ORIG_HEAD / root-ref publication checks.
+    // ===================================================================
+
+    fn peer_clone_of(volume: &Volume, name: &str) -> PathBuf {
+        let peer = volume._temp.path().join(name);
+        raw_git(
+            &volume.repo(),
+            &[
+                "clone",
+                "-q",
+                volume.remote.to_str().unwrap(),
+                peer.to_str().unwrap(),
+            ],
+        );
+        raw_git(&peer, &["config", "user.email", "peer@example.com"]);
+        raw_git(&peer, &["config", "user.name", "Peer"]);
+        peer
+    }
+
+    #[test]
+    fn a_merged_pr_checkout_whose_final_head_is_missing_locally_is_fetched_and_removed() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let checkout = volume.worktree("issue-18062-a", true);
+        let tip = raw_git(&checkout, &["rev-parse", "HEAD"]);
+
+        // Advance the PR branch directly on `volume.remote`, merge it into
+        // `main`, and delete the feature branch there; this seat's clone never
+        // fetched `final_head`.
+        raw_git(&volume.remote, &["checkout", "-q", "feature/issue-18062-a"]);
+        std::fs::write(volume.remote.join("followup.txt"), "peer fix").unwrap();
+        raw_git(&volume.remote, &["add", "followup.txt"]);
+        raw_git(&volume.remote, &["commit", "-q", "-m", "peer followup"]);
+        let final_head = raw_git(&volume.remote, &["rev-parse", "HEAD"]);
+        raw_git(&volume.remote, &["checkout", "-q", "main"]);
+        raw_git(
+            &volume.remote,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "feature/issue-18062-a",
+                "-m",
+                "merge PR",
+            ],
+        );
+        raw_git(&volume.remote, &["branch", "-D", "feature/issue-18062-a"]);
+
+        assert_eq!(
+            repository::merged_history(&checkout, &tip, &final_head),
+            repository::MergedHistory::MissingHead,
+            "the seat clone must lack final_head before reclaim runs"
+        );
+
+        let head_for_lookup = final_head.clone();
+        let lookup = move |_: &Path, _: &str, branch: &str, _: &str| match branch {
+            "feature/issue-18062-a" => beyond(30, &head_for_lookup),
+            _ => PrAtHead::NoPr,
+        };
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        assert!(
+            !checkout.exists(),
+            "fetched merged PR head must clear the worktree: {outcome:?}"
+        );
+        assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        assert!(outcome.preserved.is_empty(), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_missing_merged_pr_head_whose_fetch_fails_or_diverges_keeps_the_checkout_without_stopping_the_pass(
+    ) {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+
+        // 1. Missing head that does not exist on origin (fetch fails).
+        let unfetchable = volume.worktree("issue-18062-unfetchable", true);
+        let nonexistent_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+        // 2. Missing head on origin that does NOT contain the worktree's tip.
+        let divergent = volume.worktree("issue-18062-divergent", true);
+        let peer = peer_clone_of(&volume, "peer-b");
+        raw_git(&peer, &["checkout", "-q", "-b", "other-line", "origin/main"]);
+        std::fs::write(peer.join("other.txt"), "divergent").unwrap();
+        raw_git(&peer, &["add", "other.txt"]);
+        raw_git(&peer, &["commit", "-q", "-m", "other line"]);
+        let divergent_head = raw_git(&peer, &["rev-parse", "HEAD"]);
+        raw_git(&peer, &["push", "-q", "origin", "other-line"]);
+
+        // 3. Sibling eligible worktree later in the walk — must still be reaped!
+        let eligible = volume.worktree("issue-18062-z-eligible", true);
+
+        let div_sha = divergent_head.clone();
+        let lookup = move |_: &Path, _: &str, branch: &str, _: &str| match branch {
+            "feature/issue-18062-unfetchable" => beyond(30, nonexistent_sha),
+            "feature/issue-18062-divergent" => beyond(30, &div_sha),
+            "feature/issue-18062-z-eligible" => PrAtHead::Merged(merged_days_ago(30)),
+            _ => PrAtHead::NoPr,
+        };
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        assert!(unfetchable.exists(), "failed fetch must preserve checkout");
+        assert!(divergent.exists(), "fetched divergent head must preserve checkout");
+        assert!(!eligible.exists(), "failed fetch must not stop the pass for siblings");
+        assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        let notes: std::collections::BTreeMap<String, &str> = outcome
+            .checkouts
+            .iter()
+            .map(|n| (n.path.clone(), n.reason.as_str()))
+            .collect();
+        assert_eq!(
+            notes.get(&relative(&volume.root, &unfetchable)).copied(),
+            Some(MERGED_PR_HEAD_MISSING)
+        );
+        assert_eq!(
+            notes.get(&relative(&volume.root, &divergent)).copied(),
+            Some(DIVERGENT_FROM_MERGED_PR)
+        );
+    }
+
+    #[test]
+    fn an_orig_head_published_only_through_an_unfetched_origin_ref_or_merged_pr_head_is_removed() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        raw_git(&volume.remote, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        // Case A: ORIG_HEAD is an ancestor of an advertised ref on origin
+        // (`refs/heads/main`) whose merge commit this clone has not fetched yet.
+        let wt_adv = volume.worktree("issue-18062-orig-adv", true);
+        let tip_adv = raw_git(&wt_adv, &["rev-parse", "HEAD"]);
+        raw_git(&wt_adv, &["commit", "-q", "--allow-empty", "-m", "published via main"]);
+        let orig_adv = raw_git(&wt_adv, &["rev-parse", "HEAD"]);
+        raw_git(
+            &wt_adv,
+            &[
+                "push",
+                "-q",
+                volume.remote.to_str().unwrap(),
+                "HEAD:refs/heads/tmp-adv",
+            ],
+        );
+        raw_git(&wt_adv, &["reset", "-q", "--hard", &tip_adv]);
+        raw_git(&volume.remote, &["checkout", "-q", "main"]);
+        raw_git(&volume.remote, &["merge", "-q", "--no-ff", "tmp-adv", "-m", "merge adv"]);
+        raw_git(&volume.remote, &["branch", "-D", "tmp-adv"]);
+        assert_eq!(
+            std::fs::read_to_string(admin_dir(&wt_adv).join("ORIG_HEAD"))
+                .unwrap()
+                .trim(),
+            orig_adv
+        );
+
+        // Case B: ORIG_HEAD is reachable ONLY from a MergedBeyond PR head SHA
+        // whose branch was deleted on origin (not in any advertised ref!).
+        let wt_pr = volume.worktree("issue-18062-orig-pr", true);
+        let tip_pr = raw_git(&wt_pr, &["rev-parse", "HEAD"]);
+        raw_git(
+            &wt_pr,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "intermediate pr commit",
+            ],
+        );
+        let orig_pr = raw_git(&wt_pr, &["rev-parse", "HEAD"]);
+        raw_git(
+            &wt_pr,
+            &[
+                "push",
+                "-q",
+                volume.remote.to_str().unwrap(),
+                "HEAD:refs/heads/tmp-pr",
+            ],
+        );
+        raw_git(&wt_pr, &["reset", "-q", "--hard", &tip_pr]);
+        raw_git(&volume.remote, &["checkout", "-q", "tmp-pr"]);
+        raw_git(&volume.remote, &["commit", "-q", "--allow-empty", "-m", "final pr head"]);
+        let final_pr_head = raw_git(&volume.remote, &["rev-parse", "HEAD"]);
+        raw_git(&volume.remote, &["checkout", "-q", "main"]);
+        // Delete tmp-pr on origin so `ls-remote --refs` advertises neither orig_pr nor final_pr_head.
+        raw_git(&volume.remote, &["branch", "-D", "tmp-pr"]);
+        assert_eq!(
+            std::fs::read_to_string(admin_dir(&wt_pr).join("ORIG_HEAD"))
+                .unwrap()
+                .trim(),
+            orig_pr
+        );
+
+        // Case C (control): ORIG_HEAD is a genuine local draft in NO advertised
+        // ref and NO merged PR history — #17513 must still preserve it!
+        let wt_draft = volume.worktree("issue-18062-orig-draft", true);
+        let tip_draft = raw_git(&wt_draft, &["rev-parse", "HEAD"]);
+        raw_git(&wt_draft, &["commit", "-q", "--allow-empty", "-m", "local draft only"]);
+        raw_git(&wt_draft, &["reset", "-q", "--hard", &tip_draft]);
+
+        let pr_head = final_pr_head.clone();
+        let lookup = move |_: &Path, _: &str, branch: &str, _: &str| match branch {
+            "feature/issue-18062-orig-adv" | "feature/issue-18062-orig-draft" => {
+                PrAtHead::Merged(merged_days_ago(30))
+            }
+            "feature/issue-18062-orig-pr" => beyond(30, &pr_head),
+            _ => PrAtHead::NoPr,
+        };
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        assert!(
+            !wt_adv.exists(),
+            "ORIG_HEAD in unfetched advertised ref must be cleared: {outcome:?}"
+        );
+        assert!(
+            !wt_pr.exists(),
+            "ORIG_HEAD in unfetched merged PR head must be cleared: {outcome:?}"
+        );
+        assert!(wt_draft.exists(), "genuine unpublished ORIG_HEAD draft must stay protected");
+        assert_eq!(outcome.worktrees_removed, 2, "{outcome:?}");
+        assert_eq!(outcome.preserved, ["unpublished work in worktree root ref ORIG_HEAD"]);
     }
 }

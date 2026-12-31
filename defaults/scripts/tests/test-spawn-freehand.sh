@@ -178,6 +178,13 @@ echo "=== 4. All 9 minimal role contracts, config resolution, auto-tier routing,
 for _role in builder judge curator doctor champion guide auditor architect hermit; do
     _exp="$(loom_expand_role_prompt "/loom:${_role} 123" "$REPO_ROOT" "minimal")"
     assert_contains "minimal ${_role} carries #11863 invocation header" "$_exp" "This session was invoked as \`/loom:${_role} 123\`"
+    case "$_role" in
+        builder|judge|doctor)
+            # shellcheck disable=SC2016
+            assert_contains "minimal ${_role} preserves the assigned Cargo target on both seat types" "$_exp" \
+                'Keep inherited `$CARGO_TARGET_DIR` under `<repo>/.loom/targets/` or `/workspace/cache/`.'
+            ;;
+    esac
     # Champion alone has a higher ceiling (#17869): its contract states the
     # merge-risk and recency merge gates, the steps stay in the long file.
     _max=3500

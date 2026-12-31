@@ -53,6 +53,23 @@ fn loom_targets_dir_allows() {
 }
 
 #[test]
+fn private_seat_cache_target_allows_even_when_under_step_tmpdir() {
+    let mut seat_ctx = with_inherited("/workspace/cache/builder-17174.1a2b3c4d/target");
+    seat_ctx.tmpdir = Some(PathBuf::from("/workspace/cache/builder-17174.1a2b3c4d"));
+    allowed("cargo test", &seat_ctx);
+    allowed(
+        "CARGO_TARGET_DIR=/workspace/cache/builder-17174.1a2b3c4d/target cargo build",
+        &seat_ctx,
+    );
+    allowed("CARGO_TARGET_DIR=/workspace/cache/target cargo check", &seat_ctx);
+
+    let d = evaluate("CARGO_TARGET_DIR=/tmp/x cargo test", &seat_ctx).unwrap();
+    let msg = deny_reason(&d);
+    assert!(msg.contains("/workspace/cache/builder-17174.1a2b3c4d/target"), "{msg}");
+    assert!(msg.contains("Drop the override"), "{msg}");
+}
+
+#[test]
 fn worktree_target_allows() {
     allowed(&format!("CARGO_TARGET_DIR={WT}/target cargo test"), &ctx());
     allowed("CARGO_TARGET_DIR=\"$PWD/target\" cargo test", &ctx());
