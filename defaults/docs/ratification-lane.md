@@ -114,6 +114,21 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
    the next pass whose reads are served
    ([below](#kept-reviews-17855)).
 
+### GitHub's changed-file limit
+
+GitHub lists at most 3,000 changed files per PR. In a workspace with the
+ratification lane enabled, Judge checks the PR's `changed_files` count before
+approval. Up to and including 3,000 files, the lane and Champion require the
+listing to match the count. If a read fails or the listing is short, the lane
+retries on a later tick.
+
+Above 3,000, the lane cannot tell whether a declaration is among the omitted
+files. It posts the count and asks the author to pack raw records or split the
+PR. A trusted, head-specific notice prevents repeats across ticks and hosts.
+The lane sends an approved or review-requested PR to `loom:changes-requested`.
+Doctor can handle a standing Champion hold through its held-PR queue. Operator
+holds and frozen PRs receive no notice or label change.
+
 ### What a tick reads (#15864)
 
 Selection needs three facts per open PR: its file list, the head content of

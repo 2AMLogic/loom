@@ -67,6 +67,16 @@ pub(crate) fn install(routing: TestRouting) -> Guard {
     Guard
 }
 
+/// Change the installed decision mid-read while retaining the attempt history.
+pub(crate) fn set_decision(decision: RouteDecision) {
+    ROUTING.with(|r| {
+        r.borrow_mut()
+            .as_mut()
+            .expect("test routing installed")
+            .decision = decision
+    });
+}
+
 /// Install routing and a test-owned executable for this thread.
 #[must_use]
 pub(crate) fn install_with_program(routing: TestRouting, program: PathBuf) -> Guard {

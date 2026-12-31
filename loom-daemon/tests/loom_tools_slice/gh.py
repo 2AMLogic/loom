@@ -261,7 +261,8 @@ if path == f"{prefix}/issues/12/labels/points%3A2":
     save([n for n in labels() if n != "points:2"])
     sys.exit(0)
 if path == f"{prefix}/pulls/12":
-    reply({"head": {"sha": "abc"}, "base": {"ref": "main", "repo": {"full_name": repo}}})
+    reply({"head": {"sha": "abc"}, "base": {"ref": "main", "repo": {"full_name": repo}},
+           "changed_files": 1 if paginated_ratification else 0})
 if path == f"{prefix}/pulls/12/files":
     if paginated_ratification:
         ratification_pages([{"filename": "spec/workflow.md", "status": "modified"}])

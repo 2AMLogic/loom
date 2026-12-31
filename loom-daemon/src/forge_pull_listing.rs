@@ -76,9 +76,19 @@ const FILES_PREFIX: &str = "files-";
 const COMMENTS_PREFIX: &str = "comments-";
 
 /// `GET pulls/{n}/files` stops at 3000 files — 30 pages of [`PER_PAGE`]. A walk
-/// that fills every page cannot tell "exactly 3000" from "truncated", so it
-/// is an error: a silently truncated set could hide an overlap.
+/// that fills every page needs the pull's own count to prove completeness.
 pub const MAX_FILE_PAGES: usize = 30;
+pub const MAX_CHANGED_FILES: usize = PER_PAGE * MAX_FILE_PAGES;
+
+/// The single-pull REST record carries this field. The open-pulls listing does not.
+pub fn changed_file_count(pull: &serde_json::Value) -> Option<usize> {
+    usize::try_from(pull.get("changed_files")?.as_u64()?).ok()
+}
+
+/// A positive size diagnosis shared by the lane, Judge and Champion.
+pub fn file_limit_message(count: usize) -> String {
+    format!("This PR changes {count} files. GitHub lists at most {MAX_CHANGED_FILES} changed files, so ratification cannot check the complete diff. Pack raw records into fewer files or split the PR.")
+}
 
 /// The page budget of a PR's comment history (`issues/{n}/comments`), the
 /// same 30 pages of [`PER_PAGE`]. GitHub truncates nothing here, but a walk
@@ -418,7 +428,51 @@ pub fn pull_file_records_cached_deferrable(
     number: u32,
     class: ReadClass,
 ) -> Result<Vec<FileRecord>> {
-    walk_file_pages(caller, gh_bin, cwd, repo_override, number, class, parse_file_records)
+    let site = store::ConditionalRead::new(caller, ops::PR_DIFF_AND_FILES).deferrable(class);
+    walk_file_pages(site, gh_bin, cwd, repo_override, number, false, parse_file_records)
+}
+
+/// List files for a caller with the PR record's own count. Only this caller
+/// can establish that a full final page at the GitHub cap is complete.
+pub(crate) fn counted_file_records(
+    gh_bin: &Path,
+    cwd: &Path,
+    repo: &str,
+    number: u32,
+    class: ReadClass,
+    count: usize,
+) -> Result<Vec<FileRecord>> {
+    anyhow::ensure!(count <= MAX_CHANGED_FILES, "{}", file_limit_message(count));
+    let site = store::ConditionalRead::new("ratification.pr_files", ops::PR_DIFF_AND_FILES)
+        .deferrable(class);
+    let records = walk_file_pages(
+        site,
+        gh_bin,
+        Some(cwd),
+        Some(repo),
+        number,
+        count == MAX_CHANGED_FILES,
+        parse_file_records,
+    )?;
+    require_complete_file_list(count, &records)?;
+    Ok(records)
+}
+
+/// Repeated filenames cannot account for a missing file on another page.
+pub(crate) fn require_complete_file_list(count: usize, files: &[FileRecord]) -> Result<()> {
+    anyhow::ensure!(
+        files.len() == count,
+        "PR reports {count} changed files but listed {}",
+        files.len()
+    );
+    let mut names = std::collections::HashSet::with_capacity(count);
+    anyhow::ensure!(
+        files
+            .iter()
+            .all(|f| !f.filename.is_empty() && names.insert(&f.filename)),
+        "the changed-file list has a missing or duplicate filename"
+    );
+    Ok(())
 }
 
 /// The changed-file paths of PR `number`: the same pages reduced to names
@@ -436,23 +490,22 @@ pub fn pull_files_cached_as(
     repo_override: Option<&str>,
     number: u32,
 ) -> Result<BTreeSet<String>> {
-    Ok(
-        walk_file_pages(caller, gh_bin, cwd, repo_override, number, ReadClass::Gate, parse_files)?
-            .into_iter()
-            .collect(),
-    )
+    let site = store::ConditionalRead::new(caller, ops::PR_DIFF_AND_FILES);
+    Ok(walk_file_pages(site, gh_bin, cwd, repo_override, number, false, parse_files)?
+        .into_iter()
+        .collect())
 }
 
 /// `GET pulls/{n}/files` page by page, each page through `parse`: a full
 /// page is followed by the next, a short one ends the walk, and a page
-/// `parse` refuses fails the whole read. Each page is routed as `class`.
+/// `parse` refuses fails the whole read. Each page uses the same read route.
 fn walk_file_pages<T>(
-    caller: &'static str,
+    site: store::ConditionalRead,
     gh_bin: &Path,
     cwd: Option<&Path>,
     repo_override: Option<&str>,
     number: u32,
-    class: ReadClass,
+    allow_full_final_page: bool,
     parse: impl Fn(&str) -> Result<Vec<T>>,
 ) -> Result<Vec<T>> {
     let target = resolve(cwd, repo_override);
@@ -460,12 +513,11 @@ fn walk_file_pages<T>(
     let mut files = Vec::new();
     for page in 1..=MAX_FILE_PAGES {
         let url = format!("repos/{repo_path}/pulls/{number}/files?per_page={PER_PAGE}&page={page}");
-        let site = store::ConditionalRead::new(caller, ops::PR_DIFF_AND_FILES).deferrable(class);
         let body = conditional_get(site, gh_bin, cwd, &target, &url, Kind::Files)?;
         let batch = parse(&body).with_context(|| format!("parse REST files JSON from {url}"))?;
         let full = batch.len() >= PER_PAGE;
         files.extend(batch);
-        if !full {
+        if !full || (page == MAX_FILE_PAGES && allow_full_final_page) {
             return Ok(files);
         }
     }

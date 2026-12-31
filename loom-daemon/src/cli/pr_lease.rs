@@ -780,7 +780,7 @@ pub(crate) fn doctor_dispatch_owns(gh: &Gh, policy: &TrustPolicy, pr: u32, sweep
     )
 }
 
-/// Serialize grant reconciliation with Doctor preclaims on every host. A
+/// Serialize Doctor queue reconciliations with each other and with Doctor preclaims. A
 /// reconciliation lease has no claim label, renewal or Doctor pass accounting.
 pub(crate) fn with_doctor_reconciliation_lease<T>(
     gh: &Gh,
@@ -826,7 +826,7 @@ pub(crate) fn with_doctor_reconciliation_lease<T>(
         released_body(&ctx.me, u64::from(pr), None, None),
     );
     if gh.patch(id, &released).is_err() {
-        log::warn!("doctor_grant: reconciliation lease on PR #{pr} could not be released");
+        log::warn!("Doctor reconciliation lease on PR #{pr} could not be released");
     }
     result
 }

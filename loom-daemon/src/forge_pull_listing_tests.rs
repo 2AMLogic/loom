@@ -475,6 +475,22 @@ fn a_failed_files_page_is_an_error_cold_or_warm() {
 
 #[cfg(unix)]
 #[test]
+fn a_full_last_files_page_is_complete_only_at_the_verified_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, log) = write_files_gh(dir.path(), MAX_FILE_PAGES, "[]");
+    let files = counted_file_records(&gh, dir.path(), "o/r", 7, ReadClass::Gate, MAX_CHANGED_FILES)
+        .unwrap();
+    assert_eq!(files.len(), MAX_CHANGED_FILES);
+    assert!(require_complete_file_list(2, &[files[0].clone(), files[0].clone()]).is_err());
+    assert_eq!(log_lines(&log).len(), MAX_FILE_PAGES);
+    let why =
+        counted_file_records(&gh, dir.path(), "o/r", 7, ReadClass::Gate, MAX_CHANGED_FILES + 1)
+            .unwrap_err();
+    assert!(why.to_string().contains("3001"));
+    assert_eq!(log_lines(&log).len(), MAX_FILE_PAGES, "no file pages read for the oversized PR");
+}
+
+#[test]
 fn a_walk_that_fills_githubs_file_cap_is_an_error_not_a_truncated_set() {
     let dir = tempfile::tempdir().unwrap();
     let (gh, log) = write_files_gh(dir.path(), MAX_FILE_PAGES, "[]");
