@@ -9967,12 +9967,15 @@ the reaping and cleaning passes and the read path above.
   and a `304`-served body are discovery; none of them is the last word
   before data is destroyed (ADR-0021: a read that gates an action never
   comes from a held cache, and the store is writable by any process of the
-  same uid). Immediately before a quarantine or a removal the pass makes ONE
+  same uid). Immediately before a quarantine or a removal the pass makes an
   unconditional read (no `If-None-Match`, nothing read from or written to the
   store) of the numbered item the decision rested on: the issue for an
   `issue-<N>` worktree or branch (`hygiene.confirm_issue` in the ledger), the
   PR for a `pr-<N>` worktree (`hygiene.confirm_pr`; status and head SHA must
-  both match). If the answer differs from what the pass held, or is unknown
+  both match). Before removing a registered finished-PR checkout on a
+  branch, the scheduled pass also reads the branch listing to verify the PR
+  head and check for open PRs. On the no-PR issue route it confirms that
+  the branch still has no PR. If the answer differs from what the pass held, or is unknown
   or gone (a transferred or missing item included), the worktree is kept,
   `hygiene.confirm_downgrade` is bumped, a `warn` line names both answers,
   and what was held is forgotten; a contradicted merged entry is deleted.
@@ -10001,7 +10004,7 @@ the reaping and cleaning passes and the read path above.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LOOM_HYGIENE_MEMO` | on | `0` restores the pre-PR2 behaviour: nothing is held for the pass except the reaper's `pr-<N>` probe (which predates this), no merged entry is read or written, no confirm read is made, and `clean`'s issue-keyed probes go back to `gh issue view` / `gh pr list`. Read at the start of each pass. |
+| `LOOM_HYGIENE_MEMO` | on | `0` disables discovery reuse except for the reaper's per-pass numbered PR probe, and disables the persisted merge cache. Scheduled finished-PR removals and registered no-PR issue removals still require fresh evidence. Interactive `clean` reverts to its earlier reads. Read at the start of each pass. |
 
 ### Merged-PR worktree reaper (#4876)
 
@@ -10023,35 +10026,25 @@ daemon-side covered the gap. Observed on 2026-08-01: **44** stale worktrees on
 `loom-worker-1` (54G under `.loom/`, disk at 81%) and 35 on studio — 16 on each
 were merged-PR worktrees eligible for removal.
 
-**What it does.** On a cadence (default 15 minutes) the daemon walks every
-registered workspace, enumerates `issue-<N>` directories under that repo's
-worktree root, and removes the ones whose issue is closed and whose PR merged
-outside the grace period. The decision comes from *forge state*, not from
-observing a merge event, so it does not matter which host merged or whether any
-merge script ran.
+**Finished PRs.** Every 15 minutes by default, the daemon checks managed
+`issue-<N>` and `pr-<N>` worktrees under each registered workspace's resolved
+worktree root. An issue worktree needs a closed backing issue and a matching
+PR on its issue branch. A review worktree names its PR directly and can have
+a detached HEAD. A merge becomes eligible after the configured grace period
+(default 600 seconds). A PR closed without merge must be closed for over
+30 days and its checked-out commit must be reachable from a remote-tracking
+ref. This includes a detached commit. File modification times cannot establish
+either grace period.
 
-**It can only ever remove a subset of `clean --safe`.** The gate chain is
-`worktree_ops::clean::classify_worktree` — the same function the interactive
-`loom-daemon clean` CLI uses, so there is no second copy to drift. The reaper
-runs it with `safe: true, force: false`, which preserves a worktree on any of:
-a live spawn-loop task or claim-lock, a `.loom-in-use` marker, a process whose
-cwd is inside it, an editable pip install pointing into it, an open issue, an
-open/absent PR, an unreadable forge probe, a merge still inside the grace
-period, or any uncommitted change. It adds **one gate the CLI does not have**:
-the `.loom-managed` sentinel is *required*. An unattended remover has nobody at
-the keyboard to say no, so a user-provisioned worktree is never touched.
-
-**A closed-without-merge PR's worktree eventually reclaims too (#6418).**
-Unlike a merged PR, `main` never holds a closed-without-merge branch's
-commits, so this case is gated by two conditions layered on top of the
-grace-period check: its own 30-day grace period since the PR **closed**
-(`CLOSED_NO_MERGE_GRACE_PERIOD_SECS`, deliberately much longer than the
-10-minute merged-PR default — not currently configurable), and proof that
-every commit on the branch is reachable from some remote ref (`git rev-list
---count <branch> --not --remotes` returning `0`) — the same check `clean
---safe`'s stale-branch pass (#5737) already uses. Either gate failing (no
-resolvable close timestamp, or an unpushed/partially-pushed branch) keeps the
-worktree indefinitely, same as before this issue.
+The scheduled pass requires the managed sentinel and honors live claims,
+processes and editable installs. Before removing a registered checkout it
+refreshes the forge evidence and checks the local HEAD against the PR head.
+A branch with a newer open PR, a changed head, an unverifiable read,
+tracked edits or non-ignored untracked files keeps the tree in place. Git
+removes an eligible finished-PR tree without force, including ignored run
+output. After Git succeeds, the reaper can delete an unheld branch at the
+verified tip. Integration branches are preserved. The pass log lists the
+preserved worktrees. Its debug lines give the reason for each skip.
 
 **REST, not GraphQL.** The forge probes use `gh api repos/{owner}/{repo}/...`
 rather than `gh issue view` / `gh pr list`. GraphQL quota exhaustion under

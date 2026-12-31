@@ -141,6 +141,8 @@ pub(crate) struct IssueFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PullFacts {
     pub(crate) status: PrStatus,
+    /// Source repository and branch for a fresh attached-checkout confirmation.
+    pub(crate) head_source: Option<(String, String)>,
     pub(crate) head_sha: Option<String>,
 }
 
@@ -266,6 +268,10 @@ fn pull_facts_in(root: &Path, pr: u32, caller: &'static str, mode: Mode) -> Read
             row.merged_at.as_deref(),
             row.closed_at.as_deref(),
         ),
+        head_source: row
+            .head
+            .as_ref()
+            .and_then(|head| Some((head.repo.as_ref()?.full_name.clone()?, head.branch.clone()?))),
         head_sha: row
             .head
             .and_then(|h| h.sha)

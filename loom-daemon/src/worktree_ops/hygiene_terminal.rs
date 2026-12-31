@@ -102,6 +102,7 @@ pub(crate) fn lookup(root: &Path, pr: u32) -> Option<PullFacts> {
         return None;
     }
     Some(PullFacts {
+        head_source: None, // The removal uses the fresh numbered PR response.
         status: PrStatus::Merged {
             merged_at: entry.merged_at,
         },
