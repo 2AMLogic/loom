@@ -141,6 +141,11 @@ const CODEX_CLEAR_ESTIMATE_CAP_SECS: i64 = 900;
 /// `relaunch` (#16601) is a rate-limited step's relaunch: pinned, it stands
 /// like the escalation's one tap; a fallback leaves its given-up runtimes out
 /// of the walk. The caller bars containment for it.
+///
+/// `required_capabilities` (#17963) is the item's declared host credentials.
+/// The walk passes over a candidate whose seat does not hold them, and a
+/// static or pinned launch is refused `capability_missing` once its seat is
+/// reserved — so no path lands a marked item where it cannot run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     root: &Path,
@@ -152,6 +157,7 @@ pub(crate) fn check(
     relaunch: Option<&crate::step_dispatch::rate_limit_retry::RelaunchPlan>,
     exclude_runtimes: &[String],
     tracked_attempt: bool,
+    required_capabilities: &[String],
 ) -> Result<crate::runtime_preference::DispatchAdmission, RoleTickOutcome> {
     // `None` ⇒ the caller opted out of admission (a test `spawn_bin`), and
     // with it out of the pool gate AND out of preference resolution: there is
@@ -181,6 +187,7 @@ pub(crate) fn check(
         escalation,
         exclude_runtimes,
         relaunch,
+        required_capabilities,
     };
     let Ok(crate::runtime_preference::Decision::Preference {
         source,
@@ -214,6 +221,17 @@ pub(crate) fn check(
                     note_pre_spawn_skip(logs, role, rejection.refusal_line());
                     RoleTickOutcome::RuntimeRejected(rejection)
                 })?;
+            // #17963: the pin or the default runtime must hold the item's
+            // declared capabilities where it runs, or nothing starts.
+            crate::runtime_preference::require_capabilities(
+                Ok(admitted.clone()),
+                required_capabilities,
+                |a| containment.environment(a),
+            )
+            .map_err(|rejection| {
+                note_pre_spawn_skip(logs, role, rejection.refusal_line());
+                RoleTickOutcome::RuntimeRejected(rejection)
+            })?;
         }
         return Ok(crate::runtime_preference::DispatchAdmission::none());
     };
@@ -271,6 +289,13 @@ pub(crate) fn check(
             relaunch,
             Some(crate::step_dispatch::rate_limit_retry::RelaunchPlan::Pinned { .. })
         );
+        // #17963: a walk that passed a runtime over for a capability it does
+        // not hold reports that, before any static runtime's own gate stands
+        // in for it — the launch would never run there.
+        if let Some(rejection) = resolution.capability_missing(role) {
+            note_pre_spawn_skip(logs, role, rejection.refusal_line());
+            return Err(RoleTickOutcome::RuntimeRejected(rejection));
+        }
         if !placement_refused
             && escalation.is_none()
             && !relaunch_pinned

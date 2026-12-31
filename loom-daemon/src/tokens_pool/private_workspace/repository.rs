@@ -2054,14 +2054,196 @@ fn is_complete_history(path: &Path) -> bool {
         })
 }
 
+/// Longest one bounded object fetch during `seat_reclaim` may run when the pass
+/// itself carries no tighter admission budget (#18062).
+const SEAT_RECLAIM_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Remaining time window a `seat_reclaim` pass grants one bounded Git fetch, or
+/// `None` when the pass's budget is spent (#18062).
+pub(super) type FetchWindow<'a> = &'a dyn Fn(std::time::Duration) -> Option<std::time::Duration>;
+
+#[derive(Default)]
+struct AdvertisedOrigin {
+    /// Sorted unique OIDs advertised by `ls-remote --refs`.
+    oids: Vec<String>,
+    /// Raw `(oid, refname)` rows from `ls-remote --refs`.
+    rows: Vec<(String, String)>,
+    /// Set once missing advertised refs have been fetched (or none were missing).
+    fetched_missing: bool,
+}
+
+fn safe_fetch_refname(refname: &str) -> bool {
+    refname.starts_with("refs/")
+        && !refname.contains("..")
+        && !refname.ends_with('/')
+        && !refname.ends_with(".lock")
+        && !refname
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || ":+*?[\\^~@{".contains(c))
+}
+
+/// Subset of `objects` that are not currently present as commits in `path`'s
+/// local/alternate object store (without lazy promisor fetches).
+fn missing_commits(path: &Path, objects: &[String]) -> Result<BTreeSet<String>> {
+    if objects.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut child = local_objects_only(&mut git_command(path, &["cat-file", "--batch-check"]))
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start workspace Git object check")?;
+    let mut input = child.stdin.take().expect("piped object check input");
+    let mut output = BufReader::new(child.stdout.take().expect("piped object check output"));
+    let mut missing = BTreeSet::new();
+    let result = (|| -> Result<()> {
+        let mut line = String::new();
+        for oid in objects {
+            writeln!(input, "{oid}")?;
+            line.clear();
+            output.read_line(&mut line)?;
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some(oid.as_str()) {
+                bail!("workspace Git returned an invalid object listing");
+            }
+            if fields.next() != Some("commit") {
+                missing.insert(oid.clone());
+            }
+        }
+        Ok(())
+    })();
+    drop(input);
+    drop(output);
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("workspace Git cat-file failed ({status}); work is retained for recovery");
+    }
+    result?;
+    Ok(missing)
+}
+
+/// Bounded object-only fetch from `expected` into `repo`'s object store:
+/// updates no refs (`refs/remotes/origin/*` and branches stay untouched),
+/// writes no `FETCH_HEAD`, runs no auto-gc, and never emits Git's stderr.
+fn fetch_objects_bounded(
+    repo: &Path,
+    expected: &str,
+    specs: &[&str],
+    relay: Option<&RelayRead>,
+    timeout: std::time::Duration,
+) -> bool {
+    if specs.is_empty() || timeout.is_zero() {
+        return false;
+    }
+    if !specs
+        .iter()
+        .all(|s| *s == "refs/heads/*" || is_object_id(s.as_bytes()) || safe_fetch_refname(s))
+    {
+        return false;
+    }
+    if !origin_matches(repo, expected).unwrap_or(false) {
+        return false;
+    }
+    let mut args = vec![
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--",
+        expected,
+    ];
+    args.extend_from_slice(specs);
+    let mut command = git_command(repo, &args);
+    if let Some(relay) = relay {
+        if relay.probe().is_err() {
+            return false;
+        }
+        for (name, value) in relay.git_env(expected) {
+            command.env(name, value);
+        }
+        for name in git_relay::ROUTED_STRIP {
+            command.env_remove(name);
+        }
+    }
+    matches!(
+        crate::proc_exec::run_bounded(command, timeout),
+        Ok(crate::proc_exec::Completion::Exited(output)) if output.status.success()
+    )
+}
+
+/// Fetch missing merged-PR final `heads` into `repo`'s object store within
+/// `fetch_window` (#18062). Tries targeted commit OIDs (and `refs/pull/<pr>/head`
+/// when `pr_number` is known) first, falling back to `refs/heads/*` when the
+/// remote forbids unadvertised SHA wants and the PR head is reachable from an
+/// advertised branch. Returns `true` when at least one previously-missing head
+/// commit is now available locally.
+pub(super) fn fetch_merged_heads(
+    repo: &Path,
+    expected: &str,
+    heads: &[String],
+    pr_number: Option<u64>,
+    relay: Option<&RelayRead>,
+    fetch_window: FetchWindow<'_>,
+) -> bool {
+    let valid: Vec<String> = heads
+        .iter()
+        .filter(|h| is_object_id(h.as_bytes()))
+        .cloned()
+        .collect();
+    let Ok(before_missing) = missing_commits(repo, &valid) else {
+        return false;
+    };
+    if before_missing.is_empty() {
+        return false;
+    }
+    if !origin_matches(repo, expected).unwrap_or(false) {
+        return false;
+    }
+    let pr_ref = pr_number.map(|pr| format!("refs/pull/{pr}/head"));
+    let mut targeted: Vec<&str> = before_missing.iter().map(String::as_str).collect();
+    if let Some(r) = pr_ref.as_deref() {
+        targeted.push(r);
+    }
+    for chunk in targeted.chunks(128) {
+        let Some(timeout) = fetch_window(SEAT_RECLAIM_FETCH_TIMEOUT) else {
+            break;
+        };
+        let _ = fetch_objects_bounded(repo, expected, chunk, relay, timeout);
+    }
+    let remaining: Vec<String> = before_missing.iter().cloned().collect();
+    let Ok(after_targeted) = missing_commits(repo, &remaining) else {
+        return false;
+    };
+    if !after_targeted.is_empty() {
+        if let Some(r) = pr_ref.as_deref() {
+            if let Some(timeout) = fetch_window(SEAT_RECLAIM_FETCH_TIMEOUT) {
+                let _ = fetch_objects_bounded(repo, expected, &[r], relay, timeout);
+            }
+        }
+        if missing_commits(repo, &remaining).is_ok_and(|m| !m.is_empty()) {
+            if let Some(timeout) = fetch_window(SEAT_RECLAIM_FETCH_TIMEOUT) {
+                let _ = fetch_objects_bounded(repo, expected, &["refs/heads/*"], relay, timeout);
+            }
+        }
+    }
+    missing_commits(repo, &remaining).is_ok_and(|after| after.len() < before_missing.len())
+}
+
 /// The recorded origin's live advertisement, read once and only when some
 /// candidate is not reachable from the checkout's own HEAD.
 pub(super) struct LiveOrigin<'a> {
     repo: &'a Path,
     expected: &'a str,
     relay: Option<&'a RelayRead>,
+    fetch_window: Option<FetchWindow<'a>>,
     /// Kept, failure included, so the pass asks the origin at most once.
-    advertised: Option<anyhow::Result<Vec<String>>>,
+    advertised: Option<anyhow::Result<AdvertisedOrigin>>,
 }
 
 impl<'a> LiveOrigin<'a> {
@@ -2070,8 +2252,28 @@ impl<'a> LiveOrigin<'a> {
             repo,
             expected,
             relay,
+            fetch_window: None,
             advertised: None,
         }
+    }
+
+    pub(super) fn with_fetch_window(
+        repo: &'a Path,
+        expected: &'a str,
+        relay: Option<&'a RelayRead>,
+        fetch_window: FetchWindow<'a>,
+    ) -> Self {
+        Self {
+            repo,
+            expected,
+            relay,
+            fetch_window: Some(fetch_window),
+            advertised: None,
+        }
+    }
+
+    pub(super) fn relay(&self) -> Option<&'a RelayRead> {
+        self.relay
     }
 
     /// Every advertised object ID, or `Err` while the origin does not answer.
@@ -2087,19 +2289,74 @@ impl<'a> LiveOrigin<'a> {
                 self.relay,
                 self.expected,
             )?;
-            let mut advertised = Vec::new();
+            let mut oids = Vec::new();
+            let mut rows = Vec::new();
             for row in listed.lines() {
-                let (oid, _) = row.split_once('\t').context("invalid origin ref listing")?;
+                let (oid, refname) = row.split_once('\t').context("invalid origin ref listing")?;
                 anyhow::ensure!(
                     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
                     "invalid origin object ID"
                 );
-                advertised.push(oid.to_owned());
+                oids.push(oid.to_owned());
+                rows.push((oid.to_owned(), refname.to_owned()));
             }
-            advertised.sort_unstable();
-            Ok(advertised)
+            oids.sort_unstable();
+            oids.dedup();
+            Ok(AdvertisedOrigin {
+                oids,
+                rows,
+                fetched_missing: false,
+            })
         });
-        advertised.as_deref().map_err(|_| ())
+        advertised
+            .as_ref()
+            .map(|adv| adv.oids.as_slice())
+            .map_err(|_| ())
+    }
+
+    /// Fetch any advertised refs from `origin` whose tip commits are not yet in
+    /// `self.repo`'s object store (#18062), at most once per `LiveOrigin` and
+    /// strictly within `self.fetch_window`. Returns `true` when at least one
+    /// missing advertised ref fetch completed.
+    fn fetch_missing_advertised(&mut self) -> bool {
+        let Some(fetch_window) = self.fetch_window else {
+            return false;
+        };
+        let Some(Ok(adv)) = self.advertised.as_mut() else {
+            return false;
+        };
+        if adv.fetched_missing {
+            return false;
+        }
+        adv.fetched_missing = true;
+        let Ok(missing) = missing_commits(self.repo, &adv.oids) else {
+            return false;
+        };
+        if missing.is_empty() {
+            return false;
+        }
+        let mut specs: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (oid, refname) in &adv.rows {
+            if missing.contains(oid) && safe_fetch_refname(refname) && seen.insert(refname.clone())
+            {
+                specs.push(refname.clone());
+            }
+        }
+        if specs.is_empty() {
+            return false;
+        }
+        let mut fetched_any = false;
+        let spec_refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+        for chunk in spec_refs.chunks(128) {
+            let Some(timeout) = fetch_window(SEAT_RECLAIM_FETCH_TIMEOUT) else {
+                break;
+            };
+            if fetch_objects_bounded(self.repo, self.expected, chunk, self.relay, timeout) {
+                fetched_any = true;
+            }
+        }
+        fetched_any
     }
 }
 
@@ -2114,15 +2371,35 @@ enum Publication {
     OriginUnreadable,
 }
 
+fn contained_in_advertised(path: &Path, pending: &[&str], advertised: &[&str]) -> Result<bool> {
+    if advertised.is_empty() {
+        return Ok(false);
+    }
+    if advertised.len() <= 512 {
+        for chunk in pending.chunks(512) {
+            if !contains_all(path, chunk, advertised)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for oid in pending {
+        if !live_ref_contains(path, oid, advertised)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether any of `objects` is work nothing published reaches (#17513):
 /// an object that is missing or not a commit, or a commit neither
-/// `anchor` — the checkout's HEAD, which the pass confirms with the forge
-/// on its own — nor the origin's live advertisement contains. Everything
-/// reachable from the anchor clears without contacting the origin.
+/// `anchors` — the checkout's HEAD (plus any verified merged-PR final head,
+/// #18062) — nor the origin's live advertisement contains. Everything
+/// reachable from `anchors` clears without contacting the origin.
 fn unpublished_objects(
     path: &Path,
     objects: &[String],
-    anchor: Option<&str>,
+    anchors: &[&str],
     live: &mut LiveOrigin<'_>,
 ) -> Result<Publication> {
     if objects.is_empty() {
@@ -2132,10 +2409,10 @@ fn unpublished_objects(
         return Ok(Publication::Unpublished);
     }
     let mut pending: Vec<&str> = objects.iter().map(String::as_str).collect();
-    if let Some(anchor) = anchor {
+    if !anchors.is_empty() {
         let mut beyond = Vec::new();
         for chunk in pending.chunks(512) {
-            if !contains_all(path, chunk, &[anchor])? {
+            if !contains_all(path, chunk, anchors)? {
                 beyond.extend(chunk);
             }
         }
@@ -2146,28 +2423,29 @@ fn unpublished_objects(
     }
     // Bound argv even for an origin advertising tens of thousands of refs.
     // A candidate is published if any one group contains it.
-    let advertised: Vec<&str> = match live.advertised() {
-        Ok(listed) => listed.iter().map(String::as_str).collect(),
+    let advertised: Vec<String> = match live.advertised() {
+        Ok(listed) => listed.to_vec(),
         Err(()) => return Ok(Publication::OriginUnreadable),
     };
-    pending.retain(|oid| advertised.binary_search(oid).is_err());
+    pending.retain(|oid| {
+        advertised
+            .binary_search_by(|a| a.as_str().cmp(*oid))
+            .is_err()
+    });
     if pending.is_empty() {
         return Ok(Publication::Published);
     }
-    if advertised.len() <= 512 {
-        for chunk in pending.chunks(512) {
-            if !contains_all(path, chunk, &advertised)? {
-                return Ok(Publication::Unpublished);
-            }
-        }
+    let adv_refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
+    if contained_in_advertised(path, &pending, &adv_refs)? {
         return Ok(Publication::Published);
     }
-    for oid in pending {
-        if !live_ref_contains(path, oid, &advertised)? {
-            return Ok(Publication::Unpublished);
-        }
+    // #18062: `contains_all` uses `--ignore-missing`, so an ancestor of an
+    // advertised tip the clone has not fetched yet looks unpublished until
+    // those missing advertised tips are fetched into the object store.
+    if live.fetch_missing_advertised() && contained_in_advertised(path, &pending, &adv_refs)? {
+        return Ok(Publication::Published);
     }
-    Ok(Publication::Published)
+    Ok(Publication::Unpublished)
 }
 
 /// The first work one administration directory names outside `refs/` that
@@ -2180,12 +2458,24 @@ pub(super) fn unpublished_root_work(
     anchor: Option<&str>,
     live: &mut LiveOrigin<'_>,
 ) -> Result<Option<RootWork>> {
+    let anchors: Vec<&str> = anchor.into_iter().collect();
+    unpublished_root_work_with_anchors(path, git_dir, &anchors, live)
+}
+
+/// [`unpublished_root_work`] against multiple verified published commit anchors
+/// (e.g. `HEAD` plus a merged PR's fetched final head commit, #18062).
+pub(super) fn unpublished_root_work_with_anchors(
+    path: &Path,
+    git_dir: &Path,
+    anchors: &[&str],
+    live: &mut LiveOrigin<'_>,
+) -> Result<Option<RootWork>> {
     let roots = admin_dir_roots(path, git_dir, &BTreeSet::new())?;
     if let Some(block) = roots.blocked {
         return Ok(Some(RootWork::Blocked(block)));
     }
     for (name, reference) in roots.refs {
-        match unpublished_objects(path, &reference.objects, anchor, live)? {
+        match unpublished_objects(path, &reference.objects, anchors, live)? {
             Publication::Published => {}
             Publication::Unpublished => {
                 return Ok(Some(RootWork::Reference(bounded_entry_name(&name))));
@@ -2194,7 +2484,7 @@ pub(super) fn unpublished_root_work(
         }
     }
     let reflog: Vec<String> = roots.reflog.into_iter().collect();
-    Ok(match unpublished_objects(path, &reflog, anchor, live)? {
+    Ok(match unpublished_objects(path, &reflog, anchors, live)? {
         Publication::Published => None,
         Publication::Unpublished => Some(RootWork::Reflog),
         Publication::OriginUnreadable => Some(RootWork::OriginUnreadable),

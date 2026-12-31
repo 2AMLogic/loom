@@ -194,9 +194,14 @@ pub struct ScratchReclaimConfig {
 /// file, malformed JSON, or a missing block.
 #[must_use]
 pub fn read_scratch_reclaim_config(repo_root: &Path) -> ScratchReclaimConfig {
-    let effective = crate::config_resolver::resolve_effective_config(repo_root);
+    scratch_reclaim_config_in(&crate::config_resolver::resolve_effective_config(repo_root))
+}
+
+/// The reclaim knobs of an already resolved effective config.
+#[must_use]
+pub fn scratch_reclaim_config_in(effective: &serde_json::Value) -> ScratchReclaimConfig {
     let Some(block) =
-        crate::config_resolver::get_path(&effective, "autonomous.worktreeReaper.scratchReclaim")
+        crate::config_resolver::get_path(effective, "autonomous.worktreeReaper.scratchReclaim")
     else {
         return ScratchReclaimConfig::default();
     };

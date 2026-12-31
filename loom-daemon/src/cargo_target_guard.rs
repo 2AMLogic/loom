@@ -841,6 +841,7 @@ pub fn classify(target: &Path, ctx: &Context) -> Option<Root> {
         .main_root
         .iter()
         .map(|m| m.join(".loom/targets"))
+        .chain(std::iter::once(PathBuf::from(crate::tokens_pool::private_workspace::CACHE)))
         .chain(ctx.worktree.iter().cloned())
         .chain(ctx.owned.iter().cloned());
     for root in allowed {
@@ -876,6 +877,7 @@ fn alternative(ctx: &Context) -> String {
             ctx.main_root
                 .iter()
                 .any(|m| under(&f, &m.join(".loom/targets")))
+                || under(&f, Path::new(crate::tokens_pool::private_workspace::CACHE))
                 || ctx.owned.iter().any(|o| under(&f, o))
         }
     });

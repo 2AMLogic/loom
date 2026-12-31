@@ -152,6 +152,7 @@ pub fn judge(ctx: &Context) -> Option<SharedAsk> {
         .main_root
         .iter()
         .map(|m| m.join(".loom/targets"))
+        .chain(std::iter::once(PathBuf::from(crate::tokens_pool::private_workspace::CACHE)))
         .chain(std::iter::once(worktree.clone()))
         .chain(ctx.owned.iter().cloned());
     for root in owned {

@@ -269,6 +269,40 @@ impl Repository {
     }
 }
 
+/// The text that declares `issue`'s capabilities on a Gitea checkout
+/// (#17963): its body when the opener is trusted, else the trusted comments'
+/// marker lines. Gitea answers the whole thread in one read.
+pub(crate) fn declaration_text(root: &Path, slug: Option<&str>, issue: u32) -> Result<String> {
+    let repo = Repository::resolve(root, slug)?;
+    let row = repo.issue(issue)?;
+    let issue_body = body(&row)?;
+    let mut trust = TrustedAuthors::for_root(root);
+    let comments = row["comments"].as_u64();
+    if comments == Some(0) && crate::capability::extract_capability_markers(issue_body).is_empty() {
+        return Ok(String::new());
+    }
+    if trust.contains(&repo, &row)? {
+        return Ok(issue_body.to_owned());
+    }
+    if comments == Some(0) {
+        return Ok(String::new());
+    }
+    let (rows, total) = repo.get(&format!("issues/{issue}/comments"))?;
+    let rows = rows.as_array().context("Gitea comments are not a list")?;
+    let expected = total.or_else(|| comments.and_then(|n| usize::try_from(n).ok()));
+    ensure!(expected == Some(rows.len()), "incomplete issue comments");
+    let mut bodies = Vec::new();
+    for comment in rows {
+        let text = body(comment)?.to_owned();
+        if !crate::capability::comment_declarations(std::slice::from_ref(&text)).is_empty()
+            && trust.contains(&repo, comment)?
+        {
+            bodies.push(text);
+        }
+    }
+    Ok(crate::capability::comment_declarations(&bodies))
+}
+
 /// Gitea assignees can include readers and omit site administrators. For
 /// authors outside the allowlist, cache their effective repository permission
 /// when a lease marker or linked fork PR first needs a trust decision.

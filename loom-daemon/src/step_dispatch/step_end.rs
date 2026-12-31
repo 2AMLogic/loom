@@ -329,6 +329,10 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         // is a wait for headroom, so it cools down like a pool gate — the
         // fixed refusal cooldown, never the doubling admission streak.
         crate::step_dispatch::glm_escalation::WAIT_REASON => Some("pool_gate"),
+        // #17963: no runtime holding the item's declared capability is free
+        // is a wait for one, so the same fixed cooldown — never the doubling
+        // admission streak, and never a pool fact.
+        crate::capability::CAPABILITY_MISSING_REASON => Some("pool_gate"),
         _ => None,
     }
 }

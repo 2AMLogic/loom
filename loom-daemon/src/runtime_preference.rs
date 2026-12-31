@@ -120,6 +120,7 @@ pub use resolve::{
     PREFERENCE_LOG_MARKER,
 };
 
+use crate::capability::LaunchEnvironment;
 use crate::runtime_admission::{canonical_role, ResolvedRuntime, RuntimeRejection, RuntimeSource};
 use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
 use serde_json::Value;
@@ -448,7 +449,7 @@ pub fn resolve_for_dispatch(
     role: &str,
     explicit: Option<&str>,
 ) -> Result<DispatchAdmission, RuntimeRejection> {
-    resolve_for_dispatch_with(root, role, explicit, &mut NoContainment)
+    resolve_for_dispatch_with(root, role, explicit, &mut NoContainment, &[])
 }
 
 /// [`resolve_for_dispatch`] for a launch path that is able to prepare verified
@@ -461,6 +462,10 @@ pub fn resolve_for_dispatch(
 /// to the spawn together with the admission — see
 /// `tokens_pool::private_workspace::containment::Preparer::take`.
 ///
+/// `required` (#17963) is the item's declared host credentials: a launch
+/// whose environment does not hold every one is refused `capability_missing`,
+/// on the static and pinned paths here as on the walk.
+///
 /// # Errors
 /// As [`resolve_for_dispatch`]; a containment refusal carries the precise
 /// unmet obligation appended to the original rejection's reason.
@@ -469,6 +474,7 @@ pub fn resolve_for_dispatch_with(
     role: &str,
     explicit: Option<&str>,
     preparer: &mut dyn ContainmentPreparer,
+    required: &[String],
 ) -> Result<DispatchAdmission, RuntimeRejection> {
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
     // A sweep dispatch, not a role tick: the launch-failure hold (#11453)
@@ -476,6 +482,7 @@ pub fn resolve_for_dispatch_with(
     let context = DispatchContext {
         intent: Intent::Dispatch,
         role_tick: false,
+        required_capabilities: required,
         ..Default::default()
     };
     let mut decision = resolve_runtime_contained(root, role, explicit, now, context, preparer)?;
@@ -488,7 +495,16 @@ pub fn resolve_for_dispatch_with(
     // child's environment.
     let stamp = decision.stamp();
     let backstop = decision.take_backstop();
-    let mut admitted = decision.into_admission(role)?;
+    // #17963: the walk already gated every candidate it considered, once its
+    // seat was reserved; a static or pinned launch is gated here, on what the
+    // preparer knows of where it runs.
+    let static_path = matches!(decision, Decision::Static { .. });
+    let admitted = decision.into_admission(role);
+    let mut admitted = if static_path {
+        require_capabilities(admitted, required, |admitted| preparer.environment(admitted))?
+    } else {
+        admitted?
+    };
     admitted.preference = stamp;
     Ok(DispatchAdmission {
         admitted: Some(admitted),
@@ -696,6 +712,13 @@ pub struct DispatchContext<'a> {
     /// session's edits — like an escalation; a fallback leaves its given-up
     /// runtimes out of the walk. An escalation in force wins over a pin.
     pub relaunch: Option<&'a crate::step_dispatch::rate_limit_retry::RelaunchPlan>,
+    /// #17963: the host credentials the item declares
+    /// (`<!-- loom:capability=<name> -->`). A candidate whose **execution
+    /// environment** — the host, or the seat the launch is placed in — does
+    /// not hold every one of them is passed over like an unavailable tap,
+    /// and the callers' static and pinned paths refuse it outright. Empty for
+    /// every unmarked item, which leaves the walk byte-identical.
+    pub required_capabilities: &'a [String],
 }
 
 /// The operator pin in force for `role`, if any — the three tiers that
@@ -796,6 +819,17 @@ pub trait ContainmentPreparer {
 
     /// Return any seat reserved for a candidate the walk passed over.
     fn release(&mut self);
+
+    /// Where a launch on `admitted` runs — on the host, or in the seat the
+    /// preparer places it in — which decides what capabilities it holds
+    /// (#17963). Asked after [`Self::reserve_seat`], once the seat is known.
+    ///
+    /// The default is the fail-closed answer: a path that cannot say where
+    /// its launch runs is credited with a seat's declarations, never the
+    /// host's credentials.
+    fn environment(&self, _admitted: &ResolvedRuntime) -> LaunchEnvironment {
+        LaunchEnvironment::Seat
+    }
 }
 
 /// The default: no containment is available on this path.
@@ -812,6 +846,57 @@ impl ContainmentPreparer for NoContainment {
         Err(rejection)
     }
     fn release(&mut self) {}
+}
+
+/// The #17963 refusal of a launch whose execution environment lacks a
+/// declared capability: reason `capability_missing`, naming the capability
+/// and the runtime. `source` stays whatever admitted the runtime.
+#[must_use]
+pub(crate) fn capability_missing_rejection(
+    admitted: &ResolvedRuntime,
+    environment: crate::capability::LaunchEnvironment,
+    missing: &[String],
+) -> RuntimeRejection {
+    RuntimeRejection {
+        role: admitted.role.clone(),
+        runtime: admitted.runtime.clone(),
+        source: admitted.source.clone(),
+        unmet_capabilities: vec![],
+        reason: format!(
+            "{}: {}",
+            crate::capability::CAPABILITY_MISSING_REASON,
+            crate::capability::missing_detail(environment, &admitted.runtime, missing)
+        ),
+        exhausted_summary_line: None,
+    }
+}
+
+/// Refuse `admitted` when the environment `environment` names for it lacks
+/// one of `required` (#17963). Identity for an unmarked item.
+pub(crate) fn require_capabilities(
+    admitted: Result<ResolvedRuntime, RuntimeRejection>,
+    required: &[String],
+    environment: impl FnOnce(&ResolvedRuntime) -> crate::capability::LaunchEnvironment,
+) -> Result<ResolvedRuntime, RuntimeRejection> {
+    admitted.and_then(|admitted| {
+        let environment = environment(&admitted);
+        let missing =
+            crate::capability::missing_from_environment(environment, &admitted.runtime, required);
+        if missing.is_empty() {
+            Ok(admitted)
+        } else {
+            Err(capability_missing_rejection(&admitted, environment, &missing))
+        }
+    })
+}
+
+/// Whether `rejection` is the #17963 capability refusal, so a caller can
+/// keep it from being read as an ordinary admission failure.
+#[must_use]
+pub fn is_capability_missing(rejection: &RuntimeRejection) -> bool {
+    rejection
+        .reason
+        .starts_with(crate::capability::CAPABILITY_MISSING_REASON)
 }
 
 /// Static admission, retried through `preparer` only when containment could
@@ -919,6 +1004,23 @@ fn gate_admitted_candidate(
                 unmet: rejection.unmet_capabilities,
                 detail: rejection.reason,
             })?;
+    }
+    // #17963: asked once the seat is reserved, since the seat decides what
+    // the launch can reach. A runtime whose environment lacks a declared
+    // capability is passed over exactly like a dry one, and gives its seat back.
+    if !context.required_capabilities.is_empty() {
+        let environment = preparer.environment(admitted);
+        let missing = crate::capability::missing_from_environment(
+            environment,
+            &admitted.runtime,
+            context.required_capabilities,
+        );
+        if !missing.is_empty() {
+            release(preparer);
+            return Err(SkipReason::Capability {
+                detail: crate::capability::missing_detail(environment, &admitted.runtime, &missing),
+            });
+        }
     }
     // The ceiling is asked LAST, and only for the tiers it governs:
     // credentials first means a tap that could not have run anyway is
@@ -1250,6 +1352,9 @@ fn resolve_runtime_in(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod binary_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod capability_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod containment_tests;

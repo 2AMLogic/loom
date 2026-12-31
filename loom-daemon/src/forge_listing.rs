@@ -988,7 +988,7 @@ struct RawIssue {
     closed_at: Option<String>,
     #[serde(default)]
     state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_body")]
     body: Option<String>,
     #[serde(default)]
     user: Option<RawUser>,
@@ -1002,6 +1002,15 @@ struct RawIssue {
     sub_issues_summary: Option<serde_json::Value>,
     #[serde(default)]
     draft: bool,
+}
+
+/// A body the forge sent, `null` included, is a confirmed (maybe empty) one.
+/// Only an omitted field reads as `None`: a body nobody saw (#17963).
+pub(crate) fn present_body<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <Option<String> as serde::Deserialize>::deserialize(de).map(|b| Some(b.unwrap_or_default()))
 }
 
 impl From<RawIssue> for RestIssue {

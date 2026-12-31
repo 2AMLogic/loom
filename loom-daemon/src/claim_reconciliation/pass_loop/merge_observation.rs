@@ -468,10 +468,7 @@ enum DedupeKey {
 fn dedupe_key(body: &str) -> Option<DedupeKey> {
     if let Some(marker) = body
         .lines()
-        .find(|l| {
-            let l = l.trim_start();
-            l.starts_with("<!-- champion:ac-hold ") || l.starts_with("<!-- loom:ac-route ")
-        })
+        .find(|line| ac_route::is_notice(line.trim_start()))
         .map(str::trim)
     {
         return Some(DedupeKey::Marker(marker.to_string()));
@@ -561,7 +558,7 @@ pub trait Forge {
     /// The `closed-by-merge` GraphQL response for (issue, pr), raw JSON
     /// (`closed_by_merge::query`); empty on failure.
     fn closed_by_merge_json(&self, repo: &str, issue: u64, pr: u64) -> String;
-    /// Trusted evidence bodies for the AC classifier: the trusted comments
+    /// Trusted bodies for routing and verification: the trusted comments
     /// of `number` (issue or PR — the REST issues endpoint serves both),
     /// plus the item's own body when `with_body` and its author is trusted
     /// (#9548).
@@ -1228,6 +1225,26 @@ fn partial_reset_observed(
     complete
 }
 
+/// Collect evidence while issue and PR bodies still have comment boundaries.
+/// Routing also needs the full issue thread, including notices from older
+/// versions that quoted verification markers verbatim.
+fn classify_linked_issue(
+    f: &impl Forge,
+    rec: &MergeRecord,
+    issue_json: &str,
+    trusted_issue_comments: &[String],
+) -> Option<(i32, String)> {
+    let pr_bodies = f.trusted_evidence(&rec.repo, rec.pr, true);
+    let evidence = trusted_issue_comments
+        .iter()
+        .chain(&pr_bodies)
+        .map(String::as_str)
+        .filter(|body| !ac_route::is_notice(body))
+        .collect::<Vec<_>>()
+        .join("\n");
+    f.classify_ac(&issue_body_from_json(issue_json), &evidence, &rec.head)
+}
+
 /// Champion's "Step 4: Verify Issue Auto-Close" for one observed merge
 /// (#6883, #1057/#8942, #12703): the out-of-band acceptance-criteria gate
 /// (configured switch, current-head evidence marker), the negation-aware
@@ -1263,18 +1280,8 @@ fn close_check(
 
         if ac_gate_on {
             let trusted = f.trusted_evidence(&rec.repo, n, false);
-            let mut evidence = String::new();
-            for body in &trusted {
-                evidence.push_str(body);
-                evidence.push('\n');
-            }
-            for body in f.trusted_evidence(&rec.repo, rec.pr, true) {
-                evidence.push_str(&body);
-                evidence.push('\n');
-            }
-            let (rc, report) = f
-                .classify_ac(&issue_body_from_json(&issue_json), &evidence, &rec.head)
-                .unwrap_or((1, String::new()));
+            let (rc, report) =
+                classify_linked_issue(f, rec, &issue_json, &trusted).unwrap_or((1, String::new()));
             // A classifier that could not run is a host fault, not evidence
             // about the issue (#17154): no hold, no reopen, no close. The
             // record stays incomplete and a later tick retries, bounded by
@@ -1542,6 +1549,7 @@ fn hold_for_unverified_ac(
         .lines()
         .filter_map(|l| {
             let (phrase, text) = l.split_once('\t')?;
+            let text = ac_route::inert(text);
             Some(format!("> - [ ] {text}\n>\n>   _(matched: `{phrase}`)_\n"))
         })
         .collect::<String>();
@@ -1552,7 +1560,9 @@ fn hold_for_unverified_ac(
          \n{why}Unmet criteria:\n\n{quoted}\nA green suite is not evidence for these — merging proves \
          the criteria CI can check, not a live-source, real-run, or over-time observation. See \
          `champion-pr-merge.md` → \"Out-of-Band Acceptance-Criteria Gate\" (#6883).\n\n**To clear \
-         this**: perform the step, then post a comment on this issue (or on PR #{pr}) saying what \
+         this**: verify the criteria on the merged PR head. If a run used another or unknown \
+         revision, record the observation and leave the issue open without a marker. If the \
+         criteria passed on the merged head, post a comment here (or on PR #{pr}) saying what \
          you ran and what you observed, ending with\n\n    <!-- loom:ac-verified sha=<head> \
          -->\n\nwhere `<head>` is the merged head `{head}` (the full 40-char SHA or a 7+-char \
          abbreviation of it both match), and close the issue. If the criterion was never actually \

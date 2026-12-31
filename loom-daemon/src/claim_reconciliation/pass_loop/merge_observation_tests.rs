@@ -74,6 +74,8 @@ struct FakeForge {
     cbm: HashMap<String, String>,
     classify: HashMap<String, (i32, String)>,
     classify_none: Vec<String>,
+    /// Use the installed classifier at this fixture root in place of a canned verdict.
+    classifier_root: Option<PathBuf>,
     fail_helpers: Vec<&'static str>,
     calls: RefCell<Vec<String>>,
     classify_calls: RefCell<usize>,
@@ -274,8 +276,11 @@ impl Forge for FakeForge {
     fn author_trusted(&self, _repo: &str, _issue: &str) -> bool {
         !self.untrusted_author
     }
-    fn classify_ac(&self, _body: &str, _evidence: &str, head: &str) -> Option<(i32, String)> {
+    fn classify_ac(&self, body: &str, evidence: &str, head: &str) -> Option<(i32, String)> {
         *self.classify_calls.borrow_mut() += 1;
+        if let Some(root) = &self.classifier_root {
+            return GhForge::new(Path::new("gh"), root).classify_ac(body, evidence, head);
+        }
         if self.classify_none.iter().any(|h| h == head) {
             return None;
         }

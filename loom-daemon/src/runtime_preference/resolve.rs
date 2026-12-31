@@ -123,6 +123,12 @@ pub enum SkipReason {
     /// nothing waits for a human, the walk simply continues to the next tap
     /// and fails closed if nothing below qualifies.
     Ceiling { skip: CeilingSkip, detail: String },
+    /// Admitted and spawnable, but the environment this launch would run in
+    /// — the host, or the seat reserved for it — does not hold a capability
+    /// the item declares (#17963). `detail` names the capability and the
+    /// runtime. Like an unavailable pool, a wait: the item is drawn again
+    /// once a runtime that holds the capability is free.
+    Capability { detail: String },
 }
 
 impl SkipReason {
@@ -132,6 +138,7 @@ impl SkipReason {
         match self {
             Self::NotAdmitted { .. } => "not-admitted",
             Self::Unavailable { .. } => "unavailable",
+            Self::Capability { .. } => crate::capability::CAPABILITY_MISSING_REASON,
             Self::Ceiling { skip, .. } => match skip {
                 CeilingSkip::AtCapacity { .. } => "ceiling-at-capacity",
                 CeilingSkip::Unknown => "ceiling-unknown",
@@ -209,6 +216,9 @@ impl SkipReason {
                 bounded_detail(&format!("{source}: {detail}"), None)
             }
             Self::Ceiling { detail, .. } => detail.clone(),
+            // Whole: it names one capability and one runtime, and the
+            // operator greps it from the marker.
+            Self::Capability { detail } => bounded_detail(detail, None),
         }
     }
 }
@@ -439,6 +449,59 @@ impl<T> Resolution<T> {
             .collect::<Vec<_>>()
             .join("; ");
         format!("runtime_rejected role={role}: {candidates}")
+    }
+
+    /// #17963: when no tap was chosen and at least one was passed over for a
+    /// capability its environment does not hold, the `capability_missing`
+    /// rejection — naming every skipped runtime and why — so the refusal
+    /// reads as the wait it is rather than as pool exhaustion, whichever
+    /// runtime the list also found dry. `None` when a tap was chosen or no
+    /// skip was about a capability.
+    #[must_use]
+    pub fn capability_missing(
+        &self,
+        role: &str,
+    ) -> Option<crate::runtime_admission::RuntimeRejection> {
+        if self.chosen.is_some()
+            || !self
+                .skipped
+                .iter()
+                .any(|s| matches!(s.reason, SkipReason::Capability { .. }))
+        {
+            return None;
+        }
+        let candidates = self
+            .skipped
+            .iter()
+            .map(|skipped| {
+                format!(
+                    "{} -> {}({})",
+                    skipped.tap,
+                    skipped.reason.kind(),
+                    skipped.reason.summary_capped(None)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(crate::runtime_admission::RuntimeRejection {
+            role: role.to_string(),
+            runtime: String::new(),
+            source: crate::runtime_admission::RuntimeSource::Preference,
+            unmet_capabilities: vec![],
+            reason: format!(
+                "{}: no runtime on this host can serve role {role:?} right now (preference \
+                 order: {}):\n  {candidates}",
+                crate::capability::CAPABILITY_MISSING_REASON,
+                self.order_summary()
+            ),
+            exhausted_summary_line: Some(
+                format!(
+                    "{} role={role}: {candidates}",
+                    crate::capability::CAPABILITY_MISSING_REASON
+                )
+                .into_boxed_str(),
+            ),
+        })
     }
 }
 

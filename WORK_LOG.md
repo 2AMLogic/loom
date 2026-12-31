@@ -17,8 +17,176 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-30
+
+- **PR #18097**: Reap abandoned session scratch directories from the host daemon
+- **PR #18100**: Remove unused log_warn and YELLOW from check-runtime-capabilities.sh
+- **PR #18094**: Resolve Claude project hooks from checkouts with separate Git metadata
+- **PR #18091**: fix: pin step-only acceptance checks to the merged PR head
+- **PR #18093**: feat(ratification): say what the parser saw on a no_verdict key span
+- **PR #18073**: Release a Builder lease by editing its comment, not by posting a second one
+- **Issue #18084** (closed): session-scratch: reap dead ~/.cache/loom/session-scratch/<session-id> directories after session exit
+- **Issue #18099** (closed): Remove unused log_warn and YELLOW from check-runtime-capabilities.sh
+- **Issue #18068** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **Issue #18092** (closed): Claude hook launcher picks the wrong workspace for a separate git directory
+- **Issue #18089** (closed): Step-only AC pass: Builder checks origin/<default> but stamps the merged PR head, so later-commit evidence can close an issue
+- **Issue #18088** (closed): [title redacted]
+- **Issue #18064** (closed): Release a Builder lease by editing its comment, not by posting a second one
+
+### 2026-12-29
+
+- **PR #18085**: feat(merge-pr): prepare and verify a merge-batch candidate from approved PR heads (#17953)
+- **PR #18078**: feat(fleet-dispatch): read the captain's record for an item; claim reconciliation reads it first (#18047)
+- **PR #18079**: docs: ADR-0029, the contract for unattended merge batches
+- **PR #18077**: test(resync): load source_index_names in the skill-retirement cases
+- **PR #18076**: Fix Champion skill lookup in the shipped terminal-verdict test
+- **PR #17980**: fix(fleet-sync): raise a stale requires_daemon over files that already equal the payload
+- **PR #18063**: fix(dispatch): try seats with known-dirty clones last
+- **PR #18057**: Reload forge write-worker settings and ratification pins without a daemon restart
+- **PR #18043**: fix(write-scope): one slow installation-listing page no longer stops dispatch
+- **PR #18053**: docs(resync): state the producer-only attribute limit of the skill-removal checks
+- **PR #18050**: Route unmet out-of-band criteria by who can meet them (#18044)
+- **PR #18003**: champion: shrink champion-reference.md, history and restated code to docs (#17877)
+- **PR #18052**: agent_gh: block Worker-bypassing gh calls and route read-only GraphQL
+- **PR #17700**: feat(merge): add the protected-file gate to the daemon and enforce it in the merge queue
+- **PR #18040**: Reap the step's TMPDIR at step end and bound the seat cargo target
+- **PR #18041**: fix(resync): land retired generated skill pages
+- **PR #17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block
+- **PR #17968**: fix(resync): prove a retired generated skill by the marker's position, not its presence
+- **PR #18039**: seat-reclaim: reap idle work/ scratch, pytest trees, and uv cache
+- **Issue #17953** (closed): Prepare and verify a candidate from approved PR heads
+- **Issue #17952** (closed): ADR: define the contract for unattended merge batches
+- **Issue #18075** (closed): Resync parity test passes while its landing helper source_index_names is missing
+- **Issue #18074** (closed): Champion terminal-verdict test reads the source-only skill path in consumer checkouts
+- **Issue #17974** (closed): fleet-sync: a W0 resync leaves a stale requires_daemon on the workspace, so a too-old daemon is dispatched into it
+- **Issue #18060** (closed): Seat choice retries known-dirty seats on every spawn, so one repo can hold up a whole dispatch tick
+- **Issue #18049** (closed): Changing forge.writeWorker restarts every fleet daemon although commands read it on each use
+- **Issue #18042** (closed): One timed-out page of the installation listing stops a host dispatching to every repo
+- **Issue #18024** (closed): resync: a producer-only encoding/filter rule is invisible to the waiver and classifier when they vouch for a skill removal
+- **Issue #18044** (closed): Out-of-band acceptance check sends fleet-runnable steps to the operator
+- **Issue #17877** (closed): champion: shrink champion-reference.md (4 of 19)
+- **Issue #18048** (closed): agent_gh: block and redirect Cloudflare Worker-bypassing gh calls with lake-style guidance
+- **Issue #14930** (closed): Private-clone seats refuse Doctor/Builder work because no live forge credential is published for the workspace (expired sidecar from 11-17, or none)
+- **Issue #17956** (closed): guard-destructive.sh: the default Rust engine exits 10 with no decision for rm-scope-unresolved-var and stash-scope:create-redirect, so both allow where the bash guard denied
+- **Issue #17913** (closed): ci flake: Rust Unit Tests shards killed by a runner shutdown (exit 143) in Compile unit tests (no run)
+- **Issue #18035** (closed): Reap host-native step TMPDIR at step exit and bound the private seats' shared cargo target
+- **Issue #18031** (closed): resync: land-resync-commit refuses a retired generated skill page as non-resync dirt
+- **Issue #17033** (closed): Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
+- **Issue #17962** (closed): resync: a consumer file that only quotes the loom-managed-skill marker is deleted as a retired generated skill file
+- **Issue #17445** (closed): seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
+
+### 2026-12-28
+
+- **PR #18032**: feat(role_runner): one Champion/Guide pass per fleet for an unchanged queue (#18026)
+- **PR #18038**: resync alerts: raise the open-pull-request alert only when it is late
+- **PR #18034**: task-liveness: move the staleness window when a role's interval changes
+- **PR #18030**: test(resync): fire the cmp read-error mock when TMPDIR ends in a slash
+- **PR #18028**: fix(forge): a read cut off by the tick deadline is not a gateway failure
+- **PR #18023**: fix(seat-reclaim): leave an unrecorded checkout in place and reclaim the rest of the seat
+- **PR #18015**: fix(fleet-sync): end a stranded-resync alert once its pull request merges
+- **PR #18009**: ci: name the peak swap and process RSS in the unit-test compile summary (#17913)
+- **PR #17995**: fix(resync): read dirty from a partial changed-file listing
+- **PR #18021**: fix(claude-wrapper): check a project .mcp.json named by --mcp-config under --strict-mcp-config
+- **PR #18010**: build(deps): bump the cargo-minor-patch group across 1 directory with 6 updates
+- **PR #18011**: build(deps): bump rusqlite from 0.43.0 to 0.44.0
+- **PR #18008**: build(deps): bump the github-actions group across 1 directory with 2 updates
+- **PR #17908**: fix(resync): vouch for a retired generated skill page in the waiver and Doctor classifier
+- **PR #18012**: build(deps-dev): bump @types/node from 26.6.11 to 26.6.12 in /mcp-loom in the npm-minor-patch group across 1 directory
+- **PR #18006**: fix(forge-inventory): baseline codeql.yml's alert-count read, drop resolved sweep-lease-fence entry
+- **PR #17826**: ci(daily): one --all-features build serves the Full Suite, with the full run last and headroom in the log
+- **PR #17915**: ci: log resource readings from inside the unit-test compile (#17913)
+- **PR #17999**: step tick: a repo of roster weight 0 is halted, not waiting for capacity
+- **PR #17948**: ci(codeql): cut code-scanning noise so real findings show
+- **PR #18000**: fix(recovery): scope session recovery retry advice to the requested action
+- **PR #17925**: fix(guard): an fd-dup redirect is no operator in the primary-checkout cwd tracker (#17916)
+- **PR #17683**: feat: free idle Cargo output in a seat checkout's own target/
+- **PR #17996**: test(resync): read every generated page of the shared resync reference
+- **PR #17982**: champion: shrink champion-epic.md, history and restated code to docs (#17876)
+- **PR #17200**: fix: wire pinned hooks into the resync settings.json waiver proof
+- **PR #17986**: fix(claude-wrapper): skip the project MCP pre-flight under --strict-mcp-config
+- **PR #17900**: fix: name the clone accounts session recover could not read, and report the rest
+- **PR #17860**: feat: ratification gate takes a market not-applicable beside an ee approve (#17857)
+- **Issue #18026** (closed): Champion's non-item pass repeats on every host for an unchanged queue: about 8,500 runs a day
+- **Issue #18037** (closed): Every fleet version raise opens critical resync alerts for updates that are only waiting for review
+- **Issue #18033** (closed): Changing a role's interval at run time raises a false daemon.task-dead alert on every host
+- **Issue #18029** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **Issue #18027** (closed): A read cut off by the tick deadline counts as a gateway failure and takes the host off the gateway for 5 minutes
+- **Issue #17964** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **Issue #17848** (closed): Seat reclaim skips a whole seat when one checkout under work/ has no identity record
+- **Issue #18025** (closed): Resync classifier cannot see an encoding rule that exists only in the producing clone
+- **Issue #18014** (closed): Stranded-resync alert stays critical after the resync pull request merges
+- **Issue #17987** (closed): resync scope recipe can report clean from a partial changed-file listing
+- **Issue #18019** (closed): fix(claude-wrapper): strict-mode MCP pre-flight skip also skips a project config named by --mcp-config
+- **Issue #18020** (closed): Version Bump on Merge is failing
+- **Issue #18017** (closed): resync waiver classifier: _resync_retired_skill misses #17871 references/ retirements, scope reports dirty on a clean resync
+- **Issue #17896** (closed): The resync waiver and the Doctor classifier do not vouch for a retired generated references/ page
+- **Issue #18007** (closed): forge_inventory gate: .github/workflows/codeql.yml gh api call is UNCLASSIFIED — main is red
+- **Issue #18004** (closed): ci: forge-inventory gate fails on main — unclassified gh api call in .github/workflows/codeql.yml
+- **Issue #17942** (closed): Cut code-scanning noise so real findings show
+- **Issue #17918** (closed): Scope session recovery retry advice to the requested action
+- **Issue #17916** (closed): guard-destructive-generic.sh: the primary-checkout mutation guard loses the tracked cwd at an fd-dup redirect (2>&1, 1>&2): a worktree commit after it denies, and a primary-checkout commit allows from a worktree cwd (primary-checkout mutation)
+- **Issue #17678** (closed): Seat pass: free idle Cargo output in a checkout's own ignored target/
+- **Issue #17988** (closed): resync-pr-upstream-defects role reference is at the generator's size limit
+- **Issue #17876** (closed): champion: shrink champion-epic.md (3 of 19)
+- **Issue #17157** (closed): Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook
+- **Issue #17868** (closed): accounts session recover: one failing clone hides every other clone's report and is not named
+- **Issue #17857** (closed): Ratification gate: accept a market verdict of not-applicable when a PR changes nothing a buyer could see
+
+### 2026-12-27
+
+- **PR #17977**: sweep: remove sweep-examples.md, worked examples sweep.md said were never required (#17873)
+- **PR #17981**: test-resync-installed: select Bash for the 15f-15h dispatcher probes (#17978)
+- **PR #17979**: champion: shrink champion-issue-promo.md, history and restated code to docs (#17875)
+- **PR #17976**: fix(fleet-dispatch): end a worker-caused no-progress hold for a newer daemon (#17966)
+- **PR #17909**: champion: shrink champion-pr-merge.md, history and restated code to docs (#17874)
+- **PR #17971**: fix(github-app-token): pass the installation token to jq on stdin, not argv (#17969)
+- **PR #17907**: judge: remove judge-rebase.md, a second pointer to judge-reference's conflict-only section (#17872)
+- **PR #17936**: Leave the loom-* skills out of a short-contract Codex launch
+- **PR #17965**: fix(tests): resolve test-ci-suite-manifest-installed-layout.sh inputs per layout (#17961)
+- **PR #17945**: prepare: step over a worktree registration whose directory is gone
+- **PR #17944**: tokens select: print the key only for --export
+- **PR #17905**: test(guard): run a guard child again while the deadline ends it
+- **PR #17910**: bench: keep the mock forge first on PATH in a Codex login shell
+- **PR #17912**: test(loom-tools): pin the scratch reading in the guards status parity check (#17911)
+- **PR #17926**: test(write_scope): keep dispatch scenarios' TMPDIR and LOOM_REPO writes out of sibling tests (#17920)
+- **PR #17929**: test(release_fetch): keep the checksum-mismatch scratch root off the process TMPDIR (#17927)
+- **PR #17949**: fix(check-claim): read a saturated events feed as unverified, not as MERGED_PR
+- **PR #17947**: fix: keep credentials and typed input out of debug output (#17943)
+- **PR #17937**: feat: renew a seat job's GitHub token while the job runs
+- **PR #17941**: feat(guard): the Rust guard decides Bash calls, with bash as the fallback (#17242)
+- **PR #17935**: fix: renew the published GitHub token early so seat jobs start with 45 minutes left
+- **PR #17939**: fix: stop the loom:building label from occupying files in the overlap gate
+- **Issue #17873** (closed): sweep: remove sweep-examples.md
+- **Issue #17978** (closed): test-resync-installed.sh: 10 guard-engine assertions fail when a loom-daemon with the Rust guard is on PATH
+- **Issue #17875** (closed): champion: shrink champion-issue-promo.md (2 of 19)
+- **Issue #17966** (closed): A merge hold caused by an outdated worker outlives the update that fixes it
+- **Issue #17874** (closed): champion: shrink champion-pr-merge.md (1 of 19)
+- **Issue #17969** (closed): github-app-token.sh passes the installation token to jq in argv (cache write, get-token, cached-token)
+- **Issue #17975** (closed): fleet-sync: a W0 resync leaves a stale requires_daemon on the workspace, so a too-old daemon is dispatched into it
+- **Issue #17872** (closed): judge: remove judge-rebase.md and link judge.md to the judge-reference section
+- **Issue #17972** (closed): resync classifier: a removed generated references/ page of a shipped skill reads OFF_SURFACE and defeats the resync waiver
+- **Issue #17934** (closed): Dispatched Codex roles load the full loom-* skill manual on top of the short contract
+- **Issue #17967** (closed): resync proof: resync_pr_scope marks installer-owned references/ retirements OFF_SURFACE (#17871 case 2)
+- **Issue #17961** (closed): test-ci-suite-manifest-installed-layout.sh T14/T16 cannot resolve defaults/.claude/commands/loom in an installed repo
+- **Issue #17940** (closed): A dead git worktree record stops a Codex seat from preparing its workspace
+- **Issue #17904** (closed): test flake: three guard_shadow_hook tests fail together on Rust Integration Tests (3/3)
+- **Issue #17906** (closed): bench: Codex trials resolve loom-daemon to the host binary, not the mock, so judge_targeted_verdict/stock is a coin flip
+- **Issue #17911** (closed): Flaky parity test: guards status compares a live free_gb reading across two processes
+- **Issue #17920** (closed): Isolate write-scope TMPDIR fixtures from concurrent library tests
+- **Issue #17927** (closed): release_fetch tests: with_tmp_dir still repoints the process TMPDIR (#17920 class)
+- **Issue #17946** (closed): check-claim MERGED_PR leg: the #13053 re-promotion exception reads a label-event feed GitHub freezes after ~300 label events, so a merged partial PR blocks forever (2AMLogic/vibesql#6174)
+- **Issue #17943** (closed): Keep credentials and typed input out of debug output
+- **Issue #17933** (closed): Renew the GitHub token during long private-clone seat jobs
+- **Issue #17932** (closed): Seat jobs start with a GitHub token that can expire mid-job: finished work cannot be posted (401)
+- **Issue #17938** (closed): File-overlap gate counts every loom:building issue as in flight, so stalled PRs hold back new builds
+
 ### 2026-12-26
 
+- **PR #17928**: private-clone: provision verdict locks and a proved writer identity for seats (#17921)
+- **PR #17931**: fix(guide): mark approved draft PRs as not queued in the plan body
+- **Issue #17921** (closed): Provision writable verdict locks and resolved writer identity for contained Doctor handbacks
+- **Issue #17930** (closed): Guide WORK_PLAN lists an approved draft PR as queued for auto-merge
+- **Issue #17919** (closed): Investigate the reported check-doc-tocs failures from the #17682 build
 - **PR #17897**: champion(auto): state merge-risk and gate the merge on recency (#17869)
 - **PR #17903**: ci: widen the Repo Skills guard fetch retry budget (#17902)
 - **PR #17901**: seat-reclaim: reap a branch checkout at an earlier commit of its merged PR
@@ -4321,64 +4489,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **Issue #13343** (closed): CI: macos-check fails during macOS 14 runner brownout; image retires 2026-11-02
 - **Issue #12318** (closed): Claim refusals report back: `POST /v1/mirror/recheck` when the live claim read disagrees with the drawn snapshot
 
-### 2026-10-30
-
-- **Issue #12319** (closed): Wakes: a change in a served repo ticks the step tick early (trigger attribute, one worklist read per wake), gated on mirror health
-- **Issue #13275** (closed): Measure the "not measured" flow-review rows with store access: #10855 skips, #11493 usage, #10128 firings
-- **Issue #13190** (closed): Ratification lane: post verdicts through the signing broker (ratify_review) and document the lane
-- **Issue #13166** (closed): write-scope: a repo created after daemon start is still refused 'not-in-installation' 19h later on 0.19.1221 (the #13153 refresh does not clear it)
-- **PR #13334**: fix: rebase-stacked-children handles parent branches of any name
-- **Issue #13333** (closed): rebase-stacked-children.sh silently no-ops on parent branches not named feature/issue-N
-- **PR #13326**: test: share one forge-probing registry builder across outcome_journal tests
-- **Issue #13263** (closed): Dedupe four identical outcome_journal test registry builders into test_support
-- **Issue #13193** (closed): Champion resync waiver never eligible: resync_upstream_path lacks .agents/skills and .loom/roles
-- **PR #13315**: refactor: remove orphaned feed-client helpers and stale docs
-- **PR #13312**: fix: treat merge-queue queue_cleared as queue-wide, signal plan-gated rules reads
-- **PR #13310**: fix: ignore quoted spans in dependency parsing, quote edge lines in cycle report
-- **PR #13302**: test: pin PR write-gate reads to Gate and assert listing transport per mode
-- **PR #13311**: test: cover a new repo after the snapshot through the cached write-scope probe
-- **PR #13280**: feat: daemon lands its own resync PR through the merge queue
-- **Issue #13314** (closed): Remove dead pub fns left by feed-client removal: run_is_past_retention, uname_m, halted_reason
-- **Issue #13309** (closed): Merge-queue revoke: treat GitHub queue_cleared as a queue-wide removal, not dropped-unknown + loom:operator
-- **Issue #13303** (closed): Champion cycle detector reads "Blocks #N" / quoted text as a dependency (false cycle stalled sg13g2-sram#27)
-- **Issue #13268** (closed): Resync must land without the Champion merge path on repos that refuse direct pushes
-
-### 2026-10-29
-
-- **PR #13283**: feat: project Judge CI-gate refusals as pass.verdict telemetry
-- **PR #13278**: docs: delete superseded Champion tier-cap and promotion-slice text
-- **PR #13267**: fix: warn on identity-less Judge lease claims and release lease after verdict
-- **Issue #13274** (closed): Telemetry: emit Judge CI-incomplete refusals (post-verdict exit 5/6) as daemon spans (#10486, flow review slice A)
-- **Issue #13272** (closed): Simplify: delete the superseded Champion tier-cap and promotion-slice text (#10759, flow review slice C)
-- **Issue #13264** (closed): Sweep Judge leases: claim without --watch-pid breaks post-verdict, backstop blocks the retry, lease not released after verdict
-- **PR #13300**: chore(harness): track latest CLIs — codex 0.165.0→0.166.0
-- **PR #13271**: test: cross-tool guard test for Champion pin/facts commands
-- **PR #13188**: fix: hold ratification requests under ratification/** in the champion ratification hold
-- **PR #13147**: feat: add --repo to forge verdict-equivalent and name forge-read failures
-- **PR #13144**: fix: add loom marker to judge-ci-red flake note template
-- **PR #13113**: feat(merge-pr): port the stale-mergeable recheck loop to Rust (#8191 slice)
-- **Issue #13269** (closed): Cross-tool guard test: Champion pin/facts writes must pass both Loom and Repo Skills hooks
-- **Issue #13185** (closed): Champion ratification hold misses ratification/requests/** — a key-review request PR auto-merged with no key reviews
-- **Issue #13146** (closed): verdict-equivalent: 'could not read PR's base branch' re-arms human-released holds after every Doctor merge (5 PRs, 10-23/24); failure reason not in telemetry
-- **Issue #13140** (closed): judge-ci-red flake note has no Loom marker, so it trips post-verdict.sh's stale-read gate on the Judge's own verdict
-- **PR #13295**: refactor: remove dead GraphQL path from ci_telemetry poller
-- **Issue #13292** (closed): Remove dead GraphQL path in ci_telemetry poller (story.rs caller deleted)
-- **PR #13208**: build(deps): Bump the github-actions group across 1 directory with 6 updates
-- **PR #13288**: fix: attribute step-launched role sessions to their issue's completion tokens and record each narration
-- **Issue #13287** (closed): completion-v1 narration carries no tokens since ~2026-10-16; narration emits no telemetry
-- **Issue #13238** (closed): [ci-daily] Flake Detection (Rust)
-- **PR #13282**: refactor: retire the default-off pipeline-empty idle gate
-- **PR #13279**: feat: reap agent process residue after agent exit (ships dark)
-- **PR #13277**: feat: raise a Critical resync alert when a refused push leaves a resync PR open
-- **Issue #13273** (closed): Simplify: delete the default-off Hermit/Architect idle gate (#10821, flow review slice D)
-- **Issue #13270** (closed): Resync PR fallback must raise a loom:important attention item (interim for #13268)
-- **Issue #10802** (closed): General cleanup: reap agent process residue (dev servers, orphaned children) after any agent exit
-- **Issue #11708** (closed): Review merged flow changes (09-29 → 10-13) with evidence; revert or simplify per change
-- **PR #13262**: build(deps): Bump @hono/node-server from 2.0.12 to 2.1.5 in /mcp-loom
-
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
-
-
 
 ### 2026-08-05 — Historical gap notice
 

@@ -127,7 +127,10 @@ fn h15_a_body_counts_only_from_a_trusted_author() {
         json!({"body": "<!-- loom:capability=root -->", "user": {"login": login, "type": "User"}, "author_association": assoc})
             .to_string()
     };
-    assert!(trusted_body(dir.path(), body("drive-by", "NONE").as_bytes()).is_none());
+    assert_eq!(
+        trusted_body(dir.path(), body("drive-by", "NONE").as_bytes()),
+        Some(String::new())
+    );
     assert!(trusted_body(dir.path(), body("rjwalters", "OWNER").as_bytes()).is_some());
     assert!(trusted_body(dir.path(), b"not json").is_none());
 }

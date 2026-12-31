@@ -40,6 +40,7 @@ fn input(issue: Option<u32>, pr: Option<u32>, verdict: Verdict) -> DrawInput {
             second_review: None,
             host_checkout: false,
             cycle_grant: None,
+            required_capabilities: Vec::new(),
         },
         labels: Vec::new(),
         host_constraint: crate::host_affinity::HostConstraint::default(),

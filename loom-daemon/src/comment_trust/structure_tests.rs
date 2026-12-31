@@ -161,11 +161,8 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "TrustPolicy::for_root(root).trusted_bodies(",
     ),
     ("sweep_registry/guards.rs", "read_lease_comment_rows", "policy.trusted_ndjson("),
-    (
-        "sweep_registry/step_spawn/builder_rollback.rs",
-        "yield_finished_builder_lease",
-        "policy.trusted_ndjson(",
-    ),
+    // #18064: the PATCH of the step's own lease; its id comes from a trusted read.
+    ("sweep_registry/step_spawn/builder_rollback.rs", "edit_own_lease_comment", ""),
     // #11898: a dead step's role-keyed lease holder.
     (
         "sweep_registry/step_lease_owner.rs",
@@ -266,6 +263,13 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     // #14938: Gitea claim-probe lease reader; every marker row must pass the
     // Gitea trusted-author check before it can block a claim.
     ("gitea_builder.rs", "lease", "trust.contains("),
+    // #17963: capability declarations; only trusted comments can declare.
+    ("gitea_builder.rs", "declaration_text", "trust.contains("),
+    (
+        "sweep_registry/private_dispatch.rs",
+        "github_declaration_text",
+        "policy.trusted_listing(",
+    ),
     // #17629: the native renewal's listings are filtered before a lease or
     // yield marker is parsed (GitHub and Gitea); the two PATCHes are writes,
     // vetted by `write_target` (`may_write_from_with_connection`).

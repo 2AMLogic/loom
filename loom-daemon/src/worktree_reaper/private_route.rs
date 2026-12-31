@@ -1,4 +1,5 @@
 //! Host reaping never treats a private job as authority over a host worktree.
+use super::finished::ConfirmRemoval;
 use super::*;
 use crate::worktree_ops::open_backup::BackupRecord;
 /// The shared removal loop behind [`reap_worktrees`] and [`reap_pr_worktrees`]
@@ -17,10 +18,11 @@ use crate::worktree_ops::open_backup::BackupRecord;
 /// construction, which is the point: the `pr-<N>` pass cannot drift from the
 /// `issue-<N>` pass's gate handling because there is only one copy of it.
 ///
-/// `confirm` is the pre-removal fresh read (W6 PR2,
-/// [`crate::worktree_ops::hygiene_pass`]): it runs once for every worktree
+/// `confirm` may supply a verified finished PR for checked Git removal.
+/// Otherwise the normal orphan, quarantine or backup route applies. The
+/// fresh confirmation ([`crate::worktree_ops::hygiene_pass`]) runs once for every worktree
 /// the gates decided to remove, immediately before the quarantine or the
-/// removal, and `Some(reason)` keeps the worktree. It is never asked about a
+/// removal, and `Err(reason)` keeps the worktree. It is never asked about a
 /// worktree a gate already preserved.
 ///
 /// `backup` handles [`WorktreeDecision::RemoveWithBackup`] (issue #12458) —
@@ -38,7 +40,7 @@ pub(super) fn reap_worktrees_generic(
     quarantine: &dyn Fn(&Path, u32) -> Option<String>,
     backup: &dyn Fn(&Path, u32) -> Result<BackupRecord, String>,
     remove: &dyn Fn(&Path, u32) -> bool,
-    confirm: &dyn Fn(u32) -> Option<String>,
+    confirm: &ConfirmRemoval<'_>,
 ) -> ReapReport {
     let mut report = ReapReport::default();
 
@@ -66,17 +68,30 @@ pub(super) fn reap_worktrees_generic(
         // inside the activity window — downgrading a removal to `SkipInUse`.
         let decision = removal_veto(&worktree_path, classify(&worktree_path, num));
 
-        // W6 PR2: what `classify` read may have been held for the pass,
-        // remembered across passes or served from a `304`. Before anything is
-        // quarantined or removed, one fresh unconditional read must agree.
-        // The stuck-removal record is left alone: a confirm that could not
-        // be made (forge unreachable) says nothing about eligibility.
-        if skip_reason(&decision).is_none() {
-            if let Some(reason) = confirm(num) {
+        if let Some(reason) = skip_reason(&decision) {
+            // Becoming ineligible clears prior failed removal attempts (#7939).
+            clear_stuck_record(&worktree_path);
+            report.skipped.push((num, reason));
+            continue;
+        }
+
+        // A large tree can take time to measure. Do this before the fresh
+        // forge read, so the byte walk cannot age the destructive decision.
+        let measure = || {
+            if crate::observability::ops::spans_exported() {
+                crate::fs_util::tree_size_bytes(&worktree_path)
+            } else {
+                0
+            }
+        };
+        let held = (decision == WorktreeDecision::Remove).then(measure);
+        let finished = match confirm(&worktree_path, num, &decision) {
+            Ok(finished) => finished,
+            Err(reason) => {
                 report.skipped.push((num, reason));
                 continue;
             }
-        }
+        };
 
         if matches!(decision, WorktreeDecision::RemoveWithQuarantine) {
             match quarantine(&worktree_path, num) {
@@ -131,30 +146,27 @@ pub(super) fn reap_worktrees_generic(
                     continue;
                 }
             }
-        } else if let Some(reason) = skip_reason(&decision) {
-            // #7939: every `Skip*`/`ConfirmClosedIssue` route below makes this
-            // worktree ineligible for removal — via `remove_with_backoff`'s
-            // `Ok(())` arm — for as long as the condition holds. If it was
-            // previously stuck (backed off after repeated failures) and the
-            // condition that made it stuck is what changed (an issue
-            // reopened, new uncommitted work landing, the `.loom-managed`
-            // sentinel removed, …), the reaper is no longer even attempting a
-            // removal here, so `remove_with_backoff` never runs to clear the
-            // old record. Clear it directly so `loom-daemon health` reflects
-            // reality the moment eligibility changes, not at the next daemon
-            // restart.
-            clear_stuck_record(&worktree_path);
-            report.skipped.push((num, reason));
-            continue;
         }
 
-        // #12461: what the removal frees, for the `reaper.pass` span only.
-        let held = if crate::observability::ops::spans_exported() {
-            crate::fs_util::tree_size_bytes(&worktree_path)
-        } else {
-            0
+        // Backup and quarantine can change what the subsequent removal frees.
+        let held = held.unwrap_or_else(measure);
+        let removed = match &finished {
+            Some(pr) => {
+                if let Err(reason) = pr.check_checkout(repo_root, &worktree_path, num) {
+                    clear_stuck_record(&worktree_path);
+                    report.skipped.push((num, reason));
+                    continue;
+                }
+                remove_with_backoff(repo_root, pr.kind, num, &worktree_path, || {
+                    pr.remove(repo_root, &worktree_path)
+                })
+            }
+            None => remove(&worktree_path, num),
         };
-        if remove(&worktree_path, num) {
+        if removed {
+            if let Some(pr) = finished {
+                pr.publish(repo_root, &name, held);
+            }
             report.removed.push(num);
             report.bytes_removed = report.bytes_removed.saturating_add(held);
         } else {
@@ -174,7 +186,7 @@ pub(super) fn reap_worktrees_confirmed(
     quarantine: &dyn Fn(&Path, u32) -> Option<String>,
     backup: &dyn Fn(&Path, u32) -> Result<BackupRecord, String>,
     remove: &dyn Fn(&Path, u32) -> bool,
-    confirm: &dyn Fn(u32) -> Option<String>,
+    confirm: &ConfirmRemoval<'_>,
 ) -> ReapReport {
     reap_worktrees_generic(
         repo_root,
@@ -194,7 +206,7 @@ pub(super) fn reap_pr_worktrees_confirmed(
     probes: &clean::PrWorktreeProbes<'_>,
     backup: &dyn Fn(&Path, u32) -> Result<BackupRecord, String>,
     remove: &dyn Fn(&Path, u32) -> bool,
-    confirm: &dyn Fn(u32) -> Option<String>,
+    confirm: &ConfirmRemoval<'_>,
 ) -> ReapReport {
     reap_worktrees_generic(
         repo_root,
@@ -233,7 +245,7 @@ mod tests {
             &|_, _| panic!("host quarantine must not run"),
             &|_, _| panic!("host backup must not run"),
             &|_, _| panic!("host removal must not run"),
-            &|_| panic!("the confirm must not run"),
+            &|_, _, _| panic!("the confirm must not run"),
         );
         assert_eq!(report.scanned, 1);
         assert_eq!(report.skipped.len(), 1);

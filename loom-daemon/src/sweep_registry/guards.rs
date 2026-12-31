@@ -1088,8 +1088,8 @@ impl SweepRegistry {
     }
 
     /// Read `issue`'s markdown body over the same REST endpoint
-    /// [`current_labels_via_rest`](Self::current_labels_via_rest) uses. `None` on
-    /// any failure; callers treat that as "no declaration" (fail closed).
+    /// [`current_labels_via_rest`](Self::current_labels_via_rest) uses. An
+    /// untrusted body is empty. `None` means the read failed.
     pub(crate) fn issue_body_via_rest(&self, issue: u32) -> Option<String> {
         let (owner, repo) = self.resolve_owner_repo()?;
         let gh = self.resolved_gh();
@@ -1456,14 +1456,14 @@ impl SweepRegistry {
     /// The historical lease records used by watchdog, pruning and the
     /// leaseless claim guard. Their view still includes released records.
     pub(crate) fn read_lease_comments(&self, issue: u32) -> Option<Vec<LeaseComment>> {
-        let rows = self.read_lease_comment_rows(issue)?;
+        let rows = self.read_lease_comment_rows(issue, "guard.lease_comments")?;
         Some(Self::parse_lease_comments_json(&rows))
     }
 
     /// Admission, confirmation and rollback need the same order candidates.
     /// Once a trusted host/sweep pair yields, renewal cannot make it live again.
     pub(crate) fn read_order_lease_comments(&self, issue: u32) -> Option<Vec<LeaseComment>> {
-        let rows = self.read_lease_comment_rows(issue)?;
+        let rows = self.read_lease_comment_rows(issue, "guard.lease_comments")?;
         let yielded: HashSet<_> = parse_lease_rows(&String::from_utf8_lossy(&rows))
             .into_iter()
             .filter_map(|row| parse_yield_marker_line(&row.body))
@@ -1478,7 +1478,7 @@ impl SweepRegistry {
     /// Read trusted lease and yield rows together. Keep one NDJSON row per
     /// comment across paginated REST reads (#4637), including timestamps and
     /// the Forge ID used by the order guard. Unreadable data stays `None`.
-    fn read_lease_comment_rows(&self, issue: u32) -> Option<Vec<u8>> {
+    pub(super) fn read_lease_comment_rows(&self, issue: u32, op: &'static str) -> Option<Vec<u8>> {
         let (owner, repo) = self.resolve_owner_repo()?;
         let gh = self.resolved_gh();
         // #12555: a reader or the gateway answers, never the writer (#12394).
@@ -1492,7 +1492,7 @@ impl SweepRegistry {
             Utc::now(),
             crate::claim_reconciliation::resolve_lease_ttl_minutes(),
         );
-        let mut cmd = self.gh_inv("guard.lease_comments", AccessIntent::Read, &gh);
+        let mut cmd = self.gh_inv(op, AccessIntent::Read, &gh);
         cmd = cmd.arg("api")
             .arg(format!("repos/{owner}/{repo}/issues/{issue}/comments{query}"))
             .arg("--paginate")

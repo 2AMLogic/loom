@@ -75,9 +75,28 @@ case "$(pwd -P)" in
   *) echo "fake forge: foreign cwd" >&2; exit 1 ;;
 esac
 echo "$*" >> "$D/log"
+# A multi-worktree pass can supply one file per endpoint. A .next file
+# changes the next read, after the current answer has been returned.
+reply() {{
+  file="$D/$1"
+  for arg do
+    case "$arg" in
+      */pulls\?*head=acme:feature/issue-*) n=${{arg##*head=acme:feature/issue-}}; key=branch-${{n%%&*}} ;;
+      */pulls\?*head=acme%3Afeature%2Fissue-*) n=${{arg##*head=acme%3Afeature%2Fissue-}}; key=branch-${{n%%&*}} ;;
+      */pulls\?*head=acme%3A*) name=${{arg##*head=acme%3A}}; key=list-${{name%%&*}} ;;
+      */pulls\?*head=forker%3A*) name=${{arg##*head=forker%3A}}; key=fork-${{name%%&*}} ;;
+      */issues/[0-9]*) key=issue-${{arg##*/}} ;;
+      */pulls/[0-9]*) key=pull-${{arg##*/}} ;;
+      *) continue ;;
+    esac
+    if [ -f "$D/$key" ]; then file="$D/$key"; fi
+  done
+  cat "$file" || return 1
+  if [ -f "$file.next" ]; then mv "$file.next" "$file"; fi
+}}
 case "$*" in
   *"/pulls?"*)
-    cat "$D/pulls" 2>/dev/null || echo '[]'
+    reply pulls "$@" 2>/dev/null || echo '[]'
     exit 0 ;;
   *"/issues/"*|*"/pulls/"*)
     st=$(cat "$D/item_status" 2>/dev/null || echo 200)
@@ -90,7 +109,7 @@ case "$*" in
       exit 1
     fi
     case "$*" in *--include*) printf 'HTTP/2.0 200 OK\r\nEtag: W/"i1"\r\n\r\n' ;; esac
-    case "$*" in *"/issues/"*) cat "$D/issue" ;; *) cat "$D/pull" ;; esac
+    case "$*" in *"/issues/"*) reply issue "$@" ;; *) reply pull "$@" ;; esac
     exit 0 ;;
   "api --include repos/{other}"*)
     printf 'HTTP/2.0 200 OK\r\nEtag: "r2"\r\n\r\n{{"id":8,"name":"other","full_name":"{other}","owner":{{"login":"acme"}}}}'
@@ -662,6 +681,7 @@ fn the_store_holds_merged_only_and_rejects_foreign_entries() {
         ];
         for status in not_terminal {
             let facts = PullFacts {
+                head_source: None,
                 status: status.clone(),
                 head_sha: Some("abc".to_string()),
             };
@@ -670,6 +690,7 @@ fn the_store_holds_merged_only_and_rejects_foreign_entries() {
             assert_eq!(terminal::lookup(&fx.root, 9), None);
         }
         let facts = PullFacts {
+            head_source: None,
             status: PrStatus::Merged {
                 merged_at: MERGED_AT.to_string(),
             },
@@ -874,9 +895,14 @@ fn reap_shadowed_branch() {
         git(&fx.root, &["update-ref", residue, &parent]);
     }
     let mut pull: serde_json::Value =
-        serde_json::from_str(&pull_body(344, "closed", None, &parent)).unwrap();
+        serde_json::from_str(&pull_body(344, "closed", None, &tip)).unwrap();
+    pull["head"]["ref"] = "pr344".into();
+    pull["head"]["repo"] = serde_json::json!({"full_name": REPO});
     pull["closed_at"] = "2000-01-01T00:00:00Z".into();
     fx.forge.set("pull", &pull.to_string());
+    fx.forge.set("list-pr344", &format!("[{pull}]"));
+    pull["head"]["ref"] = "feature/issue-345".into();
+    pull["number"] = 346.into();
     fx.forge.set("pulls", &format!("[{pull}]"));
     fx.forge.set("issue", &issue_body(345, "closed"));
 
@@ -897,3 +923,6 @@ fn reap_shadowed_branch() {
         }
     });
 }
+
+#[path = "scheduled_reap_tests.rs"]
+mod scheduled_reap_tests;

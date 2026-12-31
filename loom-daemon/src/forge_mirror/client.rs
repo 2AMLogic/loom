@@ -140,7 +140,7 @@ pub struct MirrorItem {
     pub state: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::forge_listing::present_body")]
     pub body: Option<String>,
     #[serde(default)]
     pub labels: Vec<String>,

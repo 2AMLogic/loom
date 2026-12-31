@@ -2049,37 +2049,14 @@ fn reap_gh_timeout_honors_env_override() {
 #[serial]
 fn read_path_reap_is_bounded_when_gh_wedges() {
     let dir = tempdir().unwrap();
-    let workspace = dir.path();
-    let scripts_dir = workspace.join(".loom").join("scripts");
-    std::fs::create_dir_all(&scripts_dir).unwrap();
-    // This test runs with `skip_label_flip = false`, so it exercises the
-    // real #4027 workspace-commands guard too — install the marker so
-    // dispatch proceeds to the gh-wedge scenario under test.
-    touch_sweep_command(workspace);
+    let (mut registry, _) = open_pr_guard_registry(dir.path(), "", 0, false);
 
-    // A fake `gh` that hangs far longer than the reap timeout, simulating
-    // the wedged gh/XPC from the incident.
-    let fake_gh = scripts_dir.join("gh-hang.sh");
+    // Hang the forge during the reap, after the dispatch reads the issue body.
+    let fake_gh = dir.path().join("gh-hang.sh");
     std::fs::write(&fake_gh, "#!/usr/bin/env bash\nsleep 60\n").unwrap();
     let mut ghp = std::fs::metadata(&fake_gh).unwrap().permissions();
     ghp.set_mode(0o755);
     std::fs::set_permissions(&fake_gh, ghp).unwrap();
-
-    // A fake spawn that exits immediately so the read-path reap finds a
-    // dead child and attempts the forge label restore.
-    let spawn = scripts_dir.join("spawn-claude.sh");
-    std::fs::write(&spawn, "#!/usr/bin/env bash\nexit 0\n").unwrap();
-    let mut sp = std::fs::metadata(&spawn).unwrap().permissions();
-    sp.set_mode(0o755);
-    std::fs::set_permissions(&spawn, sp).unwrap();
-
-    let mut config = SweepRegistryConfig::new(workspace.to_path_buf());
-    config.spawn_bin = Some(spawn);
-    config.gh_bin = Some(fake_gh);
-    // Force the reaper's `gh` shell-out (byte-for-byte the incident path).
-    config.skip_label_flip = false;
-    config.journal_path = Some(workspace.join("test-sweeps-journal.json"));
-    let mut registry = SweepRegistry::new(config);
 
     // Bound each reaper gh call tightly so the test is fast.
     std::env::set_var(REAP_GH_TIMEOUT_ENV, "1");
@@ -2101,6 +2078,7 @@ fn read_path_reap_is_bounded_when_gh_wedges() {
     // The read-path reap must return well under the ~15-minute hang. It
     // kills the wedged gh at the 1s bound; generous headroom covers poll
     // slack and any second bounded call.
+    registry.config.gh_bin = Some(fake_gh);
     let start = Instant::now();
     registry.reap_liveness();
     let elapsed = start.elapsed();

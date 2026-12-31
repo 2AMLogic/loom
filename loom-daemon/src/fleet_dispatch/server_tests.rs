@@ -1295,6 +1295,32 @@ fn offered(answer: &Value) -> Vec<(String, u64)> {
 }
 
 #[test]
+fn a_marked_builder_remains_offerable_to_a_peer_after_a_local_pool_refusal() {
+    for reason in [
+        "pool_exhausted",
+        "no_token_pool",
+        "token_selection_failed",
+        crate::step_dispatch::glm_escalation::WAIT_REASON,
+    ] {
+        let s = open_server("node-a");
+        let mut snapshot = next_snapshot("acme/w", &[7]);
+        let row = &mut snapshot.rows[0];
+        row.author = Some("alice".into());
+        row.author_association = Some("MEMBER".into());
+        row.body = Some("<!-- loom:capability=cloud-profile:fixture -->".into());
+        s.queue().refresh_repos([&snapshot]);
+        let first = ask_next(&s, A, 1, &["builder"]);
+        assert_eq!(offered(&first), [("acme/w".into(), 7)]);
+        let id = first["assignments"][0]["assignment_id"].as_str().unwrap();
+        assert!(refuse_assignment(&s, A, id, reason));
+        s.queue().refresh_repos([&snapshot]);
+        assert_eq!((s.queue_len(), s.queue().tombstones()), (1, 0), "{reason}");
+        assert!(offered(&ask_next(&s, A, 1, &["builder"])).is_empty());
+        assert_eq!(offered(&ask_next(&s, B, 1, &["builder"])), [("acme/w".into(), 7)]);
+    }
+}
+
+#[test]
 fn a_local_seat_refusal_leaves_the_same_pull_request_offerable_to_a_peer() {
     use crate::session_exec::refusal::{REFUSAL_EXIT_CODE, SEAT_BUSY_REASON};
     use crate::step_role::StepRole;
@@ -4302,4 +4328,140 @@ async fn a_captain_without_a_publisher_omits_the_burst() {
     let (status, hb) = post(addr, "/v1/heartbeat", &hb_body(A, json!([]), 4)).await;
     assert_eq!(status, 200);
     assert_eq!(hb, json!({"server_epoch": "epoch-test", "grace": false}));
+}
+
+/// #18047: a reader asks `/v1/held` who the record holds an item for, and
+/// gets the row — its host, step, id and state — or an outright `free`; a
+/// `claim_lost` hold reads as held for no host. The read changes nothing:
+/// the claim it read is still A's to release, and a claim B makes meanwhile
+/// is refused `held` as before. The answer carries the epoch, and the span
+/// the item and `held` / `free`.
+#[tokio::test]
+async fn held_reads_the_record_without_changing_it() {
+    let s = open_server("node-a");
+    let addr = listen(Arc::clone(&s)).await;
+    let (_, grant) = post(addr, CLAIM_PATH, &claim_body(A, 7, "judge")).await;
+    let id = grant["assignment_id"].as_str().unwrap().to_string();
+    let (_, lost) = post(addr, CLAIM_PATH, &claim_body(A, 8, "doctor")).await;
+    let lost = lost["assignment_id"].as_str().unwrap().to_string();
+    let refuse = json!({"host_id": A, "assignment_id": lost, "reason": "claim_lost"});
+    assert_eq!(post(addr, REFUSE_PATH, &refuse).await.0, 200);
+
+    // Over the wire, asked by the other host.
+    let (status, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 7})).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        answer,
+        json!({
+            "server_epoch": "epoch-test",
+            "held": true,
+            "host": A,
+            "step": "judge",
+            "assignment_id": id,
+            "state": "granted",
+            "grace": false,
+        })
+    );
+    // A `claim_lost` hold: held, for no host.
+    let (_, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 8})).await;
+    assert_eq!(
+        answer,
+        json!({
+            "server_epoch": "epoch-test",
+            "held": true,
+            "step": "doctor",
+            "assignment_id": lost,
+            "state": "held",
+            "grace": false,
+        })
+    );
+    // Nobody holds it: an outright free, with no row fields at all.
+    let (status, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 9})).await;
+    assert_eq!(
+        (status, answer),
+        (200, json!({"server_epoch": "epoch-test", "held": false, "grace": false}))
+    );
+    // Another repo's item 7 is another item.
+    let (_, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "other/r", "item": 7})).await;
+    assert_eq!(answer["held"], json!(false));
+
+    // The span carries the item and the read's result.
+    let (reply, call) =
+        s.handle(B, HELD_PATH, br#"{"host_id":"worker-b","repo":"acme/w","item":7}"#);
+    assert_eq!(reply.status, 200);
+    assert_eq!((call.result, call.reason.as_deref()), ("ok", Some("held")));
+    assert_eq!(call.item, Some(("acme/w".to_string(), 7, "judge".to_string())));
+    assert_eq!(call.held_by.as_deref(), Some(A));
+    let (_, call) = s.handle(B, HELD_PATH, br#"{"host_id":"worker-b","repo":"acme/w","item":9}"#);
+    assert_eq!((call.result, call.reason.as_deref()), ("ok", Some("free")));
+
+    // The read changed nothing: the grant is still A's, and still holds B off.
+    let (reply, _) = s.handle(B, CLAIM_PATH, claim_body(B, 7, "judge").to_string().as_bytes());
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["granted"], json!(false));
+    assert_eq!(refusal["reason"], json!("held"));
+    let release = json!({"host_id": A, "assignment_id": id, "outcome": "verdict"});
+    let (_, ack) = post(addr, RELEASE_PATH, &release).await;
+    assert_eq!(ack["known"], json!(true));
+    let (_, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 7})).await;
+    assert_eq!(answer["held"], json!(false));
+}
+
+/// #18047: the read is a roster host's, for its own `host_id`, with a
+/// well-formed body — `403`, `400` as every route — and during the grace
+/// window it answers, saying the table may still be rebuilding.
+#[tokio::test]
+async fn held_is_identity_checked_and_answers_during_grace() {
+    let s = open_server("node-a");
+    let addr = listen(Arc::clone(&s)).await;
+    // A body naming another host.
+    let (status, reply) =
+        post(addr, HELD_PATH, &json!({"host_id": B, "repo": "acme/w", "item": 1})).await;
+    assert_eq!(status, 403);
+    assert_eq!(reply["server_epoch"], json!("epoch-test"));
+    // Malformed, or no repository named.
+    for body in [
+        String::from("{}"),
+        r#"{"host_id":"worker-a","repo":"","item":1}"#.to_string(),
+    ] {
+        let (status, reply) = raw(
+            addr,
+            format!("POST {HELD_PATH} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("malformed")
+                || reply["error"].as_str().unwrap().contains("repo")
+        );
+    }
+
+    // In the grace window: the answer comes, and says so. A row a heartbeat
+    // already rebuilt stands, with the flag.
+    let clock = Arc::new(ManualClock::default());
+    let fresh = server(identity("node-a"), Arc::clone(&clock));
+    let addr = listen(Arc::clone(&fresh)).await;
+    let (status, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 5})).await;
+    assert_eq!(
+        (status, answer),
+        (200, json!({"server_epoch": "epoch-test", "held": false, "grace": true}))
+    );
+    let live = json!([{"repo": "acme/w", "item": 5, "step": "judge", "assignment_id": "a-old"}]);
+    assert_eq!(post(addr, HEARTBEAT_PATH, &hb_body(A, live, 3)).await.0, 200);
+    let (_, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 5})).await;
+    assert_eq!(answer["held"], json!(true));
+    assert_eq!((answer["host"].as_str(), answer["state"].as_str()), (Some(A), Some("live")));
+    assert_eq!(answer["grace"], json!(true), "B itself has not heartbeated");
+    // Past the window: a free is final.
+    clock.set(91);
+    let (_, answer) =
+        post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 6})).await;
+    assert_eq!(answer, json!({"server_epoch": "epoch-test", "held": false, "grace": false}));
 }
