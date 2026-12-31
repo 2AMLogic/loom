@@ -655,7 +655,8 @@ sleep() { :; }
 
 source "$helpers"
 PR_JSON='{"base":{"ref":"main"}}'; PR_HEAD_SHA="$MERGE_PRECONDITION_SHA"
-DRY_RUN=false; ALLOW_RED_TREE=false
+DRY_RUN=false; ALLOW_RED_TREE="${TEST_ALLOW_RED_TREE:-false}"
+source <(sed -n '/^_forge_tree_checks_config() {/,/^}$/p' "${mp%/*}/lib/forge-helpers.sh")
 source <(sed -n '/^_check_tree_checks() {/,/^_check_tree_checks$/p' "$mp")
 awk '/^_execute_merge_and_verify\(\) \{/ { on=1 }
      on { print }
@@ -1038,7 +1039,7 @@ fn tree_checks_require_a_fresh_pass_before_a_second_merge_write() {
 
 /// The real `forge_merge_pr` and its credential ladder over a stub `gh`, so the
 /// count is of PUTs: the first is refused with the App-permission 403 while the
-/// base moves from A to B.
+/// base moves from 1 to 2.
 const CREDENTIAL_HELPERS: &str = r#"
 source "$REAL_HELPERS"
 # Sourcing the real file repoints this; the executor must load this fixture.
@@ -1047,21 +1048,23 @@ loom_write_repo() { echo "$1"; }
 _forge_nwo_from_remote() { echo owner/repo; }
 _forge_gh_app_fresh_token() { echo fresh; }
 forge_get_pr_nocache() {
-  local merged=false base=main
+  local merged=false base=main sha
   [[ ! -e "$REPO_ROOT/merged" ]] || merged=true
   [[ ! -e "$REPO_ROOT/retargeted" ]] || base=release
-  echo "{\"merged\":$merged,\"base\":{\"ref\":\"$base\"}}"
+  sha="$(printf '%040d' "$(cat "$REPO_ROOT/base")")"
+  [[ "$MUTATION" != missing_sha ]] || sha=""
+  printf '{"merged":%s,"base":{"ref":"%s","sha":"%s"}}\n' "$merged" "$base" "$sha"
 }
 "#;
 
 const CREDENTIAL_GH: &str = r#"#!/usr/bin/env bash
 cat "$REPO_ROOT/base" >> "$REPO_ROOT/writes"
 if [[ "$(wc -l < "$REPO_ROOT/writes")" == 1 ]]; then
-  echo B > "$REPO_ROOT/base"
+  echo 2 > "$REPO_ROOT/base"
   case "$MUTATION" in
     retarget) touch "$REPO_ROOT/retargeted" ;;
     unreadable) rm "$REPO_ROOT/.loom/config.json" ;;
-    emptied) echo '{}' > "$REPO_ROOT/.loom/config.json" ;;
+    emptied) echo '{"merge":{"treeChecks":[]}}' > "$REPO_ROOT/.loom/config.json" ;;
   esac
   echo "gh: Resource not accessible by integration (HTTP 403)" >&2
   exit 1
@@ -1069,12 +1072,44 @@ fi
 touch "$REPO_ROOT/merged"
 "#;
 
+// Swap the live config right after the first reader captured its contents.
+const CREDENTIAL_JQ: &str = r#"#!/usr/bin/env bash
+PATH="$ORIGINAL_PATH" jq "$@" || exit $?
+if [[ "${!#}" == "$REPO_ROOT/.loom/config.json" && ! -e "$REPO_ROOT/config-changed" ]]; then
+  touch "$REPO_ROOT/config-changed"
+  echo '{"merge":{"treeChecks":[]}}' > "$REPO_ROOT/.loom/config.json"
+fi
+"#;
+
 const CREDENTIAL_DAEMON: &str = r#"#!/usr/bin/env bash
 case "$1 $2" in
   "merge-pr tree-checks")
-    cat "$REPO_ROOT/base" >> "$REPO_ROOT/checks"
-    [[ "$(cat "$REPO_ROOT/base")" == A || "$CHECKS_ON_B" != fail ]] || { echo "Merge blocked: red"; exit 1; }
-    if [[ "$CHECKS_ON_B" == override && "$(cat "$REPO_ROOT/base")" == B ]]; then
+    shift 2
+    report=false; allow_red=false; config=; base_ref=
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --config) config="$2"; shift ;;
+        --base-ref) base_ref="$2"; shift ;;
+        --report-base-sha) report=true ;;
+        --allow-red-tree) allow_red=true ;;
+      esac
+      shift
+    done
+    if ! jq -e '.merge.treeChecks | length > 0' "$config" >/dev/null; then
+      echo LOOM-TREE-CHECKS-CLEAN; exit 0
+    fi
+    checked="$(cat "$REPO_ROOT/base")"
+    echo "$checked" >> "$REPO_ROOT/checks"
+    if [[ "$base_ref" == release || "$checked" == 3 || ( "$checked" == 2 && "$CHECKS_ON_2" == fail ) ]]; then
+      echo "Merge blocked: red"; exit 1
+    fi
+    if [[ "$MUTATION" == tip_advanced && "$checked" == 2 ]]; then
+      echo 3 > "$REPO_ROOT/base"
+    fi
+    if [[ "$report" == true && "$MUTATION" != no_receipt ]]; then
+      printf 'LOOM-TREE-CHECKS-BASE %040d\n' "$checked"
+    fi
+    if [[ "$allow_red" == true && "$checked" == 2 ]]; then
       echo "Warning: could not post the tree-check comment" >&2
       echo "LOOM-TREE-CHECKS-BYPASSED PR #42: red"; exit 0
     fi
@@ -1099,37 +1134,48 @@ fn credential_retry_rechecks_the_current_base_before_another_put() {
     let declared = r#"{"merge":{"treeChecks":["true"]}}"#;
     let empty = r#"{"merge":{"treeChecks":[]}}"#;
     for executor in ["current", "shell", "old-merge-exec"] {
-        for (config, on_b, mutation, exit, puts, checks) in [
-            (declared, "pass", "", 0, "A\nB\n", "A\nB\n"),
-            (declared, "fail", "", 5, "A\n", "A\nB\n"),
-            (declared, "override", "", 0, "A\nB\n", "A\nB\n"),
+        for (config, on_base_2, mutation, exit, puts, checks) in [
+            (declared, "pass", "", 0, "1\n2\n", "1\n2\n"),
+            (declared, "fail", "", 5, "1\n", "1\n2\n"),
+            (declared, "override", "", 0, "1\n2\n", "1\n2\n"),
             // The checks pass, but not against the branch the PUT would land on.
-            (declared, "pass", "retarget", 5, "A\n", "A\nB\n"),
-            // A CLEAN verdict without declared checks is not evidence they ran.
-            (declared, "pass", "unreadable", 5, "A\n", "A\nB\n"),
-            (declared, "pass", "emptied", 5, "A\n", "A\nB\n"),
-            (empty, "fail", "", 0, "A\nB\n", ""),
-            ("{}", "fail", "", 0, "A\nB\n", ""),
+            (declared, "pass", "retarget", 5, "1\n", "1\n2\n"),
+            (declared, "pass", "tip_advanced", 5, "1\n", "1\n2\n"),
+            (declared, "pass", "missing_sha", 5, "1\n", "1\n2\n"),
+            (declared, "pass", "no_receipt", 5, "1\n", "1\n2\n"),
+            // Live config changes hold the retry even though the snapshot passed.
+            (declared, "pass", "unreadable", 5, "1\n", "1\n2\n"),
+            (declared, "pass", "emptied", 5, "1\n", "1\n2\n"),
+            (declared, "pass", "declaration", 5, "1\n", "1\n2\n"),
+            (empty, "fail", "", 0, "1\n2\n", ""),
+            ("{}", "fail", "", 0, "1\n2\n", ""),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             fs::create_dir(root.join(".loom")).unwrap();
             fs::create_dir(root.join("bin")).unwrap();
             fs::write(root.join(".loom/config.json"), config).unwrap();
-            fs::write(root.join("base"), "A\n").unwrap();
+            fs::write(root.join("base"), "1\n").unwrap();
             fs::write(root.join("forge-helpers.sh"), CREDENTIAL_HELPERS).unwrap();
-            for (name, body) in [("daemon", CREDENTIAL_DAEMON), ("bin/gh", CREDENTIAL_GH)] {
+            let mut executables = vec![("daemon", CREDENTIAL_DAEMON), ("bin/gh", CREDENTIAL_GH)];
+            if mutation == "declaration" {
+                executables.push(("bin/jq", CREDENTIAL_JQ));
+            }
+            for (name, body) in executables {
                 fs::write(root.join(name), body).unwrap();
                 fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+            let original_path = std::env::var("PATH").unwrap();
+            let path = format!("{}:{original_path}", root.join("bin").display());
             let out = Command::new("bash")
                 .env_remove("LOOM_GH_BOOKED")
                 .env("REAL_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
                 .env("REAL_HELPERS", &real_helpers)
                 .env("EXECUTOR", executor)
-                .env("CHECKS_ON_B", on_b)
+                .env("CHECKS_ON_2", on_base_2)
                 .env("MUTATION", mutation)
+                .env("ORIGINAL_PATH", original_path)
+                .env("TEST_ALLOW_RED_TREE", (on_base_2 == "override").to_string())
                 .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
                 .arg(merge_pr_path())
                 .arg(root.join("forge-helpers.sh"))
@@ -1139,12 +1185,12 @@ fn credential_retry_rechecks_the_current_base_before_another_put() {
                 .arg(path)
                 .output()
                 .unwrap();
-            let case = format!("{executor}/{config}/{on_b}/{mutation}: {out:?}");
+            let case = format!("{executor}/{config}/{on_base_2}/{mutation}: {out:?}");
             assert_eq!(out.status.code(), Some(exit), "{case}");
             let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
             assert_eq!(read("writes"), puts, "{case}");
             assert_eq!(read("checks"), checks, "{case}");
-            if on_b == "override" {
+            if on_base_2 == "override" {
                 let err = String::from_utf8_lossy(&out.stderr);
                 assert!(err.contains("LOOM-TREE-CHECKS-BYPASSED"), "{case}");
                 assert!(err.contains("could not post the tree-check comment"), "{case}");

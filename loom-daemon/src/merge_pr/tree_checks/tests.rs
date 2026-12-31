@@ -44,11 +44,14 @@ fn config_malformed_fails_closed() {
 fn unset_config_is_clean_without_touching_git() {
     // A path that is not a repo: any git call would make this Unknown.
     let nowhere = Path::new("/nonexistent-loom-tree-checks");
-    assert_eq!(evaluate(nowhere, None, "origin", "1", "main", "abc"), Outcome::Clean);
-    assert_eq!(evaluate(nowhere, Some("{}"), "origin", "1", "main", "abc"), Outcome::Clean);
+    assert_eq!(evaluate(nowhere, None, "origin", "1", "main", "abc"), (Outcome::Clean, None));
+    assert_eq!(
+        evaluate(nowhere, Some("{}"), "origin", "1", "main", "abc"),
+        (Outcome::Clean, None)
+    );
     assert_eq!(
         evaluate(nowhere, Some(r#"{"merge":{"treeChecks":[]}}"#), "origin", "1", "main", "abc"),
-        Outcome::Clean
+        (Outcome::Clean, None)
     );
 }
 
@@ -163,14 +166,39 @@ const PREFIX_CHECK: &str = "test \"$(ls migrations | cut -c1-3 | sort | uniq -d 
 fn merge_tree_collision_is_caught_and_passing_tree_is_clean() {
     let (_t, work, head) = fixture();
     let bad = serde_json::json!({"merge": {"treeChecks": [PREFIX_CHECK]}}).to_string();
-    match evaluate(&work, Some(&bad), "origin", "7", "main", &head) {
+    match evaluate(&work, Some(&bad), "origin", "7", "main", &head).0 {
         Outcome::Failed { check, .. } => assert!(check.contains("uniq -d")),
         o => panic!("{o:?}"),
     }
     let good = r#"{"merge":{"treeChecks":["test -f migrations/002_pr.sql","test -f migrations/002_main.sql"]}}"#;
-    assert_eq!(evaluate(&work, Some(good), "origin", "7", "main", &head), Outcome::Clean);
+    assert_eq!(
+        evaluate(&work, Some(good), "origin", "7", "main", &head),
+        (Outcome::Clean, Some(run(&work, &["rev-parse", "main"])))
+    );
     // The primary checkout was never touched.
     assert!(!work.join("migrations/002_pr.sql").exists());
+}
+
+#[test]
+fn checked_base_receipt_uses_the_fetched_tip_even_if_main_advances_during_checks() {
+    let (tmp, work, head) = fixture();
+    let origin = tmp.path().join("origin.git");
+    let earlier = run(&work, &["rev-parse", "main^"]);
+    let later = run(&work, &["rev-parse", "main"]);
+    run(&origin, &["update-ref", "refs/heads/main", &earlier]);
+    // This check passes on the fetched tree and advances main before returning.
+    // An evaluation of the new tip fails because it contains 002_main.sql.
+    let checks = serde_json::json!({"merge": {"treeChecks": [
+        format!("test ! -e migrations/002_main.sql && git -C '{}' update-ref refs/heads/main {later}", origin.display())
+    ]}}).to_string();
+    assert_eq!(
+        evaluate(&work, Some(&checks), "origin", "7", "main", &head),
+        (Outcome::Clean, Some(earlier))
+    );
+    assert!(matches!(
+        evaluate(&work, Some(&checks), "origin", "7", "main", &head),
+        (Outcome::Failed { .. }, Some(sha)) if sha == later
+    ));
 }
 
 #[test]
@@ -179,11 +207,11 @@ fn moved_head_and_unfetchable_pr_fail_closed() {
     let cfgj = r#"{"merge":{"treeChecks":["true"]}}"#;
     assert!(matches!(
         evaluate(&work, Some(cfgj), "origin", "7", "main", "deadbeef"),
-        Outcome::Unknown(_)
+        (Outcome::Unknown(_), None)
     ));
     assert!(matches!(
         evaluate(&work, Some(cfgj), "origin", "99", "main", &head),
-        Outcome::Unknown(_)
+        (Outcome::Unknown(_), None)
     ));
 }
 

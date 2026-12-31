@@ -410,7 +410,10 @@ forge_merge_pr() {
   # #9548: refuse (and name the vetted repo) unless this installation may write there.
   local expected_head_sha="${3:-}" merge_method="${4:-merge}"; nwo="$(loom_write_repo "$nwo")" || return 1
   # #18111: merge.treeChecks must pass again before a credential retry's PUT.
-  local _LOOM_PERM_RETRY_GUARD="${LOOM_MERGE_RETRY_GUARD:-}"
+  local _LOOM_PERM_RETRY_GUARD=""
+  if [[ -n "${LOOM_MERGE_RETRY_GUARD:-}" ]]; then
+    _LOOM_PERM_RETRY_GUARD="$LOOM_MERGE_RETRY_GUARD --head-sha $(printf '%q' "$expected_head_sha")"
+  fi
 
   if [[ "$FORGE_TYPE" == "gitea" ]]; then
     forge_split_nwo "$nwo"
@@ -1319,25 +1322,45 @@ _forge_cmd_retry() {
   _forge_cmd_attempt "$@"
 }
 
-# _forge_tree_checks_retry_guard CONFIG CHECKS NWO PR BASE_REF CMD...
-# The merge.treeChecks retry guard (#18111). CMD must report that the checks
-# passed or were overridden, CONFIG must still declare exactly CHECKS (an
-# unreadable or edited config is no evidence that they ran), and the PR must
-# still target BASE_REF, the branch CMD checked. The base is read last, so a
-# retarget during the checks is seen. The override verdict and CMD's stderr go
-# to fd 9 (merge-pr.sh's stderr): the caller discards this shell's own output.
+# Read the settings once and emit only the config that tree-checks consumes.
+# Empty output means checks are unset or empty. A bad read fails closed.
+_forge_tree_checks_config() {
+  jq -cs '
+    if length == 1 then .[0] else error("expected one config document") end
+    | .merge
+    | select(.treeChecks != null and .treeChecks != [])
+    | {merge: {treeChecks, treeChecksTimeoutSecs}}
+  ' "$1"
+}
+
+# _forge_tree_checks_retry_guard CONFIG SNAPSHOT NWO PR BASE_REF CMD...
+# Check the captured settings, then verify they are still live and read the PR
+# last so a base advance or retarget during the checks holds the retry (#18111).
+# fd 9 is merge-pr.sh's stderr, even when the executor captures helper output.
 _forge_tree_checks_retry_guard() {
-  local config="$1" checks="$2" nwo="$3" pr="$4" base_ref="$5" verdict
+  local config="$1" snapshot="$2" nwo="$3" pr="$4" base_ref="$5"
+  local result receipt verdict base_sha live_config pr_json
   shift 5
   { true >&9; } 2>/dev/null || exec 9>/dev/null
-  verdict="$("$@" 2>&9)" || return 1
+  if ! result="$("$@" --report-base-sha <<<"$snapshot" 2>&9)"; then
+    [[ -z "$result" ]] || printf '%s\n' "$result" >&9
+    return 1
+  fi
+  [[ "$result" == *$'\n'* ]] || return 1
+  receipt="${result%%$'\n'*}"
+  verdict="${result#*$'\n'}"
+  [[ "$receipt" =~ ^LOOM-TREE-CHECKS-BASE\ ([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  base_sha="${BASH_REMATCH[1]}"
   case "$verdict" in
     LOOM-TREE-CHECKS-CLEAN) ;;
     LOOM-TREE-CHECKS-BYPASSED*) printf 'WARNING: credential retry: %s\n' "$verdict" >&9 ;;
     *) return 1 ;;
   esac
-  [[ "$(jq -c '.merge.treeChecks' "$config")" == "$checks" ]] || return 1
-  [[ "$(forge_get_pr_nocache "$nwo" "$pr" | jq -r '.base.ref // empty')" == "$base_ref" ]]
+  live_config="$(_forge_tree_checks_config "$config")" || return 1
+  [[ -n "$snapshot" && "$live_config" == "$snapshot" ]] || return 1
+  pr_json="$(forge_get_pr_nocache "$nwo" "$pr" "${GH:-gh}")" || return 1
+  jq -e --arg ref "$base_ref" --arg sha "$base_sha" \
+    '.base.ref == $ref and .base.sha == $sha' <<<"$pr_json" >/dev/null
 }
 
 forge_cmd_perm_safe() {

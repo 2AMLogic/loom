@@ -1127,20 +1127,26 @@ _apply_champion_hold_release() { [[ "$_HOLD_RELEASE_PENDING" == "true" ]] || ret
 # a semantic conflict that lands is main CI's to catch and revert.
 # #10026: repo-declared merge.treeChecks run on the merge tree (base + PR head) by `loom-daemon merge-pr tree-checks`. Strict no-op (no daemon call) unless .loom/config.json declares checks; once declared it fails CLOSED, so a missing/older daemon refuses (deliberately no requires-daemon floor: repos that do not opt in are unaffected). --allow-red-tree warns; the daemon records the audit comment. See defaults/docs/merge-tree-checks.md.
 _check_tree_checks() {
-  local config="${REPO_ROOT:-.}/.loom/config.json" n msg rc=0 base_ref flags=()
+  local config="${REPO_ROOT:-.}/.loom/config.json" snapshot msg rc=0 base_ref flags=()
   TREE_CHECKS_DECLARED=false; unset LOOM_MERGE_RETRY_GUARD
-  n="$(jq -r '(.merge.treeChecks // []) | length' "$config" 2>/dev/null)" || true
-  [[ -f "$config" && "$n" != "0" ]] || return 0
-  TREE_CHECKS_DECLARED=true
-  base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"
-  base_ref="${base_ref:-${DEFAULT_BRANCH_NAME:-main}}"
-  [[ "$DRY_RUN" != "true" ]] || flags+=(--dry-run)
-  [[ "$ALLOW_RED_TREE" != "true" ]] || flags+=(--allow-red-tree)
-  local cmd=("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr tree-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "$PR_HEAD_SHA" --base-ref "$base_ref" --config "$config" ${flags[@]+"${flags[@]}"})
-  # forge_merge_pr re-runs this before a credential retry, possibly in merge-exec's child shell.
-  LOOM_MERGE_RETRY_GUARD="$(printf '%q ' _forge_tree_checks_retry_guard "$config" "$(jq -c '.merge.treeChecks' "$config" 2>/dev/null)" "$REPO_NWO" "$PR_NUMBER" "$base_ref" "${cmd[@]}")"; export LOOM_MERGE_RETRY_GUARD
-  exec 9>&2 # the retry guard reports here; merge-exec's own stderr is discarded
-  msg="$("${cmd[@]}")" || rc=$?
+  [[ -f "$config" ]] || return 0
+  if ! snapshot="$(_forge_tree_checks_config "$config" 2>/dev/null)"; then
+    msg="could not read merge.treeChecks from $config"
+    rc=2
+  else
+    [[ -n "$snapshot" ]] || return 0
+    TREE_CHECKS_DECLARED=true
+    base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"
+    base_ref="${base_ref:-${DEFAULT_BRANCH_NAME:-main}}"
+    [[ "$DRY_RUN" != "true" ]] || flags+=(--dry-run)
+    [[ "$ALLOW_RED_TREE" != "true" ]] || flags+=(--allow-red-tree)
+    local cmd=("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr tree-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --base-ref "$base_ref" --config /dev/stdin ${flags[@]+"${flags[@]}"})
+    # The initial check and any credential retry run from the same config snapshot.
+    LOOM_MERGE_RETRY_GUARD="$(printf '%q ' _forge_tree_checks_retry_guard "$config" "$snapshot" "$REPO_NWO" "$PR_NUMBER" "$base_ref" "${cmd[@]}")"
+    export LOOM_MERGE_RETRY_GUARD
+    exec 9>&2 # the retry guard reports here; merge-exec's own stderr is discarded
+    msg="$("${cmd[@]}" --head-sha "$PR_HEAD_SHA" <<<"$snapshot")" || rc=$?
+  fi
   [[ $rc -eq 0 && "$msg" == "LOOM-TREE-CHECKS-CLEAN" ]] && return 0
   [[ $rc -eq 0 && "$msg" == "LOOM-TREE-CHECKS-BYPASSED"* ]] && { warning "$msg"; return 0; }
   [[ $rc -eq 1 ]] || msg="Merge blocked: PR #$PR_NUMBER's merge.treeChecks gate (#10026) could not run (exit $rc): $msg. A gate that cannot run refuses the merge; fix the cause (build/roll loom-daemon, config, fetch); --allow-red-tree overrides only a failing check, not a gate that cannot run."
