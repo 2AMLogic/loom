@@ -4,6 +4,7 @@ use std::io;
 use serde_json::json;
 
 use super::*;
+use crate::forge_merge_queue::mode::MergeMode;
 use crate::merge_pr::checks_failure::required;
 
 const HEAD: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
@@ -106,6 +107,14 @@ impl Host for FakeHost {
     fn remove_label(&self, _repo: &str, _pr: &str, label: &str) -> bool {
         self.labels.borrow_mut().push(label.to_string());
         self.label_ok.get()
+    }
+
+    fn merge_mode(&self) -> Result<MergeMode, String> {
+        Ok(MergeMode::Direct)
+    }
+
+    fn queue_required_checks(&self, _repo: &str, _base_ref: &str) -> Result<Vec<String>, String> {
+        panic!("a direct-mode repository is asked for no queue")
     }
 
     fn repin(&self, ref_name: &str, sha: &str) {

@@ -335,7 +335,7 @@ ${CF_REARM_NOTE}This PR modifies a critical file and cannot be automatically mer
 
 It refuses if the head moved since this hold or the Judge approval, and records who released it.
 
-On a merge-queue repo, skip \`merge-pr.sh\`: after your release Champion hands the PR to the queue itself (#13321).
+On a merge-queue repo the same command records your release without merging (exit 5); Champion then hands the PR to the queue (#13321, #18107).
 
 Removing \`loom:blocked\` is your release, and it is durable (#9016): Champion
 will **not** put it back while this PR's change is the one this notice
@@ -408,10 +408,9 @@ fi
 
 ## Queue handoff for a released PR (#13321)
 
-On a `merge-queue` repo the operator cannot finish the merge (`merge-pr.sh` holds for the
-missing `loom/merge-authorization` context, which only the queue handoff posts), so a
-released PR would sit approved forever. The release is the human decision; the handoff is
-mechanical. When the tick prints `CF-RELEASED-HANDOFF pr=N head=<sha>` (`CF_HANDOFF=1`),
+On a `merge-queue` repo the operator cannot finish the merge (only the queue handoff posts
+`loom/merge-authorization`). `merge-pr.sh <N> --release-hold` records the release and exits 5
+(#18107). The release is the human decision; the handoff is mechanical. When the tick prints `CF-RELEASED-HANDOFF pr=N head=<sha>` (`CF_HANDOFF=1`),
 `champion-pr-merge.md` treats `critical-files` as passed **for this pass only**, runs the
 remaining criteria as usual, and Step 3 calls `forge merge-queue step --approved-sha <sha>`
 with the released head. It adds no marker, flag or config key, and nothing else changes:

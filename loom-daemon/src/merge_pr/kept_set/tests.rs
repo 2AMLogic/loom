@@ -133,6 +133,26 @@ impl Fake {
     }
 }
 
+/// The queue handoff's gate over a permission-widening PR whose Champion hold
+/// label is off and whose release record is `release`, posted by `login`, a
+/// `kind` account. `head` is the PR's head now (#18107).
+pub(crate) fn released_widening_gate(
+    head: &str,
+    login: &'static str,
+    kind: &'static str,
+    release: String,
+) -> impl Fn(&str) -> Result<String, KeptSetStop> {
+    let head = head.to_string();
+    move |approved| {
+        let mut f = Fake::new(vec![file(GUARD)]);
+        f.head.clone_from(&head);
+        f.grants = Grants::Widening(vec!["a new allow entry".into()]);
+        f.approve(approved, "claude");
+        f.say(login, kind, &release);
+        enforce(&f, Some(&f), approved, AUTH, NOW, &|_| true).queue_decision(&f, 7, approved)
+    }
+}
+
 fn file(name: &str) -> Value {
     json!({"filename": name, "status": "modified", "patch": "+x"})
 }

@@ -33,6 +33,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
+use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
+use crate::forge_merge_queue::preflight::github_preflight;
 use crate::merge_pr::checks_failure::required::{self, Inputs as GateInputs};
 use crate::merge_pr::merge_exec::{Host as MergeExecHost, SystemHost as MergeExecHostImpl};
 use crate::merge_pr::merge_precondition::{self, Host, Inputs, Record};
@@ -48,7 +50,12 @@ pub(crate) struct SystemHost {
 }
 
 impl SystemHost {
-    fn new(forge_helpers: PathBuf, forge_type: String, gh_cmd: String, repo_root: String) -> Self {
+    pub(crate) fn new(
+        forge_helpers: PathBuf,
+        forge_type: String,
+        gh_cmd: String,
+        repo_root: String,
+    ) -> Self {
         Self {
             exec: MergeExecHostImpl::new(
                 &forge_helpers,
@@ -118,6 +125,18 @@ impl Host for SystemHost {
     fn remove_label(&self, repo: &str, pr: &str, label: &str) -> bool {
         let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_gh_remove_label_rl_safe "$@""#;
         self.helper_status(script, &[repo, pr, label])
+    }
+
+    fn merge_mode(&self) -> Result<MergeMode, String> {
+        resolve_merge_mode(&self.repo_root)
+            .map(|resolved| resolved.mode)
+            .map_err(|e| e.to_string())
+    }
+
+    fn queue_required_checks(&self, repo: &str, base_ref: &str) -> Result<Vec<String>, String> {
+        github_preflight(&self.gh, repo, Some(base_ref))
+            .map(|capability| capability.required_checks)
+            .map_err(|e| e.to_string())
     }
 
     fn repin(&self, ref_name: &str, sha: &str) {

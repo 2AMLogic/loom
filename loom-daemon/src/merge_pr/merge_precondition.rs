@@ -29,7 +29,9 @@
 //!    guards' (`review_signal_guards`, which hands the audit body back); the
 //!    audit comment and the `loom:blocked` removal happen only once the gate
 //!    above has passed, so a gate that holds (exit 5) leaves the hold in
-//!    place. A write that fails refuses the merge.
+//!    place. A write that fails refuses the merge. On a merge-queue repository
+//!    whose gate waits only for the unreported `loom/merge-authorization`,
+//!    step 3 writes the release itself and holds (#18107, [`queue_release`]).
 //! 5. **The parent re-pin** (#8010 item 3): when the merge-ordering guard
 //!    pinned `refs/loom/parent/<branch>`, re-point it at the SHA actually
 //!    being merged. Best-effort, local, and never under `--dry-run`.
@@ -81,6 +83,8 @@
 //! either duplicate the audit comment or merge past a half-applied hold
 //! release, and neither is something a guess may settle.
 
+use crate::forge_merge_queue::mode::MergeMode;
+use crate::merge_pr::queue_release;
 use std::io::{self, Write};
 
 use super::checks_failure::required::{self, Inputs as GateInputs, Verdict};
@@ -297,6 +301,13 @@ pub trait Host {
     /// `forge_gh_remove_label_rl_safe <repo> <pr> loom:blocked`; `false` when it did not land.
     fn remove_label(&self, repo: &str, pr: &str, label: &str) -> bool;
 
+    /// `champion.mergeMode` for the caller's workspace (#18107).
+    fn merge_mode(&self) -> Result<MergeMode, String>;
+
+    /// The contexts the merge queue on `base_ref` requires (#18107); `Err`
+    /// when no queue is proven there.
+    fn queue_required_checks(&self, repo: &str, base_ref: &str) -> Result<Vec<String>, String>;
+
     /// `git -C <root> update-ref <ref> <sha> 2>/dev/null || true`.
     fn repin(&self, ref_name: &str, sha: &str);
 
@@ -432,7 +443,7 @@ is healthy."
                     Ok(record) => emit(record)?,
                 }
             }
-            Verdict::Hold { waiting, .. } => {
+            Verdict::Hold { waiting, bypassed } => {
                 let held = format!(
                     "Merge held: PR #{pr} — {}",
                     required::hold_reason(&precondition, &waiting)
@@ -442,6 +453,33 @@ is healthy."
                         "[dry-run] Would HOLD merge of PR #{pr} (exit 5): {held}"
                     )))?;
                 } else {
+                    if let Some(release) = inputs.hold_release.as_ref() {
+                        let at = queue_release::At {
+                            repo: &inputs.repo,
+                            pr,
+                            base_ref: &inputs.base_ref,
+                            release_head: &inputs.head_sha,
+                            checked_head: &precondition,
+                        };
+                        match queue_release::decide(
+                            host, &at, &waiting, &bypassed, &runs, &statuses,
+                        ) {
+                            queue_release::Decision::NotApplicable => {}
+                            queue_release::Decision::Keep(why) => {
+                                emit(Record::StderrWarning(queue_release::kept_message(pr, &why)))?;
+                                return Ok(Outcome::Hold);
+                            }
+                            queue_release::Decision::Record => {
+                                if let Some(failed) =
+                                    write_release(inputs, host, release, &mut emit)?
+                                {
+                                    return Ok(failed);
+                                }
+                                emit(Record::StderrWarning(queue_release::recorded_message(pr)))?;
+                                return Ok(Outcome::Hold);
+                            }
+                        }
+                    }
                     emit(Record::StderrWarning(held))?;
                     emit(Record::StderrWarning(EXITING_5.to_string()))?;
                     if inputs.release_hold {
@@ -456,6 +494,32 @@ is healthy."
     finish(inputs, host, &precondition, emit)
 }
 
+/// The deferred release writes: the audit comment, then the label. `Some` is
+/// the refusal for a write that did not land.
+fn write_release(
+    inputs: &Inputs,
+    host: &dyn Host,
+    (operator, body): &(String, String),
+    emit: &mut impl FnMut(Record) -> io::Result<()>,
+) -> io::Result<Option<Outcome>> {
+    let pr = inputs.pr.as_str();
+    emit(Record::HoldRelease)?;
+    if !host.post_hold_release_comment(&inputs.repo, pr, body) {
+        return Ok(Some(Outcome::Blocked(format!(
+            "--release-hold: could not post the audit comment on PR #{pr}; loom:blocked was NOT \
+removed."
+        ))));
+    }
+    if !host.remove_label(&inputs.repo, pr, BLOCKED_LABEL) {
+        return Ok(Some(Outcome::Blocked(format!(
+            "--release-hold: audit comment posted but could not remove loom:blocked from PR #{pr}; \
+remove it and re-run."
+        ))));
+    }
+    emit(Record::Success(format!("Released Champion hold on PR #{pr} as @{operator}")))?;
+    Ok(None)
+}
+
 /// Steps 4 and 5, then the `--dry-run` summary or the hand-back.
 ///
 /// # Errors
@@ -468,21 +532,10 @@ fn finish(
     mut emit: impl FnMut(Record) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     let pr = inputs.pr.as_str();
-    if let (false, Some((operator, body))) = (inputs.dry_run, inputs.hold_release.as_ref()) {
-        emit(Record::HoldRelease)?;
-        if !host.post_hold_release_comment(&inputs.repo, pr, body) {
-            return Ok(Outcome::Blocked(format!(
-                "--release-hold: could not post the audit comment on PR #{pr}; loom:blocked was \
-NOT removed."
-            )));
+    if let (false, Some(release)) = (inputs.dry_run, inputs.hold_release.as_ref()) {
+        if let Some(failed) = write_release(inputs, host, release, &mut emit)? {
+            return Ok(failed);
         }
-        if !host.remove_label(&inputs.repo, pr, BLOCKED_LABEL) {
-            return Ok(Outcome::Blocked(format!(
-                "--release-hold: audit comment posted but could not remove loom:blocked from PR \
-#{pr}; remove it and re-run."
-            )));
-        }
-        emit(Record::Success(format!("Released Champion hold on PR #{pr} as @{operator}")))?;
     }
 
     if !inputs.dry_run && inputs.pin_written && precondition != inputs.head_sha {

@@ -327,7 +327,8 @@ post-merge-cleanup open -
 release-hold open -
 pre-merge-guards open -
 review-signal-guards open -
-merge-precondition open -"
+merge-precondition open -
+queue-release open -"
 # review-signal-guards (#8191 slice) is `open` although the guards it runs
 # (loom-pr-guard, verdict-contradiction) are `closed`: a binary lacking the
 # verb is never dispatched — merge-pr.sh probes `merge-pr --help` and runs the
@@ -339,6 +340,8 @@ merge-precondition open -"
 # retained shell steps it runs instead carry the required-context gate through
 # its own fail-open verb, so the verb raises no floor. Its forge-read failures
 # DO refuse, but only a binary that has the verb can report one.
+# queue-release (#18107) is `open`: it is asked only while the required-context gate is already
+# holding a --release-hold, and a binary without it leaves that hold exactly as before.
 # post-merge-bookkeeping (#15714) is `open`: it runs only on a host with no
 # live daemon, after the merge, and a binary without the verb changes no
 # issue and names the manual remedy.

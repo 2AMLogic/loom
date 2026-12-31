@@ -1,0 +1,314 @@
+//! The queue release through `merge_precondition::run`, against a fake host
+//! whose writes land in one ordered log.
+#![allow(clippy::unwrap_used)]
+
+use std::cell::{Cell, RefCell};
+
+use chrono::{TimeZone, Utc};
+use serde_json::json;
+
+use super::*;
+use crate::merge_pr::checks_failure::required::Inputs as GateInputs;
+use crate::merge_pr::merge_precondition::{self, Inputs, Outcome, Record};
+use crate::merge_pr::stale_checks::CheckRun;
+
+const HEAD: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+const MOVED: &str = "bbbb2222cccc3333dddd4444eeee5555ffff6666";
+const BODY: &str = "**Champion hold released by operator** @alice";
+const AUTHZ: &str = REQUIRED_CHECK_CONTEXT;
+const LABEL: &str = "LABEL loom:blocked";
+
+struct FakeHost {
+    gate: Result<GateInputs, String>,
+    mode: Result<MergeMode, String>,
+    queue: Result<Vec<String>, String>,
+    /// The head each successive PR read answers; the last one repeats. An
+    /// empty head is an unreadable read.
+    heads: Vec<&'static str>,
+    reads: Cell<usize>,
+    queue_reads: Cell<usize>,
+    comment_ok: bool,
+    label_ok: bool,
+    writes: RefCell<Vec<String>>,
+}
+
+impl FakeHost {
+    /// A proven queue whose gate waits for the unreported authorization only.
+    fn new() -> Self {
+        Self {
+            gate: Ok(gate(&[AUTHZ, "ci"], &[("ci", Some("success"))], &[])),
+            mode: Ok(MergeMode::Queue),
+            queue: Ok(vec![AUTHZ.to_string(), "ci".to_string()]),
+            heads: vec![HEAD],
+            reads: Cell::new(0),
+            queue_reads: Cell::new(0),
+            comment_ok: true,
+            label_ok: true,
+            writes: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// `runs` settle with the given conclusion, or are still running.
+fn gate(required: &[&str], runs: &[(&str, Option<&str>)], statuses: &[(&str, &str)]) -> GateInputs {
+    (
+        required.iter().map(ToString::to_string).collect(),
+        runs.iter()
+            .map(|(name, conclusion)| CheckRun {
+                name: (*name).to_string(),
+                status: if conclusion.is_some() {
+                    "completed".into()
+                } else {
+                    "in_progress".into()
+                },
+                conclusion: conclusion.map(Into::into),
+                settled: conclusion.is_some(),
+                started_at: Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).single(),
+                completed_at: None,
+            })
+            .collect(),
+        statuses
+            .iter()
+            .map(|(context, state)| Status {
+                context: (*context).to_string(),
+                state: (*state).to_string(),
+                created_at: None,
+            })
+            .collect(),
+    )
+}
+
+impl Host for FakeHost {
+    fn get_pr_nocache(&self, _repo: &str, _pr: &str) -> String {
+        let n = self.reads.get();
+        self.reads.set(n + 1);
+        let head = self.heads[n.min(self.heads.len() - 1)];
+        if head.is_empty() {
+            "{}".to_string()
+        } else {
+            json!({"head": {"sha": head}}).to_string()
+        }
+    }
+    fn required_checks(&self, _: &str, _: &str, _: &str) -> Result<GateInputs, String> {
+        self.gate.clone()
+    }
+    fn note(&self, _: &str) {}
+    fn post_bypass_comment(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        self.writes.borrow_mut().push("BYPASS".into());
+        Ok(())
+    }
+    fn post_hold_release_comment(&self, _: &str, _: &str, body: &str) -> bool {
+        self.writes.borrow_mut().push(format!("COMMENT {body}"));
+        self.comment_ok
+    }
+    fn remove_label(&self, _: &str, _: &str, label: &str) -> bool {
+        self.writes.borrow_mut().push(format!("LABEL {label}"));
+        self.label_ok
+    }
+    fn merge_mode(&self) -> Result<MergeMode, String> {
+        self.mode.clone()
+    }
+    fn queue_required_checks(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
+        self.queue_reads.set(self.queue_reads.get() + 1);
+        self.queue.clone()
+    }
+    fn repin(&self, _: &str, _: &str) {
+        self.writes.borrow_mut().push("REPIN".into());
+    }
+    fn local_branch_exists(&self, _: &str) -> bool {
+        false
+    }
+}
+
+fn inputs() -> Inputs {
+    Inputs {
+        repo: "owner/repo".into(),
+        pr: "42".into(),
+        head_sha: HEAD.into(),
+        expected_head_sha: String::new(),
+        base_ref: "main".into(),
+        forge_type: "github".into(),
+        dry_run: false,
+        allow_red_required: Vec::new(),
+        allow_missing_required: Vec::new(),
+        release_hold: true,
+        hold_release: Some(("alice".into(), BODY.into())),
+        branch: "feature/issue-42".into(),
+        pin_written: false,
+        merge_method: "squash".into(),
+        cleanup_worktree: true,
+    }
+}
+
+fn drive(inputs: &Inputs, host: &FakeHost) -> (Outcome, Vec<Record>) {
+    let mut records = Vec::new();
+    let outcome = merge_precondition::run(inputs, host, |r| {
+        records.push(r);
+        Ok(())
+    })
+    .unwrap();
+    (outcome, records)
+}
+
+fn said(records: &[Record]) -> String {
+    records
+        .iter()
+        .filter_map(|r| match r {
+            Record::StderrWarning(t) | Record::Success(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn comment() -> String {
+    format!("COMMENT {BODY}")
+}
+
+#[test]
+fn the_release_is_recorded_audit_first_and_the_merge_left_to_champion() {
+    let host = FakeHost::new();
+    let (outcome, records) = drive(&inputs(), &host);
+    assert_eq!(outcome, Outcome::Hold);
+    assert_eq!(outcome.exit_code(), 5);
+    assert_eq!(*host.writes.borrow(), [comment(), LABEL.to_string()]);
+    assert_eq!(
+        records,
+        [
+            Record::HoldRelease,
+            Record::Success("Released Champion hold on PR #42 as @alice".into()),
+            Record::StderrWarning(recorded_message("42")),
+        ]
+    );
+    let text = said(&records);
+    assert!(text.contains("Champion hands PR #42 to the merge queue"), "{text}");
+    assert!(!records.iter().any(|r| matches!(r, Record::Precondition(_))));
+}
+
+#[test]
+fn a_gate_that_is_not_the_queue_shape_keeps_the_ordinary_hold() {
+    let reported = |statuses: &[(&str, &str)], runs: &[(&str, Option<&str>)]| {
+        let mut host = FakeHost::new();
+        host.gate = Ok(gate(&[AUTHZ], runs, statuses));
+        host
+    };
+    let mut direct = FakeHost::new();
+    direct.mode = Ok(MergeMode::Direct);
+    let mut other_only = FakeHost::new();
+    other_only.gate = Ok(gate(&["ci"], &[], &[]));
+    for (name, host) in [
+        ("direct mode", direct),
+        ("another context alone is missing", other_only),
+        ("authorization status pending", reported(&[(AUTHZ, "pending")], &[])),
+        ("authorization check running", reported(&[], &[(AUTHZ, None)])),
+    ] {
+        let (outcome, records) = drive(&inputs(), &host);
+        assert_eq!(outcome, Outcome::Hold, "{name}");
+        assert!(host.writes.borrow().is_empty(), "{name}");
+        assert_eq!(host.queue_reads.get(), 0, "{name}");
+        assert!(said(&records).contains("was NOT released"), "{name}");
+    }
+}
+
+#[test]
+fn a_red_or_unreadable_gate_refuses_without_writing() {
+    let mut red = FakeHost::new();
+    red.gate = Ok(gate(&[AUTHZ, "ci"], &[("ci", Some("failure"))], &[]));
+    let mut red_authz = FakeHost::new();
+    red_authz.gate = Ok(gate(&[AUTHZ], &[], &[(AUTHZ, "failure")]));
+    let mut unreadable = FakeHost::new();
+    unreadable.gate = Err("HTTP 502".into());
+    for (name, host) in [
+        ("red", red),
+        ("red authorization", red_authz),
+        ("unreadable", unreadable),
+    ] {
+        let (outcome, _) = drive(&inputs(), &host);
+        assert_eq!(outcome.exit_code(), 1, "{name}");
+        assert!(host.writes.borrow().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_queue_repository_without_positive_evidence_keeps_the_hold() {
+    let case = |edit: &dyn Fn(&mut FakeHost)| {
+        let mut host = FakeHost::new();
+        edit(&mut host);
+        host
+    };
+    for (why, host) in [
+        (
+            "not green on head",
+            case(&|h| h.gate = Ok(gate(&[AUTHZ, "ci"], &[("ci", None)], &[]))),
+        ),
+        (
+            "`lint` (not reported)",
+            case(&|h| h.gate = Ok(gate(&[AUTHZ, "lint"], &[], &[]))),
+        ),
+        ("bad mode", case(&|h| h.mode = Err("bad mode".into()))),
+        ("no merge queue could be proven", case(&|h| h.queue = Err("HTTP 403".into()))),
+        ("do not require", case(&|h| h.queue = Ok(vec!["ci".into()]))),
+        ("head moved", case(&|h| h.heads = vec![MOVED])),
+        ("head moved", case(&|h| h.heads = vec![HEAD, MOVED])),
+        ("could not be re-read", case(&|h| h.heads = vec![HEAD, ""])),
+    ] {
+        let (outcome, records) = drive(&inputs(), &host);
+        let text = said(&records);
+        assert_eq!(outcome.exit_code(), 5, "{why}");
+        assert!(host.writes.borrow().is_empty(), "{why}");
+        assert!(text.contains("did NOT record a release"), "{why}: {text}");
+        assert!(text.contains(why), "{why}: {text}");
+        assert!(!records.iter().any(Record::is_write_claim), "{why}");
+    }
+}
+
+#[test]
+fn a_write_that_did_not_land_is_reported() {
+    for (comment_ok, label_ok, writes, message) in [
+        (false, true, vec![comment()], "loom:blocked was NOT removed."),
+        (true, false, vec![comment(), LABEL.to_string()], "could not remove loom:blocked"),
+    ] {
+        let mut host = FakeHost::new();
+        host.comment_ok = comment_ok;
+        host.label_ok = label_ok;
+        let (outcome, records) = drive(&inputs(), &host);
+        let Outcome::Blocked(text) = &outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert!(text.contains(message), "{text}");
+        assert_eq!(*host.writes.borrow(), writes);
+        assert_eq!(records, [Record::HoldRelease], "no success is claimed");
+    }
+}
+
+#[test]
+fn a_dry_run_writes_nothing() {
+    let host = FakeHost::new();
+    let mut i = inputs();
+    i.dry_run = true;
+    let (outcome, _) = drive(&i, &host);
+    assert_eq!(outcome, Outcome::DryRun);
+    assert!(host.writes.borrow().is_empty());
+}
+
+/// The shell path's question, asked of the live gate.
+#[test]
+fn the_live_decision_matches_the_native_one() {
+    let at = At {
+        repo: "owner/repo",
+        pr: "42",
+        base_ref: "main",
+        release_head: HEAD,
+        checked_head: HEAD,
+    };
+    let host = FakeHost::new();
+    assert_eq!(decide_live(&host, &at, &[], &[]), Decision::Record);
+    let mut clean = FakeHost::new();
+    clean.gate = Ok(gate(&["ci"], &[("ci", Some("success"))], &[]));
+    assert_eq!(decide_live(&clean, &at, &[], &[]), Decision::NotApplicable);
+    let mut overridden = FakeHost::new();
+    overridden.gate = Ok(gate(&[AUTHZ, "lint"], &[("lint", Some("failure"))], &[]));
+    let kept = decide_live(&overridden, &at, &["lint".to_string()], &[]);
+    assert!(matches!(&kept, Decision::Keep(why) if why.contains("override")), "{kept:?}");
+    assert!(host.writes.borrow().is_empty() && clean.writes.borrow().is_empty());
+}

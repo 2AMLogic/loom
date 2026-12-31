@@ -1097,6 +1097,11 @@ pub(crate) enum MergePrCommand {
     /// terminator, exiting 0 (passed, or `--dry-run`), 1 (refused), 5 (held)
     /// or 8 (the head moved under `--expected-head`).
     MergePrecondition(super::merge_pr_merge_precondition::MergePreconditionArgs),
+
+    /// May the `--release-hold` the required-context gate held be recorded
+    /// for the merge queue (#18107)? Read-only: exit 0 = record it, 3 = keep
+    /// the hold (queue repository), 1 = not the queue shape.
+    QueueRelease(super::merge_pr_queue_release::QueueReleaseArgs),
 }
 
 impl MergePrCommand {
@@ -1148,6 +1153,7 @@ impl MergePrCommand {
             MergePrCommand::KeptSet(args) => args.run(),
             MergePrCommand::ReviewSignalGuards(args) => args.run(),
             MergePrCommand::MergePrecondition(args) => args.run(),
+            MergePrCommand::QueueRelease(args) => args.run(),
         }
     }
 }

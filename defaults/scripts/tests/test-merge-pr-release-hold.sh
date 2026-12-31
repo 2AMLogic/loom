@@ -8,7 +8,8 @@
 # one JSON document) and checks the merge-pr.sh wiring. Trusted-author
 # filtering of the comments is merge-pr.sh's `_trusted_pr_comments`: an
 # untrusted marker reaches the verb as ABSENT, which the "no marker" case
-# below covers. The live forge reads are covered by the Rust unit tests.
+# below covers. The live forge reads are covered by the Rust unit tests. The
+# last block (#18107) runs the whole script against a fake merge-queue forge.
 set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -332,6 +333,219 @@ assert_not_contains "$hold_fn" "forge_gh_" "the decision half makes no forge wri
 
 bare="$("$LOOM_DAEMON_BIN" merge-pr verdict-contradiction --pr 9 --head-sha "$H" --labels "$LBL" || true)"
 assert_contains "$bare" "merge-pr.sh 9 --release-hold" "bare refusal on the hold shape names --release-hold"
+
+# --- #18107: a merge-queue repository, end to end ------------------------------
+# The required-context gate holds (exit 5) for `loom/merge-authorization`,
+# which only the queue handoff posts, and the handoff's protected-file gate
+# asks for the operator's release first. Below, the SHIPPED merge-pr.sh and the
+# REAL daemon run against a fake forge, through both entry paths: the native
+# `merge-precondition` gate and the retained shell steps. Writes are asserted
+# in order, and nothing merges, enqueues or posts a status. The queue half is
+# forge_merge_queue/lifecycle_tests.rs; Champion's is
+# test-critical-file-hold-tick.sh.
+# shellcheck source=lib/write-scope-fixture.sh
+source "$TEST_DIR/lib/write-scope-fixture.sh"
+REAL="$LOOM_DAEMON_BIN"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+NWO=loom-test-owner/loom-test-repo
+MOVED=1111111222222233333334444444555555556666
+
+mkdir -p "$T/bin" "$T/repo/.loom" "$T/home"
+# The real #9548 write-scope gate admits the fixture checkout for a real reason.
+WRITE_SCOPE_INNER_GH="$T/bin/gh" write_scope_register "$T/repo" "$NWO"
+
+# --- the fake forge --------------------------------------------------------------
+# State is files under $T/s. Every write is appended to $T/s/writes; a request
+# the fake does not know fails and is logged, so no case passes on a silent 404.
+cat >"$T/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+S="$FAKE_STATE"
+printf '%s\n' "$*" >>"$S/gh.argv"
+# `-i` callers (the paginated reads) want the status line and headers first.
+INCLUDE=""; for a in "$@"; do case "$a" in -i | --include) INCLUDE=1 ;; esac; done
+emit() {
+    [ -z "$INCLUDE" ] || printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+    if [ -n "$JQ" ]; then jq -r "$JQ" <<<"$1"; else printf '%s\n' "$1"; fi
+}
+JQ=""; METHOD=""; PATHARG=""; BODY=""; args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    case "${args[i]}" in
+        --jq | -q) JQ="${args[i + 1]}" ;;
+        --method | -X) METHOD="${args[i + 1]}" ;;
+        -f | -F | --field | --raw-field) v="${args[i + 1]}"; [[ "$v" != body=* ]] || BODY="${v#body=}" ;;
+        --input) BODY="$(jq -r '.body // empty' "${args[i + 1]}")" ;;
+        repos/* | user | /repos/*) PATHARG="${args[i]#/}" ;;
+    esac
+done
+labels() { jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$S/labels"; }
+pr_doc() {
+    local head; head="$(cat "$S/head")"
+    # `$S/head.after` moves the head once it has been read `$S/head.reads` times.
+    if [ -e "$S/head.after" ]; then
+        n="$(cat "$S/head.count" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$S/head.count"
+        [ "$n" -lt "$(cat "$S/head.reads")" ] || head="$(cat "$S/head.after")"
+    fi
+    jq -n --arg h "$head" --arg b "$FAKE_BASE" --argjson l "$(labels)" --arg r "$FAKE_NWO" \
+        '{number: 7, state: "open", merged: false, title: "t", body: "Closes #1", labels: $l,
+          head: {sha: $h, ref: "feature/issue-1", repo: {full_name: $r}},
+          base: {ref: "main", sha: $b, repo: {full_name: $r}},
+          user: {login: "dev", type: "User"}, changed_files: 1, mergeable: true,
+          mergeable_state: "blocked", draft: false, comments: 0, auto_merge: null}'
+}
+case "$1 ${2:-}" in
+    "repo view") emit "{\"nameWithOwner\":\"$FAKE_NWO\"}"; exit 0 ;;
+    "issue edit" | "pr edit")
+        label=""
+        for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" != --remove-label ] || label="${args[i + 1]}"; done
+        [ -n "$label" ] || { echo "UNKNOWN $*" >>"$S/unknown"; exit 1; }
+        [ ! -e "$S/label_fails" ] || { echo "HTTP 403: Resource not accessible" >&2; exit 1; }
+        echo "UNLABEL $label" >>"$S/writes"
+        grep -vxF "$label" "$S/labels" >"$S/l.tmp"; mv "$S/l.tmp" "$S/labels"; exit 0 ;;
+    "pr comment" | "issue comment")
+        for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" != --body ] || BODY="${args[i + 1]}"; done
+        PATHARG="repos/$FAKE_NWO/issues/7/comments"; METHOD=POST ;;
+    "pr merge") echo "MERGE $*" >>"$S/writes"; exit 1 ;;
+esac
+R="repos/$FAKE_NWO"
+case "$PATHARG" in
+    user) emit '{"login":"alice","type":"User"}' ;;
+    "$R") emit '{"owner":{"type":"Organization","login":"loom-test-owner"},"default_branch":"main","archived":false,"allow_squash_merge":true,"full_name":"loom-test-owner/loom-test-repo"}' ;;
+    "$R"/pulls/7) emit "$(pr_doc)" ;;
+    "$R"/issues/7/comments*)
+        # A request with a body is a post; anything else is the listing.
+        if [ "$METHOD" = POST ] || [ -n "$BODY" ]; then
+            [ ! -e "$S/comment_fails" ] || { echo "HTTP 502" >&2; exit 1; }
+            echo "COMMENT $(grep -o 'champion:hold-released-by-operator head=[0-9a-f]*' <<<"$BODY" || echo other)" >>"$S/writes"
+            printf '%s' "$BODY" >"$S/posted"
+            emit '{"id":99,"html_url":"https://example.invalid/c"}'
+        else
+            emit "$(cat "$S/comments.json")"
+        fi ;;
+    "$R"/rules/branches/main*) emit "$(cat "$S/rules.json")" ;;
+    "$R"/branches/main/protection*) echo "gh: Branch not protected (HTTP 404)" >&2; exit 1 ;;
+    "$R"/branches/main) emit "{\"protected\":false,\"commit\":{\"sha\":\"$FAKE_BASE\",\"commit\":{\"committer\":{\"date\":\"2026-12-01T00:00:00Z\"}}}}" ;;
+    "$R"/commits/*/check-runs*) [ ! -e "$S/checks_down" ] || { echo "HTTP 502" >&2; exit 1; }; emit "$(cat "$S/checks.json")" ;;
+    "$R"/commits/*/status*) emit "$(cat "$S/status.json")" ;;
+    "$R"/statuses/*) echo "STATUS $*" >>"$S/writes"; emit '{}' ;;
+    "$R"/pulls/7/merge) echo "MERGE $*" >>"$S/writes"; exit 1 ;;
+    "$R"/pulls\?*) emit '[]' ;;
+    *)
+        echo "UNKNOWN $*" >>"$S/unknown"
+        [[ "$*" != *enqueuePullRequest* && "$*" != *mergePullRequest* ]] || echo "MERGE $*" >>"$S/writes"
+        exit 1 ;;
+esac
+EOF
+chmod +x "$T/bin/gh"
+
+# A daemon whose `merge-pr --help` lists no `merge-precondition`: merge-pr.sh
+# then takes its retained shell steps, which ask `merge-pr queue-release`.
+cat >"$T/bin/daemon-retained" <<EOF
+#!/usr/bin/env bash
+if [ "\$1 \$2" = "merge-pr --help" ]; then "$REAL" "\$@" | grep -v '^ *merge-precondition'; exit 0; fi
+exec "$REAL" "\$@"
+EOF
+chmod +x "$T/bin/daemon-retained"
+
+# check_run <name> <conclusion | ""> -> one check-run row ("" = still running).
+check_run() {
+    jq -cn --arg n "$1" --arg c "$2" '{name: $n, status: (if $c == "" then "in_progress" else "completed" end),
+        conclusion: (if $c == "" then null else $c end), started_at: "2026-12-02T00:00:00Z",
+        completed_at: (if $c == "" then null else "2026-12-02T00:01:00Z" end)}'
+}
+
+queue_reset() { # a held, Judge-approved PR on a queue repo whose only gap is the authorization
+    S="$T/s"; rm -rf "$S"; mkdir -p "$S"; : >"$S/writes"
+    printf 'loom:pr\nloom:blocked\n' >"$S/labels"
+    echo "$H" >"$S/head"
+    echo queue >"$S/mode"
+    jq -n --arg h "$H" '[
+        {id: 1, author_association: "NONE", user: {login: "loom-fleet-dispatch[bot]", type: "Bot"}, created_at: "2026-12-02T00:00:00Z",
+         body: "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head=\($h) -->\n**Champion: Holding for Human Merge — Critical File**"},
+        {id: 2, author_association: "OWNER", user: {login: "alice", type: "User"}, created_at: "2026-12-02T00:01:00Z",
+         body: "Approved.\n<!-- loom:verdict-sha sha=\($h) verdict=approved -->"}]' >"$S/comments.json"
+    jq -n '[{type: "merge_queue", ruleset_id: 1, parameters: {}},
+            {type: "required_status_checks", ruleset_id: 1, parameters: {required_status_checks:
+                [{context: "ci"}, {context: "loom/merge-authorization"}]}}]' >"$S/rules.json"
+    echo "{\"total_count\":1,\"check_runs\":[$(check_run ci success)]}" >"$S/checks.json"
+    echo '{"total_count":0,"statuses":[]}' >"$S/status.json"
+}
+
+# queue_run <native|retained> [merge-pr.sh flags...] -> OUT, RC, WRITES (";"-joined)
+queue_run() {
+    local path="$1" bin="$REAL"; shift
+    [ "$path" = native ] || bin="$T/bin/daemon-retained"
+    RC=0
+    OUT="$(cd "$T/repo" && env -i HOME="$T/home" PATH="$T/bin:/usr/local/bin:/usr/bin:/bin" \
+        FAKE_STATE="$T/s" FAKE_NWO="$NWO" FAKE_BASE="$BASE" \
+        LOOM_DAEMON_BIN="$bin" LOOM_DAEMON_SELF_BIN="$REAL" LOOM_GH_BIN="$LOOM_GH_BIN" \
+        LOOM_WRITE_SCOPE_CACHE_DIR="$LOOM_WRITE_SCOPE_CACHE_DIR" LOOM_INSTALLATION_SNAPSHOT=0 \
+        LOOM_MERGE_MODE="$(cat "$T/s/mode")" \
+        bash "$MERGE_PR_SRC" 7 --release-hold "$@" 2>&1)" || RC=$?
+    WRITES="$(paste -sd';' "$T/s/writes")"
+}
+label() { grep -qxF loom:blocked "$T/s/labels" && echo present || echo absent; }
+
+RECORDED="COMMENT champion:hold-released-by-operator head=$H;UNLABEL loom:blocked"
+
+for path in native retained; do
+    echo "=== $path path ==="
+    queue_reset; queue_run "$path"
+    assert_eq 5 "$RC" "$path: queue repo, only the authorization unreported -> exit 5"
+    assert_eq "$RECORDED" "$WRITES" "$path: audit comment, THEN the label; no merge, enqueue or status"
+    assert_contains "$OUT" "Released Champion hold on PR #7 as @alice" "$path: says the release was recorded"
+    assert_contains "$OUT" "Champion hands PR #7 to the merge queue" "$path: says who acts next"
+
+    queue_reset; queue_run "$path" --dry-run
+    assert_eq 0 "$RC" "$path: --dry-run exits 0"
+    assert_eq "" "$WRITES" "$path: --dry-run writes nothing"
+
+    queue_reset; echo direct >"$T/s/mode"; queue_run "$path"
+    assert_eq 5 "$RC" "$path: direct mode keeps the #14101 hold"
+    assert_eq "" "$WRITES" "$path: direct mode writes nothing"
+    assert_contains "$OUT" "was NOT released" "$path: direct mode says the hold stands"
+
+    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved"; do
+        queue_reset; want=5
+        case "$case" in
+            extra-pending) echo "{\"total_count\":1,\"check_runs\":[$(check_run ci "")]}" >"$T/s/checks.json" ;;
+            extra-missing) echo '{"total_count":0,"check_runs":[]}' >"$T/s/checks.json" ;;
+            authz-pending) echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"pending"}]}' >"$T/s/status.json" ;;
+            authz-failure) want=1; echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"failure"}]}' >"$T/s/status.json" ;;
+            extra-red) want=1; echo "{\"total_count\":1,\"check_runs\":[$(check_run ci failure)]}" >"$T/s/checks.json" ;;
+            unreadable) want=1; touch "$T/s/checks_down" ;;
+            no-queue-rule) jq 'map(select(.type != "merge_queue"))' "$T/s/rules.json" >"$T/s/r" && mv "$T/s/r" "$T/s/rules.json" ;;
+            # The head moves after the script's first read, before the audit write.
+            head-moved) echo 1 >"$T/s/head.reads"; echo "$MOVED" >"$T/s/head.after" ;;
+        esac
+        queue_run "$path"
+        assert_eq "$want" "$RC" "$path: $case -> exit $want"
+        assert_eq "" "$WRITES" "$path: $case -> no audit comment, hold label untouched"
+        assert_eq present "$(label)" "$path: $case -> loom:blocked stays"
+    done
+
+    queue_reset; touch "$T/s/comment_fails"; queue_run "$path"
+    assert_eq 1 "$RC" "$path: a failed audit write is an error"
+    assert_eq present "$(label)" "$path: a failed audit write leaves the hold"
+    assert_contains "$OUT" "loom:blocked was NOT removed" "$path: and says so"
+
+    queue_reset; touch "$T/s/label_fails"; queue_run "$path"
+    assert_eq 1 "$RC" "$path: a failed label removal is an error"
+    assert_contains "$OUT" "could not remove loom:blocked" "$path: reported as incomplete"
+    assert_not_contains "$OUT" "Champion hands PR #7" "$path: no handoff is promised"
+done
+
+# The retained path really was the retained path.
+assert_contains "$(cat "$T/s/gh.argv")" "issues/7/comments" "the fake forge was the one asked"
+
+# --- direct mode still releases and merges when the gates pass ---------------------
+for path in native retained; do
+    queue_reset; echo direct >"$T/s/mode"
+    echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success"}]}' >"$T/s/status.json"
+    queue_run "$path"
+    assert_contains "$WRITES" "$RECORDED" "$path: direct mode, gates green -> released"
+    assert_contains "$WRITES" "MERGE " "$path: direct mode, gates green -> the attended merge is attempted"
+done
 
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

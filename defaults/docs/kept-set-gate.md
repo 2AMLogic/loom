@@ -89,7 +89,13 @@ asked it reads the evidence again and puts the label back.
 ./.loom/scripts/merge-pr.sh <N> --release-hold
 ```
 
-It records the release and merges. Where that flag is unavailable (Gitea), post
+It records the release and merges. On a merge-queue repository it records the
+release without merging (exit 5): the only context still missing is
+`loom/merge-authorization`, and Champion's queue handoff posts it once this gate
+reads the release as `operator-release` (#18107,
+[exit codes](merge-pr-exit-code-exceptions.md#--release-hold-on-a-merge-queue-repository-18107)).
+
+Where that flag is unavailable (Gitea), post
 a comment with this line on its own, then run `merge-pr.sh <N>`:
 
 ```
