@@ -68,6 +68,9 @@ pub const REASON_STALE: &str = "grant_stale";
 pub const REASON_GONE: &str = "grant_gone";
 pub const REASON_ROUTING: &str = "grant_routing";
 
+const REFUSAL_KEY: &str = "loom.doctor_grant.refusal";
+const EXPIRY_KEY: &str = "loom.doctor_grant.expiry";
+
 const OPERATOR: &str = "loom:operator";
 const TREATING: &str = "loom:treating";
 
@@ -81,8 +84,8 @@ const TREATING: &str = "loom:treating";
 struct Ledger {
     emitted: HashMap<(String, u32, u64), u8>,
     closed: HashMap<(String, u32), u64>,
-    /// The refusal reason last reported for a grant.
-    refused: HashMap<(String, u32, u64), String>,
+    /// The refusal reasons already reported for a grant, in first-seen order.
+    refused: HashMap<(String, u32, u64), Vec<String>>,
 }
 
 const ISSUED: u8 = 1;
@@ -113,16 +116,17 @@ fn claim(slug: &str, pr: u32, id: u64, bit: u8) -> bool {
 
 /// Whether this caller is the one to report `reason` for grant `id` on `pr`:
 /// the first in this process to see that reason. A grant refused for a new
-/// reason is reported again.
+/// reason is reported again; returning to an earlier reason is not.
 fn claim_refusal(slug: &str, pr: u32, id: u64, reason: &str) -> bool {
     let mut ledger = ledger()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (slug.to_string(), pr, id);
-    if ledger.refused.get(&key).is_some_and(|seen| seen == reason) {
+    let seen = ledger.refused.entry(key).or_default();
+    if seen.iter().any(|r| r == reason) {
         return false;
     }
-    ledger.refused.insert(key, reason.to_string());
+    seen.push(reason.to_string());
     true
 }
 
@@ -167,15 +171,15 @@ impl Transition {
 }
 
 /// One `doctor_grant.<transition>` span: an instant span, its own root,
-/// naming the repo, PR, the granted head and the grant comment. A refusal
-/// carries its reason.
+/// naming the repo, PR, the granted head and the grant comment. `detail` is
+/// the one attribute a transition adds: a refusal's or an expiry's reason.
 fn emit(
     slug: &str,
     pr: u32,
     grant: &Grant,
     cap: &'static str,
     transition: Transition,
-    refusal: Option<&str>,
+    detail: Option<(&str, &str)>,
 ) {
     use crate::telemetry::trace::{SpanRecord, SpanStatus, TraceAttributes, TraceContext};
     if !crate::observability::ops::spans_exported() {
@@ -201,8 +205,8 @@ fn emit(
     .collect();
     attributes.insert("loom.repo".to_string(), slug.to_string());
     attributes.insert("loom.pr_number".to_string(), pr_text);
-    if let Some(reason) = refusal {
-        attributes.insert("loom.doctor_grant.refusal".to_string(), reason.to_string());
+    if let Some((key, value)) = detail {
+        attributes.insert(key.to_string(), value.to_string());
     }
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     crate::observability::ops::emit_span(SpanRecord {
@@ -232,23 +236,23 @@ fn cap_of(markers: &PullMarkers) -> &'static str {
 /// Emit each supersession once. Expiration by head movement needs a
 /// verified listing head; a missing head leaves the transition undecided.
 pub fn observe(slug: &str, pr: u32, markers: &PullMarkers, head: Option<&str>) {
-    let report = |grant: &Grant, transition: Transition| {
+    let report = |grant: &Grant, transition: Transition, expiry: Option<&str>| {
         if claim(slug, pr, grant.id, transition.bit()) {
-            emit(slug, pr, grant, cap_of(markers), transition, None);
+            let detail = expiry.map(|cause| (EXPIRY_KEY, cause));
+            emit(slug, pr, grant, cap_of(markers), transition, detail);
         }
     };
     for grant in &markers.superseded_grants {
-        report(grant, Transition::Expired);
+        report(grant, Transition::Expired, Some("superseded"));
     }
     if let (Some(grant), Some(head)) =
         (&markers.cycle_grant, head.filter(|h| doctor_grant::full_head(h)))
     {
-        let transition = if grant.is_at(Some(head)) {
-            Transition::Issued
+        if grant.is_at(Some(head)) {
+            report(grant, Transition::Issued, None);
         } else {
-            Transition::Expired
-        };
-        report(grant, transition);
+            report(grant, Transition::Expired, Some("head_moved"));
+        }
     }
 }
 
@@ -262,8 +266,12 @@ pub(crate) fn note_consumed(slug: &str, pr: u32, grant: &Grant) {
 /// The draw's reason that the grant standing on `row` admits no Doctor step,
 /// as the gather classified it: `None` when the grant is admitted, or when
 /// the cap no longer stops the PR (an ordinary step consults no grant).
-fn draw_refusal(row: &RestIssue, markers: &PullMarkers) -> Option<String> {
-    let pull = super::gather::pull_from_row(row, markers.clone());
+fn draw_refusal(row: &RestIssue, markers: &PullMarkers, head: Option<&str>) -> Option<String> {
+    // Bound to the head as the draw's own copy is: a consumed cycle can keep
+    // the PR capped at this head.
+    let mut markers = markers.clone();
+    markers.bind_cycle_grant(head);
+    let pull = super::gather::pull_from_row(row, markers);
     pull.grant_refusal(&canonical_labels(&row.labels))
         .filter(|reason| *reason != "cap_lifted")
         .map(str::to_string)
@@ -285,7 +293,7 @@ fn note_refusal(
     let Some(row) = rows.iter().find(|r| r.is_pull_request && r.number == pr) else {
         return;
     };
-    let Some(reason) = draw_refusal(row, markers) else {
+    let Some(reason) = draw_refusal(row, markers, head) else {
         return;
     };
     if !claim_refusal(slug, pr, grant.id, &reason) {
@@ -297,7 +305,8 @@ fn note_refusal(
         grant.id,
         grant.head
     );
-    emit(slug, pr, grant, cap_of(markers), Transition::Refused, Some(&reason));
+    let detail = Some((REFUSAL_KEY, reason.as_str()));
+    emit(slug, pr, grant, cap_of(markers), Transition::Refused, detail);
 }
 
 // ---------------------------------------------------------------------------

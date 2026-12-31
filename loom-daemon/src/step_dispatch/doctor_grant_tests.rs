@@ -4,6 +4,9 @@ use super::*;
 use crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER;
 use crate::work_finder::step_item::TrustedComments;
 
+#[path = "doctor_grant_export_tests.rs"]
+mod export;
+
 const CHANGES: &str = "loom:changes-requested";
 const H1: &str = "1111111111111111111111111111111111111111";
 const H2: &str = "2222222222222222222222222222222222222222";
@@ -1253,7 +1256,13 @@ fn a_standing_grant_the_draw_refuses_is_reported_once_per_grant_and_reason() {
     m.bind_cycle_grant(Some(H1));
     let mut parked = row(21, &[CHANGES, "loom:blocked"]);
     let key = (slug.to_string(), 21, 3);
-    let reported = || ledger().lock().unwrap().refused.get(&key).cloned();
+    let reported = || {
+        let ledger = ledger().lock().unwrap();
+        ledger
+            .refused
+            .get(&key)
+            .and_then(|seen| seen.last().cloned())
+    };
     note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
     note_refusal(slug, 21, &m, Some(H2), &[parked.clone()]);
     note_refusal(slug, 21, &m, Some(H1), &[]);
