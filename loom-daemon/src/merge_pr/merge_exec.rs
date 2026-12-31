@@ -31,6 +31,7 @@
 //! | terminal refusal or verify failure | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC FAIL\n` followed by verbatim failure bytes | `1` |
 //! | head moved (#5579/#5714) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HEAD-MOVED\|<stale>\|<current>\n` followed by verbatim `PR #<N>: <response>` bytes | `3` |
 //! | required status check hold (#12063) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HOLD\n` followed by verbatim hold warning | `5` |
+//! | retry needs fresh merge tree checks (#18111) | `LOOM-MERGE-EXEC HOLD` and the re-run instruction | `5` |
 //! | strict-base update (#17231) | same wire shape as the hold above; the payload is the recovery warning | `5` |
 //! | helper error | prior records, then `LOOM-MERGE-EXEC HELPER-ERROR\|<code>\n` and the diagnostic | helper exit |
 //!
@@ -130,6 +131,8 @@ pub struct Inputs {
     pub precondition_sha: String,
     /// Base ref and commit used by the protected-file gate.
     pub checked_base: Option<(String, String)>,
+    /// A retry requires a fresh pass through the configured merge tree checks.
+    pub tree_checks_declared: bool,
     pub merge_method: String,
     pub max_retries: i64,
     pub initial_delay_secs: i64,
@@ -153,6 +156,7 @@ impl Inputs {
             pr_number: pr_number.into(),
             precondition_sha: precondition_sha.into(),
             checked_base: None,
+            tree_checks_declared: false,
             merge_method: merge_method.into(),
             max_retries: DEFAULT_MAX_RETRIES,
             initial_delay_secs: DEFAULT_INITIAL_DELAY_SECS,
@@ -179,7 +183,7 @@ pub enum Outcome {
         /// `PR #<N>: <response>` (verbatim bytes).
         message: Vec<u8>,
     },
-    /// Exit 5: re-evaluate protected files against the live comparison.
+    /// Exit 5: re-evaluate base-dependent checks against the live comparison.
     ComparisonChanged { warning: Vec<u8> },
     /// Exit 5: forge refused due to a required status check (#12063 slice 2).
     HeldRequiredCheck { warning: Vec<u8> },
@@ -572,6 +576,10 @@ fn merge_and_verify_loop(
             });
         }
 
+        if inputs.tree_checks_declared && kind == response::MergeResponseKind::BaseModified {
+            return Ok(tree_check_retry(inputs));
+        }
+
         // Remaining routes: HTTP 405 await, stale-base retry with backoff, or terminal refusal.
         let route = merge_route::decide(&merge_route::Inputs {
             kind: to_route_kind(kind),
@@ -597,6 +605,9 @@ fn merge_and_verify_loop(
                 if json_is_merged(&recheck_json)? {
                     records.push(rec("SUCCESS", merged));
                     break;
+                }
+                if inputs.tree_checks_declared {
+                    return Ok(tree_check_retry(inputs));
                 }
                 records.push(rec("WARNING", pending));
             }
@@ -641,6 +652,16 @@ fn merge_and_verify_loop(
     }
     records.push(rec("SUCCESS", format!("PR #{} merged successfully", inputs.pr_number)));
     Ok(Outcome::Merged { merged_at })
+}
+
+fn tree_check_retry(inputs: &Inputs) -> Outcome {
+    Outcome::ComparisonChanged {
+        warning: format!(
+            "PR #{}: Re-run merge-pr.sh to check the current merge tree before retrying.",
+            inputs.pr_number
+        )
+        .into_bytes(),
+    }
 }
 
 /// Live host delegating forge I/O to `lib/forge-helpers.sh` so GitHub's #6752

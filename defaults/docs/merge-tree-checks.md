@@ -53,6 +53,16 @@ checkout and issue worktrees are never touched.
 | `--allow-red-tree` | for a **failing** check: warns and records an audit comment, then proceeds (like `--allow-unapproved`). It does not override a gate that cannot run |
 | `--dry-run` | reports the would-block; posts no comment |
 
+With checks configured, the retry loop allows one merge attempt per pass.
+If the forge reports that the base moved and the PR is still unmerged,
+`merge-pr.sh` exits 5. For a merge already in progress (HTTP 405), it
+waits and checks whether the concurrent merge finished. If the PR is still
+unmerged, it exits 5. Re-run `merge-pr.sh` to fetch the current base and run
+the checks before another merge attempt.
+
+The forge request pins the head SHA only. The base can still move between
+the checks and the first merge call without the forge reporting it.
+
 ## What belongs in the gate
 
 Only checks that **must see the merge tree** and **finish in seconds**: prefix

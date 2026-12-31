@@ -50,6 +50,8 @@ fn merge_pr_path() -> PathBuf {
 /// `$3` = scenario dir.
 const RETIRED_DRIVER: &str = r#"
 set -euo pipefail
+# This fixture supplies the forge. Inheriting a live gateway probes the host's gh.
+unset LOOM_GH_GATEWAY_DIR
 fixture="$1"; mp="$2"; D="$3"; OPS="$D/ops.trace"; OUT="$D/out.trace"
 : >"$OPS"; : >"$OUT"
 info() { printf 'info\t%s\n' "$*" >>"$OUT"; }
@@ -271,6 +273,7 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
         precondition_sha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".to_string(),
         merge_method: "squash".to_string(),
         checked_base: None,
+        tree_checks_declared: false,
         max_retries: 3,
         initial_delay_secs: 5,
         await_delay_secs: None,
@@ -606,6 +609,8 @@ fn compare_corpus_in_current_locale() {
 /// binary through the real top-level call shape under `set -euo pipefail`.
 const LIVE_WRAPPER_HARNESS: &str = r#"
 set -euo pipefail
+# This fixture supplies the forge. Inheriting a live gateway probes the host's gh.
+unset LOOM_GH_GATEWAY_DIR
 mp="$1"; helpers="$2"; repo_root="$3"; mode="$4"; bin_override="$5"; path_override="$6"
 
 RED=''; GREEN=''; BLUE=''; YELLOW=''; NC=''
@@ -646,8 +651,12 @@ else
   export LOOM_DAEMON_BIN="$bin_override"
 fi
 export TEST_MODE="$mode"
+sleep() { :; }
 
 source "$helpers"
+PR_JSON='{"base":{"ref":"main"}}'; PR_HEAD_SHA="$MERGE_PRECONDITION_SHA"
+DRY_RUN=false; ALLOW_RED_TREE=false
+source <(sed -n '/^_check_tree_checks() {/,/^_check_tree_checks$/p' "$mp")
 awk '/^_execute_merge_and_verify\(\) \{/ { on=1 }
      on { print }
      on && /^success "PR #\$PR_NUMBER merged successfully"$/ { last=1; next }
@@ -668,11 +677,19 @@ forge_merge_pr() {
   echo merge >> "$REPO_ROOT/writes"
   echo "${LOOM_GH_BOOKED:-}" > "$REPO_ROOT/merge-booked"
   case "${TEST_MODE:-ok}" in
-    ok) return 0 ;;
+    ok|verify_unmerged) return 0 ;;
     head_moved)
       echo "gh: Head branch was modified. (HTTP 409)"
       return 1
       ;;
+    base_modified|in_progress|concurrent_merge)
+      [[ "$(wc -l < "$REPO_ROOT/writes")" -lt 2 ]] || return 0
+      if [[ "$TEST_MODE" == base_modified ]]; then
+        echo "Base branch was modified"
+      else
+        echo "Merge already in progress (HTTP 405)"
+      fi
+      return 1 ;;
     bad_state) echo "Base branch was modified"; return 1 ;;
     req_check)
       echo "Required status check \"ci/unit\" is pending"
@@ -700,6 +717,19 @@ forge_merge_pr() {
 forge_get_pr_nocache() {
   case "${TEST_MODE:-ok}" in
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
+    base_modified|in_progress)
+      if [[ "$(wc -l < "$REPO_ROOT/writes")" -ge 2 ]]; then
+        echo '{"merged":true}'
+      else
+        echo '{"merged":false}'
+      fi ;;
+    concurrent_merge)
+      if [[ -e "$REPO_ROOT/awaited" ]]; then
+        echo '{"merged":true}'
+      else
+        touch "$REPO_ROOT/awaited"
+        echo '{"merged":false}'
+      fi ;;
     bad_state) echo "upstream temporarily unavailable" ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
     strict_behind|strict_update_race|strict_old_helper)
@@ -921,6 +951,89 @@ fn live_wrapper_in_a_champion_merge_step_records_the_merge_on_its_attempt() {
     let (code, stdout, _, held) = run("req_check");
     assert_eq!(code, Some(5), "{stdout}");
     assert!(!held.contains_key("loom.output.merges"), "{held:?}");
+}
+
+const RETRY_DAEMON_PROXY: &str = r#"#!/usr/bin/env bash
+case "$1 $2" in
+  "merge-pr tree-checks") echo checked >> "$REPO_ROOT/checks"; echo LOOM-TREE-CHECKS-CLEAN; exit 0 ;;
+  "merge-pr --help") [[ "$EXECUTOR" != shell && "$EXECUTOR" != no-route ]] || exit 2 ;;
+  "merge-pr merge-route") [[ "$EXECUTOR" != no-route ]] || exit 2 ;;
+  "merge-pr merge-exec")
+    if [[ "$EXECUTOR" == old-merge-exec ]]; then
+      [[ "$3" != --help ]] || { echo "Options: --repo --pr"; exit 0; }
+      for arg do [[ "$arg" != --tree-checks-declared ]] || exit 2; done
+    fi
+    if [[ "$3" != --help ]]; then
+      printf '%s\n' "$@" > "$REPO_ROOT/dispatch"
+      set -- "$@" --delay 0 --await-delay 0 --verify-delay 0
+    fi
+    ;;
+esac
+exec "$REAL_DAEMON" "$@"
+"#;
+
+#[test]
+fn tree_checks_require_a_fresh_pass_before_a_second_merge_write() {
+    for executor in ["current", "shell", "no-route", "old-merge-exec"] {
+        let declared = r#"{"merge":{"treeChecks":["true"]}}"#;
+        let empty = r#"{"merge":{"treeChecks":[]}}"#;
+        for (response, config, exit, writes) in [
+            ("base_modified", declared, 5, 1),
+            ("in_progress", declared, 5, 1),
+            ("concurrent_merge", declared, 0, 1),
+            ("verify_unmerged", declared, 1, 1),
+            ("base_modified", empty, 0, 2),
+            ("in_progress", empty, 0, 2),
+            ("base_modified", "{}", 0, 2),
+            ("in_progress", "{}", 0, 2),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let helpers = write_stub_forge_helpers(root);
+            fs::create_dir(root.join(".loom")).unwrap();
+            fs::write(root.join(".loom/config.json"), config).unwrap();
+            let proxy = root.join("daemon");
+            fs::write(&proxy, RETRY_DAEMON_PROXY).unwrap();
+            fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+            let out = Command::new("bash")
+                .env("REAL_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
+                .env("EXECUTOR", executor)
+                .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+                .arg(merge_pr_path())
+                .arg(helpers)
+                .arg(root)
+                .arg(response)
+                .arg(proxy)
+                .arg("-")
+                .output()
+                .unwrap();
+            let case = format!("{executor}/{response}/{config}: {out:?}");
+            assert_eq!(out.status.code(), Some(exit), "{case}");
+            assert_eq!(
+                fs::read_to_string(root.join("writes")).unwrap(),
+                "merge\n".repeat(writes),
+                "{case}"
+            );
+            assert_eq!(root.join("checks").exists(), config == declared, "{case}");
+            assert_eq!(
+                root.join("dispatch").exists(),
+                executor == "current" || executor == "old-merge-exec",
+                "{case}"
+            );
+            if executor == "current" && config == declared {
+                let args = fs::read_to_string(root.join("dispatch")).unwrap();
+                assert!(args.lines().any(|arg| arg == "--tree-checks-declared"), "{case}");
+            }
+            if exit == 5 {
+                let log = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(log.contains("Re-run merge-pr.sh"), "{case}");
+            }
+        }
+    }
 }
 
 #[test]

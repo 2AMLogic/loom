@@ -32,7 +32,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-merge-pr-tree-checks.XXXXXX")"
 trap 'rm -rf "$WORK" 2>/dev/null || true' EXIT
 
 FUNCS="$WORK/funcs.sh"
-awk '/^_check_tree_checks\(\) \{/ { print; exit }' "$MERGE_PR_SRC" > "$FUNCS"
+awk '/^_check_tree_checks\(\) \{/ { on=1 } on { print } on && /^}/ { exit }' "$MERGE_PR_SRC" > "$FUNCS"
 grep -q '_check_tree_checks()' "$FUNCS" || { echo "FATAL: could not extract _check_tree_checks" >&2; exit 2; }
 # shellcheck disable=SC1090
 source "$FUNCS"
