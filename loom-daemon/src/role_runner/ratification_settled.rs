@@ -58,7 +58,9 @@
 //! marked Complete under that session.
 
 use super::ratification_attempts::{lock, LaneMemory};
-use super::ratification_lane::{builder_sessions, missing_keys, OpenPr, PrSource, Settled};
+use super::ratification_lane::{
+    builder_sessions, missing_keys, FileListError, OpenPr, PrSource, Settled,
+};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::cell::{Cell, RefCell};
@@ -385,12 +387,16 @@ impl PrSource for Remembered<'_> {
         prs
     }
 
-    fn files(&self, at: PrAt<'_>, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+    fn files(
+        &self,
+        at: PrAt<'_>,
+        hold: &ratification::Config,
+    ) -> Result<Vec<ChangedFile>, FileListError> {
         let pr = at.pr;
         if at.head_sha.is_empty() {
             self.read.borrow_mut().insert(pr);
             self.answered.borrow_mut().remove(&pr);
-            return Err("the listed PR has no head SHA".to_owned());
+            return Err("the listed PR has no head SHA".into());
         }
         let now = (self.clock)();
         let at = PrAt {

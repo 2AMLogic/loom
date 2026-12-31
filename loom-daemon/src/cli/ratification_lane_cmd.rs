@@ -578,6 +578,7 @@ fn lane_row(decision: Option<&Decision>, held: &[Held]) -> String {
             "LANE: settled — both keys are marked at this head; the lane dispatches nothing."
                 .to_string()
         }
+        Outcome::Oversized(count) => format!("LANE: oversized — {}", crate::forge_pull_listing::file_limit_message(*count)),
         Outcome::Unreadable(read) => format!(
             "LANE: unknown — the {} could not be read ({}); the lane selects nothing it could \
              not read and reads again on its next tick.",
@@ -888,7 +889,9 @@ fn stamp(m: &crate::role_runner::ratification_lane::MarkerLink) -> String {
 mod tests {
     use super::*;
     use crate::champion_hold::ratification::{ChangedFile, Comment};
-    use crate::role_runner::ratification_lane::{Key, MarkerFormat, MarkerLink, OpenPr};
+    use crate::role_runner::ratification_lane::{
+        FileListError, Key, MarkerFormat, MarkerLink, OpenPr,
+    };
 
     fn link(id: u64, at: &str) -> MarkerLink {
         MarkerLink {
@@ -1398,7 +1401,7 @@ mod tests {
 
     /// A forge with one open PR, PR 7 at [`HEAD`], whose reads the test sets.
     struct Forge {
-        files: Result<Vec<ChangedFile>, String>,
+        files: Result<Vec<ChangedFile>, FileListError>,
         comments: Vec<MarkerComment>,
         /// Why a candidate file's head content could not be read.
         failure: Option<String>,
@@ -1422,7 +1425,7 @@ mod tests {
             &self,
             _at: PrAt<'_>,
             _hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             self.files.clone()
         }
         fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
@@ -1466,6 +1469,7 @@ mod tests {
         }
         report_text(
             &PrRecord {
+                changed_files: Some(1),
                 state: Some("open".into()),
                 base_ref: Some("main".into()),
                 head_sha: HEAD.to_owned(),
@@ -1702,6 +1706,7 @@ mod tests {
     fn the_report_names_a_no_verdict_key_from_the_thread_and_the_ledger() {
         use crate::role_runner::ratification_lane::no_verdict_notice_body;
         let record = PrRecord {
+            changed_files: Some(1),
             state: Some("open".into()),
             base_ref: Some("main".into()),
             head_sha: HEAD.to_owned(),

@@ -6,8 +6,8 @@ use crate::champion_hold::ratification::{self, ChangedFile, Comment};
 use crate::role_runner::ratification_attempts::{lock, LaneMemory, DECISION_REFRESH_HOURS};
 use crate::role_runner::ratification_dispatch::InstructionSource;
 use crate::role_runner::ratification_lane::{
-    run_lane_stats_with, tick_span, CommentSink, Config, Key, KeyPost, LanePass, LaneState, OpenPr,
-    Pin, PrSource, TickOutcome, KEY_DECISION, KEY_DECISION_REASON,
+    run_lane_stats_with, tick_span, CommentSink, Config, FileListError, Key, KeyPost, LanePass,
+    LaneState, OpenPr, Pin, PrSource, TickOutcome, KEY_DECISION, KEY_DECISION_REASON,
 };
 use crate::role_runner::ratification_settled::{
     verdict_until, PrAt, Recall, SettledMemo, COMPLETE_MINUTES, VERDICT_HOURS,
@@ -100,7 +100,7 @@ const UNTOUCHED: &str = "2026-11-28T09:00:00Z";
 #[derive(Default)]
 struct Forge {
     prs: RefCell<Vec<(u64, String, Option<String>)>>,
-    files: RefCell<HashMap<u64, Result<Vec<ChangedFile>, String>>>,
+    files: RefCell<HashMap<u64, Result<Vec<ChangedFile>, FileListError>>>,
     comments: RefCell<HashMap<u64, Result<Vec<Comment>, String>>>,
     file_reads: RefCell<Vec<u64>>,
     comment_reads: RefCell<Vec<u64>>,
@@ -191,7 +191,7 @@ impl PrSource for Forge {
         &self,
         at: PrAt<'_>,
         _hold: &ratification::Config,
-    ) -> Result<Vec<ChangedFile>, String> {
+    ) -> Result<Vec<ChangedFile>, FileListError> {
         self.file_reads.borrow_mut().push(at.pr);
         self.files
             .borrow()

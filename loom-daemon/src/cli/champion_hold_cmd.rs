@@ -390,34 +390,50 @@ fn recency_line(t: &TargetArgs, root: &Path) -> String {
 /// The ratification verb's stdout line; exits 3 on any failed read.
 fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     use crate::champion_hold::ratification::{
-        decide, episode, notice_covers_reviews, scan_complete, Action, ChangedFile, Comment,
-        Config, Episode, Verdict, HOLD_MARKER,
+        decide, episode, notice_covers_reviews, scan_complete, Action, Comment, Config, Episode,
+        Verdict, HOLD_MARKER,
     };
     let repo = t.repo();
     let fail = |what: &str| -> ! { unreadable("ratification", t.pr, what) };
-    let pull = TargetArgs::read_json(repo, &format!("repos/{repo}/pulls/{}", t.pr), root)
-        .unwrap_or_else(|| fail("head"));
+    let path = format!("repos/{repo}/pulls/{}", t.pr);
+    let read_pull = || TargetArgs::read_json(repo, &path, root).unwrap_or_else(|| fail("head"));
+    let pull = read_pull();
     let head = pull
         .pointer("/head/sha")
         .and_then(Value::as_str)
         .unwrap_or_else(|| fail("head"))
         .to_string();
+    let count = crate::forge_pull_listing::changed_file_count(&pull)
+        .unwrap_or_else(|| fail("changed_files"));
+    if count > crate::forge_pull_listing::MAX_CHANGED_FILES {
+        eprintln!("{}", crate::forge_pull_listing::file_limit_message(count));
+        fail("complete file list");
+    }
     let path = format!("repos/{repo}/pulls/{}/files", t.pr);
     let listing = read("champion_hold.ratify_files", repo, &["api", &path, "--paginate"], root);
     let listing = listing.ok_output().unwrap_or_else(|| fail("file list"));
-    let records = parse_records(&listing.stdout).unwrap_or_else(|| fail("file list"));
+    let records = parse_listing(&listing.stdout).unwrap_or_else(|| fail("file list"));
+    let records = records
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<serde_json::Result<Vec<_>>>()
+        .unwrap_or_else(|_| fail("file list"));
+    crate::forge_pull_listing::require_complete_file_list(count, &records)
+        .unwrap_or_else(|_| fail("complete file list"));
+    // The files endpoint is addressed by PR number. Confirm that the counted
+    // list still belongs to the revision whose content we read by SHA.
+    let live = read_pull();
+    if live.pointer("/head/sha") != pull.pointer("/head/sha")
+        || live.pointer("/base/sha") != pull.pointer("/base/sha")
+        || crate::forge_pull_listing::changed_file_count(&live) != Some(count)
+    {
+        fail("file-list revision");
+    }
     let cfg = Config::from_effective(&crate::config_resolver::resolve_effective_config(root));
-    let mut files = Vec::new();
-    for v in records {
-        let name = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-        let mut f = ChangedFile {
-            filename: name("filename").unwrap_or_else(|| fail("file list")),
-            previous_filename: name("previous_filename"),
-            status: name("status").unwrap_or_default(),
-            head_content: None,
-        };
+    let mut files = crate::role_runner::ratification_lane::changed_files(records);
+    for f in &mut files {
         // Contents are read only for files the path rules select.
-        if f.status != "removed" && ratification_candidate(&f, &cfg) {
+        if f.status != "removed" && ratification_candidate(f, &cfg) {
             let path = format!("repos/{repo}/contents/{}?ref={head}", f.filename);
             let out = read(
                 "champion_hold.head_content",
@@ -429,7 +445,6 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
                 .ok_output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         }
-        files.push(f);
     }
     // A candidate whose head content could not be read must fail closed
     // (#13932): exit 3, the documented read-failed path, even when other

@@ -44,6 +44,8 @@ fn every_deferrable_site_maps_a_shed_to_no_answer() {
         r#"case "$3" in
   *'pulls?state=open'*) printf 'HTTP/2.0 200 OK\r\nEtag: W/"p1"\r\n\r\n'
     echo '[{"number":7,"state":"open","user":{"login":"alice"},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"base":{"ref":"main"}}]' ;;
+  *'/pulls/7') printf 'HTTP/2.0 200 OK\r\n\r\n'
+    echo '{"state":"open","changed_files":1,"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"base":{"ref":"main"}}' ;;
   *'/pulls/7/files?'*) printf 'HTTP/2.0 200 OK\r\nEtag: W/"f1"\r\n\r\n'
     echo '[{"filename":"ratification/requests/a.md","status":"added"}]' ;;
   *) exit 64 ;;
@@ -130,6 +132,9 @@ esac"#,
                     || req
                         .affinity_key
                         .is_some_and(|url| url.contains("/comments?"));
+                if req.affinity_key.is_some_and(|url| url.contains("/files?")) {
+                    super::test_routing::set_decision(exhausted().decision);
+                }
                 if shed {
                     exhausted().decision
                 } else {
@@ -155,12 +160,17 @@ esac"#,
         let prs = source.open_prs();
         assert_eq!(prs.len(), 1, "the fixture listing is served");
         step("ratification.pr_comments", source.trusted_comments(7).is_err());
+        super::test_routing::set_decision(RouteDecision::Reader {
+            dir: reader.clone(),
+            app_id: "fixture-reader".into(),
+            placement: Placement::Home,
+        });
         let reread = source.files(prs[0].at("acme/shed"), &hold).unwrap_err();
         let raw_unread = source
             .read_failure(7, "ratification/requests/a.md")
             .is_some_and(|why| why.contains("loom-shed"));
         step("ratification.raw", raw_unread);
-        assert!(reread.contains("loom-shed"), "{reread}");
+        assert!(reread.to_string().contains("loom-shed"), "{reread}");
         let instructions = GhInstructionSource { root: lane.path() };
         step("ratification.pin_commit", instructions.fetch(&pin).is_err());
         step("ratification.repo_private", instructions.repo_is_private("acme/shed").is_none());

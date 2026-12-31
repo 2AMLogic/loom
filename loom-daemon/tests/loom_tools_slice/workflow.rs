@@ -291,6 +291,77 @@ fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() 
 }
 
 #[test]
+fn ratification_file_limit_requires_a_complete_listing_and_warns_judge_before_approval() {
+    use serde_json::json;
+    let f = Forge::new();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let pin = json!({"repo": "acme/role-probe", "path": "key.md", "commit": head});
+    f.set(
+        ".loom/config.json",
+        &json!({
+            "ratificationLane": {"enabled":true, "ee":pin, "market":pin}
+        })
+        .to_string(),
+    );
+    for (reported, listed, rc, reads_files) in [
+        (Some(2999), 2999, 0, true),
+        (Some(3000), 3000, 0, true),
+        (Some(2999), 2998, 3, true),
+        (None, 1, 3, false),
+        (Some(3001), 3000, 3, false),
+    ] {
+        let files: Vec<_> = (0..listed)
+            .map(|i| json!({"filename": format!("raw/{i}.txt"), "status": "added"}))
+            .collect();
+        let mut pull =
+            json!({"head":{"sha":head}, "base":{"repo":{"full_name":"acme/role-probe"}}});
+        if let Some(n) = reported {
+            pull["changed_files"] = json!(n);
+        }
+        f.set(
+            "api-responses",
+            &json!({
+                "pulls/12": pull, "pulls/12/files": files, "issues/12/comments": []
+            })
+            .to_string(),
+        );
+        f.set("calls", "");
+        let out = f.call(DAEMON, RATIFICATION, &[]);
+        assert_eq!(out.status.code(), Some(rc), "reported={reported:?}, listed={listed}: {out:?}");
+        assert_eq!(f.get("calls").contains("/files"), reads_files);
+        if rc == 0 {
+            assert!(String::from_utf8_lossy(&out.stdout).contains("verdict=clear"));
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+    }
+
+    let gate = f.call(
+        DAEMON,
+        &[
+            "forge",
+            "verdict-gate",
+            "12",
+            "--repo",
+            "acme/role-probe",
+            "--sha",
+            head,
+            "--verdict",
+            "approved",
+        ],
+        &[],
+    );
+    assert_eq!(gate.status.code(), Some(3), "{gate:?}");
+    let line = String::from_utf8(gate.stdout).unwrap();
+    assert!(line.starts_with("LOOM-VERDICT-GATE REFUSE"), "{line}");
+    assert!(
+        line.contains("3001") && line.contains("Pack raw records") && line.contains("split the PR"),
+        "{line}"
+    );
+    assert!(!f.get("calls").contains("/files"));
+}
+
+#[test]
 fn ratification_reads_authors_only_for_a_pending_doctor_handoff() {
     use serde_json::json;
     let f = Forge::new();
@@ -315,7 +386,7 @@ fn ratification_reads_authors_only_for_a_pending_doctor_handoff() {
             .collect();
         let responses = json!({
             "pulls/12": {"head": {"sha": head}, "base": {"repo": {"full_name": "acme/role-probe"}},
-                         "user": {"login": "author"}, "commits": commit_count},
+                         "user": {"login": "author"}, "commits": commit_count, "changed_files": 1},
             "pulls/12/files": [{"filename": "spec/workflow.md", "status": "modified"}],
             "contents/spec/workflow.md": if declares { "Ratified only by the operator." } else { "Draft." },
             "issues/12/comments": comments,

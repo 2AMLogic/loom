@@ -297,6 +297,32 @@ pub(crate) fn verdict_gate(
     // leaves the evaluated head on the step's evidence, and a later PR tip
     // can never stand in for it. Telemetry only; no forge call.
     crate::observability::pick_journal::record_review(pr, sha);
+    if kind == VerdictKind::Approved
+        && !crate::gitea_read::on_gitea(&root)
+        && crate::role_runner::ratification_lane::Config::from_effective(
+            &crate::config_resolver::resolve_effective_config(&root),
+        )
+        .enabled
+    {
+        let pull = read_pull(repo, pr, &root);
+        let count = pull
+            .as_ref()
+            .and_then(crate::forge_pull_listing::changed_file_count);
+        let refusal = match count {
+            Some(n) if n > crate::forge_pull_listing::MAX_CHANGED_FILES => {
+                Some(crate::forge_pull_listing::file_limit_message(n))
+            }
+            None => {
+                Some("the PR's changed_files count could not be verified for ratification".into())
+            }
+            _ => None,
+        };
+        if let Some(why) = refusal {
+            let (line, code) = Decision::Refuse(why).render();
+            println!("{line}");
+            std::process::exit(code);
+        }
+    }
     let comments = if repair {
         anyhow::ensure!(kind == VerdictKind::Approved, "only approvals have saved review inputs");
         Some(repair_comments(repo, pr, &root).map_err(anyhow::Error::msg)?)
@@ -967,7 +993,11 @@ fn verify_mutable_pr(
     Ok((live.to_string(), labels))
 }
 
-fn add_labels(endpoint: &str, labels: &[&str], root: &Path) -> crate::cmd_out::CmdOutcome {
+pub(crate) fn add_labels(
+    endpoint: &str,
+    labels: &[&str],
+    root: &Path,
+) -> crate::cmd_out::CmdOutcome {
     let fields: Vec<String> = labels.iter().map(|l| format!("labels[]={l}")).collect();
     let mut args = vec!["api", "-X", "POST", endpoint];
     for field in &fields {
@@ -976,14 +1006,14 @@ fn add_labels(endpoint: &str, labels: &[&str], root: &Path) -> crate::cmd_out::C
     crate::script_helpers::gh_write("verdict.add_labels", &args, root, false)
 }
 
-fn remove_label(endpoint: &str, label: &str, root: &Path) {
+pub(crate) fn remove_label(endpoint: &str, label: &str, root: &Path) -> crate::cmd_out::CmdOutcome {
     let path = format!("{endpoint}/{}", label.replace(':', "%3A"));
-    let _ = crate::script_helpers::gh_write(
+    crate::script_helpers::gh_write(
         "verdict.remove_label",
         &["api", "-X", "DELETE", &path],
         root,
         false,
-    );
+    )
 }
 
 /// Keep the review actionable even when the forge acknowledges a lost write.
@@ -1009,7 +1039,7 @@ fn withdraw_unconfirmed_approval(
             continue;
         }
         if labels.iter().any(|l| l == "loom:pr") {
-            remove_label(&endpoint, "loom:pr", root);
+            let _ = remove_label(&endpoint, "loom:pr", root);
             (_, labels) = verify_mutable_pr(repo, pr, sha, root)?;
         }
         if queued(&labels) && !labels.iter().any(|l| l == "loom:pr") {
@@ -1175,7 +1205,7 @@ fn write_label_transition(
     for attempt in 0..VERIFY_ATTEMPTS {
         for l in remove {
             check()?;
-            remove_label(&base, l, root);
+            let _ = remove_label(&base, l, root);
         }
         if attempt > 0 {
             std::thread::sleep(VERIFY_RETRY_PAUSE);

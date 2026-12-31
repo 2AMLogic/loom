@@ -4,7 +4,7 @@ use super::*;
 use crate::champion_hold::ratification::{ChangedFile, Comment};
 use crate::role_runner::ratification_dispatch::InstructionSource;
 use crate::role_runner::ratification_lane::{
-    keys_marked, run_lane, CommentSink, Config, Key, OpenPr, PrSource,
+    keys_marked, run_lane, CommentSink, Config, FileListError, Key, OpenPr, PrSource,
 };
 use crate::role_runner::ratification_settled::PrAt;
 use serde_json::json;
@@ -43,7 +43,7 @@ impl PrSource for Prs {
         &self,
         _at: PrAt<'_>,
         _hold: &crate::champion_hold::ratification::Config,
-    ) -> Result<Vec<ChangedFile>, String> {
+    ) -> Result<Vec<ChangedFile>, FileListError> {
         Ok(vec![ChangedFile {
             filename: "ratification/requests/a.md".into(),
             previous_filename: None,
@@ -2065,7 +2065,7 @@ fn unreadable_forge_comment_rows_stop_dispatch() {
             &self,
             at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             self.prs.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -2345,7 +2345,7 @@ impl PrSource for Feed {
         &self,
         _at: PrAt<'_>,
         _hold: &crate::champion_hold::ratification::Config,
-    ) -> Result<Vec<ChangedFile>, String> {
+    ) -> Result<Vec<ChangedFile>, FileListError> {
         Ok(vec![ChangedFile {
             filename: "ratification/requests/a.md".into(),
             previous_filename: None,
@@ -2737,7 +2737,7 @@ impl PrSource for Live<'_> {
         &self,
         at: PrAt<'_>,
         hold: &crate::champion_hold::ratification::Config,
-    ) -> Result<Vec<ChangedFile>, String> {
+    ) -> Result<Vec<ChangedFile>, FileListError> {
         self.inner.files(at, hold)
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
@@ -3271,7 +3271,7 @@ impl PrSource for GoesUnreadable {
         &self,
         at: PrAt<'_>,
         hold: &crate::champion_hold::ratification::Config,
-    ) -> Result<Vec<ChangedFile>, String> {
+    ) -> Result<Vec<ChangedFile>, FileListError> {
         self.inner.files(at, hold)
     }
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -4463,7 +4463,7 @@ mod bound {
             &self,
             at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             Prs {
                 author: "alice",
                 listed: 0.into(),
@@ -4690,7 +4690,7 @@ mod bound {
             &self,
             at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             Heads::one().files(at, hold)
         }
         fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
@@ -5247,7 +5247,7 @@ mod bound {
             &self,
             at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             self.heads.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -5881,7 +5881,7 @@ mod bound {
             &self,
             at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             self.inner.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -6225,7 +6225,7 @@ mod bound {
             &self,
             at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             if self.files == Some(at.pr) {
                 Err("HTTP 502".into())
             } else {
@@ -6438,7 +6438,7 @@ mod request {
             &self,
             _at: PrAt<'_>,
             _hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             Ok(self.files.clone())
         }
         fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
@@ -7059,7 +7059,7 @@ mod request {
                 &self,
                 at: PrAt<'_>,
                 cfg: &crate::champion_hold::ratification::Config,
-            ) -> Result<Vec<ChangedFile>, String> {
+            ) -> Result<Vec<ChangedFile>, FileListError> {
                 self.local.files(at, cfg)
             }
             fn trusted_comments(&self, _: u64) -> Result<Vec<Comment>, String> {
@@ -7264,7 +7264,7 @@ mod kept {
             &self,
             _at: PrAt<'_>,
             _hold: &crate::champion_hold::ratification::Config,
-        ) -> Result<Vec<ChangedFile>, String> {
+        ) -> Result<Vec<ChangedFile>, FileListError> {
             Ok(vec![if self.declared {
                 ChangedFile {
                     filename: "ratification/requests/a.md".into(),
