@@ -138,6 +138,8 @@ pub struct Inputs {
     pub expected_head_sha: String,
     /// The PR's `.base.ref`, or the shell's default-branch fallback.
     pub base_ref: String,
+    /// The base commit from the script's first PR read, for queue releases.
+    pub base_sha: String,
     /// `$FORGE_TYPE` (`github` or `gitea`); the gate is GitHub-only.
     pub forge_type: String,
     /// `--dry-run`: report would-be outcomes, write nothing.
@@ -458,6 +460,7 @@ is healthy."
                             repo: &inputs.repo,
                             pr,
                             base_ref: &inputs.base_ref,
+                            base_sha: &inputs.base_sha,
                             release_head: &inputs.head_sha,
                             checked_head: &precondition,
                         };

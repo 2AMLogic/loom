@@ -274,7 +274,8 @@ is recorded while the gate still holds, when **all** of these are proven:
   `loom/merge-authorization`;
 - that context is unreported, and it is the only required context not green;
   no `--allow-*-required` override is in use;
-- the PR head, re-read just before the write, is the head the release accepted.
+- the final PR read confirms the same head, base branch and base commit
+  that the release accepted.
 
 | What happened | Written | Exit | Who acts next |
 |---|---|---|---|

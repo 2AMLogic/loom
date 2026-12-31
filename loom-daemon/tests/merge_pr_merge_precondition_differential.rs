@@ -136,7 +136,7 @@ case "$which" in
            on { print }
            on && /^unset _MP_RC _MP_WRITE_CLAIMED$/ { ok=1; exit }
            END { if (!ok) exit 99 }' "$mp" >> "$D/wrapper.sh"
-      awk '/^_check_expected_head\(\) \{/ || /^_check_required_checks\(\) \{/ || /^_apply_champion_hold_release\(\) \{/ { print }' "$mp" > "$D/retained.sh"
+      awk '/^(_check_expected_head|_check_required_checks|_queue_hold_release|_apply_champion_hold_release)\(\) \{/ { print }' "$mp" > "$D/retained.sh"
       # shellcheck source=/dev/null
       source "$D/retained.sh"
     fi
@@ -806,12 +806,13 @@ fn observe(dir: &Path, out: &Output) -> Observed {
     }
 }
 
-/// A daemon whose `merge-pr --help` does not list the verb: what a host one
+/// A daemon whose `merge-pr --help` lists neither new verb: what a host one
 /// release behind runs. Everything else passes through to the real binary,
 /// which `REAL` names in the environment. Every call is logged.
 const OLD_DAEMON: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$D/dispatch.trace"
-if [[ "$1" == merge-pr && "$2" == --help ]]; then "$REAL" "$@" 2>/dev/null | grep -Ev '^[[:blank:]]*merge-precondition([[:blank:]]|$)'; exit 0; fi
+if [[ "$1" == merge-pr && "$2" == --help ]]; then "$REAL" "$@" 2>/dev/null | grep -Ev '^[[:blank:]]*(merge-precondition|queue-release)([[:blank:]]|$)'; exit 0; fi
+if [[ "$1" == merge-pr && "$2" == queue-release ]]; then exit 2; fi
 exec "$REAL" "$@"
 "#;
 
@@ -935,6 +936,15 @@ fn the_rust_gate_matches_the_frozen_shell_and_the_fallback() {
                 sc.name
             ),
             (_, call) => panic!("{}/fallback: unexpected daemon calls\n{old}\n{call:?}", sc.name),
+        }
+        if sc.pending && sc.exit == 5 {
+            assert!(
+                calls
+                    .next()
+                    .is_some_and(|call| call.starts_with("merge-pr queue-release ")),
+                "{}/fallback: the optional queue release is unavailable on the old daemon\n{old}",
+                sc.name
+            );
         }
         assert!(
             calls.next().is_none(),

@@ -515,6 +515,9 @@ Three things about that step's verdict (#10868):
   emits `session-exec claude-seat`, and the harness runs
   `<daemon> <sub> <verb> --help` — so a floor naming a release that lacks the
   verb fails direction B as soon as a release at or above the floor publishes.
+  A script that can safely fall back when a single verb is absent can declare
+  `# requires-daemon: <sub> <verb> optional` alongside the family floor.
+  The harness still probes the other verbs in that family.
 
 ### The daily proof of `SUPPORTS_INSTALLED`
 

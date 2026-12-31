@@ -16,14 +16,16 @@ use crate::forge_merge_queue::mode::MergeMode;
 use crate::merge_pr::checks_failure::required::{
     self, context_state, Bypassed, Named, State, Status, Verdict,
 };
-use crate::merge_pr::merge_precondition::{fresh_head_sha, Host};
+use crate::merge_pr::kept_set::Pull;
+use crate::merge_pr::merge_precondition::Host;
 use crate::merge_pr::stale_checks::CheckRun;
 
-/// The PR and the two heads a queue release is decided for.
+/// The PR comparison the operator accepted and the head checked for merge.
 pub struct At<'a> {
     pub repo: &'a str,
     pub pr: &'a str,
     pub base_ref: &'a str,
+    pub base_sha: &'a str,
     /// The head `merge-pr release-hold` accepted, which the audit names.
     pub release_head: &'a str,
     /// The head the required-context gate read.
@@ -78,7 +80,7 @@ pub fn decide(
             "a required-context override is in use, and a queue release takes none".to_string(),
         );
     }
-    match host.queue_required_checks(at.repo, at.base_ref) {
+    let queue_required = match host.queue_required_checks(at.repo, at.base_ref) {
         Err(why) => {
             return Decision::Keep(format!(
                 "no merge queue could be proven on `{}`: {why}",
@@ -91,15 +93,35 @@ pub fn decide(
                 at.base_ref
             ))
         }
-        Ok(_) => {}
+        Ok(required) => required,
+    };
+    // The queue preflight reads the rules again. A newly required context
+    // must also be green in the evidence for this head, without overrides.
+    match required::assess(&queue_required, runs, statuses, &[], &[]) {
+        Verdict::Hold { waiting, .. } if waiting.len() == 1 => {}
+        Verdict::Hold { waiting, .. } | Verdict::Refuse { red: waiting, .. } => {
+            return Decision::Keep(format!(
+                "the queue checks on head {} are still outstanding: {}",
+                at.checked_head,
+                required::list(&waiting)
+            ))
+        }
+        _ => return Decision::Keep("the queue checks no longer match the hold".into()),
     }
-    // Last, so it is the read nearest the audit write. An unreadable head is
-    // not an unmoved one.
-    let live = fresh_head_sha(&host.get_pr_nocache(at.repo, at.pr));
-    if live.is_empty() {
-        return Decision::Keep("the PR head could not be re-read".to_string());
+    // Use the same comparison as the kept-set gate. A retarget or an
+    // advancing base can change the diff while the head stays put.
+    let live = host.get_pr_nocache(at.repo, at.pr);
+    let Some(pull) = serde_json::from_str(&live)
+        .ok()
+        .as_ref()
+        .and_then(Pull::from_rest)
+    else {
+        return Decision::Keep("the PR head and base could not be re-read".into());
+    };
+    if pull.base_ref != at.base_ref || pull.base_sha != at.base_sha {
+        return Decision::Keep("the PR base changed while the release was being checked".into());
     }
-    if let Some(moved) = [at.checked_head, live.as_str()]
+    if let Some(moved) = [at.checked_head, pull.head.as_str()]
         .into_iter()
         .find(|h| *h != at.release_head)
     {

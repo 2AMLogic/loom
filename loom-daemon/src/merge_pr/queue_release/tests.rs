@@ -13,6 +13,7 @@ use crate::merge_pr::merge_precondition::{self, Inputs, Outcome, Record};
 use crate::merge_pr::stale_checks::CheckRun;
 
 const HEAD: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+const BASE: &str = "cccc3333dddd4444eeee5555ffff6666aaaa1111";
 const MOVED: &str = "bbbb2222cccc3333dddd4444eeee5555ffff6666";
 const BODY: &str = "**Champion hold released by operator** @alice";
 const AUTHZ: &str = REQUIRED_CHECK_CONTEXT;
@@ -25,6 +26,8 @@ struct FakeHost {
     /// The head each successive PR read answers; the last one repeats. An
     /// empty head is an unreadable read.
     heads: Vec<&'static str>,
+    /// The base on the final PR read, which can change independently of the head.
+    live_base: serde_json::Value,
     reads: Cell<usize>,
     queue_reads: Cell<usize>,
     comment_ok: bool,
@@ -40,6 +43,7 @@ impl FakeHost {
             mode: Ok(MergeMode::Queue),
             queue: Ok(vec![AUTHZ.to_string(), "ci".to_string()]),
             heads: vec![HEAD],
+            live_base: json!({"ref": "main", "sha": BASE}),
             reads: Cell::new(0),
             queue_reads: Cell::new(0),
             comment_ok: true,
@@ -86,7 +90,13 @@ impl Host for FakeHost {
         if head.is_empty() {
             "{}".to_string()
         } else {
-            json!({"head": {"sha": head}}).to_string()
+            json!({
+                "number": 42,
+                "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+                "head": {"sha": head},
+                "base": self.live_base,
+            })
+            .to_string()
         }
     }
     fn required_checks(&self, _: &str, _: &str, _: &str) -> Result<GateInputs, String> {
@@ -127,6 +137,7 @@ fn inputs() -> Inputs {
         head_sha: HEAD.into(),
         expected_head_sha: String::new(),
         base_ref: "main".into(),
+        base_sha: BASE.into(),
         forge_type: "github".into(),
         dry_run: false,
         allow_red_required: Vec::new(),
@@ -248,6 +259,10 @@ fn a_queue_repository_without_positive_evidence_keeps_the_hold() {
         ("bad mode", case(&|h| h.mode = Err("bad mode".into()))),
         ("no merge queue could be proven", case(&|h| h.queue = Err("HTTP 403".into()))),
         ("do not require", case(&|h| h.queue = Ok(vec!["ci".into()]))),
+        ("base changed", case(&|h| h.live_base["ref"] = json!("release"))),
+        ("base changed", case(&|h| h.live_base["sha"] = json!(MOVED))),
+        ("could not be re-read", case(&|h| h.live_base = json!({"sha": BASE}))),
+        ("could not be re-read", case(&|h| h.live_base = json!({"ref": "main"}))),
         ("head moved", case(&|h| h.heads = vec![MOVED])),
         ("head moved", case(&|h| h.heads = vec![HEAD, MOVED])),
         ("could not be re-read", case(&|h| h.heads = vec![HEAD, ""])),
@@ -260,6 +275,28 @@ fn a_queue_repository_without_positive_evidence_keeps_the_hold() {
         assert!(text.contains(why), "{why}: {text}");
         assert!(!records.iter().any(Record::is_write_claim), "{why}");
     }
+}
+
+#[test]
+fn later_queue_rules_must_also_be_satisfied_on_the_checked_head() {
+    let mut host = FakeHost::new();
+    host.queue = Ok(vec![AUTHZ.into(), "ci".into(), "lint".into()]);
+    for runs in [
+        vec![("ci", Some("success"))],
+        vec![("ci", Some("success")), ("lint", None)],
+        vec![("ci", Some("success")), ("lint", Some("failure"))],
+    ] {
+        // The first rules read only required ci and authorization.
+        host.gate = Ok(gate(&[AUTHZ, "ci"], &runs, &[]));
+        let (outcome, records) = drive(&inputs(), &host);
+        assert_eq!(outcome, Outcome::Hold);
+        assert!(said(&records).contains("`lint`"));
+        assert!(host.writes.borrow().is_empty());
+    }
+    host.gate = Ok(gate(&[AUTHZ, "ci"], &[("ci", Some("success"))], &[("lint", "success")]));
+    let (outcome, _) = drive(&inputs(), &host);
+    assert_eq!(outcome, Outcome::Hold);
+    assert_eq!(*host.writes.borrow(), [comment(), LABEL.to_string()]);
 }
 
 #[test]
@@ -298,6 +335,7 @@ fn the_live_decision_matches_the_native_one() {
         repo: "owner/repo",
         pr: "42",
         base_ref: "main",
+        base_sha: BASE,
         release_head: HEAD,
         checked_head: HEAD,
     };

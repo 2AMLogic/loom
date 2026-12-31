@@ -184,6 +184,10 @@ pub(crate) struct MergePreconditionArgs {
     #[arg(long, value_name = "REF", default_value = "main")]
     base_ref: String,
 
+    /// The base commit the script read before deciding a queue release.
+    #[arg(long, value_name = "SHA", default_value = "")]
+    base_sha: String,
+
     /// Detected forge type (`github` or `gitea`); the gate is GitHub-only.
     #[arg(long, value_name = "TYPE", default_value = "github")]
     forge_type: String,
@@ -261,6 +265,7 @@ impl MergePreconditionArgs {
             head_sha: self.head_sha,
             expected_head_sha: self.expected_head_sha,
             base_ref: self.base_ref,
+            base_sha: self.base_sha,
             forge_type: self.forge_type.clone(),
             dry_run: self.dry_run,
             allow_red_required: self.allow_red_required,

@@ -340,9 +340,8 @@ assert_contains "$bare" "merge-pr.sh 9 --release-hold" "bare refusal on the hold
 # asks for the operator's release first. Below, the SHIPPED merge-pr.sh and the
 # REAL daemon run against a fake forge, through both entry paths: the native
 # `merge-precondition` gate and the retained shell steps. Writes are asserted
-# in order, and nothing merges, enqueues or posts a status. The queue half is
-# forge_merge_queue/lifecycle_tests.rs; Champion's is
-# test-critical-file-hold-tick.sh.
+# in order, and nothing merges, enqueues or posts a status. The next Champion
+# pass uses the same forge, including the operator's actual audit comment.
 # shellcheck source=lib/write-scope-fixture.sh
 source "$TEST_DIR/lib/write-scope-fixture.sh"
 REAL="$LOOM_DAEMON_BIN"
@@ -375,26 +374,38 @@ for ((i = 0; i < ${#args[@]}; i++)); do
         --method | -X) METHOD="${args[i + 1]}" ;;
         -f | -F | --field | --raw-field) v="${args[i + 1]}"; [[ "$v" != body=* ]] || BODY="${v#body=}" ;;
         --input) BODY="$(jq -r '.body // empty' "${args[i + 1]}")" ;;
-        repos/* | user | /repos/*) PATHARG="${args[i]#/}" ;;
+        repos/* | user | graphql | /repos/*) PATHARG="${args[i]#/}" ;;
     esac
 done
 labels() { jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$S/labels"; }
 pr_doc() {
-    local head; head="$(cat "$S/head")"
+    local head base=main; head="$(cat "$S/head")"
+    # Retarget after the initial read without touching the head.
+    if [ -e "$S/retarget" ]; then
+        [ ! -e "$S/initial_read" ] || base=release
+        touch "$S/initial_read"
+    fi
     # `$S/head.after` moves the head once it has been read `$S/head.reads` times.
     if [ -e "$S/head.after" ]; then
         n="$(cat "$S/head.count" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$S/head.count"
         [ "$n" -lt "$(cat "$S/head.reads")" ] || head="$(cat "$S/head.after")"
     fi
-    jq -n --arg h "$head" --arg b "$FAKE_BASE" --argjson l "$(labels)" --arg r "$FAKE_NWO" \
+    jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg ref "$base" --argjson l "$(labels)" --arg r "$FAKE_NWO" \
+        --slurpfile comments "$S/comments.json" \
         '{number: 7, state: "open", merged: false, title: "t", body: "Closes #1", labels: $l,
           head: {sha: $h, ref: "feature/issue-1", repo: {full_name: $r}},
-          base: {ref: "main", sha: $b, repo: {full_name: $r}},
+          base: {ref: $ref, sha: $b, repo: {full_name: $r}},
           user: {login: "dev", type: "User"}, changed_files: 1, mergeable: true,
-          mergeable_state: "blocked", draft: false, comments: 0, auto_merge: null}'
+          mergeable_state: "blocked", draft: false, comments: ($comments[0] | length), auto_merge: null}'
 }
 case "$1 ${2:-}" in
+    "--version ") echo "gh version 2.60.0"; exit 0 ;;
     "repo view") emit "{\"nameWithOwner\":\"$FAKE_NWO\"}"; exit 0 ;;
+    "pr list") emit '[]'; exit 0 ;;
+    "pr view")
+        emit "$(jq -n --arg h "$(cat "$S/head")" --argjson l "$(labels)" --slurpfile c "$S/comments.json" \
+            '{headRefOid: $h, labels: $l, comments: ($c[0] | map({author: .user, body}))}')"
+        exit 0 ;;
     "issue edit" | "pr edit")
         label=""
         for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" != --remove-label ] || label="${args[i + 1]}"; done
@@ -408,17 +419,36 @@ case "$1 ${2:-}" in
     "pr merge") echo "MERGE $*" >>"$S/writes"; exit 1 ;;
 esac
 R="repos/$FAKE_NWO"
+PATHARG="${PATHARG//repos\/\{owner\}\/\{repo\}/$R}"
 case "$PATHARG" in
     user) emit '{"login":"alice","type":"User"}' ;;
-    "$R") emit '{"owner":{"type":"Organization","login":"loom-test-owner"},"default_branch":"main","archived":false,"allow_squash_merge":true,"full_name":"loom-test-owner/loom-test-repo"}' ;;
+    "$R") emit '{"owner":{"type":"Organization","login":"loom-test-owner"},"default_branch":"main","archived":false,"allow_squash_merge":true,"full_name":"loom-test-owner/loom-test-repo","permissions":{"push":true}}' ;;
     "$R"/pulls/7) emit "$(pr_doc)" ;;
+    "$R"/issues/7/labels*) emit "$(labels)" ;;
+    "$R"/pulls/7/files*) emit '[{"filename":"defaults/credentials.md","status":"modified","patch":"+allow additional access"}]' ;;
+    graphql)
+        case "$*" in
+            *branchProtectionRule*) emit '{"data":{"repository":{"ref":{"branchProtectionRule":null}}}}' ;;
+            *enqueuePullRequest*)
+                [[ "$*" == *"expectedHeadOid=$(cat "$S/head")"* ]] || exit 1
+                echo "ENQUEUE $(cat "$S/head")" >>"$S/writes"
+                emit '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"state":"QUEUED","position":1}}}}' ;;
+            *mergeQueueEntry*)
+                emit "$(jq -n --arg h "$(cat "$S/head")" \
+                    '{data:{repository:{pullRequest:{id:"PR_7",state:"OPEN",headRefOid:$h,mergeQueueEntry:null}}}}')" ;;
+            *) echo "UNKNOWN $*" >>"$S/unknown"; exit 1 ;;
+        esac ;;
     "$R"/issues/7/comments*)
         # A request with a body is a post; anything else is the listing.
         if [ "$METHOD" = POST ] || [ -n "$BODY" ]; then
             [ ! -e "$S/comment_fails" ] || { echo "HTTP 502" >&2; exit 1; }
             echo "COMMENT $(grep -o 'champion:hold-released-by-operator head=[0-9a-f]*' <<<"$BODY" || echo other)" >>"$S/writes"
-            printf '%s' "$BODY" >"$S/posted"
-            emit '{"id":99,"html_url":"https://example.invalid/c"}'
+            jq --arg body "$BODY" --arg login "${FAKE_ACTOR:-alice}" \
+                '. + [{id: (length + 1), created_at: "2026-12-02T00:02:00Z", body: $body,
+                    author_association: "OWNER", user: {login: $login, type: (if $login == "alice" then "User" else "Bot" end)},
+                    html_url: "https://example.invalid/c"}]' "$S/comments.json" >"$S/c.tmp" || exit 1
+            mv "$S/c.tmp" "$S/comments.json"
+            emit "$(jq 'last' "$S/comments.json")"
         else
             emit "$(cat "$S/comments.json")"
         fi ;;
@@ -442,10 +472,52 @@ chmod +x "$T/bin/gh"
 # then takes its retained shell steps, which ask `merge-pr queue-release`.
 cat >"$T/bin/daemon-retained" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >>"\$FAKE_STATE/daemon.argv"
 if [ "\$1 \$2" = "merge-pr --help" ]; then "$REAL" "\$@" | grep -v '^ *merge-precondition'; exit 0; fi
 exec "$REAL" "\$@"
 EOF
 chmod +x "$T/bin/daemon-retained"
+
+# Use the real queue handoff with a local status broker. Its dry-run probe
+# precedes the write, so log only the actual status and its target.
+cat >"$T/bin/status-writer" <<'EOF'
+#!/usr/bin/env bash
+case " $* " in *" --dry-run "*) exit 0 ;; esac
+printf 'STATUS %s\n' "$*" >>"$FAKE_STATE/writes"
+EOF
+chmod +x "$T/bin/status-writer"
+jq -n --arg writer "$T/bin/status-writer" '{forge: {mergeQueue: {statusCommand: [$writer]}}}' >"$T/repo/.loom/config.json"
+ln -s "$REAL" "$T/bin/loom-daemon"
+ln -s "$HELPERS_DIR" "$T/repo/.loom/scripts"
+
+# Run the same prompt blocks as the standalone critical-file tick and Step 3
+# suites, with the remaining criteria satisfied. Carry the pin in their
+# handoff line into the separate Step 3 shell.
+PROMPTS="$HELPERS_DIR/../.claude/commands/loom"
+[[ -d "$PROMPTS" ]] || PROMPTS="$HELPERS_DIR/../../.claude/commands/loom"
+awk '/^```bash$/{f=1;next} /^```$/{f=0} f' "$PROMPTS/champion-critical-file-hold.md" |
+    sed 's/^PR_NUMBER=<number>$/PR_NUMBER=7/' >"$T/tick.sh"
+awk '/^```bash$/{buf="";f=1;next} /^```$/{if(f&&buf~/merge-queue step/){printf "%s",buf;exit} f=0} f{buf=buf $0 "\n"}' \
+    "$PROMPTS/champion-pr-merge.md" >"$T/step3.sh"
+
+champion_pass() {
+    local tick step released
+    local -a env_args=(HOME="$T/home" PATH="$T/bin:/usr/local/bin:/usr/bin:/bin"
+        FAKE_STATE="$T/s" FAKE_NWO="$NWO" FAKE_BASE="$BASE" FAKE_ACTOR='loom-fleet-dispatch[bot]'
+        LOOM_DAEMON_SELF_BIN="$REAL" LOOM_DAEMON_BIN="$REAL" LOOM_GH_BIN="$T/bin/gh"
+        LOOM_WRITE_SCOPE_CACHE_DIR="$LOOM_WRITE_SCOPE_CACHE_DIR" LOOM_INSTALLATION_SNAPSHOT=0
+        LOOM_MERGE_MODE=queue CRITICAL_FILES_RESULT=FAIL)
+    tick="$(cd "$T/repo" && env -i "${env_args[@]}" bash "$T/tick.sh" 2>&1)"
+    assert_contains "$tick" "CF-RELEASED-HANDOFF pr=7 head=$H" "$path: Champion respects the released head"
+    released="$(sed -n 's/^CF-RELEASED-HANDOFF pr=7 head=\([0-9a-f]*\):.*/\1/p' <<<"$tick")"
+    step="$(cd "$T/repo" && env -i "${env_args[@]}" CF_HANDOFF=1 CF_HANDOFF_SHA="$released" \
+        EXPECTED_HEAD="$released" bash "$T/step3.sh" 7 2>&1)"
+    assert_contains "$step" "LOOM-MERGE-QUEUE-HANDED-OFF pr=7 head=$H" "$path: Step 3 hands off the released SHA"
+    assert_grep "^STATUS .*--sha $H --context loom/merge-authorization --state success " "$T/s/writes" "$path: authorizes the released SHA"
+    assert_grep "^ENQUEUE $H$" "$T/s/writes" "$path: enqueues the released SHA"
+    assert_grep "loom:merge-decision head=$H kept-set=operator-release" "$T/s/comments.json" "$path: the queue accepts the operator's posted release"
+    assert_no_grep "^MERGE " "$T/s/writes" "$path: no direct merge"
+}
 
 # check_run <name> <conclusion | ""> -> one check-run row ("" = still running).
 check_run() {
@@ -478,7 +550,7 @@ queue_run() {
     RC=0
     OUT="$(cd "$T/repo" && env -i HOME="$T/home" PATH="$T/bin:/usr/local/bin:/usr/bin:/bin" \
         FAKE_STATE="$T/s" FAKE_NWO="$NWO" FAKE_BASE="$BASE" \
-        LOOM_DAEMON_BIN="$bin" LOOM_DAEMON_SELF_BIN="$REAL" LOOM_GH_BIN="$LOOM_GH_BIN" \
+        LOOM_DAEMON_BIN="$bin" LOOM_DAEMON_SELF_BIN="$bin" LOOM_GH_BIN="$LOOM_GH_BIN" \
         LOOM_WRITE_SCOPE_CACHE_DIR="$LOOM_WRITE_SCOPE_CACHE_DIR" LOOM_INSTALLATION_SNAPSHOT=0 \
         LOOM_MERGE_MODE="$(cat "$T/s/mode")" \
         bash "$MERGE_PR_SRC" 7 --release-hold "$@" 2>&1)" || RC=$?
@@ -495,6 +567,14 @@ for path in native retained; do
     assert_eq "$RECORDED" "$WRITES" "$path: audit comment, THEN the label; no merge, enqueue or status"
     assert_contains "$OUT" "Released Champion hold on PR #7 as @alice" "$path: says the release was recorded"
     assert_contains "$OUT" "Champion hands PR #7 to the merge queue" "$path: says who acts next"
+    if [[ "$path" == retained ]]; then
+        assert_grep '^merge-pr queue-release ' "$T/s/daemon.argv" "retained: calls the queue-release decision"
+        assert_no_grep '^merge-pr merge-precondition ' "$T/s/daemon.argv" "retained: skips the native gate"
+    fi
+    assert_eq absent "$(label)" "$path: the release removed the hold"
+    assert_eq alice "$(jq -r 'last.user.login' "$T/s/comments.json")" "$path: the forge recorded the operator as author"
+    assert_eq User "$(jq -r 'last.user.type' "$T/s/comments.json")" "$path: the author is a human operator"
+    champion_pass
 
     queue_reset; queue_run "$path" --dry-run
     assert_eq 0 "$RC" "$path: --dry-run exits 0"
@@ -505,7 +585,7 @@ for path in native retained; do
     assert_eq "" "$WRITES" "$path: direct mode writes nothing"
     assert_contains "$OUT" "was NOT released" "$path: direct mode says the hold stands"
 
-    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved"; do
+    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved" "retargeted"; do
         queue_reset; want=5
         case "$case" in
             extra-pending) echo "{\"total_count\":1,\"check_runs\":[$(check_run ci "")]}" >"$T/s/checks.json" ;;
@@ -517,6 +597,7 @@ for path in native retained; do
             no-queue-rule) jq 'map(select(.type != "merge_queue"))' "$T/s/rules.json" >"$T/s/r" && mv "$T/s/r" "$T/s/rules.json" ;;
             # The head moves after the script's first read, before the audit write.
             head-moved) echo 1 >"$T/s/head.reads"; echo "$MOVED" >"$T/s/head.after" ;;
+            retargeted) touch "$T/s/retarget" ;;
         esac
         queue_run "$path"
         assert_eq "$want" "$RC" "$path: $case -> exit $want"

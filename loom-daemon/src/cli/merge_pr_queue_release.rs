@@ -42,6 +42,9 @@ pub(crate) struct QueueReleaseArgs {
     /// The branch the merge lands on.
     #[arg(long, value_name = "REF", default_value = "main")]
     base_ref: String,
+    /// The base commit from the same PR read as the release head.
+    #[arg(long, value_name = "SHA")]
+    base_sha: String,
     /// Path to `lib/forge-helpers.sh`, for the head re-read.
     #[arg(long, value_name = "PATH")]
     forge_helpers: PathBuf,
@@ -67,6 +70,7 @@ impl QueueReleaseArgs {
             repo: &self.repo,
             pr: &self.pr,
             base_ref: &self.base_ref,
+            base_sha: &self.base_sha,
             release_head: &self.head_sha,
             checked_head: &self.checked_head_sha,
         };

@@ -135,6 +135,7 @@ fn base_inputs() -> Inputs {
         head_sha: HEAD.to_string(),
         expected_head_sha: String::new(),
         base_ref: "main".to_string(),
+        base_sha: String::new(),
         forge_type: "github".to_string(),
         dry_run: false,
         allow_red_required: Vec::new(),
