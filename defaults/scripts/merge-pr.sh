@@ -87,6 +87,7 @@
 #                          for Champion's queue handoff (exit 5), including when
 #                          all required checks are green. Only an unreported
 #                          loom/merge-authorization may still be outstanding.
+#                          App-bound checks require a green run from that App.
 #                          Also refuses (exit 1, #16144) when the newest
 #                          successful REQUIRED check at the head completed
 #                          before the base branch's tip commit: a held PR's
@@ -989,7 +990,7 @@ _mp_daemon_roll_hint() { local sub="${1:-}" bin="${2:-}" verb="${3:-}" min="" ha
 #
 # requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), review-signal-guards — the capability probe again: a daemon lacking the verb, or a run that ends without its terminator, runs the same three retained functions, each through its own verb and its own floor, so the verb raises none (#8191 orchestrator slice), queue-release — an older binary leaves the --release-hold exit-5 hold as it was (#18107), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
 # requires-daemon: merge-pr-refs >= 0.19.170   closing-reference analysis (#8191, landed in #8199)
-# requires-daemon: merge-pr queue-release optional   #18107: a daemon without this verb leaves the exit-5 hold in place.
+# requires-daemon: merge-pr queue-release optional   #18107: older daemons must prove direct mode to continue.
 # requires-daemon: forge optional   --merge-method validation (#8845); command -v probes first, and any non-0/1 exit (older daemon lacking the subcommand, or a Gitea decline) falls back to the unvalidated request with a warning
 # The `merge-pr >=` floor above covers the whole subcommand group, including
 # #8191's post-merge porcelain lookups (`merge-pr worktree-primary` /
@@ -1143,12 +1144,25 @@ _check_tree_checks
 # FAIL-OPEN on a daemon predating the verb when --allow-missing-required is unused (warns; branch
 # protection stays the guard, no requires-daemon floor raise), and FAIL-CLOSED when --allow-missing-required
 # IS passed to an older daemon that rejects the flag (never skip the gate + audit comment).
-# Queue mode records an eligible release for Champion. A daemon predating
-# queue-release continues through its ordinary required-context gate (#14101).
+# A legacy precondition can release and merge on green checks. Only let it
+# handle a pending release when that same daemon proves direct mode (#18107).
+_require_direct_release_mode() {
+  local mode
+  if mode="$(cd "$REPO_ROOT" && "$1" forge merge-queue mode 2>/dev/null)" &&
+     [[ "$mode" == "merge-queue: mode=direct source="* ]]; then
+    return 0
+  fi
+  warning "Merge held: --release-hold requires a daemon with merge-pr queue-release unless direct mode is confirmed. Update loom-daemon and retry. No audit comment or label change was made. Exiting 5." >&2
+  exit 5
+}
+# Queue mode records an eligible release for Champion.
 _queue_hold_release() {
   local bin="${LOOM_DAEMON_BIN:-loom-daemon}" out help rc=0 a f=()
   help="$("$bin" merge-pr --help)" || error "Could not check the daemon's queue-release capability."
-  grep -Eq '^[[:blank:]]+queue-release([[:blank:]]|$)' <<<"$help" || return 0
+  if ! grep -Eq '^[[:blank:]]+queue-release([[:blank:]]|$)' <<<"$help"; then
+    _require_direct_release_mode "$bin"
+    return 0
+  fi
   for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done
   for a in ${ALLOW_MISSING_REQUIRED[@]+"${ALLOW_MISSING_REQUIRED[@]}"}; do f+=(--allow-missing-required "$a"); done
   out="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr queue-release --repo "$REPO_NWO" --pr "$PR_NUMBER" --head-sha "$PR_HEAD_SHA" \
@@ -1705,6 +1719,8 @@ _run_merge_precondition() {
     # Only the queue-release-aware gate accepts the initial base commit.
     if grep -Eq '^[[:blank:]]+queue-release([[:blank:]]|$)' <<<"$help"; then
       base+=(--base-sha="$(jq -r '.base.sha // empty' <<<"$PR_JSON")")
+    elif [[ "$FORGE_TYPE" == "github" ]]; then
+      _require_direct_release_mode "$bin"
     fi
     out="$(printf '%s' "$_HOLD_RELEASE_COMMENT" | "$bin" "${base[@]}" --release-hold-pending --release-operator="$_HOLD_RELEASE_OP")" || rc=$?
   else

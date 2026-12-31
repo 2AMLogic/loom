@@ -6,8 +6,8 @@
 #![allow(clippy::unwrap_used)]
 
 use super::{
-    branch_protection_contexts, budget, fetch_check_runs, fetch_required, fetch_required_with,
-    ruleset_read_retryable,
+    branch_protection_contexts, branch_protection_sources, budget, fetch_check_runs,
+    fetch_required, fetch_required_with, ruleset_read_retryable, Source,
 };
 use crate::forge_wait_checks::reads::GhReads;
 use std::os::unix::fs::PermissionsExt;
@@ -383,6 +383,27 @@ fn a_refused_graphql_classic_read_falls_back_to_the_rest_branch_summary() {
     let (required, notices) = fetch_required(f.gh(), "o/r", "main", Some(f.store())).unwrap();
     assert_eq!(required, ["Rust (ubuntu-latest)", "Docs", "Package"]);
     assert!(notices.is_empty(), "{notices:?}");
+}
+
+#[test]
+fn a_rest_summary_must_prove_each_classic_publisher_for_queue_release() {
+    let summary = serde_json::json!({
+        "protected": true,
+        "protection": {"required_status_checks": {
+            "contexts": ["ci", "lint"],
+            "checks": [{"context": "ci", "app_id": 42}, {"context": "lint", "app_id": null}]
+        }}
+    });
+    assert_eq!(
+        branch_protection_sources(&summary.to_string()).unwrap(),
+        [("ci".into(), Source::App(42)), ("lint".into(), Source::Any)]
+    );
+    let mut incomplete = summary.clone();
+    incomplete["protection"]["required_status_checks"]["checks"] = serde_json::json!([]);
+    assert!(branch_protection_sources(&incomplete.to_string()).is_err());
+    let mut unknown = summary;
+    unknown["protection"]["required_status_checks"]["checks"][0]["app_id"] = serde_json::json!(0);
+    assert!(branch_protection_sources(&unknown.to_string()).is_err());
 }
 
 #[test]

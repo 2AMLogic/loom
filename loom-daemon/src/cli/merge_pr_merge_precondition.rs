@@ -146,6 +146,10 @@ impl Host for SystemHost {
         })
     }
 
+    fn blocker_open(&self, repo: &str, blocker: &crate::park_record::BlockerRef) -> bool {
+        crate::merge_pr::kept_set::forge::blocker_open(&self.repo_root, repo, blocker)
+    }
+
     fn repin(&self, ref_name: &str, sha: &str) {
         let _ = Command::new("git")
             .arg("-C")

@@ -113,6 +113,9 @@ impl Host for FakeHost {
         Ok(MergeMode::Direct)
     }
 
+    fn blocker_open(&self, _: &str, _: &crate::park_record::BlockerRef) -> bool {
+        true
+    }
     fn queue_required_checks(
         &self,
         _repo: &str,

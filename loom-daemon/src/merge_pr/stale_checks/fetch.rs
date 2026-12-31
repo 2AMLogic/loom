@@ -24,10 +24,12 @@
 
 use super::CheckRun;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 
 use crate::forge_call_stats::ForgeOp;
 use crate::forge_wait_checks::reads::{GhReads, ReadError};
 use crate::gh_invocation::gh_bin;
+use crate::merge_group_ci::eligibility::Source;
 use std::path::{Path, PathBuf};
 
 mod budget;
@@ -274,7 +276,7 @@ pub(crate) fn ruleset_contexts(body: &str) -> Result<Vec<String>, String> {
 const BRANCH_OP: ForgeOp =
     ForgeOp::uninventoried("branch protection summary read by the freshness guard");
 
-/// Classic branch protection's required contexts from the REST branch summary
+/// Classic branch protection's REST branch summary
 /// (`GET /repos/{nwo}/branches/{branch}`, #11855), the fallback for a refused
 /// GraphQL `branchProtectionRule` read. Conditional like the rulesets read.
 fn classic_from_branch(
@@ -282,46 +284,49 @@ fn classic_from_branch(
     nwo: &str,
     base_ref: &str,
     store: Option<&Path>,
-) -> Result<Vec<String>, String> {
+) -> Result<String, String> {
     let url = format!("repos/{nwo}/branches/{base_ref}");
-    let body = conditional(gh, nwo, store, |r| r.read(&url, BRANCH_OP))?;
-    branch_protection_contexts(&body)
+    conditional(gh, nwo, store, |r| r.read(&url, BRANCH_OP))
 }
 
-/// The contexts a `branches/{ref}` answer's `protection` summary requires
-/// (`contexts` plus `checks[].context`, de-duplicated). An unprotected branch
-/// requires none. A protected branch whose answer carries no `protection`
+/// An unprotected branch requires none. A protected branch whose answer carries no `protection`
 /// object, or a `protection` with no `required_status_checks` object (GitHub
 /// always sends one, `enforcement_level: "off"` when unused), is an `Err`:
 /// the summary was withheld, not empty, and the caller fails closed on it.
-pub(crate) fn branch_protection_contexts(body: &str) -> Result<Vec<String>, String> {
-    let v: serde_json::Value = serde_json::from_str(body.trim())
+fn branch_protection_checks(body: &str) -> Result<Option<Value>, String> {
+    let mut v: Value = serde_json::from_str(body.trim())
         .map_err(|e| format!("branch response was not JSON: {e}"))?;
     let protected = v
         .get("protected")
         .and_then(serde_json::Value::as_bool)
         .ok_or("branch response has no `protected` flag")?;
-    let Some(protection) = v.get("protection").filter(|p| p.is_object()) else {
+    let Some(protection) = v.get_mut("protection").filter(|p| p.is_object()) else {
         return if protected {
             Err("branch is protected but its `protection` summary was withheld".into())
         } else {
-            Ok(Vec::new())
+            Ok(None)
         };
     };
-    let checks = Some(
-        protection
-            .get("required_status_checks")
-            .filter(|c| c.is_object())
-            .ok_or("branch protection summary has no `required_status_checks`")?,
-    );
+    protection
+        .get_mut("required_status_checks")
+        .filter(|c| c.is_object())
+        .map(|c| Some(c.take()))
+        .ok_or_else(|| "branch protection summary has no `required_status_checks`".into())
+}
+
+/// The union of `contexts` and `checks[].context`, de-duplicated.
+pub(crate) fn branch_protection_contexts(body: &str) -> Result<Vec<String>, String> {
+    let Some(checks) = branch_protection_checks(body)? else {
+        return Ok(Vec::new());
+    };
     let named = checks
-        .and_then(|c| c.get("contexts"))
+        .get("contexts")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str);
     let by_app = checks
-        .and_then(|c| c.get("checks"))
+        .get("checks")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
@@ -333,6 +338,48 @@ pub(crate) fn branch_protection_contexts(body: &str) -> Result<Vec<String>, Stri
         }
     }
     Ok(out)
+}
+
+fn classic_source(id: Option<&Value>) -> Result<Source, String> {
+    match id {
+        Some(Value::Null) => Ok(Source::Any),
+        _ => id
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .map(Source::App)
+            .ok_or_else(|| "a classic required check has an unreadable App binding".into()),
+    }
+}
+
+/// The legacy contexts list alone cannot prove a publisher. Require a
+/// matching checks entry for each name, including explicit null for any App.
+fn branch_protection_sources(body: &str) -> Result<Vec<(String, Source)>, String> {
+    let Some(summary) = branch_protection_checks(body)? else {
+        return Ok(Vec::new());
+    };
+    let checks = summary["checks"]
+        .as_array()
+        .ok_or("classic required checks were withheld")?;
+    let mut sources = Vec::new();
+    for entry in checks {
+        let name = entry["context"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("a classic required check has no context")?;
+        sources.push((name.to_owned(), classic_source(entry.get("app_id"))?));
+    }
+    let contexts = summary["contexts"]
+        .as_array()
+        .ok_or("classic required contexts were withheld")?;
+    for name in contexts {
+        if !sources
+            .iter()
+            .any(|(ctx, _)| Some(ctx.as_str()) == name.as_str())
+        {
+            return Err("a classic required context has no readable publisher binding".into());
+        }
+    }
+    Ok(sources)
 }
 
 /// Required status check contexts, unioned across rulesets and classic branch
@@ -414,7 +461,9 @@ fn fetch_required_with(
         // integration"). The REST branch summary answers the same question
         // with read access alone, so a refused GraphQL read is retried there
         // before the lookup fails closed.
-        Err(e) => match classic_from_branch(gh, nwo, base_ref, store) {
+        Err(e) => match classic_from_branch(gh, nwo, base_ref, store)
+            .and_then(|body| branch_protection_contexts(&body))
+        {
             Ok(contexts) => {
                 log::debug!("required contexts for {nwo}@{base_ref}: GraphQL failed ({e}); read the REST branch summary instead (#11855)");
                 contexts.join("\n")
@@ -447,13 +496,10 @@ pub(crate) fn classic_required_sources(
     gh: &str,
     nwo: &str,
     base_ref: &str,
-) -> Result<Vec<(String, crate::merge_group_ci::eligibility::Source)>, String> {
-    use crate::merge_group_ci::eligibility::Source;
-    use serde_json::Value;
-
+) -> Result<Vec<(String, Source)>, String> {
     let (owner, repo) = split_nwo(nwo)?;
     let query = "query($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { branchProtectionRule { requiredStatusChecks { context app { databaseId } } } } } }";
-    let raw = gh_api(
+    let raw = match gh_api(
         gh,
         nwo,
         &[
@@ -463,7 +509,14 @@ pub(crate) fn classic_required_sources(
             &format!("-Fname={repo}"),
             &format!("-Fref=refs/heads/{base_ref}"),
         ],
-    )?;
+    ) {
+        Ok(raw) => raw,
+        Err(e) => {
+            return classic_from_branch(gh, nwo, base_ref, default_store().as_deref())
+                .and_then(|body| branch_protection_sources(&body))
+                .map_err(|rest| format!("classic branch-protection lookup failed: {e}; REST branch fallback: {rest}"));
+        }
+    };
     let response: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let rule = response
         .pointer("/data/repository/ref/branchProtectionRule")
@@ -480,16 +533,11 @@ pub(crate) fn classic_required_sources(
                 .get("context")
                 .and_then(Value::as_str)
                 .ok_or("a classic required check has no context")?;
-            let source = match entry.get("app") {
-                Some(Value::Null) => Source::Any,
-                app => Source::App(
-                    app.and_then(|a| a.get("databaseId"))
-                        .and_then(Value::as_u64)
-                        .filter(|id| *id > 0)
-                        .ok_or("a classic required check has an unreadable App binding")?,
-                ),
+            let id = match entry.get("app") {
+                Some(Value::Null) => Some(&Value::Null),
+                app => app.and_then(|a| a.get("databaseId")),
             };
-            Ok((name.to_string(), source))
+            Ok((name.to_string(), classic_source(id)?))
         })
         .collect()
 }

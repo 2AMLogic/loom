@@ -276,9 +276,12 @@ requires all of the following:
 - every required context is green, with an exception for an unreported
   `loom/merge-authorization`. No `--allow-*-required` flag is in use.
   For a check bound to a GitHub App, the release needs a green check run
-  from that App. A commit status alone does not prove its publisher;
+  from that App. This includes a reported `loom/merge-authorization`.
+  A successful commit status alone leaves the hold in place because the
+  status response cannot verify the publisher's App ID;
 - the final PR read confirms the accepted head, base branch and base commit
-  and the labels still permit an operator release.
+  and the labels still permit an operator release. A newer human park, an
+  open or unreadable dependency, or an active transient park keeps the hold.
 
 | What happened | Written | Exit | Who acts next |
 |---|---|---|---|
@@ -288,8 +291,11 @@ requires all of the following:
 | The audit comment did not post | nothing; the hold stands | `1` | The operator re-runs |
 | The label did not come off | the audit comment only: the release is incomplete | `1` | The operator removes `loom:blocked` |
 
-A dry run writes nothing. A direct-mode repository, or a `loom-daemon` without
-`merge-pr queue-release`, keeps the hold as described under #14101.
+A dry run writes nothing. With an older daemon that lacks `merge-pr queue-release`,
+the wrapper asks `forge merge-queue mode` before passing the release to the
+ordinary #14101 gate. Only a successful direct-mode answer permits that path.
+Queue mode or an unreadable answer leaves the hold intact and exits 5, even
+with all checks green.
 
 ## Exit 7 — the merge-queue step withheld the direct merge (#10256, #10628)
 

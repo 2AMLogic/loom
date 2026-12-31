@@ -628,13 +628,7 @@ fn hold_cleanup(
     };
     if champion_hold::superseding_park(&pull.body)
         || records[park].reason.as_deref() != Some(champion_hold::MERGE_RISK_HOLD_REASON)
-        || records[park + 1..]
-            .iter()
-            .any(|r| match (&r.blocker, &r.transient) {
-                (Some(b), _) => open(b),
-                (None, Some(t)) => !park_record::transient_due(t, now),
-                (None, None) => true,
-            })
+        || independent_park(records[park + 1..].iter(), now, open)
     {
         return HoldCleanup::None;
     }
@@ -643,6 +637,20 @@ fn hold_cleanup(
     } else {
         HoldCleanup::UnblockAndClear
     }
+}
+
+/// A second park can share the label. Only a closed dependency or an expired
+/// transient park can be cleared along with the Champion hold.
+pub(crate) fn independent_park<'a>(
+    mut records: impl Iterator<Item = &'a park_record::ParkRecord>,
+    now: &str,
+    open: &dyn Fn(&park_record::BlockerRef) -> bool,
+) -> bool {
+    records.any(|r| match (&r.blocker, &r.transient) {
+        (Some(b), _) => open(b),
+        (None, Some(t)) => !park_record::transient_due(t, now),
+        (None, None) => true,
+    })
 }
 
 /// Whether the standing hold is a merge-risk episode this gate opened and

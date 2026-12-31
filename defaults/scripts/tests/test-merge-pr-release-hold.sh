@@ -379,7 +379,14 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 labels() { jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$S/labels"; }
 pr_doc() {
-    local head base=main; head="$(cat "$S/head")"
+    local head base=main body="Closes #1"; head="$(cat "$S/head")"
+    if [ -e "$S/body" ]; then
+        body="$(cat "$S/body")"
+        if [ -e "$S/initial_read" ] && [ -e "$S/body.after" ]; then
+            body="$(cat "$S/body.after")"
+        fi
+        touch "$S/initial_read"
+    fi
     if [ -e "$S/labels.after" ]; then
         [ ! -e "$S/initial_read" ] || cp "$S/labels.after" "$S/labels"
         touch "$S/initial_read"
@@ -395,8 +402,8 @@ pr_doc() {
         [ "$n" -lt "$(cat "$S/head.reads")" ] || head="$(cat "$S/head.after")"
     fi
     jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg ref "$base" --argjson l "$(labels)" --arg r "$FAKE_NWO" \
-        --slurpfile comments "$S/comments.json" \
-        '{number: 7, state: "open", merged: false, title: "t", body: "Closes #1", labels: $l,
+        --slurpfile comments "$S/comments.json" --arg body "$body" \
+        '{number: 7, state: "open", merged: false, title: "t", body: $body, labels: $l,
           head: {sha: $h, ref: "feature/issue-1", repo: {full_name: $r}},
           base: {ref: $ref, sha: $b, repo: {full_name: $r}},
           user: {login: "dev", type: "User"}, changed_files: 1, mergeable: true,
@@ -428,11 +435,16 @@ case "$PATHARG" in
     user) emit '{"login":"alice","type":"User"}' ;;
     "$R") emit '{"owner":{"type":"Organization","login":"loom-test-owner"},"default_branch":"main","archived":false,"allow_squash_merge":true,"full_name":"loom-test-owner/loom-test-repo","permissions":{"push":true}}' ;;
     "$R"/pulls/7) emit "$(pr_doc)" ;;
+    "$R"/issues/9) emit '{"state":"open"}' ;;
     "$R"/issues/7/labels*) emit "$(labels)" ;;
     "$R"/pulls/7/files*) emit '[{"filename":"defaults/credentials.md","status":"modified","patch":"+allow additional access"}]' ;;
     graphql)
         case "$*" in
             *branchProtectionRule*)
+                if [[ -e "$S/classic.denied" ]]; then
+                    echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+                    exit 1
+                fi
                 if [[ -e "$S/classic.json" ]]; then emit "$(cat "$S/classic.json")"; else emit '{"data":{"repository":{"ref":{"branchProtectionRule":null}}}}'; fi ;;
             *enqueuePullRequest*)
                 [[ "$*" == *"expectedHeadOid=$(cat "$S/head")"* ]] || exit 1
@@ -459,7 +471,10 @@ case "$PATHARG" in
         fi ;;
     "$R"/rules/branches/main*) emit "$(cat "$S/rules.json")" ;;
     "$R"/branches/main/protection*) echo "gh: Branch not protected (HTTP 404)" >&2; exit 1 ;;
-    "$R"/branches/main) emit "{\"protected\":false,\"commit\":{\"sha\":\"$FAKE_BASE\",\"commit\":{\"committer\":{\"date\":\"2026-12-01T00:00:00Z\"}}}}" ;;
+    "$R"/branches/main)
+        branch='{"protected":false}'
+        if [[ -e "$S/branch.json" ]]; then branch="$(cat "$S/branch.json")"; fi
+        emit "$(jq --arg sha "$FAKE_BASE" '.commit = {sha: $sha, commit: {committer: {date: "2026-12-01T00:00:00Z"}}}' <<<"$branch")" ;;
     "$R"/commits/*/check-runs*) [ ! -e "$S/checks_down" ] || { echo "HTTP 502" >&2; exit 1; }; emit "$(cat "$S/checks.json")" ;;
     "$R"/commits/*/status*) emit "$(cat "$S/status.json")" ;;
     "$R"/statuses/*) echo "STATUS $*" >>"$S/writes"; emit '{}' ;;
@@ -473,15 +488,22 @@ esac
 EOF
 chmod +x "$T/bin/gh"
 
-# A daemon whose `merge-pr --help` lists no `merge-precondition`: merge-pr.sh
-# then takes its retained shell steps, which ask `merge-pr queue-release`.
-cat >"$T/bin/daemon-retained" <<EOF
+# Hide the native gate for the retained path. A pre-#18107 daemon also
+# lacks queue-release, and must prove direct mode before a pending release.
+cat >"$T/bin/daemon-shim" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"\$FAKE_STATE/daemon.argv"
-if [ "\$1 \$2" = "merge-pr --help" ]; then "$REAL" "\$@" | grep -v '^ *merge-precondition'; exit 0; fi
+if [ "\$1 \$2" = "merge-pr --help" ]; then
+    "$REAL" "\$@" | grep -Ev "\$(cat "\$FAKE_STATE/hidden")"
+    exit 0
+fi
+if [ "\$1 \$2 \$3" = "forge merge-queue mode" ] && [ -e "\$FAKE_STATE/mode_fails" ]; then
+    echo 'merge-queue: mode=direct source=default'
+    exit 1
+fi
 exec "$REAL" "\$@"
 EOF
-chmod +x "$T/bin/daemon-retained"
+chmod +x "$T/bin/daemon-shim"
 
 # Use the real queue handoff with a local status broker. Its dry-run probe
 # precedes the write, so log only the actual status and its target.
@@ -548,10 +570,15 @@ queue_reset() { # a held, Judge-approved PR on a queue repo whose only gap is th
     echo '{"total_count":0,"statuses":[]}' >"$S/status.json"
 }
 
-# queue_run <native|retained> [merge-pr.sh flags...] -> OUT, RC, WRITES (";"-joined)
+# queue_run <native|retained|legacy-native|legacy-retained> [merge-pr.sh flags...] -> OUT, RC, WRITES (";"-joined)
 queue_run() {
     local path="$1" bin="$REAL"; shift
-    [ "$path" = native ] || bin="$T/bin/daemon-retained"
+    case "$path" in
+        retained) echo '^ *merge-precondition' >"$T/s/hidden" ;;
+        legacy-native) echo '^ *queue-release' >"$T/s/hidden" ;;
+        legacy-retained) echo '^ *(merge-precondition|queue-release)' >"$T/s/hidden" ;;
+    esac
+    [ "$path" = native ] || bin="$T/bin/daemon-shim"
     RC=0
     OUT="$(cd "$T/repo" && env -i HOME="$T/home" PATH="$T/bin:/usr/local/bin:/usr/bin:/bin" \
         FAKE_STATE="$T/s" FAKE_NWO="$NWO" FAKE_BASE="$BASE" \
@@ -589,6 +616,20 @@ for path in native retained; do
     assert_eq "$RECORDED" "$WRITES" "$path: all green records only the release"
     assert_contains "$OUT" "Champion hands PR #7 to the merge queue" "$path: all green names the next actor"
 
+    queue_reset
+    jq '.[1].parameters.required_status_checks[1].integration_id = 88' "$T/s/rules.json" >"$T/s/r" && mv "$T/s/r" "$T/s/rules.json"
+    echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success","creator":{"id":88}}]}' >"$T/s/status.json"
+    queue_run "$path"
+    assert_eq 5 "$RC" "$path: a status alone cannot prove the authorization App"
+    assert_eq "" "$WRITES" "$path: unverified publisher leaves the hold untouched"
+    assert_contains "$OUT" 'publisher of the commit status for `loom/merge-authorization` could not be verified' "$path: explains the missing publisher proof"
+
+    queue_reset; touch "$T/s/classic.denied"
+    echo '{"protected":true,"protection":{"enabled":false,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}' >"$T/s/branch.json"
+    queue_run "$path"
+    assert_eq 5 "$RC" "$path: denied GraphQL with readable REST branch summary -> exit 5"
+    assert_eq "$RECORDED" "$WRITES" "$path: REST proves classic checks are off"
+
     queue_reset; queue_run "$path" --dry-run
     assert_eq 0 "$RC" "$path: --dry-run exits 0"
     assert_eq "" "$WRITES" "$path: --dry-run writes nothing"
@@ -598,7 +639,7 @@ for path in native retained; do
     assert_eq "" "$WRITES" "$path: direct mode writes nothing"
     assert_contains "$OUT" "was NOT released" "$path: direct mode says the hold stands"
 
-    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved" "retargeted" "frozen" "approval-withdrawn" "wrong-app" "missing-app" "status-only" "classic-app"; do
+    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved" "retargeted" "frozen" "approval-withdrawn" "wrong-app" "missing-app" "status-only" "classic-app" "human-park" "dependency" "rest-wrong-app" "rest-unknown-app"; do
         queue_reset; want=5
         case "$case" in
             extra-pending) echo "{\"total_count\":1,\"check_runs\":[$(check_run ci "")]}" >"$T/s/checks.json" ;;
@@ -620,12 +661,30 @@ for path in native retained; do
                 echo '{"total_count":1,"statuses":[{"context":"ci","state":"success","creator":{"id":42}}]}' >"$T/s/status.json" ;;
             classic-app)
                 echo '{"data":{"repository":{"ref":{"branchProtectionRule":{"requiredStatusCheckContexts":["ci"],"requiredStatusChecks":[{"context":"ci","app":{"databaseId":99}}]}}}}}' >"$T/s/classic.json" ;;
-
+            human-park|dependency)
+                echo '<!-- loom:park Blocked by: (unstated) by=champion at=2026-12-02T00:00:00Z reason="champion critical-file hold" -->' >"$T/s/body"
+                cp "$T/s/body" "$T/s/body.after"
+                if [[ "$case" == human-park ]]; then
+                    echo '<!-- loom:park Blocked by: (unstated) by=human at=2026-12-02T00:02:00Z reason="wait for release window" -->' >>"$T/s/body.after"
+                else
+                    echo '<!-- loom:park Blocked by: #9 by=guide -->' >>"$T/s/body.after"
+                fi ;;
+            rest-wrong-app|rest-unknown-app)
+                touch "$T/s/classic.denied"
+                echo '{"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"non_admins","contexts":["ci"],"checks":[{"context":"ci","app_id":99}]}}}' >"$T/s/branch.json"
+                if [[ "$case" == rest-unknown-app ]]; then
+                    jq 'del(.protection.required_status_checks.checks[0].app_id)' "$T/s/branch.json" >"$T/s/r" && mv "$T/s/r" "$T/s/branch.json"
+                fi ;;
         esac
         queue_run "$path"
         assert_eq "$want" "$RC" "$path: $case -> exit $want"
         assert_eq "" "$WRITES" "$path: $case -> no audit comment, hold label untouched"
         assert_eq present "$(label)" "$path: $case -> loom:blocked stays"
+        case "$case" in
+            human-park|dependency) assert_contains "$OUT" "independent park" "$path: $case names the remaining park" ;;
+            rest-wrong-app) assert_contains "$OUT" "GitHub App 99" "$path: REST binding requires the right App" ;;
+            rest-unknown-app) assert_contains "$OUT" "unreadable App binding" "$path: missing REST binding is explicit" ;;
+        esac
     done
 
     queue_reset; touch "$T/s/comment_fails"; queue_run "$path"
@@ -642,8 +701,24 @@ done
 # The retained path really was the retained path.
 assert_contains "$(cat "$T/s/gh.argv")" "issues/7/comments" "the fake forge was the one asked"
 
+# A daemon without queue-release must stop before the old gate can write,
+# even when authorization has already reported success.
+for path in legacy-native legacy-retained; do
+    for mode in queue unreadable; do
+        queue_reset
+        echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success"}]}' >"$T/s/status.json"
+        if [[ "$mode" == unreadable ]]; then touch "$T/s/mode_fails"; fi
+        queue_run "$path"
+        assert_eq 5 "$RC" "$path: $mode mode holds even with all checks green"
+        assert_eq "" "$WRITES" "$path: $mode mode leaves the audit and hold untouched"
+        assert_eq present "$(label)" "$path: $mode mode keeps loom:blocked"
+        assert_grep '^forge merge-queue mode$' "$T/s/daemon.argv" "$path: asks the daemon for the effective mode"
+        assert_no_grep '^merge-pr (merge-precondition|queue-release) ' "$T/s/daemon.argv" "$path: stops before the legacy merge gate"
+    done
+done
+
 # --- direct mode still releases and merges when the gates pass ---------------------
-for path in native retained; do
+for path in native retained legacy-native legacy-retained; do
     queue_reset; echo direct >"$T/s/mode"
     echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success"}]}' >"$T/s/status.json"
     queue_run "$path"

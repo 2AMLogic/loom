@@ -314,6 +314,9 @@ pub trait Host {
         base_ref: &str,
     ) -> Result<queue_release::QueueChecks, String>;
 
+    /// An unreadable dependency still holds the shared blocked label.
+    fn blocker_open(&self, repo: &str, blocker: &crate::park_record::BlockerRef) -> bool;
+
     /// `git -C <root> update-ref <ref> <sha> 2>/dev/null || true`.
     fn repin(&self, ref_name: &str, sha: &str);
 

@@ -10,14 +10,16 @@
 //!
 //! Every other state keeps the hold: an unread queue proves nothing.
 
+use crate::champion_hold;
 use crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
 use crate::forge_merge_queue::mode::MergeMode;
 use crate::merge_group_ci::eligibility::Source;
 use crate::merge_pr::checks_failure::required::{
     self, app_check_state, context_state, State, Verdict,
 };
-use crate::merge_pr::kept_set::Pull;
+use crate::merge_pr::kept_set::{independent_park, Pull};
 use crate::merge_pr::merge_precondition::Host;
+use crate::park_record;
 
 /// Requirements from the queue rulesets and classic branch protection.
 pub struct QueueChecks {
@@ -132,7 +134,14 @@ pub fn decide_live(
             _ if name == auth && auth_state == State::Missing => continue,
             Source::Any => (context_state(name, &runs, &statuses), String::new()),
             Source::App(app) => {
-                (app_check_state(name, *app, &runs), format!(" from GitHub App {app}"))
+                let state = app_check_state(name, *app, &runs);
+                if state == State::Missing && statuses.iter().any(|s| s.context == *name) {
+                    return Decision::Keep(format!(
+                        "the publisher of the commit status for `{name}` could not be verified. \
+                         The rule requires a green check run from GitHub App {app}"
+                    ));
+                }
+                (state, format!(" from GitHub App {app}"))
             }
         };
         if state != State::Green {
@@ -145,12 +154,13 @@ pub fn decide_live(
     // Use the same comparison as the kept-set gate. A retarget or an
     // advancing base can change the diff while the head stays put.
     let live = host.get_pr_nocache(at.repo, at.pr);
-    let Some(pull) = serde_json::from_str(&live)
+    let Some(pull) = serde_json::from_str::<serde_json::Value>(&live)
         .ok()
         .as_ref()
+        .filter(|v| v.get("body").is_some_and(|b| b.is_null() || b.is_string()))
         .and_then(Pull::from_rest)
     else {
-        return Decision::Keep("the PR head and base could not be re-read".into());
+        return Decision::Keep("the PR head, base, labels and body could not be re-read".into());
     };
     if pull.base_ref != at.base_ref || pull.base_sha != at.base_sha {
         return Decision::Keep("the PR base changed while the release was being checked".into());
@@ -166,6 +176,22 @@ pub fn decide_live(
     }
     if !super::labels::hold_shape(&pull.labels.join("\n")) {
         return Decision::Keep("the PR labels no longer show an approved Champion hold".into());
+    }
+    // The label is shared. A human can park the PR while the checks run,
+    // without changing the head or any label.
+    let records = park_record::parse(&pull.body);
+    let has_hold = records.iter().any(champion_hold::is_hold_record);
+    // A named blocker has its own lifetime, even if it predates Champion.
+    // For reason-only parks use Champion's timestamp/position ordering.
+    let independent = records
+        .iter()
+        .filter(|r| !has_hold || r.blocker.is_some() || r.transient.is_some());
+    if champion_hold::superseding_park(&pull.body)
+        || independent_park(independent, &chrono::Utc::now().to_rfc3339(), &|b| {
+            host.blocker_open(at.repo, b)
+        })
+    {
+        return Decision::Keep("an independent park still holds the PR".into());
     }
     Decision::Record
 }

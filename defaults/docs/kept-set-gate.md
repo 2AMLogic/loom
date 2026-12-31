@@ -92,6 +92,8 @@ asked it reads the evidence again and puts the label back.
 It records the release and merges. On a merge-queue repository it records the
 release for Champion's queue handoff and exits 5. All required contexts must
 be green apart from an optional unreported `loom/merge-authorization`.
+If authorization is bound to an App and already reported as a commit status,
+the command keeps the hold unless a green check run verifies the App ID.
 The audit binds the approved head to the target branch. A PR retargeted
 before handoff needs a release for its new target. Champion posts authorization
 after this gate accepts the release as `operator-release` (#18107,

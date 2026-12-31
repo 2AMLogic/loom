@@ -122,9 +122,10 @@ case "$which" in
     _retired_merge_precondition ;;
   live|fallback)
     # The live wrapper and the live top-level dispatch, as merge-pr.sh runs them.
+    sed -n '/^_require_direct_release_mode() {/,/^}/p' "$mp" > "$D/wrapper.sh"
     awk '/^_run_merge_precondition\(\) \{/ { on=1 }
          on { print }
-         on && /^}$/ { exit }' "$mp" > "$D/wrapper.sh"
+         on && /^}$/ { exit }' "$mp" >> "$D/wrapper.sh"
     if [[ "$which" == live ]]; then
       awk '/^_MP_WRITE_CLAIMED=false; _MP_RC=0$/ { on=1 }
            on && /^MERGE_PRECONDITION_SHA="\$PR_HEAD_SHA"$/ { exit }
@@ -158,7 +159,7 @@ cat "$D/reply.txt"
 exit "${REPLY_RC:-0}"
 "#;
 
-const HELP_WITH_VERB: &str = "  merge-exec  x\n  merge-precondition  The gate\n  merge-route  y\n";
+const HELP_WITH_VERB: &str = "  merge-exec  x\n  merge-precondition  The gate\n  merge-route  y\n  queue-release  The queue gate\n";
 const HELP_WITHOUT_VERB: &str = "  merge-exec  x\n  merge-route  y\n";
 const DONE: &str = "LOOM-MERGE-PRECONDITION DONE";
 
@@ -935,6 +936,7 @@ fn the_rust_gate_matches_the_frozen_shell_and_the_fallback() {
                 Some("merge-pr --help"),
                 "probe the optional queue-release verb"
             );
+            assert_eq!(calls.next(), Some("forge merge-queue mode"), "prove direct mode");
         }
         match (gate_ran, calls.next()) {
             (false, None) => {}

@@ -25,6 +25,8 @@ struct FakeHost {
     mode: Result<MergeMode, String>,
     queue: Result<Vec<(String, Source)>, String>,
     labels: Vec<&'static str>,
+    body: &'static str,
+    blocker_open: bool,
     /// The head each successive PR read answers; the last one repeats. An
     /// empty head is an unreadable read.
     heads: Vec<&'static str>,
@@ -45,6 +47,8 @@ impl FakeHost {
             mode: Ok(MergeMode::Queue),
             queue: Ok(sources(&[AUTHZ, "ci"])),
             labels: vec!["loom:pr", "loom:blocked"],
+            body: "Closes #1",
+            blocker_open: true,
             heads: vec![HEAD],
             live_base: json!({"ref": "main", "sha": BASE}),
             reads: Cell::new(0),
@@ -103,6 +107,7 @@ impl Host for FakeHost {
         } else {
             json!({
                 "number": 42,
+                "body": self.body,
                 "labels": self.labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
                 "head": {"sha": head},
                 "base": self.live_base,
@@ -135,6 +140,9 @@ impl Host for FakeHost {
             rules,
             classic: Vec::new(),
         })
+    }
+    fn blocker_open(&self, _: &str, _: &crate::park_record::BlockerRef) -> bool {
+        self.blocker_open
     }
     fn repin(&self, _: &str, _: &str) {
         self.writes.borrow_mut().push("REPIN".into());
@@ -291,6 +299,33 @@ fn a_queue_repository_without_positive_evidence_keeps_the_hold() {
         assert!(text.contains(why), "{why}: {text}");
         assert!(!records.iter().any(Record::is_write_claim), "{why}");
     }
+}
+
+#[test]
+fn a_dependency_only_stops_the_release_while_it_is_open() {
+    let mut host = FakeHost::new();
+    host.body = r#"<!-- loom:park Blocked by: (unstated) by=champion reason="champion critical-file hold" -->
+<!-- loom:park Blocked by: #9 by=guide -->"#;
+    let (outcome, records) = drive(&inputs(), &host);
+    assert_eq!(outcome, Outcome::Hold);
+    assert!(said(&records).contains("independent park"));
+    assert!(host.writes.borrow().is_empty());
+    host.blocker_open = false;
+    drive(&inputs(), &host);
+    assert_eq!(*host.writes.borrow(), [comment(), LABEL.to_string()]);
+}
+
+#[test]
+fn the_newest_reason_only_park_is_decided_by_champions_ordering() {
+    let mut host = FakeHost::new();
+    host.body = r#"<!-- loom:park Blocked by: (unstated) by=human at=2026-12-03T00:00:00Z reason="wait" -->
+<!-- loom:park Blocked by: (unstated) by=champion at=2026-12-02T00:00:00Z reason="champion critical-file hold" -->"#;
+    drive(&inputs(), &host);
+    assert!(host.writes.borrow().is_empty());
+    host.body = r#"<!-- loom:park Blocked by: (unstated) by=champion at=2026-12-02T00:00:00Z reason="champion critical-file hold" -->
+<!-- loom:park Blocked by: (unstated) by=human at=2026-12-01T00:00:00Z reason="old park" -->"#;
+    drive(&inputs(), &host);
+    assert_eq!(*host.writes.borrow(), [comment(), LABEL.to_string()]);
 }
 
 #[test]
