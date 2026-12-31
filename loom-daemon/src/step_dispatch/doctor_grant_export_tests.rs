@@ -1,6 +1,6 @@
 //! What the grant's lifecycle spans carry once OTLP has encoded them (#18081).
-//! The collector's allowlist is held to `OPS_SPAN_ATTRIBUTE_KEYS` by
-//! `observability::ops`'s contract test.
+//! The gateway allowlist is checked by
+//! `observability::ops::tests::gateway_collector_keeps_every_ops_label_and_span_attribute`.
 
 use std::collections::BTreeMap;
 
@@ -9,7 +9,6 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValue;
 use super::*;
 use crate::observability::ops::capture::capture;
 use crate::observability::otlp::build_traces_request;
-use crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS;
 use crate::telemetry::{TelemetryEnvelope, TelemetryRecord};
 
 const SCOPE: &str = "the bias relay only";
@@ -98,13 +97,6 @@ fn assert_grant(span: &Exported, slug: &str, id: u64, transition: &str, cap: &st
     ] {
         assert_eq!(span.get(key), Some(value), "{transition}: {key}");
     }
-    for key in span
-        .attributes
-        .keys()
-        .filter(|k| k.starts_with("loom.doctor_grant."))
-    {
-        assert!(OPS_SPAN_ATTRIBUTE_KEYS.contains(&key.as_str()), "{key}");
-    }
 }
 
 #[test]
@@ -153,7 +145,7 @@ fn refusals(slug: &str, m: &PullMarkers, row: &RestIssue) -> Vec<String> {
     drawn.bind_cycle_grant(Some(H1));
     let pull = super::super::super::gather::pull_from_row(row, drawn);
     let labels = canonical_labels(&pull.labels);
-    assert_ne!(decide_pr(&pull, &labels).1, Verdict::Step(Step::Doctor));
+    assert_ne!(decide_pr(&pull, &labels).1, Verdict::Step(Step::Doctor), "{slug}");
     let spans = exported(|| {
         note_refusal(slug, 21, m, Some(H1), std::slice::from_ref(row));
         note_refusal(slug, 21, m, Some(H1), std::slice::from_ref(row));
@@ -188,18 +180,14 @@ fn a_refused_span_exports_the_draw_s_reason() {
         Some(HOLD_REASON),
     );
     let blocked: &[&str] = &[CHANGES, "loom:blocked"];
-    let cases: [(&str, Vec<Value>, &[&str], Option<String>); 6] = [
-        (
-            "operator_hold",
-            held(),
-            &[CHANGES, "loom:blocked", OPERATOR],
-            Some(DECISION.into()),
-        ),
+    let routed: &[&str] = &[CHANGES, "loom:blocked", OPERATOR];
+    let cases = [
+        ("operator_hold", held(), routed, Some(DECISION.into())),
         ("no_sweep_park", unheld(), blocked, None),
         ("independent_park", held(), blocked, Some(PARK.into())),
         ("unreleased_hold_record", unheld(), blocked, Some(leftover)),
         ("frozen_label", held(), &[CHANGES, "loom:blocked", "loom:frozen"], None),
-        ("labels_not_grantable", held(), &[CHANGES], None),
+        ("labels_not_grantable", held(), &["loom:review-requested", "loom:blocked"], None),
     ];
     for (expected, thread, labels, body) in cases {
         let slug = format!("grant-export/{expected}");
@@ -224,7 +212,7 @@ fn a_refusal_is_one_span_per_grant_and_reason() {
     thread.retain(|r| r["id"] != 3);
     thread.push(grant_record(100, H1));
     let next = markers_of(slug, thread);
-    let spans = exported(|| note_refusal(slug, 21, &next, Some(H1), &[frozen.clone()]));
+    let spans = exported(|| note_refusal(slug, 21, &next, Some(H1), std::slice::from_ref(&frozen)));
     assert_eq!(spans.len(), 1, "another grant reports for itself");
     assert_grant(&spans[0], slug, 100, "refused", "doctor_cycle_cap");
 }
