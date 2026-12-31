@@ -118,6 +118,14 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
 /// The gateway collector's span `keep_keys` must include every key
 /// (contract-tested).
 pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
+    // #18081: the `doctor_grant.<transition>` spans' own keys
+    // (`step_dispatch::doctor_grant`); the scope's text is never one.
+    "loom.doctor_grant.id",
+    "loom.doctor_grant.transition",
+    "loom.doctor_grant.cap",
+    "loom.doctor_grant.scope_chars",
+    "loom.doctor_grant.refusal",
+    "loom.doctor_grant.expiry",
     "loom.dispatch.result",
     "loom.dispatch.seen",
     "loom.dispatch.dispatched",

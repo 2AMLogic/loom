@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER;
-use crate::work_finder::step_item::TrustedComments;
+use crate::work_finder::step_item::{RepoInput, TrustedComments};
+
+#[path = "doctor_grant_export_tests.rs"]
+mod export;
 
 const CHANGES: &str = "loom:changes-requested";
 const H1: &str = "1111111111111111111111111111111111111111";
@@ -705,13 +708,20 @@ fn expiration_needs_a_superseding_grant_or_a_verified_changed_head() {
         assert_eq!(seen(4), ISSUED);
     }
     // A stale cached listing cannot expire the standing grant.
-    let rows = HashMap::from([(21, next.clone())]);
+    let markers = HashMap::from([(21, next.clone())]);
+    let inputs = Inputs {
+        repo: RepoInput {
+            slug: slug.into(),
+            ..RepoInput::default()
+        },
+        ..Inputs::default()
+    };
     tick(
-        slug,
+        &inputs,
         Path::new("."),
         Path::new("gh"),
         &[],
-        &rows,
+        &markers,
         &HashMap::from([(21, H2.into())]),
         true,
     );
@@ -1245,28 +1255,36 @@ fn a_standing_grant_the_draw_refuses_is_reported_once_per_grant_and_reason() {
     let slug = "grant-refusals/o";
     let p = policy();
     let trusted = TrustedComments::filtered(&p, FakeForge::capped(H1).thread);
-    let mut m = PullMarkers::from_trusted_bounded(&trusted, slug, 21, 5).with_cycle_grant(
+    let m = PullMarkers::from_trusted_bounded(&trusted, slug, 21, 5).with_cycle_grant(
         &trusted,
         &p,
         &format!("{slug}#21"),
     );
-    m.bind_cycle_grant(Some(H1));
     let mut parked = row(21, &[CHANGES, "loom:blocked"]);
     let key = (slug.to_string(), 21, 3);
-    let reported = || ledger().lock().unwrap().refused.get(&key).cloned();
-    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
-    note_refusal(slug, 21, &m, Some(H2), &[parked.clone()]);
-    note_refusal(slug, 21, &m, Some(H1), &[]);
-    assert_eq!(reported(), None, "admitted, at another head, or unlisted");
+    let reported = || {
+        let ledger = ledger().lock().unwrap();
+        ledger
+            .refused
+            .get(&key)
+            .and_then(|seen| seen.last().cloned())
+    };
+    let report = |markers: &PullMarkers, head: Option<&str>, row: &RestIssue| {
+        note_refusal(slug, &bound_pull(row, markers, head), markers);
+    };
+    report(&m, Some(H1), &parked);
     parked.body = Some(
         "A change.\n\n<!-- loom:park by=human at=2026-12-24T00:00:00Z reason=\"parked until after \
          the tapeout\" -->\n"
             .to_string(),
     );
-    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
+    report(&m, Some(H2), &parked);
+    report(&m, None, &parked);
+    assert_eq!(reported(), None, "admitted, at another head, or no verified head");
+    report(&m, Some(H1), &parked);
     assert_eq!(reported().as_deref(), Some("independent_park"));
     parked.labels.push("loom:frozen".into());
-    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
+    report(&m, Some(H1), &parked);
     assert_eq!(reported().as_deref(), Some("frozen_label"), "a new reason is reported");
     // Not capped: an ordinary Doctor step, which consults no grant.
     let uncapped = FakeForge {
@@ -1277,12 +1295,17 @@ fn a_standing_grant_the_draw_refuses_is_reported_once_per_grant_and_reason() {
         ..FakeForge::default()
     };
     let trusted = TrustedComments::filtered(&p, uncapped.thread);
-    let mut m = PullMarkers::from_trusted_bounded(&trusted, slug, 21, 5).with_cycle_grant(
+    let m = PullMarkers::from_trusted_bounded(&trusted, slug, 21, 5).with_cycle_grant(
         &trusted,
         &p,
         &format!("{slug}#21"),
     );
-    m.bind_cycle_grant(Some(H1));
-    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
+    report(&m, Some(H1), &parked);
     assert_eq!(reported().as_deref(), Some("frozen_label"), "uncapped: nothing new");
+}
+
+fn bound_pull(row: &RestIssue, markers: &PullMarkers, head: Option<&str>) -> PullInput {
+    let mut bound = markers.clone();
+    bound.bind_cycle_grant(head);
+    super::super::gather::pull_from_row(row, bound)
 }
