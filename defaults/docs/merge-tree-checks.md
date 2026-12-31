@@ -60,6 +60,11 @@ waits and checks whether the concurrent merge finished. If the PR is still
 unmerged, it exits 5. Re-run `merge-pr.sh` to fetch the current base and run
 the checks before another merge attempt.
 
+A GitHub App permission 403 makes the merge helper repeat the request with
+a stronger credential, inside that one attempt. With checks configured, the
+checks run again against the current base before each repeat. Unless they
+pass, no repeat is sent and `merge-pr.sh` exits 5.
+
 The forge request pins the head SHA only. The base can still move between
 the checks and the first merge call without the forge reporting it.
 

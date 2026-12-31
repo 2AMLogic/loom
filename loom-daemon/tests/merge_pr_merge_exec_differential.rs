@@ -1036,6 +1036,99 @@ fn tree_checks_require_a_fresh_pass_before_a_second_merge_write() {
     }
 }
 
+/// The real `forge_merge_pr` and its credential ladder over a stub `gh`, so the
+/// count is of PUTs: the first is refused with the App-permission 403 while the
+/// base moves from A to B.
+const CREDENTIAL_HELPERS: &str = r#"
+source "$REAL_HELPERS"
+# Sourcing the real file repoints this; the executor must load this fixture.
+_LOOM_FORGE_HELPERS_LIB_DIR="$REPO_ROOT"
+loom_write_repo() { echo "$1"; }
+_forge_nwo_from_remote() { echo owner/repo; }
+_forge_gh_app_fresh_token() { echo fresh; }
+forge_get_pr_nocache() {
+  if [[ -e "$REPO_ROOT/merged" ]]; then echo '{"merged":true}'; else echo '{"merged":false}'; fi
+}
+"#;
+
+const CREDENTIAL_GH: &str = r#"#!/usr/bin/env bash
+cat "$REPO_ROOT/base" >> "$REPO_ROOT/writes"
+if [[ "$(wc -l < "$REPO_ROOT/writes")" == 1 ]]; then
+  echo B > "$REPO_ROOT/base"
+  echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+  exit 1
+fi
+touch "$REPO_ROOT/merged"
+"#;
+
+const CREDENTIAL_DAEMON: &str = r#"#!/usr/bin/env bash
+case "$1 $2" in
+  "merge-pr tree-checks")
+    cat "$REPO_ROOT/base" >> "$REPO_ROOT/checks"
+    [[ "$(cat "$REPO_ROOT/base")" == A || "$CHECKS_ON_B" == pass ]] || { echo "Merge blocked: red"; exit 1; }
+    echo LOOM-TREE-CHECKS-CLEAN; exit 0 ;;
+  "merge-pr --help") [[ "$EXECUTOR" != shell ]] || exit 2 ;;
+  "merge-pr merge-exec")
+    if [[ "$EXECUTOR" == old-merge-exec ]]; then
+      [[ "$3" != --help ]] || { echo "Options: --repo --pr"; exit 0; }
+    fi
+    [[ "$3" == --help ]] || set -- "$@" --delay 0 --await-delay 0 --verify-delay 0
+    ;;
+esac
+exec "$REAL_DAEMON" "$@"
+"#;
+
+#[test]
+fn credential_retry_rechecks_the_current_base_before_another_put() {
+    let real_helpers = merge_pr_path()
+        .parent()
+        .unwrap()
+        .join("lib/forge-helpers.sh");
+    let declared = r#"{"merge":{"treeChecks":["true"]}}"#;
+    let empty = r#"{"merge":{"treeChecks":[]}}"#;
+    for executor in ["current", "shell", "old-merge-exec"] {
+        for (config, on_b, exit, puts, checks) in [
+            (declared, "pass", 0, "A\nB\n", "A\nB\n"),
+            (declared, "fail", 5, "A\n", "A\nB\n"),
+            (empty, "fail", 0, "A\nB\n", ""),
+            ("{}", "fail", 0, "A\nB\n", ""),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            fs::create_dir(root.join(".loom")).unwrap();
+            fs::create_dir(root.join("bin")).unwrap();
+            fs::write(root.join(".loom/config.json"), config).unwrap();
+            fs::write(root.join("base"), "A\n").unwrap();
+            fs::write(root.join("forge-helpers.sh"), CREDENTIAL_HELPERS).unwrap();
+            for (name, body) in [("daemon", CREDENTIAL_DAEMON), ("bin/gh", CREDENTIAL_GH)] {
+                fs::write(root.join(name), body).unwrap();
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+            let out = Command::new("bash")
+                .env_remove("LOOM_GH_BOOKED")
+                .env("REAL_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
+                .env("REAL_HELPERS", &real_helpers)
+                .env("EXECUTOR", executor)
+                .env("CHECKS_ON_B", on_b)
+                .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+                .arg(merge_pr_path())
+                .arg(root.join("forge-helpers.sh"))
+                .arg(root)
+                .arg("credential")
+                .arg(root.join("daemon"))
+                .arg(path)
+                .output()
+                .unwrap();
+            let case = format!("{executor}/{config}/{on_b}: {out:?}");
+            assert_eq!(out.status.code(), Some(exit), "{case}");
+            let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+            assert_eq!(read("writes"), puts, "{case}");
+            assert_eq!(read("checks"), checks, "{case}");
+        }
+    }
+}
+
 #[test]
 fn live_wrapper_version_skew_matrix_falls_back_safely() {
     let tmp = tempfile::tempdir().unwrap();
