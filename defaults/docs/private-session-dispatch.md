@@ -599,8 +599,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   real `objects` directory, a link followed, every byte of a line kept, a
   trailing carriage return included, the stores an entry borrows
   in turn, as deep as Git follows them — and notes every directory and
-  link looked up on the way, including a linked `objects`, `pack` or
-  `info` and linked loose objects. A bare directory with a `commondir`
+  link looked up on the way, including the `objects`, `pack`, `info` and
+  loose-object directories of each store, linked or not, and linked loose
+  objects. A bare directory with a `commondir`
   file is read through the common directory it names, preserving any links
   needed to reach the file. Step scratch, a `pytest-of-<user>` tree and a
   generated Cargo folder holding such a path are kept as well, and one such
@@ -608,8 +609,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   a real `cache/` directory. A clone holding any of those is kept as `object store borrowed
   by a bare repository (<work/name>) (<work/slug>)`; the sweep of an
   abandoned removal leaves a `work/.removing-<slug>` holding one in place
-  too. A linked worktree is kept when either its checkout or its Git
-  administration directory holds one of these paths. A working tree is
+  too, and a clone is not renamed onto one that holds such a path. A
+  linked worktree is kept when either its checkout or its Git
+  administration directory holds one of these paths, as is the last one
+  registered when `.git/worktrees` holds one. A working tree is
   still evicted unless it holds one; `.git` is kept by that eviction. An
   entry naming no existing directory borrows nothing. A bare repository
   whose `alternates` cannot be read, names a path that cannot be

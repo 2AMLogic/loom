@@ -3046,6 +3046,14 @@ pub(super) fn has_stash(repo: &Path) -> Result<bool> {
 /// cleanup, and `prepare` only ever looks at `.cloning-<slug>`.
 pub(super) const REMOVING_PREFIX: &str = ".removing-";
 
+/// Where [`remove_idle_clone`] renames `clone` to before deleting it. The
+/// rename replaces an empty directory already there, so a caller decides on
+/// this path as well as on the clone (#17997).
+pub(super) fn removal_destination(clone: &Path) -> Option<PathBuf> {
+    let name = clone.file_name()?.to_string_lossy();
+    Some(clone.parent()?.join(format!("{REMOVING_PREFIX}{name}")))
+}
+
 /// Remove an additional clone whole, `.git` included, with its identity
 /// record (#16145). The caller has proven the clone idle and clean; this is
 /// the mechanics, ordered so no failure can strand the seat on a half-state:
@@ -3063,13 +3071,9 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 /// the removal frees and reads its budget before it calls, so no walk of the
 /// clone separates that read from the first change (#17653).
 pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<()> {
-    let parent = clone.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
+    let removing = removal_destination(clone).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent or name")
     })?;
-    let name = clone.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
-    })?;
-    let removing = parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy()));
     std::fs::rename(clone, &removing)?;
     match std::fs::remove_file(record) {
         Ok(()) => {}
@@ -3211,11 +3215,12 @@ pub(super) fn record_lookups(path: &Path, reached: &mut BTreeSet<PathBuf>) -> st
     Ok(())
 }
 
-/// Record where the links inside the store at `objects` lead: the store's own
-/// entries and those of `pack`, `info` and each loose-object fanout directory.
-/// A link there keeps objects, or the `alternates` file itself, somewhere
-/// else. A dangling link reaches nothing.
-fn record_linked_storage(objects: &Path, reached: &mut BTreeSet<PathBuf>) -> Result<()> {
+/// Record the directories Git reads inside the store at `objects` — the store
+/// itself, `pack`, `info` (which holds the `alternates` file) and each
+/// loose-object fanout directory — and where the links among their entries
+/// lead. A link there keeps objects, or the `alternates` file itself,
+/// somewhere else. A dangling link reaches nothing.
+fn record_storage(objects: &Path, reached: &mut BTreeSet<PathBuf>) -> Result<()> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
     let fanout = (0..=u8::MAX).map(|byte| objects.join(format!("{byte:02x}")));
@@ -3230,6 +3235,7 @@ fn record_linked_storage(objects: &Path, reached: &mut BTreeSet<PathBuf>) -> Res
             Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
             Err(error) => return Err(error).context("object store cannot be listed"),
         };
+        reached.insert(directory);
         for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_symlink() {
@@ -3257,7 +3263,7 @@ fn read_alternates(
     stores: &mut Vec<PathBuf>,
     reached: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
-    record_linked_storage(objects, reached)?;
+    record_storage(objects, reached)?;
     if depth > ALTERNATES_DEPTH {
         return Ok(());
     }
