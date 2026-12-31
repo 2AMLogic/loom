@@ -32,8 +32,11 @@ fn cancelling_an_issue_sweep_stamps_its_claim_check_with_the_sweep_id() {
         },
     );
 
-    let (_, captured) =
-        capture(|| registry.finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true));
+    let (_, captured) = capture(|| {
+        registry
+            .finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true)
+            .unwrap()
+    });
 
     let stamped: Vec<_> = captured
         .spans

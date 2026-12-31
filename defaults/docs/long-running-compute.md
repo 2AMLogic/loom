@@ -169,13 +169,16 @@ it, with one exemption and one limit.
   scope under the stable temp root (#15139, #17211), including after idle
   shutdown. Stopping the recorded scope leaves the server and sibling
   compiles running.
-- **The daemon's SIGKILL is still the last word.** A cancel grace that
-  expires while the harness is still running ends the supervisor with the
-  step's process group. A leftover that ignored TERM, left the group
-  (`setsid`) and was still below the harness is then adopted by the user
-  manager after all; the agent-residue reaper's scope stop (#10802) is the
-  backstop. Where the daemon has only the launcher's pid, it kills the whole
-  tree itself, the `sccache` server aside, before reporting the cancel.
+- **Hard cancellation ends the descendants before the supervisor.** When
+  the daemon's grace expires, it stops the supervisor and ends the processes
+  it still owns, including children that created a new session. This also
+  applies when the daemon has only a PID for the step. If it cannot finish,
+  it reports the incomplete cancellation, keeps the claim and retries on a
+  reaper tick. An external SIGKILL that kills the supervisor directly can
+  still leave detached children for the user manager to adopt.
+
+A nested launcher forwards TERM to the processes it supervises. A group
+interrupt reaches a harness in that group once, including when stdin is a pipe.
 
 If the launcher cannot open its private `sccache` socket, the step compiles
 uncached rather than starting the shared server inside its own scope.

@@ -1262,11 +1262,16 @@ async fn cancel_sweep_nonblocking(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sr.finish_cancel(sweep_id, pid, &kind, started_at, exited_within_grace)
     };
-    Response::SweepCancelled {
-        sweep_id: outcome.sweep_id,
-        pid: outcome.pid,
-        sigkill_sent: outcome.sigkill_sent,
-        was_running: outcome.was_running,
+    match outcome {
+        Ok(outcome) => Response::SweepCancelled {
+            sweep_id: outcome.sweep_id,
+            pid: outcome.pid,
+            sigkill_sent: outcome.sigkill_sent,
+            was_running: outcome.was_running,
+        },
+        Err(error) => Response::Error {
+            message: format!("cancel_sweep failed: {error:#}"),
+        },
     }
 }
 

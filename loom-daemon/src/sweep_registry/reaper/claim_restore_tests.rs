@@ -574,7 +574,9 @@ fn cancel_restores_label_when_no_pr_produced() {
     );
 
     // exited_within_grace = true: no SIGKILL, straight to terminal path.
-    let outcome = registry.finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true);
+    let outcome = registry
+        .finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true)
+        .unwrap();
     assert!(outcome.was_running);
 
     let info = registry.get(&sweep_id).unwrap();
@@ -631,7 +633,9 @@ fn cancel_does_not_restore_label_when_pr_produced() {
         },
     );
 
-    let outcome = registry.finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true);
+    let outcome = registry
+        .finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true)
+        .unwrap();
     assert!(outcome.was_running);
 
     let info = registry.get(&sweep_id).unwrap();
@@ -686,7 +690,9 @@ fn cancel_prset_does_not_restore_label() {
         },
     );
 
-    let outcome = registry.finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true);
+    let outcome = registry
+        .finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true)
+        .unwrap();
     assert!(outcome.was_running);
 
     let info = registry.get(&sweep_id).unwrap();

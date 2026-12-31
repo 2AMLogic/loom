@@ -37,6 +37,12 @@ const START_TIMEOUT_MS: u64 = 60_000;
 const HARNESS: &str = r#"#!/usr/bin/env bash
 d="$LOOM_TEST_BOUNDARY_DIR"
 if [[ "${1:-}" == --version ]]; then echo 1.18.31; exit 0; fi
+if [[ -n "${LOOM_TEST_BOUNDARY_NEST:-}" ]]; then
+    # A second launcher between this step's supervisor and the harness.
+    nest="$LOOM_TEST_BOUNDARY_NEST"
+    unset LOOM_TEST_BOUNDARY_NEST
+    exec "$nest" --exact worker_spawn::step_supervisor::tests::step_boundary_fixture_process --nocapture
+fi
 printf '%s\n' "$$" >"$d/harness.pid"
 printf '%s\n' "$PPID" >"$d/harness.ppid"
 printf '%s\n' "${LOOM_AGENT_SCOPE_UNIT:-unset}" >"$d/scope-unit"
@@ -65,12 +71,26 @@ case "${LOOM_TEST_BOUNDARY_TERM:-}" in
         trap 'trap - TERM; sleep 0.5; echo saved >"$d/checkpoint"; exit 5' TERM
         bash -c 'trap "trap - TERM; sleep 0.5; echo saved >$1/group-checkpoint; exit" TERM
             echo ready >"$1/group-ready"; while :; do sleep 0.05; done' _ "$d" &
-        (setsid bash -c 'trap "trap - TERM; echo saved >$1/detached-checkpoint; exit" TERM
+        (setsid bash -c 'trap "trap - TERM; sleep 0.5; echo saved >$1/detached-checkpoint; exit" TERM
             echo "$$" >"$1/orphan.pid"; while :; do sleep 0.05; done' _ "$d" &)
         ;;
     delegate)
         # The handler waits on a helper that outlasts the leftover grace.
         trap 'bash -c "sleep 1.5; echo saved >$d/checkpoint"; exit 5' TERM
+        (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
+        ;;
+    interrupt)
+        # A second INT during the save kills the process.
+        mkfifo "$d/idle"
+        exec 9<>"$d/idle"
+        checkpoint_int() {
+            trap - INT
+            read -r -t 0.5 -u 9
+            if [[ -e "$d/checkpoint" ]]; then echo saved >"$d/second-checkpoint"; exit 5; fi
+            trap checkpoint_int INT
+            echo saved >"$d/checkpoint"
+        }
+        trap checkpoint_int INT
         (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
         ;;
     stubborn)
@@ -590,6 +610,87 @@ fn a_single_pid_escalation_ends_the_whole_step() {
     assert!(ended(step.harness), "the harness outlived its cancellation");
     assert!(ended(step.orphan));
     step.child.as_mut().unwrap().wait().unwrap();
+}
+
+/// A group INT has reached the harness already; it is not sent again.
+#[test]
+fn a_group_interrupt_is_delivered_once() {
+    let root = tempfile::tempdir().unwrap();
+    let mut step = launch(root.path(), "shell", &[("LOOM_TEST_BOUNDARY_TERM", "interrupt")]);
+    assert!(wait_up_to(|| step.progress() > 0));
+    assert!(crate::sweep_registry::reaper::send_group_signal(step.pid, libc::SIGINT));
+    assert!(wait_up_to(|| step.dir.join("checkpoint").exists()));
+    // A later INT to the launcher alone still needs forwarding.
+    assert!(crate::sweep_registry::reaper::send_signal(step.pid, libc::SIGINT));
+    let child = step.child.as_mut().unwrap();
+    assert!(wait_up_to(|| child.try_wait().unwrap().is_some()));
+    assert_eq!(child.wait().unwrap().code(), Some(5), "{}", driver_log(&step.dir));
+    assert_eq!(std::fs::read_to_string(step.dir.join("second-checkpoint")).unwrap(), "saved\n");
+}
+
+/// Two nested supervisors give each process one TERM between them.
+#[test]
+fn nested_supervisors_deliver_one_term_per_process() {
+    for group in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shell");
+        std::fs::create_dir_all(&dir).unwrap();
+        let test_bin = std::env::current_exe().unwrap();
+        let env = [
+            ("LOOM_TEST_BOUNDARY_TERM", "checkpoint"),
+            ("LOOM_TEST_BOUNDARY_NEST", test_bin.to_str().unwrap()),
+            (GRACE_ENV, "2000"),
+        ];
+        let child = launcher("shell", &dir, &scripts(root.path()), &env)
+            .spawn()
+            .unwrap();
+        let mut step = step_with(child.id(), Some(child), dir);
+        assert!(wait_up_to(|| step.dir.join("group-ready").exists() && step.progress() > 0));
+        if group {
+            assert!(crate::sweep_registry::reaper::send_group_signal(step.pid, libc::SIGTERM));
+        } else {
+            assert!(crate::sweep_registry::reaper::send_signal(step.pid, libc::SIGTERM));
+        }
+        let child = step.child.as_mut().unwrap();
+        assert!(wait_up_to(|| child.try_wait().unwrap().is_some()));
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(5), "group={group}: {}", driver_log(&step.dir));
+        for name in ["checkpoint", "group-checkpoint", "detached-checkpoint"] {
+            assert_eq!(
+                std::fs::read_to_string(step.dir.join(name)).unwrap_or_default(),
+                "saved\n",
+                "group={group}, {name}"
+            );
+        }
+    }
+}
+
+/// The daemon's cancel grace can be shorter than the leftover grace, and the
+/// harness gone by the time the group is SIGKILLed: what it detached must
+/// still end.
+#[test]
+fn a_group_escalation_ends_what_the_harness_detached() {
+    let root = tempfile::tempdir().unwrap();
+    let env = [("LOOM_TEST_BOUNDARY_TERM", "ignore"), (GRACE_ENV, "30000")];
+    let mut step = launch(root.path(), "shell", &env);
+    assert!(wait_up_to(|| step.progress() > 0));
+    let mut registry = SweepRegistry::new(SweepRegistryConfig::new(root.path().to_path_buf()));
+    let kind = SweepKind::PrSet(Vec::new());
+    let log = step.dir.join("sweep.log");
+    let child = step.child.take().unwrap();
+    track_spawned(&mut registry, "escalated", &kind, child, &log);
+
+    let outcome = registry
+        .cancel("escalated", Duration::from_secs(1))
+        .unwrap();
+
+    assert!(outcome.sigkill_sent);
+    assert!(matches!(
+        registry.get("escalated").unwrap().state,
+        SweepState::Exited { code: None, .. }
+    ));
+    assert!(!crate::live_claim::pid_is_live_process(step.harness));
+    assert!(!crate::live_claim::pid_is_live_process(step.orphan));
 }
 
 /// A kernel that refuses the boundary fails the launch; nothing is started.

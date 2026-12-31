@@ -41,7 +41,8 @@ pub(crate) fn below(root: i32, parents: &HashMap<i32, i32>) -> Vec<i32> {
 mod linux {
     use super::{below, parse_ppid};
     use anyhow::{Context, Result};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::io;
 
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::{Duration, Instant};
@@ -91,33 +92,56 @@ mod linux {
     }
 
     /// Signal `pid` only if it is still below the calling process with no
-    /// `spared` process on the way. The process is pinned first and its
-    /// ancestry read second, so a pid reused since it was listed is never
-    /// signalled. True if the signal was sent.
+    /// `spared` process on the way. True if the signal was sent.
     pub(crate) fn signal_descendant(pid: i32, signal: i32, spared: impl Fn(i32) -> bool) -> bool {
-        let Ok(process) = pidfd(pid) else {
-            return false;
-        };
         #[allow(clippy::cast_possible_wrap)]
         let own = std::process::id() as i32;
-        let mut current = pid;
-        // Bounded: reuse during the walk must not turn it into a cycle.
-        for _ in 0..1024 {
-            if current <= 1 || current == own || spared(current) {
-                return false;
-            }
-            match ppid_of(current) {
-                Some(ppid) if ppid == own => return send(&process, signal).is_ok(),
-                Some(ppid) => current = ppid,
-                None => return false,
-            }
-        }
-        false
+        pin_descendant(own, pid, &spared)
+            .is_ok_and(|process| process.is_some_and(|fd| send(&fd, signal).is_ok()))
     }
 
-    fn ppid_of(pid: i32) -> Option<i32> {
-        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    /// Open first, then verify the pinned process still belongs to this tree.
+    /// A missing process or a changed parent is an ordinary race. An inability
+    /// to check ownership is an error that a hard teardown must retry.
+    fn pin_descendant(
+        root: i32,
+        pid: i32,
+        spared: &impl Fn(i32) -> bool,
+    ) -> io::Result<Option<OwnedFd>> {
+        let process = match pidfd(pid) {
+            Ok(process) => process,
+            Err(error) if vanished(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let belongs = has_ancestor(pid, root, spared)?;
+        Ok(belongs.then_some(process))
+    }
+
+    fn has_ancestor(
+        mut pid: i32,
+        ancestor: i32,
+        spared: &impl Fn(i32) -> bool,
+    ) -> io::Result<bool> {
+        for _ in 0..1024 {
+            if pid <= 1 || spared(pid) {
+                return Ok(false);
+            }
+            pid = match read_ppid(pid) {
+                Ok(parent) => parent,
+                Err(error) if vanished(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if pid == ancestor {
+                return Ok(true);
+            }
+        }
+        Err(io::Error::other("could not establish process ancestry"))
+    }
+
+    fn read_ppid(pid: i32) -> io::Result<i32> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
         parse_ppid(&String::from_utf8_lossy(&stat))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid proc stat"))
     }
 
     /// Every process below the calling process: its children, those their
@@ -130,86 +154,136 @@ mod linux {
     pub(crate) fn descendants_excluding(spared: impl Fn(i32) -> bool) -> Result<Vec<i32>> {
         #[allow(clippy::cast_possible_wrap)]
         let own = std::process::id() as i32;
-        below_excluding(own, spared)
+        Ok(below_excluding(own, parent_table()?, &spared))
     }
 
     /// `pid -> ppid` for every process now in the table.
     pub(crate) fn parent_table() -> Result<HashMap<i32, i32>> {
+        read_parent_table(false)
+    }
+
+    fn read_parent_table(require_complete: bool) -> Result<HashMap<i32, i32>> {
         let mut parents = HashMap::new();
         for entry in std::fs::read_dir("/proc").context("reading /proc")? {
             let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) else {
                 continue;
             };
             // A process that ended since the listing has no stat to read.
-            if let Some(ppid) = ppid_of(pid) {
-                parents.insert(pid, ppid);
+            // Any other failure would silently shorten the tree.
+            match read_ppid(pid) {
+                Ok(ppid) => {
+                    parents.insert(pid, ppid);
+                }
+                Err(error) if vanished(&error) || !require_complete => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading /proc/{pid}/stat"))
+                }
             }
         }
         Ok(parents)
     }
 
-    fn below_excluding(root: i32, spared: impl Fn(i32) -> bool) -> Result<Vec<i32>> {
-        let mut parents = parent_table()?;
+    fn below_excluding(
+        root: i32,
+        mut parents: HashMap<i32, i32>,
+        spared: &impl Fn(i32) -> bool,
+    ) -> Vec<i32> {
         for pid in below(root, &parents) {
             if spared(pid) {
                 parents.remove(&pid);
             }
         }
-        Ok(below(root, &parents))
+        below(root, &parents)
     }
 
     /// How long [`kill_tree`] waits for what it killed to end.
     const KILLED_WAIT: Duration = Duration::from_secs(5);
 
-    /// SIGKILL `root` and everything below it, except `spared` processes and
-    /// theirs, and wait for them to end. For a caller outside the tree whose
-    /// `root` is a supervisor: killing the supervisor alone would leave its
-    /// whole tree running. The tree is stopped before it is killed, so that
-    /// nothing forks away or is re-parented while it is being listed.
-    ///
-    /// True if `root` was signalled and all of it ended.
-    pub(crate) fn kill_tree(root: i32, spared: impl Fn(i32) -> bool) -> bool {
-        #[allow(clippy::cast_possible_wrap)]
-        let own = std::process::id() as i32;
-        if root <= 1 || root == own {
-            return false;
-        }
-        let Ok(supervisor) = pidfd(root) else {
-            return false;
-        };
-        if send(&supervisor, libc::SIGSTOP).is_err() {
-            return false;
-        }
-        let mut frozen: HashMap<i32, OwnedFd> = HashMap::new();
-        // Bounded: a tree that outruns the stop must not hold the caller.
-        for _ in 0..100 {
-            let Ok(tree) = below_excluding(root, &spared) else {
-                break;
-            };
-            let before = frozen.len();
-            // Never a tree that holds the caller.
-            for pid in tree.into_iter().filter(|pid| *pid != own) {
-                if let std::collections::hash_map::Entry::Vacant(slot) = frozen.entry(pid) {
-                    if let Ok(process) = pidfd(pid) {
-                        let _ = send(&process, libc::SIGSTOP);
-                        slot.insert(process);
+    fn vanished(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    }
+
+    /// End a supervisor last so it retains ownership of detached descendants
+    /// throughout escalation. Each signal uses a freshly validated pidfd. Only
+    /// the root and one descendant need descriptors at the same time.
+    pub(crate) fn kill_tree(root: i32, spared: impl Fn(i32) -> bool) -> Result<()> {
+        let own = i32::try_from(std::process::id())?;
+        anyhow::ensure!(root > 1 && root != own, "invalid step leader {root}");
+        let supervisor = pidfd(root)?;
+        anyhow::ensure!(!has_ancestor(own, root, &|_| false)?, "step tree contains the caller");
+        // Once the leader is stopped it cannot fork or abandon its tree on
+        // its own. Keep it stopped until the registry can complete a retry.
+        let deadline = Instant::now() + KILLED_WAIT;
+        stop_before_listing(root, &supervisor, deadline)?;
+        let mut stopped = HashSet::new();
+        loop {
+            anyhow::ensure!(Instant::now() < deadline, "process tree {root} did not end in time");
+            let tree = below_excluding(root, read_parent_table(true)?, &spared);
+            // Freeze newly discovered descendants, then rescan for children
+            // forked while the stops were being delivered.
+            let mut discovered = false;
+            for &pid in &tree {
+                if stopped.insert(pid) {
+                    if let Some(fd) = pin_descendant(root, pid, &spared)? {
+                        stop_before_listing(pid, &fd, deadline)?;
                     }
+                    discovered = true;
                 }
             }
-            if frozen.len() == before {
-                break;
+            if discovered {
+                continue;
+            }
+            let mut rescan = false;
+            // A child may itself be a subreaper. Confirm that each child has
+            // ended before killing its parent; never lose a still-live subtree
+            // because opening a pidfd or sending a signal failed.
+            for pid in tree.into_iter().rev() {
+                if let Some(fd) = pin_descendant(root, pid, &spared)? {
+                    if !wait_for_exit(&fd, Instant::now()) {
+                        send_if_present(&fd, libc::SIGKILL)?;
+                        anyhow::ensure!(wait_for_exit(&fd, deadline), "pid {pid} did not exit");
+                        rescan = true;
+                    }
+                } else {
+                    // The snapshot raced a disappearance or adoption. Only
+                    // a fresh listing can confirm where that subtree went.
+                    rescan = true;
+                }
+            }
+            if !rescan {
+                send_if_present(&supervisor, libc::SIGKILL)?;
+                anyhow::ensure!(wait_for_exit(&supervisor, deadline), "leader {root} did not exit");
+                return Ok(());
             }
         }
-        for process in frozen.values() {
-            let _ = send(process, libc::SIGKILL);
+    }
+
+    /// Wait for the stop to take effect before relying on a child listing.
+    /// A successful signal send alone still leaves a window to fork.
+    fn stop_before_listing(pid: i32, fd: &OwnedFd, deadline: Instant) -> Result<()> {
+        send_if_present(fd, libc::SIGSTOP)?;
+        while !wait_for_exit(fd, Instant::now()) {
+            match std::fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let rest = stat.rsplit(|&byte| byte == b')').next().unwrap_or_default();
+                    if matches!(rest.get(1), Some(b'T' | b't')) {
+                        return Ok(());
+                    }
+                }
+                Err(error) if vanished(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            anyhow::ensure!(Instant::now() < deadline, "pid {pid} did not stop");
+            std::thread::sleep(Duration::from_millis(1));
         }
-        let killed = send(&supervisor, libc::SIGKILL).is_ok();
-        let deadline = Instant::now() + KILLED_WAIT;
-        let ended = frozen
-            .values()
-            .chain([&supervisor])
-            .all(|process| wait_for_exit(process, deadline));
-        killed && ended
+        Ok(())
+    }
+
+    fn send_if_present(fd: &OwnedFd, signal: i32) -> io::Result<()> {
+        match send(fd, signal) {
+            Err(error) if vanished(&error) => Ok(()),
+            result => result,
+        }
     }
 
     /// A pidfd turns readable when its process exits, reaped or not.
@@ -329,5 +403,56 @@ mod tests {
             !found.contains(&(std::process::id() as i32)),
             "the caller is not its own descendant: {found:?}"
         );
+    }
+
+    /// Set in the re-run of this test binary that lowers its own limit.
+    const LIMITED: &str = "LOOM_TEST_SUBREAPER_FD_LIMIT";
+
+    /// A tree larger than the caller's descriptor limit still ends whole.
+    #[test]
+    fn a_tree_larger_than_the_descriptor_limit_is_ended() {
+        if std::env::var_os(LIMITED).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "subreaper::tests::a_tree_larger_than_the_descriptor_limit_is_ended",
+                ])
+                .env(LIMITED, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let mut parent = std::process::Command::new("bash")
+            .args([
+                "-c",
+                "for i in {1..20}; do sleep 30 & done; : >\"$1\"; wait",
+                "_",
+            ])
+            .arg(&ready)
+            .spawn()
+            .unwrap();
+        while !ready.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let root = i32::try_from(parent.id()).unwrap();
+        let children: Vec<i32> = super::below(root, &super::parent_table().unwrap());
+        assert_eq!(children.len(), 20);
+        let limit = libc::rlimit {
+            rlim_cur: 12,
+            rlim_max: 12,
+        };
+        // SAFETY: lowers this re-run test process's own limit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        super::kill_tree(root, |_| false).unwrap();
+        for pid in children {
+            assert!(
+                !crate::live_claim::pid_is_live_process(u32::try_from(pid).unwrap()),
+                "{pid} survived"
+            );
+        }
+        parent.wait().unwrap();
     }
 }
