@@ -221,6 +221,15 @@ pub struct Removal<'a> {
 /// at `at`: its own root like a `reaper.pass`, one per removed item.
 #[must_use]
 pub fn removal_span(repo_root: &Path, r: &Removal<'_>, at: DateTime<Utc>) -> SpanRecord {
+    removal_span_for(repo_root, "seat", r, at)
+}
+
+pub(crate) fn removal_span_for(
+    repo_root: &Path,
+    class: &str,
+    r: &Removal<'_>,
+    at: DateTime<Utc>,
+) -> SpanRecord {
     let name = SpanName::ReaperRemoval;
     let repo = repo_name(repo_root);
     let instant = crate::telemetry::trace::instant(at);
@@ -237,7 +246,7 @@ pub fn removal_span(repo_root: &Path, r: &Removal<'_>, at: DateTime<Utc>) -> Spa
     );
     let mut attributes = TraceAttributes::new();
     attributes.insert("loom.repo".into(), repo);
-    attributes.insert("loom.reaper.class".into(), "seat".into());
+    attributes.insert("loom.reaper.class".into(), class.into());
     attributes.insert("loom.reaper.removal.kind".into(), r.kind.to_string());
     attributes.insert("loom.reaper.removal.path".into(), r.path.to_string());
     // Keep a readable base name when the raw path is long or contains controls.

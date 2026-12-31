@@ -41,9 +41,9 @@ fn pass_over(confirm: &dyn Fn(u32) -> Option<String>) -> (ReapReport, Vec<String
             ran.borrow_mut().push(format!("remove {n}"));
             true
         },
-        &|n| {
+        &|_, n, _| {
             ran.borrow_mut().push(format!("confirm {n}"));
-            confirm(n)
+            confirm(n).map_or(Ok(None), Err)
         },
     );
     match previous {
@@ -126,7 +126,7 @@ fn backup_success_logs_info_and_backup_failure_logs_warn() {
                     }
                 },
                 &|_, _| true,
-                &|_| None,
+                &|_, _, _| Ok(None),
             );
         });
         match previous {
