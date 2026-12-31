@@ -140,20 +140,18 @@ fn issued_consumed_and_expired_spans_export_their_attributes() {
 
 /// Report `row` twice and return the refusals exported, after checking that
 /// the draw refuses the same PR.
-fn refusals(slug: &str, m: &PullMarkers, row: &RestIssue) -> Vec<String> {
-    let mut drawn = m.clone();
-    drawn.bind_cycle_grant(Some(H1));
-    let pull = super::super::super::gather::pull_from_row(row, drawn);
+fn refusals(slug: &str, m: &PullMarkers, row: &RestIssue, expected_cap: &str) -> Vec<String> {
+    let pull = bound_pull(row, m, Some(H1));
     let labels = canonical_labels(&pull.labels);
     assert_ne!(decide_pr(&pull, &labels).1, Verdict::Step(Step::Doctor), "{slug}");
     let spans = exported(|| {
-        note_refusal(slug, 21, m, Some(H1), std::slice::from_ref(row));
-        note_refusal(slug, 21, m, Some(H1), std::slice::from_ref(row));
+        note_refusal(slug, &pull, m);
+        note_refusal(slug, &pull, m);
     });
     spans
         .iter()
         .map(|span| {
-            assert_grant(span, slug, 3, "refused", cap_of(m));
+            assert_grant(span, slug, 3, "refused", expected_cap);
             assert_eq!(span.get("loom.doctor_grant.expiry"), None);
             let reason = span.get("loom.doctor_grant.refusal").unwrap().to_string();
             assert_eq!(pull.grant_refusal(&labels), Some(reason.as_str()), "the draw's");
@@ -194,7 +192,7 @@ fn a_refused_span_exports_the_draw_s_reason() {
         let m = markers_of(&slug, thread);
         let mut row = row(21, labels);
         row.body = body;
-        assert_eq!(refusals(&slug, &m, &row), [expected]);
+        assert_eq!(refusals(&slug, &m, &row, "doctor_cycle_cap"), [expected]);
     }
 }
 
@@ -205,14 +203,18 @@ fn a_refusal_is_one_span_per_grant_and_reason() {
     let mut parked = row(21, &[CHANGES, "loom:blocked"]);
     parked.body = Some(PARK.into());
     let frozen = row(21, &[CHANGES, "loom:blocked", "loom:frozen"]);
-    assert_eq!(refusals(slug, &m, &parked), ["independent_park"]);
-    assert_eq!(refusals(slug, &m, &frozen), ["frozen_label"]);
-    assert!(refusals(slug, &m, &parked).is_empty(), "A, B, A reports A once");
+    assert_eq!(refusals(slug, &m, &parked, "doctor_cycle_cap"), ["independent_park"]);
+    assert_eq!(refusals(slug, &m, &frozen, "doctor_cycle_cap"), ["frozen_label"]);
+    assert!(
+        refusals(slug, &m, &parked, "doctor_cycle_cap").is_empty(),
+        "A, B, A reports A once"
+    );
     let mut thread = FakeForge::capped(H1).thread;
     thread.retain(|r| r["id"] != 3);
     thread.push(grant_record(100, H1));
     let next = markers_of(slug, thread);
-    let spans = exported(|| note_refusal(slug, 21, &next, Some(H1), std::slice::from_ref(&frozen)));
+    let pull = bound_pull(&frozen, &next, Some(H1));
+    let spans = exported(|| note_refusal(slug, &pull, &next));
     assert_eq!(spans.len(), 1, "another grant reports for itself");
     assert_grant(&spans[0], slug, 100, "refused", "doctor_cycle_cap");
 }
@@ -231,5 +233,68 @@ fn a_cap_held_by_a_consumed_cycle_still_reports_the_refusal() {
     m.doctor_cycle_capped = false;
     m.explicit_cycle_cap = false;
     let frozen = row(21, &[CHANGES, "loom:blocked", "loom:frozen"]);
-    assert_eq!(refusals(slug, &m, &frozen), ["frozen_label"]);
+    assert_eq!(refusals(slug, &m, &frozen, "consumed_cycle"), ["frozen_label"]);
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn refused_spans_follow_the_pull_listing_when_issue_rows_disagree() {
+    use crate::forge_pull_listing::RestPull;
+    use crate::step_dispatch::gather::{build_inputs, pulls_for_draw, IssueFacts};
+    use crate::work_finder::step_item::{classify, HostInput, RepoInput};
+
+    let slug = "grant-export/listings-disagree";
+    let p = policy();
+    let root = tempfile::tempdir().unwrap();
+    let heads = HashMap::from([(21, H1.to_string())]);
+    let markers = HashMap::from([(21, markers_of(slug, FakeForge::capped(H1).thread))]);
+    let mut issue_row = row(21, &[CHANGES, "loom:blocked", "loom:frozen"]);
+    issue_row.body = Some(PARK.into());
+    let rows = [issue_row];
+    let mut live = RestPull {
+        number: 21,
+        labels: row(21, &[CHANGES, "loom:blocked"]).labels,
+        head_sha: Some(H1.into()),
+        ..RestPull::default()
+    };
+    let gather = |live: &RestPull| {
+        let full = HashMap::from([(live.number, live.clone())]);
+        let pulls = pulls_for_draw(&rows, &full, &markers, &heads, slug, &p, false);
+        let inputs = build_inputs(
+            &rows,
+            pulls,
+            &IssueFacts::default(),
+            RepoInput {
+                slug: slug.into(),
+                ..RepoInput::default()
+            },
+            HostInput::default(),
+        );
+        let items = classify(&inputs);
+        let spans = exported(|| {
+            assert_eq!(
+                tick(&inputs, root.path(), Path::new("unused"), &rows, &markers, &heads, false),
+                0
+            );
+        });
+        (items[0].step(), spans)
+    };
+
+    let (step, spans) = gather(&live);
+    assert_eq!(step, Some(Step::Doctor));
+    assert_eq!(spans.len(), 1, "stale issue labels and body must not report a refusal");
+    assert_grant(&spans[0], slug, 3, "issued", "doctor_cycle_cap");
+
+    live.body = Some(PARK.into());
+    let (step, spans) = gather(&live);
+    assert_ne!(step, Some(Step::Doctor));
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].get(REFUSAL_KEY), Some("independent_park"));
+
+    live.labels.push("loom:frozen".into());
+    let (step, spans) = gather(&live);
+    assert_ne!(step, Some(Step::Doctor));
+    assert_eq!(spans.len(), 1, "the first frozen draw still reports its refusal");
+    assert_grant(&spans[0], slug, 3, "refused", "doctor_cycle_cap");
+    assert_eq!(spans[0].get(REFUSAL_KEY), Some("frozen_label"));
 }

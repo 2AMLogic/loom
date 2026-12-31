@@ -56,8 +56,8 @@ use crate::comment_trust::TrustPolicy;
 use crate::forge_listing::RestIssue;
 use crate::sweep_registry::step_spawn::StepRefusal;
 use crate::work_finder::step_item::{
-    canonical_labels, decide_pr, LinkedIssueLabels, PullInput, PullMarkers, Step, TrustedComments,
-    Verdict,
+    canonical_labels, decide_pr, Inputs, LinkedIssueLabels, PullInput, PullMarkers, Step,
+    TrustedComments, Verdict,
 };
 
 /// The spawn refusals of a granted Doctor step (the `loom.dispatch.step`
@@ -263,40 +263,21 @@ pub(crate) fn note_consumed(slug: &str, pr: u32, grant: &Grant) {
     }
 }
 
-/// The draw's reason that the grant standing on `row` admits no Doctor step,
-/// as the gather classified it: `None` when the grant is admitted, or when
-/// the cap no longer stops the PR (an ordinary step consults no grant).
-fn draw_refusal(row: &RestIssue, markers: &PullMarkers, head: Option<&str>) -> Option<String> {
-    // Bound to the head as the draw's own copy is: a consumed cycle can keep
-    // the PR capped at this head.
-    let mut markers = markers.clone();
-    markers.bind_cycle_grant(head);
-    let pull = super::gather::pull_from_row(row, markers);
-    pull.grant_refusal(&canonical_labels(&row.labels))
-        .filter(|reason| *reason != "cap_lifted")
-        .map(str::to_string)
-}
-
 /// #17778: a grant that stands at the PR's head and admits no Doctor step
 /// is reported, not passed over as `blocked`. One `doctor_grant.refused`
 /// span with the reason, and one warning, per grant and reason per daemon.
-fn note_refusal(
-    slug: &str,
-    pr: u32,
-    markers: &PullMarkers,
-    head: Option<&str>,
-    rows: &[RestIssue],
-) {
-    let Some(grant) = markers.cycle_grant.as_ref().filter(|g| g.is_at(head)) else {
+fn note_refusal(slug: &str, pull: &PullInput, unbound: &PullMarkers) {
+    let Some(grant) = &pull.markers.cycle_grant else {
         return;
     };
-    let Some(row) = rows.iter().find(|r| r.is_pull_request && r.number == pr) else {
+    let Some(reason) = pull
+        .grant_refusal(&canonical_labels(&pull.labels))
+        .filter(|reason| *reason != "cap_lifted")
+    else {
         return;
     };
-    let Some(reason) = draw_refusal(row, markers, head) else {
-        return;
-    };
-    if !claim_refusal(slug, pr, grant.id, &reason) {
+    let pr = pull.number;
+    if !claim_refusal(slug, pr, grant.id, reason) {
         return;
     }
     log::warn!(
@@ -305,8 +286,14 @@ fn note_refusal(
         grant.id,
         grant.head
     );
-    let detail = Some((REFUSAL_KEY, reason.as_str()));
-    emit(slug, pr, grant, cap_of(markers), Transition::Refused, detail);
+    // Binding can add a cap when a consumed cycle still stops Doctor at this
+    // head. The unbound markers identify caps already present on the thread.
+    let cap = if !unbound.doctor_cycle_capped && pull.markers.doctor_cycle_capped {
+        "consumed_cycle"
+    } else {
+        cap_of(unbound)
+    };
+    emit(slug, pr, grant, cap, Transition::Refused, Some((REFUSAL_KEY, reason)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,7 +1100,7 @@ fn unposted(slug: &str, due: Vec<(u32, Due)>, ledger: &mut Ledger) -> Vec<(u32, 
 /// `markers` ask for, posted unless the listing is stale. Returns how many
 /// cap records were posted.
 pub fn tick(
-    slug: &str,
+    inputs: &Inputs,
     root: &Path,
     gh_bin: &Path,
     rows: &[RestIssue],
@@ -1124,10 +1111,15 @@ pub fn tick(
     if stale_listing || !supports_grants(root) {
         return 0;
     }
+    let slug = inputs.repo.slug.as_str();
     for (pr, m) in markers {
-        let head = heads.get(pr).map(String::as_str);
-        observe(slug, *pr, m, head);
-        note_refusal(slug, *pr, m, head, rows);
+        observe(slug, *pr, m, heads.get(pr).map(String::as_str));
+    }
+    // Refusals use the exact head-bound pull inputs the classifier read.
+    for pull in &inputs.pulls {
+        if let Some(unbound) = markers.get(&pull.number) {
+            note_refusal(slug, pull, unbound);
+        }
     }
     let owed = due(rows, markers, heads, Some(root));
     if owed.is_empty() {
