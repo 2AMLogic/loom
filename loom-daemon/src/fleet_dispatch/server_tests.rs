@@ -1295,6 +1295,32 @@ fn offered(answer: &Value) -> Vec<(String, u64)> {
 }
 
 #[test]
+fn a_marked_builder_remains_offerable_to_a_peer_after_a_local_pool_refusal() {
+    for reason in [
+        "pool_exhausted",
+        "no_token_pool",
+        "token_selection_failed",
+        crate::step_dispatch::glm_escalation::WAIT_REASON,
+    ] {
+        let s = open_server("node-a");
+        let mut snapshot = next_snapshot("acme/w", &[7]);
+        let row = &mut snapshot.rows[0];
+        row.author = Some("alice".into());
+        row.author_association = Some("MEMBER".into());
+        row.body = Some("<!-- loom:capability=cloud-profile:fixture -->".into());
+        s.queue().refresh_repos([&snapshot]);
+        let first = ask_next(&s, A, 1, &["builder"]);
+        assert_eq!(offered(&first), [("acme/w".into(), 7)]);
+        let id = first["assignments"][0]["assignment_id"].as_str().unwrap();
+        assert!(refuse_assignment(&s, A, id, reason));
+        s.queue().refresh_repos([&snapshot]);
+        assert_eq!((s.queue_len(), s.queue().tombstones()), (1, 0), "{reason}");
+        assert!(offered(&ask_next(&s, A, 1, &["builder"])).is_empty());
+        assert_eq!(offered(&ask_next(&s, B, 1, &["builder"])), [("acme/w".into(), 7)]);
+    }
+}
+
+#[test]
 fn a_local_seat_refusal_leaves_the_same_pull_request_offerable_to_a_peer() {
     use crate::session_exec::refusal::{REFUSAL_EXIT_CODE, SEAT_BUSY_REASON};
     use crate::step_role::StepRole;

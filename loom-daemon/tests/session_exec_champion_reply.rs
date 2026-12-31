@@ -447,8 +447,11 @@ if [ "$1" = /bin/sh ] && [ "$4" = loom-trace-journal ]; then
                 echo 'read-back failed' >&2
                 exit 125
             fi
+            # The CLI succeeds while a helper keeps its output pipe open.
+            if [ "$(cat drain-action)" = held-pipe ]; then sleep 5 & exit 0; fi
             exec sleep 20 ;;
     esac
+    if [ -f stall-seed ]; then exec sleep 20; fi
     printf %s "$7" > seed.jsonl
     exit 0
 fi
@@ -848,6 +851,67 @@ echo reviewed
     assert!(ready && status.success(), "{output}");
     let relayed = fs::read_to_string(journal).unwrap_or_else(|err| panic!("{err}: {output}"));
     assert_eq!(serde_json::from_str::<JournalEntry>(&relayed).unwrap(), verdict);
+}
+
+/// A stalled container seed, or a read-back whose output pipe never closes,
+/// must not take a successful step past its deadline.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stalled_trace_seed_or_held_read_back_pipe_keeps_the_step_inside_its_deadline() {
+    use loom_daemon::telemetry::trace::TraceContext;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    exec_support::write_executable(
+        &dir.join("codex"),
+        "#!/bin/sh\ntouch ready\nwhile [ ! -f finish ]; do sleep 0.02; done\ncat reply\n",
+    );
+    fs::write(dir.join("reply"), HELD).unwrap();
+    let caller = TraceContext::derived("test", &["bounded-collection"]);
+
+    // The seed stalls under a short deadline; the read-back's pipe is held
+    // with a little more than the trace reserve left.
+    for (stall_seed, budget) in [(true, 3600), (false, 6000)] {
+        let budget = Duration::from_millis(budget);
+        fs::write(dir.join("drain-action"), if stall_seed { "empty" } else { "held-pipe" })
+            .unwrap();
+        if stall_seed {
+            fs::write(dir.join("stall-seed"), "").unwrap();
+            fs::write(dir.join("finish"), "").unwrap();
+        }
+        let log = dir.join("step.log");
+        let sink = File::create(&log).unwrap();
+        let mut launch = session_codex(dir, "/loom:champion --pr 7");
+        launch
+            .env("LOOM_TRACE_CONTEXT_FILE", dir.join("trace.json"))
+            .env("LOOM_TRACEPARENT", caller.traceparent())
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink);
+        let deadline = Instant::now() + budget;
+        launch.env("LOOM_STEP_DEADLINE_UTC", (chrono::Utc::now() + budget).to_rfc3339());
+        let mut child = launch.spawn().unwrap();
+        if !stall_seed {
+            let release = deadline - Duration::from_millis(1500);
+            std::thread::sleep(release.saturating_duration_since(Instant::now()));
+            fs::write(dir.join("finish"), "").unwrap();
+        }
+        let status = wait_until_exit(&mut child, deadline);
+        let output = fs::read_to_string(log).unwrap();
+        assert!(status.success(), "{output}");
+        assert!(dir.join("worker-exited").is_file(), "{output}");
+        assert!(parse_champion_line(&output, StepRole::ChampionMerge, 7).is_some(), "{output}");
+        let diagnostic = if stall_seed {
+            "trace journal not seeded"
+        } else {
+            "trace journal not relayed"
+        };
+        assert!(output.contains(diagnostic), "{output}");
+        for name in ["worker-exited", "ready", "finish", "draining"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_file(dir.join("stall-seed"));
+    }
 }
 
 /// The Claude launcher's plain-text fallback reads the last line that is not

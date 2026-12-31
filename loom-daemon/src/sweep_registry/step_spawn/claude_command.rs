@@ -44,6 +44,20 @@ impl ContainmentPreparer for StepPreparer<'_> {
         self.seats.release();
     }
 
+    fn environment(&self, admitted: &ResolvedRuntime) -> crate::capability::LaunchEnvironment {
+        if admitted.runtime != "claude" {
+            return self.seats.environment(admitted);
+        }
+        // The account decides between a seat and containment or the host: a
+        // resume's recorded one, else the one `reserve_seat` selected. None
+        // recorded, or none selected yet, gets the fail-closed answer.
+        let account = match &self.command.resume {
+            Some(resume) => resume.account.as_deref(),
+            None => self.command.account.as_deref(),
+        };
+        claude_seat::launch_environment(&self.config.workspace_root, &admitted.adapter, account)
+    }
+
     fn reserve_seat(
         &mut self,
         admitted: &ResolvedRuntime,
@@ -74,7 +88,8 @@ impl ContainmentPreparer for StepPreparer<'_> {
         // A seat's view is fixed when its container is created. Pin the draw
         // so admission checks the same seat that the adapter will enter.
         let inside = std::env::var_os("LOOM_SPAWN_CONTAINERIZED").is_some_and(|v| !v.is_empty());
-        let seat_root = claude_seat::seat_root().filter(|dir| !inside && has_seats(dir));
+        let seat_root =
+            claude_seat::seat_root().filter(|dir| !inside && claude_seat::has_seats(dir));
         if seat_root.is_some() {
             self.command.account =
                 crate::worker_spawn::step_claude_account(root, admitted, model.as_deref())
@@ -247,14 +262,6 @@ fn seat_has_command(
     ProcessContainerRunner
         .exec_capture(container_id, &argv, Duration::from_secs(15))
         .is_ok_and(|result| result.success)
-}
-
-fn has_seats(root: &Path) -> bool {
-    std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| crate::tokens_pool::session_lifecycle::is_session_managed(&entry.path()))
 }
 
 /// Follow `path` (a child-side path) one component at a time, translating each
@@ -531,5 +538,74 @@ mod tests {
             |p| resolve_in_mounts(p, &mounts, &[]),
         );
         assert_eq!(out, "/loom:builder 1");
+    }
+
+    /// A roll resume is placed by the same transport rule as a fresh launch
+    /// (#17963): under containment, no recorded account and an unadopted one
+    /// both run in a container, which holds nothing of the host's.
+    #[test]
+    #[serial_test::serial]
+    fn a_resume_under_containment_is_not_credited_with_the_host() {
+        use crate::capability::LaunchEnvironment;
+        use crate::env_test_support::EnvGuard;
+        use crate::step_role::StepRole;
+        use crate::tokens_pool::private_workspace::JobKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _inside = EnvGuard::clear(&["LOOM_SPAWN_CONTAINERIZED"]);
+        let _seats = EnvGuard::set("LOOM_CLAUDE_SEAT_ROOT", root.join("seats"));
+        let config = SweepRegistryConfig::new(root.to_path_buf());
+        let request = StepSpawnRequest::new(9_100, StepRole::Builder);
+        let admitted = ResolvedRuntime {
+            role: "builder".into(),
+            runtime: "claude".into(),
+            source: crate::runtime_admission::RuntimeSource::Explicit,
+            adapter: root.join("spawn-claude.sh"),
+            role_manifest: PathBuf::new(),
+            runtime_manifest: PathBuf::new(),
+            suggested_worker_type: None,
+            preference: None,
+            execution: None,
+        };
+        let resumed_on = |account: Option<&str>| {
+            let preparer = StepPreparer {
+                seats: Preparer::new(
+                    root,
+                    JobKind::Sweep,
+                    Some(9_100),
+                    "test".into(),
+                    Box::new(|_, _| None),
+                ),
+                config: &config,
+                request: &request,
+                command: ClaudeCommand {
+                    resume: Some(RollResumeLaunch {
+                        runtime: "claude".into(),
+                        session_id: "session".into(),
+                        prompt: "resume".into(),
+                        resume_of: "step-ledger:9100:builder".into(),
+                        resume_count: 1,
+                        agent_started_at: None,
+                        session_store: None,
+                        account: account.map(Into::into),
+                        container: None,
+                        sandbox: None,
+                        lease_sweep_id: None,
+                    }),
+                    ..Default::default()
+                },
+            };
+            preparer.environment(&admitted)
+        };
+        for (containment, unadopted) in [
+            ("1", LaunchEnvironment::Seat),
+            ("0", LaunchEnvironment::Host),
+        ] {
+            let _containment = EnvGuard::set("LOOM_SWEEP_CONTAINERIZED", containment);
+            assert_eq!(resumed_on(Some("unadopted")), unadopted, "{containment}");
+        }
+        let _containment = EnvGuard::set("LOOM_SWEEP_CONTAINERIZED", "1");
+        assert_eq!(resumed_on(None), LaunchEnvironment::Seat);
     }
 }

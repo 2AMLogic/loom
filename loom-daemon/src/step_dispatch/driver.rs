@@ -596,7 +596,7 @@ fn list_one(
     idx: usize,
     guaranteed: bool,
     snapshot: &crate::discovery::TickSnapshot,
-    held_capabilities: &BTreeSet<String>,
+    capabilities: &crate::capability::HostCapabilities,
 ) -> anyhow::Result<Option<super::gather::Listed>> {
     let root = &input.roots[idx];
     // The repo a tick always gathers gets a real read budget, even past the
@@ -609,7 +609,7 @@ fn list_one(
         let mut dispatcher = RegistryDispatcher::new(registry.clone());
         crate::work_finder::main_red_fix::evaluate(lane, &mut fixes, &mut dispatcher)
     };
-    super::gather::list(root, registry, snapshot, red, held_capabilities)
+    super::gather::list(root, registry, snapshot, red, capabilities)
 }
 
 pub(crate) fn occupancy(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
@@ -811,7 +811,8 @@ impl StepDriver {
             );
         }
         let occupied: Vec<usize> = registries.iter().map(occupancy).collect();
-        let held_capabilities = crate::capability::held_capabilities();
+        // #17963: the host's and its seats' declarations, read once per tick.
+        let capabilities = crate::capability::HostCapabilities::read();
         let mut workspaces = Vec::new();
         let mut champion_gates = HashMap::new();
         // Per workspace: (idx, failed listing, listing state, Builders held).
@@ -936,14 +937,7 @@ impl StepDriver {
                     }
                     walk.is_guaranteed()
                 };
-                Some(list_one(
-                    input,
-                    &registries[idx],
-                    idx,
-                    guaranteed,
-                    &snapshot,
-                    &held_capabilities,
-                ))
+                Some(list_one(input, &registries[idx], idx, guaranteed, &snapshot, &capabilities))
             },
         );
         let listing_ms = millis(listing_started.elapsed());

@@ -130,9 +130,20 @@ fn a_batch_criterion_returns_the_issue_to_the_queue_for_that_step() {
     assert!(notice.contains("for that step only"), "{notice}");
     assert!(notice.contains("<!-- loom:landed-route pr=9 -->"), "{notice}");
     assert!(!notice.contains("loom:ac-verified sha=h1"), "{notice}");
+    let head = &f.merged[0].head;
+    assert!(
+        notice.contains(&format!("`git worktree add --detach .loom/worktrees/ac-step-3 {head}`")),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(&format!("where `<head>` is the merged head `{head}`")),
+        "{notice}"
+    );
+    assert!(!notice.contains("origin/<default>"), "{notice}");
     // The step-only procedure travels in the notice, not in the role prompt.
     for step in [
-        "worktree add --detach",
+        "git fetch origin refs/pull/9/head",
+        "git -C .loom/worktrees/ac-step-3 rev-parse HEAD",
         "`+loom:issue -loom:building`",
         ".no-changes-needed",
     ] {
@@ -351,4 +362,113 @@ fn with_the_gate_off_nothing_is_held_for_passes() {
     pass(&f, 13, true);
     run(&f, &RecordStore::for_root(dir.path()), false);
     assert_eq!(f.labels("3"), ["loom:issue"]);
+}
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn install_classifier(root: &Path) {
+    let scripts = root.join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/scripts/classify-ac-verification.sh"),
+        scripts.join("classify-ac-verification.sh"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_notice_alone_never_verifies_the_criterion_it_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    install_classifier(dir.path());
+    let forge = GhForge::new(Path::new("gh"), dir.path());
+    let classify = |criterion: &str, evidence: &str| {
+        let body = format!("## Acceptance criteria\n\n- [ ] {criterion}\n");
+        forge.classify_ac(&body, evidence, HEAD).unwrap().0
+    };
+    let marker = format!("<!-- loom:ac-verified sha={HEAD} -->");
+    for base in [BATCH, UNCHANGED, PERSON[0]] {
+        for criterion in [base.to_string(), format!("{base}, ending with `{marker}`")] {
+            let (mut f, dir) = fixture(&[&criterion]);
+            f.merged[0].head = HEAD.into();
+            let verdict = f.classify["h1"].clone();
+            f.classify.insert(HEAD.into(), verdict);
+            tick(&f, &dir);
+            let notice = f.issue("3").comments[0].clone();
+            assert_eq!(classify(&criterion, &notice), 12, "{notice}");
+        }
+    }
+    // The same quotation unescaped would have counted.
+    let criterion = format!("{BATCH}, ending with `{marker}`");
+    assert_eq!(classify(&criterion, &criterion), 11);
+}
+
+/// A merge replay over a trusted notice as it was posted before markers in
+/// quoted criteria were escaped.
+fn stored_notice_fixture(marker_prefix: &str) -> (FakeForge, tempfile::TempDir) {
+    let (mut f, dir) = close_target_fixture();
+    install_classifier(dir.path());
+    f.classifier_root = Some(dir.path().to_owned());
+    f.merged[0].head = HEAD.into();
+    let criterion = format!("{BATCH}, ending with `<!-- loom:ac-verified sha={HEAD} -->`");
+    let notice = format!("<!-- {marker_prefix} pr=9 sha={HEAD} -->\n> - [ ] {criterion}");
+    let mut issue = FakeIssue::closed(&["loom:building"]);
+    issue.body = format!("## Acceptance criteria\n\n- [ ] {criterion}");
+    issue.comments.push(notice);
+    f.issues.borrow_mut().insert("3".into(), issue);
+    (f, dir)
+}
+
+#[test]
+fn a_stored_notice_keeps_its_route_without_satisfying_the_close_check() {
+    for (prefix, label) in [
+        ("loom:ac-route route=queue", "loom:issue"),
+        ("loom:ac-route route=triage", "loom:triage"),
+        ("champion:ac-hold", "loom:operator"),
+    ] {
+        let (f, dir) = stored_notice_fixture(prefix);
+        tick(&f, &dir);
+        assert_eq!(f.state("3"), "open", "{prefix}");
+        assert!(has(&f, label), "{prefix}");
+        assert_eq!(f.comment_count("3"), 1, "{prefix}");
+    }
+}
+
+#[test]
+fn only_a_separate_observation_clears_the_watch_after_two_worker_passes() {
+    for attested in [false, true] {
+        let (f, dir) = stored_notice_fixture("loom:ac-route route=queue");
+        tick(&f, &dir);
+        pass(&f, 12, true);
+        pass(&f, 13, true);
+        if attested {
+            f.issues
+                .borrow_mut()
+                .entry("9".into())
+                .or_default()
+                .comments
+                .push(format!(
+                    "Ran the job and observed four results.\n<!-- loom:ac-verified sha={HEAD} -->"
+                ));
+        }
+        tick(&f, &dir);
+        assert_eq!(has(&f, "loom:operator"), !attested);
+        assert_eq!(RecordStore::for_root(dir.path()).step("3").is_some(), !attested);
+    }
+}
+
+/// A notice posted before an upgrade is never rewritten, and still says to run
+/// at the branch tip. The role text its reader follows has to override that.
+#[test]
+fn the_builder_contracts_override_a_queued_notice_that_names_a_branch_tip() {
+    let minimal = include_str!("../../../../defaults/roles/minimal/builder.md");
+    let full = include_str!("../../../../defaults/.claude/commands/loom/builder-pr-checks.md");
+    for text in [
+        "Even if it says `origin/<default>`",
+        "run its criteria only at its `sha=`",
+        "git fetch origin refs/pull/<pr>/head",
+        "post no `loom:ac-verified` marker; leave it open",
+    ] {
+        assert!(minimal.contains(text), "{text}");
+    }
+    assert!(full.contains("These steps replace any checkout the\nnotice itself gives"));
 }

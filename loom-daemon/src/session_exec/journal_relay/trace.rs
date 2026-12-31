@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::{
-    effective, exec, host_io, plain_name, reaches_host_file, relay_budget, repoint, Answer,
-    PREPARE_DEADLINE,
+    effective, exec, host_io, plain_name, reaches_host_file, relay_budget, repoint, trace_budget,
+    Answer, PREPARE_DEADLINE,
 };
 use crate::telemetry::trace::journal::relay::Seed;
 use crate::telemetry::trace::journal::{Journal, MAX_JOURNAL_BYTES};
@@ -165,10 +165,13 @@ impl TraceRelay {
     }
 
     /// Write the seeded copy into `container`. Best-effort, as for the pick
-    /// journal: a failure is named on stderr and the launch goes on.
+    /// journal: a failure is named on stderr and the launch goes on. It takes
+    /// at most half the spare time, leaving the rest to the worker.
     pub(super) fn prepare(&self, container: &str, cancelled: &dyn Fn() -> bool) {
         let argv = self.seed_argv(container);
-        if let Answer::Failed { why, .. } = exec(&argv, PREPARE_DEADLINE, cancelled) {
+        if let Answer::Failed { why, .. } =
+            exec(&argv, trace_budget(PREPARE_DEADLINE, 2), cancelled)
+        {
             eprintln!(
                 "session-exec: trace journal not seeded in {container} ({why}); forge outputs \
                  inside this run are not recorded"

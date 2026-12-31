@@ -28,7 +28,7 @@
 //! discovery. None of them may be the last word before data is destroyed
 //! (ADR-0021: a read that gates an action never comes from a held cache), so
 //! immediately before a quarantine or a removal the caller asks for a
-//! confirm, which makes ONE unconditional read of the numbered item the
+//! confirm, which makes an unconditional read of the numbered item the
 //! decision rested on — the issue for an `issue-<N>` worktree or branch, the
 //! PR for a `pr-<N>` worktree:
 //!
@@ -45,7 +45,9 @@
 //! read it. [`Pass::confirm_issue`] therefore refuses a removal whose
 //! unmerged PR status (closed without merge, or no PR) was answered from
 //! memory, and forgets it so the next pass reads it again. A merged status
-//! cannot revert and needs no such guard.
+//! cannot revert and needs no such guard. For a registered issue worktree the
+//! scheduled remover also refreshes the branch listing to verify an exact PR
+//! head or to confirm that the branch still has no PR.
 //!
 //! # Rate-limit breaker
 //!
@@ -55,10 +57,10 @@
 //!
 //! # `LOOM_HYGIENE_MEMO=0`
 //!
-//! Restores the pre-PR2 behaviour exactly: nothing is held (except the
-//! reaper's per-pass `pr-<N>` probe, which predates this module), nothing is
-//! remembered, no confirm is made, and `clean`'s issue-keyed probes go back
-//! to `gh issue view` / `gh pr list`.
+//! Disables discovery memoization except for the reaper's pre-existing
+//! per-pass numbered PR probe. The scheduled pass retains the last classified
+//! branch status for comparison and still verifies registered finished-PR
+//! removals and no-PR decisions. Interactive `clean` restores its pre-PR2 reads and skips confirms.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -262,7 +264,7 @@ impl<'a> Pass<'a> {
             Some(status) => status,
             None => clean::check_pr_merged(self.root, n),
         };
-        if self.on && status != PrStatus::Unknown {
+        if status != PrStatus::Unknown {
             let held = HeldBranch {
                 status: status.clone(),
                 served: false,
@@ -270,6 +272,66 @@ impl<'a> Pass<'a> {
             self.branches.borrow_mut().insert(branch, held);
         }
         status
+    }
+
+    /// The branch answer used to classify this issue. Reading it for the
+    /// removal receipt never triggers a new discovery (even with memo off).
+    pub(crate) fn observed_branch(&self, n: u32) -> Option<PrStatus> {
+        self.branches
+            .borrow()
+            .get(&naming::branch_name(n))
+            .map(|h| h.status.clone())
+    }
+
+    /// Re-read the branch listing unconditionally. Its issue may still be
+    /// closed while the PR reopens, or the branch acquires a new open PR.
+    pub(crate) fn fresh_finished_branch(
+        &self,
+        branch: &str,
+        tip: &str,
+        head_repo: Option<&str>,
+    ) -> Option<(u32, PrStatus)> {
+        if crate::rate_limit_breaker::global_is_suppressed() {
+            return None;
+        }
+        let owner = self.owner()?;
+        let (host, slug) = match &owner.fact {
+            Some(fact) => (fact.host.clone(), fact.full_name()),
+            None => facts::origin_identity(self.root)?,
+        };
+        let source = head_repo.unwrap_or(&slug);
+        let rows = clean_owner::finished_pr_rows(self.root, &host, &slug, source, branch)?;
+        let row = clean_owner::finished_pr_in_rows(&rows, &slug, source, branch, tip)?;
+        Some((
+            row.number?.try_into().ok()?,
+            clean::classify_pr_row(&row.state, row.merged_at.as_deref(), row.closed_at.as_deref()),
+        ))
+    }
+
+    pub(crate) fn confirm_finished_issue(&self, n: u32) -> Confirm {
+        if self.on {
+            return self.confirm_issue(n);
+        }
+        match forge_state::issue_facts_fresh(self.root, n, CONFIRM_ISSUE) {
+            Read::Ok(issue) if issue.state == IssueState::Closed => Confirm::Proceed,
+            _ => downgrade(&format!("issue #{n}: fresh read did not confirm closure")),
+        }
+    }
+
+    /// Keep the separate no-PR quarantine route from consuming a finished
+    /// or newly opened PR's worktree on the strength of an empty discovery.
+    pub(crate) fn confirm_no_pr_issue(&self, n: u32) -> Confirm {
+        if let keep @ Confirm::Keep(_) = self.confirm_finished_issue(n) {
+            return keep;
+        }
+        let branch = naming::branch_name(n);
+        if self.owner().is_some_and(|owner| {
+            clean_owner::pr_status_confirmed(self.root, owner, &branch) == PrStatus::NoPr
+        }) {
+            Confirm::Proceed
+        } else {
+            downgrade(&format!("issue #{n}: could not confirm that {branch} has no PR"))
+        }
     }
 
     /// `clean`'s PR-status probe for issue `n`: REST first; `gh pr list`
@@ -320,14 +382,18 @@ impl<'a> Pass<'a> {
         if !self.on {
             return Confirm::Proceed;
         }
+        self.confirm_observed_pull(n)
+            .map_or_else(Confirm::Keep, |_| Confirm::Proceed)
+    }
+
+    /// Finished-PR removals always require a fresh read, including with memo off.
+    pub(crate) fn confirm_observed_pull(&self, n: u32) -> Result<PullFacts, String> {
         let held = self.pulls.borrow().get(&n).cloned();
         let fresh = forge_state::pull_facts_fresh(self.root, n, CONFIRM_PR);
-        let agrees = match (&held, &fresh) {
-            (Some(h), Read::Ok(f)) => h.status == f.status && h.head_sha == f.head_sha,
-            _ => false,
-        };
-        if agrees {
-            return Confirm::Proceed;
+        if let (Some(h), Read::Ok(f)) = (&held, &fresh) {
+            if h.status == f.status && h.head_sha == f.head_sha {
+                return Ok(f.clone());
+            }
         }
         self.pulls.borrow_mut().remove(&n);
         if matches!(fresh, Read::Ok(_)) {
@@ -335,7 +401,9 @@ impl<'a> Pass<'a> {
             // across passes is wrong. An unknown says nothing about it.
             terminal::forget(self.root, n);
         }
-        downgrade(&format!("PR #{n}: this pass held {held:?}, a fresh read answered {fresh:?}"))
+        Err(downgrade_reason(&format!(
+            "PR #{n}: this pass held {held:?}, a fresh read answered {fresh:?}"
+        )))
     }
 
     /// `clean`'s gate: a decision that would remove (or quarantine, or ask
@@ -391,11 +459,15 @@ fn state_name(facts: Option<&IssueFacts>) -> &'static str {
 
 /// Count and log one confirm that kept a worktree.
 fn downgrade(what: &str) -> Confirm {
+    Confirm::Keep(downgrade_reason(what))
+}
+
+fn downgrade_reason(what: &str) -> String {
     let n = counters::bump(CONFIRM_DOWNGRADE);
     log::warn!(
         "hygiene: keeping, the pre-removal read did not confirm — {what} ({CONFIRM_DOWNGRADE}={n})"
     );
-    Confirm::Keep(format!("fresh forge read did not confirm ({what})"))
+    format!("fresh forge read did not confirm ({what})")
 }
 
 #[cfg(test)]

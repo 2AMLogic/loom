@@ -208,6 +208,14 @@ pub fn is_codex_wait_unless_pinned(
     }
     use crate::role_runner::{CredentialPool, RoleTickOutcome};
     match outcome {
+        // #17963: a Codex seat that lacks a declared capability is not a wait
+        // for Codex headroom, whatever walk reported it; escalation never
+        // lifts the capability check.
+        RoleTickOutcome::RuntimeRejected(rejection)
+            if crate::runtime_preference::is_capability_missing(rejection) =>
+        {
+            false
+        }
         RoleTickOutcome::RuntimeRejected(rejection) => {
             rejection.source == crate::runtime_admission::RuntimeSource::Preference
         }

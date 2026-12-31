@@ -833,6 +833,41 @@ pub fn is_native(runtime: &str) -> bool {
     Harness::parse(runtime).is_some()
 }
 
+/// Where a native harness or a host shell adapter runs when launched from `root`
+/// (#17963). Only a native harness enters native containment.
+#[must_use]
+pub(crate) fn adapter_environment(
+    runtime: &str,
+    adapter: &Path,
+    root: &Path,
+) -> crate::capability::LaunchEnvironment {
+    use crate::capability::LaunchEnvironment;
+    let native = is_native(runtime);
+    if !native
+        && !matches!(
+            adapter.file_name().and_then(|f| f.to_str()),
+            Some("spawn-agy.sh" | "spawn-aider.sh" | "spawn-gemini.sh" | "spawn-generic.sh")
+        )
+    {
+        return LaunchEnvironment::Unresolved;
+    }
+    if nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_some() {
+        return LaunchEnvironment::Seat;
+    }
+    // Only the Harness::parse arm of spawn-worker selects native containment.
+    if !native {
+        return LaunchEnvironment::Host;
+    }
+    let seated = runtime == crate::tokens_pool::opencode_seat::RUNTIME
+        && nonempty_env("LOOM_ACCOUNT_PROVIDER").is_some_and(|p| p.eq_ignore_ascii_case(runtime));
+    let config = crate::config_resolver::resolve_effective_config(root);
+    if seated || containment::enabled(&config) {
+        LaunchEnvironment::Seat
+    } else {
+        LaunchEnvironment::Host
+    }
+}
+
 fn workspace(scripts: Option<&Path>) -> Result<PathBuf, LaunchError> {
     if let Some(root) = std::env::var_os("LOOM_WORKSPACE").filter(|v| !v.is_empty()) {
         return Ok(root.into());

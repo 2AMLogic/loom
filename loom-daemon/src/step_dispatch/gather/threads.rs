@@ -133,6 +133,35 @@ impl ForgeRepo {
         (!sha.is_empty()).then_some(sha)
     }
 
+    pub(super) fn is_github(&self) -> bool {
+        matches!(self.endpoint, Endpoint::GitHub(_))
+    }
+
+    /// Resolve a ready issue's declaration on the forge that supplied the
+    /// listing. An incomplete read is retried, never treated as no marker.
+    pub(super) fn declaration_source(
+        &self,
+        number: u32,
+        policy: &TrustPolicy,
+    ) -> Option<super::declarations::Source> {
+        use super::declarations::Source;
+        let _discovery = crate::gh_invocation::purpose::discovery();
+        match &self.endpoint {
+            Endpoint::Gitea(_) => {
+                let text =
+                    crate::gitea_builder::declaration_text(&self.root, Some(&self.slug), number)
+                        .ok()?;
+                Some(Source::Declared(crate::capability::extract_capability_markers(&text)))
+            }
+            Endpoint::GitHub(_) => {
+                let path = format!("repos/{}/issues/{number}", self.slug);
+                let reply = self.github_read("trust.issue_object", &path, false)?;
+                Source::github_issue(&serde_json::from_str(&reply).ok()?, policy)
+            }
+            Endpoint::Unavailable => None,
+        }
+    }
+
     pub(super) fn review_page(&self, pr: u32, cursor: Option<&Cursor>) -> Option<ReviewPage> {
         let _discovery = crate::gh_invocation::purpose::discovery();
         let host = match &self.endpoint {

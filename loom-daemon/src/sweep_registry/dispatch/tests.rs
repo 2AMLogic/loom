@@ -2589,6 +2589,7 @@ fn dispatch_sets_loom_role_from_admitted_role() {
     let fake_gh = workspace.join("fake-gh.sh");
     let gh_script = format!(
         "#!/usr/bin/env bash\n\
+             {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then\n\
              printf '%s\\n' '{state}'\n\
              exit 0\n\

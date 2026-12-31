@@ -303,3 +303,26 @@ fn a_restarted_captain_has_an_empty_queue_until_the_first_refresh() {
     assert_eq!(q.age(mono(5)), None);
     assert!(q.refresh_due(mono(5)));
 }
+
+/// #17963: the captain places nothing, so it queues a marked item, and one
+/// worker's placement refusal leaves it for another without a forge edit.
+#[test]
+fn a_marked_item_stays_available_to_a_capable_worker() {
+    let mut marked = row(1, &["loom:issue"], T1);
+    marked.body = Some("<!-- loom:capability=cloud-profile:fixture -->".to_string());
+    marked.author = Some("o".to_string());
+    marked.author_association = Some("OWNER".to_string());
+    let mut plain = marked.clone();
+    plain.number = 2;
+    plain.body = Some(String::new());
+    let mut q = Queue::new(Duration::from_secs(600));
+    q.refresh_all(mono(0), &[snapshot(REPO, vec![marked, plain])]);
+    assert_eq!(steps(&q, REPO), vec![(1, StepRole::Builder), (2, StepRole::Builder)]);
+
+    assert!(q.decline(mono(1), "incapable", REPO, 1));
+    let entry = q.repo_entries(REPO)[0].clone();
+    assert!(q.is_declined(mono(2), "incapable", &entry));
+    assert!(!q.is_declined(mono(2), "capable", &entry));
+    assert!(!q.is_declined(mono(10_000), "incapable", &entry));
+    assert!(!q.decline(mono(1), "incapable", REPO, 2), "an unmarked item is tombstoned");
+}

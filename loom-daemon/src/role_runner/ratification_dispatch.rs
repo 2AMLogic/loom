@@ -170,6 +170,21 @@ pub struct Dispatched {
     /// before the check ran — no class is invented for it.
     pub ee_rubric: Option<RubricFound>,
     pub market_rubric: Option<RubricFound>,
+    /// Where each key's session can be found on this host (#18088), for a key
+    /// whose session was invoked.
+    pub ee_session: Option<SessionRef>,
+    pub market_session: Option<SessionRef>,
+}
+
+/// The identifiers that locate one session's retained output (#18088). Both
+/// are minted by the daemon; neither carries anything the session wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionRef {
+    /// The session's `loom.role_attempt` `loom.sweep_id`.
+    pub execution: Option<String>,
+    /// The timestamp in the header that opens the session's section of
+    /// `.loom/logs/role-ratification-<key>.log`.
+    pub log_anchor: Option<String>,
 }
 
 impl Dispatched {
@@ -187,6 +202,15 @@ impl Dispatched {
         match key {
             Key::Ee => self.ee_rubric.as_ref(),
             Key::Market => self.market_rubric.as_ref(),
+        }
+    }
+
+    /// Where `key`'s session can be found, when one was invoked.
+    #[must_use]
+    pub fn session(&self, key: Key) -> Option<&SessionRef> {
+        match key {
+            Key::Ee => self.ee_session.as_ref(),
+            Key::Market => self.market_session.as_ref(),
         }
     }
 
@@ -639,6 +663,7 @@ impl ReviewTarget<'_> {
         result: &mut Dispatched,
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
+        let mut session = None;
         let (outcome, output, failure, rubric_found) = match fetch_pinned(self.src, pin) {
             Err(reason) => {
                 (KeyOutcome::FailedClosed(reason), None, Some(AttemptFailure::Pin), None)
@@ -663,6 +688,10 @@ impl ReviewTarget<'_> {
                 crate::observability::lifecycle::usage_owed::take();
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
+                session = Some(SessionRef {
+                    execution: runner.trace_context().map(|t| t.execution),
+                    log_anchor: runner.log_anchor(),
+                });
                 // #15911: and close the session's telemetry now, for the same reason.
                 close_session(runner, key, started_at, &outcome);
                 let (result, failure) = if failed_before_launch(&outcome, runner, raw.as_deref()) {
@@ -696,6 +725,10 @@ impl ReviewTarget<'_> {
         *raw = output;
         *f = failure;
         *rubric = rubric_found;
+        match key {
+            Key::Ee => result.ee_session = session,
+            Key::Market => result.market_session = session,
+        }
         Ok(())
     }
 }

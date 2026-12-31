@@ -62,6 +62,8 @@ use serde_json::Value;
 
 use crate::run_target_dir::{owner, OWNER_FILE};
 
+pub mod worktree_target;
+
 /// Names the step's `TMPDIR`, so a consumer can tell it from a `TMPDIR` a
 /// command inside the step chose for itself.
 pub const DIR_ENV: &str = "LOOM_STEP_SCRATCH_DIR";

@@ -175,9 +175,14 @@ fn every_unverified_private_shape_is_refused_for_a_mutable_role() {
             ("LOOM_CODEX_PROFILE_ROOT", Some(empty.path().into())),
             ("LOOM_CODEX_PROFILE", None),
         ]);
-        let refused =
-            resolve_for_dispatch_with(&root, "builder", Some("codex"), &mut preparer(&root, None))
-                .unwrap_err();
+        let refused = resolve_for_dispatch_with(
+            &root,
+            "builder",
+            Some("codex"),
+            &mut preparer(&root, None),
+            &[],
+        )
+        .unwrap_err();
         assert_eq!(refused.unmet_capabilities, vec!["worktreeIsolation"]);
         // A contained draw walks an all-host pool and names the repository no
         // private clone registers (#14110) rather than a generic answer.
@@ -240,7 +245,7 @@ fn every_unverified_private_shape_is_refused_for_a_mutable_role() {
     assert_eq!(report["status"], "ready", "{report}");
     assert_eq!(report["managed"], true, "{report}");
     let untrusted =
-        resolve_for_dispatch_with(&root, "builder", Some("codex"), &mut preparer(&root, None))
+        resolve_for_dispatch_with(&root, "builder", Some("codex"), &mut preparer(&root, None), &[])
             .unwrap_err();
     assert_eq!(untrusted.unmet_capabilities, vec!["worktreeIsolation"]);
     assert!(
@@ -374,7 +379,7 @@ fn verified_containment_admits_a_mutable_role_through_the_real_adapters() {
     // ---- admission --------------------------------------------------------
     let mut prep = preparer(&root, Some(8787));
     let admission =
-        resolve_for_dispatch_with(&root, "sweep-lifecycle", Some("codex"), &mut prep).unwrap();
+        resolve_for_dispatch_with(&root, "sweep-lifecycle", Some("codex"), &mut prep, &[]).unwrap();
     let admitted = admission.admitted.unwrap();
     assert_eq!(admitted.runtime, "codex");
     let execution = admitted.execution.clone().expect("containment provenance");

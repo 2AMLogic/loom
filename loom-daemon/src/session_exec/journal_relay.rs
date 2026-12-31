@@ -63,20 +63,28 @@ pub(super) const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: pick journal not relayed from ";
 
+/// Kept free before the step deadline by trace collection, which is worth
+/// less than the step's result (#18045).
+const TRACE_RESERVE: Duration = Duration::from_secs(1);
+
+/// Time left before the launch's step deadline, when it has one.
+fn step_time_left() -> Option<Duration> {
+    let value = std::env::var(crate::launch_env::STEP_DEADLINE_UTC_ENV).ok()?;
+    let deadline = chrono::DateTime::parse_from_rfc3339(&value).ok()?;
+    let left = deadline.signed_duration_since(chrono::Utc::now());
+    Some(left.to_std().unwrap_or_default())
+}
+
+/// How long a trace exec may take: `limit`, cut to a `1/share` part of the
+/// time beyond [`TRACE_RESERVE`]. Zero, so skipped, inside the reserve.
+fn trace_budget(limit: Duration, share: u32) -> Duration {
+    step_time_left().map_or(limit, |left| limit.min(left.saturating_sub(TRACE_RESERVE) / share))
+}
+
 /// Leave time for the launcher to return. In the last two seconds, keep
 /// half the remaining budget available for a healthy journal relay.
 fn relay_budget(limit: Duration) -> Duration {
-    let Some(deadline) = std::env::var(crate::launch_env::STEP_DEADLINE_UTC_ENV)
-        .ok()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-    else {
-        return limit;
-    };
-    let left = deadline
-        .signed_duration_since(chrono::Utc::now())
-        .to_std()
-        .unwrap_or_default();
-    limit.min(left - (left / 2).min(Duration::from_secs(1)))
+    step_time_left().map_or(limit, |left| limit.min(left - (left / 2).min(Duration::from_secs(1))))
 }
 
 /// A filesystem operation may block inside the kernel. Wait only until the
@@ -147,6 +155,9 @@ impl Relays {
             relay.drain(container, remaining(), &stopped);
         }
         if let Some(relay) = &self.trace {
+            let cutoff = cutoff.min(Instant::now() + trace_budget(DRAIN_DEADLINE, 1));
+            let remaining = || cutoff.saturating_duration_since(Instant::now());
+            let stopped = || cancelled() || remaining().is_zero();
             relay.drain(container, remaining(), &stopped);
         }
     }
@@ -368,7 +379,7 @@ fn exec(argv: &[String], deadline: Duration, cancelled: &dyn Fn() -> bool) -> An
     };
     let mut command = Command::new(program);
     command.arg("exec").args(argv).stdin(Stdio::null());
-    match crate::proc_exec::run_bounded_cancellable(command, deadline, cancelled) {
+    match crate::proc_exec::run_bounded_tight(command, deadline, cancelled) {
         Ok(crate::proc_exec::Completion::Exited(output)) => {
             if output.status.success() {
                 return Answer::Done(output.stdout);

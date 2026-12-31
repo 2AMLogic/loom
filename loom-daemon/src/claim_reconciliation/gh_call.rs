@@ -186,6 +186,7 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "review_conflict.pr_comment"
         | "guard.lease_comment"
         | "guard.lease_yield_comment"
+        | "guard.step_lease_yield"
         | "quarantine.comment"
         | "watchdog.gaveup_comment"
         | "watchdog.stale_comment"
@@ -196,9 +197,11 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "orphan_stack.comment"
         | "merged_stack.comment"
         | "claim.curating_recuration_comment" => ops::COMMENT_CREATE,
-        "roster.delete" | "roster.patch" | "sequence.comment_patch" | "sequence.comment_delete" => {
-            ops::COMMENT_EDIT_DELETE
-        }
+        "roster.delete"
+        | "roster.patch"
+        | "sequence.comment_patch"
+        | "sequence.comment_delete"
+        | "guard.step_lease_release" => ops::COMMENT_EDIT_DELETE,
         "merged_obs.issue_close" | "post_merge.issue_close" => ops::ISSUE_CLOSE_WITH_REASON,
         _ => return None,
     })

@@ -355,6 +355,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // #17593: bodies a caller is about to post, classified so a marked
         // one is never routed through the Worker. Reads no forge comment.
         ("forge_write_worker_tests.rs", "test fixture"),
+        // #17953: fixture only. The batch eligibility rules
+        // (`merge_pr/batch/eligibility.rs`) read only comments their caller
+        // marked `trusted`; the live caller (#17954) must set that from
+        // `TrustPolicy`. Nothing here reads the forge.
+        ("merge_pr/batch/tests.rs", "test fixture"),
         ("comment_trust.rs", "module docs"),
         ("comment_trust/tests.rs", "this test"),
     ];

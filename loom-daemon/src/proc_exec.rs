@@ -69,6 +69,10 @@ use std::time::{Duration, Instant};
 /// minimum budget, so a child that exits right at the deadline still gets one.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+/// The drain floor of [`run_bounded_tight`]: enough for a reader thread to
+/// deliver a pipe that is already at EOF.
+const TIGHT_DRAIN_GRACE: Duration = Duration::from_millis(20);
+
 /// Poll cadence while waiting for the child to exit.
 ///
 /// Matches the reaper's original `REAP_GH_POLL_INTERVAL` so migrated callers see
@@ -363,7 +367,19 @@ pub fn run_bounded_cancellable(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<Completion, ExecError> {
-    run_bounded_inner(cmd, timeout, cancelled, |_| {}, None, usize::MAX)
+    run_bounded_inner(cmd, timeout, cancelled, |_| {}, None, usize::MAX, DRAIN_GRACE)
+}
+
+/// [`run_bounded_cancellable`] for best-effort work inside another deadline
+/// (#18045): no wait for pipe EOF outlasts `timeout` by more than
+/// [`TIGHT_DRAIN_GRACE`], even when a descendant still holds a pipe. Output
+/// not read by then is given up.
+pub(crate) fn run_bounded_tight(
+    cmd: Command,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Completion, ExecError> {
+    run_bounded_inner(cmd, timeout, cancelled, |_| {}, None, usize::MAX, TIGHT_DRAIN_GRACE)
 }
 
 /// [`run_bounded`], forwarding a signal the **caller** received to the
@@ -386,7 +402,8 @@ pub fn run_bounded_forwarding(
     pending: &dyn Fn() -> Option<i32>,
     spawned: impl FnOnce(u32),
 ) -> Result<Completion, ExecError> {
-    run_bounded_inner(cmd, timeout, || false, spawned, Some((pending, grace)), usize::MAX)
+    let forward = Some((pending, grace));
+    run_bounded_inner(cmd, timeout, || false, spawned, forward, usize::MAX, DRAIN_GRACE)
 }
 
 /// Observe the actual child PID before waiting, while retaining the shared
@@ -397,7 +414,7 @@ pub fn run_bounded_observed(
     timeout: Duration,
     spawned: impl FnOnce(u32),
 ) -> Result<Completion, ExecError> {
-    run_bounded_inner(cmd, timeout, || false, spawned, None, usize::MAX)
+    run_bounded_inner(cmd, timeout, || false, spawned, None, usize::MAX, DRAIN_GRACE)
 }
 
 /// Like [`run_bounded`], but each stream retains at most `cap` bytes. The
@@ -409,7 +426,7 @@ pub fn run_bounded_capped(
     timeout: Duration,
     cap: usize,
 ) -> Result<Completion, ExecError> {
-    run_bounded_inner(cmd, timeout, || false, |_| {}, None, cap)
+    run_bounded_inner(cmd, timeout, || false, |_| {}, None, cap, DRAIN_GRACE)
 }
 
 /// A caller's pending-signal probe and how long to wait after forwarding it.
@@ -466,6 +483,7 @@ fn run_bounded_inner(
     spawned: impl FnOnce(u32),
     forward: Forward<'_>,
     cap: usize,
+    drain_grace: Duration,
 ) -> Result<Completion, ExecError> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     place_in_own_process_group(&mut cmd);
@@ -501,8 +519,8 @@ fn run_bounded_inner(
                 // can exit on it while a descendant ignores it: stop the rest
                 // inside the grace, or report the group as killed.
                 if forwarded && !await_group_exit(pid, deadline) {
-                    let _ = collect(&stdout_rx, DRAIN_GRACE);
-                    let _ = collect(&stderr_rx, DRAIN_GRACE);
+                    let _ = collect(&stdout_rx, drain_grace);
+                    let _ = collect(&stderr_rx, drain_grace);
                     return Err(ExecError::Collect(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "execution cancelled; process group terminated",
@@ -512,7 +530,8 @@ fn run_bounded_inner(
                 // writer is gone — which a lingering descendant can delay — so
                 // drain against the call's remaining budget, and fail rather
                 // than report success with missing output (#10799).
-                let (stdout, stderr) = drain_after_exit(&stdout_rx, &stderr_rx, deadline)?;
+                let (stdout, stderr) =
+                    drain_after_exit(&stdout_rx, &stderr_rx, deadline, drain_grace)?;
                 return Ok(Completion::Exited(Output {
                     status,
                     stdout,
@@ -538,8 +557,8 @@ fn run_bounded_inner(
         if cancelled() || (forwarded && Instant::now() >= deadline) {
             terminate_group(pid);
             let _ = child.wait();
-            let _ = collect(&stdout_rx, DRAIN_GRACE);
-            let _ = collect(&stderr_rx, DRAIN_GRACE);
+            let _ = collect(&stdout_rx, drain_grace);
+            let _ = collect(&stderr_rx, drain_grace);
             return Err(ExecError::Collect(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "execution cancelled; process group terminated",
@@ -549,8 +568,8 @@ fn run_bounded_inner(
             terminate_group(pid);
             let _ = child.wait();
             return Ok(Completion::TimedOut {
-                stdout: collect(&stdout_rx, DRAIN_GRACE),
-                stderr: collect(&stderr_rx, DRAIN_GRACE),
+                stdout: collect(&stdout_rx, drain_grace),
+                stderr: collect(&stderr_rx, drain_grace),
             });
         }
 
@@ -626,9 +645,10 @@ fn drain_after_exit(
     stdout_rx: &Option<mpsc::Receiver<Vec<u8>>>,
     stderr_rx: &Option<mpsc::Receiver<Vec<u8>>>,
     deadline: Instant,
+    floor: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>), ExecError> {
     let now = Instant::now();
-    let drain_deadline = now + deadline.saturating_duration_since(now).max(DRAIN_GRACE);
+    let drain_deadline = now + deadline.saturating_duration_since(now).max(floor);
     let take = |rx: &Option<mpsc::Receiver<Vec<u8>>>, stream: &str| match rx {
         None => Ok(Vec::new()),
         Some(rx) => rx

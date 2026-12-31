@@ -721,3 +721,15 @@ fn assert_reaped(observed: Option<(u32, Option<u64>)>) {
     #[cfg(not(target_os = "linux"))]
     let _ = (pid, started);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_tight_run_gives_up_on_a_held_pipe_at_its_deadline() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 2 & exit 0"]);
+    let started = Instant::now();
+    let result = run_bounded_tight(cmd, Duration::from_millis(100), || false);
+    assert!(matches!(result, Err(ExecError::Collect(_))), "{result:?}");
+    // The ordinary run waits at least DRAIN_GRACE here.
+    assert!(started.elapsed() < DRAIN_GRACE, "{:?}", started.elapsed());
+}

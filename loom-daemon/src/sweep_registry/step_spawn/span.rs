@@ -71,6 +71,8 @@ pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bo
     let mut reply = lines.filter(|line| {
         if line.is_empty()
             || line.starts_with("[claude-wrapper] reaping ")
+            || line.starts_with("# LOOM_SEAT_")
+            || line.starts_with(crate::session_exec::seat_target::STEP_CLEANUP_LOG_PREFIX)
             || (line.starts_with("Permission deny rule (--disallowed-tools): Write(")
                 && line.ends_with("(Edit rules cover all file-editing tools)."))
         {

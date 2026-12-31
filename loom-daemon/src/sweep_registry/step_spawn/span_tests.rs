@@ -2380,3 +2380,37 @@ fn a_steps_close_carries_the_bytes_its_end_reclaimed() {
     assert!(bytes("loom.step.reclaimed.run_target_bytes") >= 4096);
     assert!(bytes("loom.step.reclaimed.scratch_bytes") >= 100);
 }
+
+#[test]
+fn a_private_seat_steps_close_carries_the_bytes_reported_by_its_worker_trailer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let (mut reg, _) = fixture_registry(&root);
+    traced(&root);
+    let pid = dead_pid();
+    let id = insert_step(&mut reg, 18_036, StepRole::Builder, pid);
+    let journal = open_sweep_span(&root, &id, pid);
+
+    let log_path = reg.compute_step_log_path(18_036, StepRole::Builder);
+    std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log_path,
+        format!(
+            "==== loom-daemon dispatch: t sweep_id={id} item=18036 step=builder ====\n\
+             # LOOM_CLI_START runtime=codex output_format=text\n\
+             LOOM_STEP_OUTCOME role=builder target=18036 class=verdict reason=pr_opened\n\
+             session-exec: stripped 1048576 bytes (4 Cargo profile folder(s)) from /workspace/repo/.loom/worktrees/issue-18036/target\n\
+             # LOOM_SEAT_STEP_RECLAIMED run_target_bytes=8388608 scratch_bytes=4096\n"
+        ),
+    )
+    .unwrap();
+
+    reg.end_step(&id, 18_036, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)), None);
+
+    let spans = drained(&journal);
+    assert_eq!(spans[0].attributes["loom.step.outcome.class"], "verdict");
+    assert_eq!(spans[0].attributes["loom.step.outcome.reason"], "pr_opened");
+    assert_eq!(spans[0].attributes["loom.step.reclaimed.run_target_bytes"], "8388608");
+    assert_eq!(spans[0].attributes["loom.step.reclaimed.scratch_bytes"], "4096");
+}

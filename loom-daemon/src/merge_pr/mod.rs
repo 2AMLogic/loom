@@ -252,12 +252,16 @@
 //! (`claim_reconciliation::pass_loop::merge_observation`) and
 //! `forge_merge_queue::closed_issue_claims`.
 
+//! [`batch`] is not a port: it is ADR-0029's merge-batch preparation and graph
+//! verification (#17953), a library with no caller yet.
+//!
 //! [`pr_state`] is the gate that opens the whole flow once the PR is fetched
 //! (#8191 slice): already merged (exit 0) versus closed unmerged (refuse)
 //! versus carry on. Merged wins over closed, since a merged PR also reads
 //! `state: closed`. The shell acts on a positively received verdict; a lost
 //! one falls back to the retired shell predicate.
 
+pub mod batch;
 pub mod check_runs_rollup;
 pub mod checks_failure;
 pub mod cleanup_paths;
