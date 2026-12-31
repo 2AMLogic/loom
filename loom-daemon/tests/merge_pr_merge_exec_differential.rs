@@ -1053,6 +1053,12 @@ forge_get_pr_nocache() {
   [[ ! -e "$REPO_ROOT/retargeted" ]] || base=release
   sha="$(printf '%040d' "$(cat "$REPO_ROOT/base")")"
   [[ "$MUTATION" != missing_sha ]] || sha=""
+  # A successful but body-less read, once: the guard's read after the recheck.
+  if [[ "$MUTATION" == *_read && ! -e "$REPO_ROOT/blanked" && "$(wc -l < "$REPO_ROOT/checks")" == 2 ]]; then
+    touch "$REPO_ROOT/blanked"
+    [[ "$MUTATION" != blank_read ]] || printf ' \n\t\n'
+    return 0
+  fi
   printf '{"merged":%s,"base":{"ref":"%s","sha":"%s"}}\n' "$merged" "$base" "$sha"
 }
 "#;
@@ -1079,6 +1085,17 @@ if [[ "${!#}" == "$REPO_ROOT/.loom/config.json" && ! -e "$REPO_ROOT/config-chang
   touch "$REPO_ROOT/config-changed"
   echo '{"merge":{"treeChecks":[]}}' > "$REPO_ROOT/.loom/config.json"
 fi
+"#;
+
+// jq 1.6 exits 0 from `-e` when its input holds no document; later jq exits 4.
+// Emulated for the guard's comparison so the empty reads bite on any host jq.
+const CREDENTIAL_JQ16: &str = r#"#!/usr/bin/env bash
+if [[ "$1" == -e && "$2" == --arg ]]; then
+  input="$(cat)"
+  [[ "$input" =~ [^[:space:]] ]] || exit 0
+  PATH="$ORIGINAL_PATH" exec jq "$@" <<<"$input"
+fi
+PATH="$ORIGINAL_PATH" exec jq "$@"
 "#;
 
 const CREDENTIAL_DAEMON: &str = r#"#!/usr/bin/env bash
@@ -1142,6 +1159,8 @@ fn credential_retry_rechecks_the_current_base_before_another_put() {
             (declared, "pass", "retarget", 5, "1\n", "1\n2\n"),
             (declared, "pass", "tip_advanced", 5, "1\n", "1\n2\n"),
             (declared, "pass", "missing_sha", 5, "1\n", "1\n2\n"),
+            (declared, "pass", "empty_read", 5, "1\n", "1\n2\n"),
+            (declared, "pass", "blank_read", 5, "1\n", "1\n2\n"),
             (declared, "pass", "no_receipt", 5, "1\n", "1\n2\n"),
             // Live config changes hold the retry even though the snapshot passed.
             (declared, "pass", "unreadable", 5, "1\n", "1\n2\n"),
@@ -1160,6 +1179,8 @@ fn credential_retry_rechecks_the_current_base_before_another_put() {
             let mut executables = vec![("daemon", CREDENTIAL_DAEMON), ("bin/gh", CREDENTIAL_GH)];
             if mutation == "declaration" {
                 executables.push(("bin/jq", CREDENTIAL_JQ));
+            } else if mutation.ends_with("_read") {
+                executables.push(("bin/jq", CREDENTIAL_JQ16));
             }
             for (name, body) in executables {
                 fs::write(root.join(name), body).unwrap();

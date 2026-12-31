@@ -1359,8 +1359,9 @@ _forge_tree_checks_retry_guard() {
   live_config="$(_forge_tree_checks_config "$config")" || return 1
   [[ -n "$snapshot" && "$live_config" == "$snapshot" ]] || return 1
   pr_json="$(forge_get_pr_nocache "$nwo" "$pr" "${GH:-gh}")" || return 1
-  jq -e --arg ref "$base_ref" --arg sha "$base_sha" \
-    '.base.ref == $ref and .base.sha == $sha' <<<"$pr_json" >/dev/null
+  # Slurp: jq 1.6 `-e` exits 0 on an empty read; require exactly one document.
+  jq -es --arg ref "$base_ref" --arg sha "$base_sha" \
+    'length == 1 and (.[0] | .base.ref == $ref and .base.sha == $sha)' <<<"$pr_json" >/dev/null
 }
 
 forge_cmd_perm_safe() {
