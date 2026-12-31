@@ -1352,11 +1352,21 @@ impl SweepRegistry {
                 .into(),
             );
         }
-        // #18035: what the step-end pass is removing. After every other
-        // attribute, so the wait for it delays nothing else.
-        if let Some(bytes) =
-            crate::run_target_dir::sweep_end::take_step_bytes(&self.config.workspace_root, sweep_id)
-        {
+        // #18035: what the step-end pass is removing (host-native detached
+        // thread, or the in-container `# LOOM_SEAT_STEP_RECLAIMED` trailer
+        // emitted by `session-exec worker` before its completion ack). After
+        // every other attribute, so the wait for it delays nothing else.
+        let reclaimed_bytes = crate::run_target_dir::sweep_end::take_step_bytes(
+            &self.config.workspace_root,
+            sweep_id,
+        )
+        .or_else(|| {
+            session
+                .log_region
+                .as_deref()
+                .and_then(crate::session_exec::seat_target::parse_step_reclaimed_line)
+        });
+        if let Some(bytes) = reclaimed_bytes {
             for (key, value) in [
                 ("loom.step.reclaimed.run_target_bytes", bytes.run_target_bytes),
                 ("loom.step.reclaimed.scratch_bytes", bytes.scratch_bytes),

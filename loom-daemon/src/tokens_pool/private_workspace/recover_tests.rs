@@ -4815,7 +4815,23 @@ fn legacy_sweep_prepares_one_target_and_hands_its_selection_to_launch() {
     let _forge_host = crate::env_test_support::EnvGuard::set("GH_HOST", "fixture.invalid");
     let mut env = setup();
     let root = env.workspace.path();
-    let scope = crate::write_scope_test_support::WritableRoot::register(root);
+    // #17963: preparation reads each issue's declaration; 17-20 are trusted
+    // empty bodies, and any other call still fails.
+    let forge = tempfile::tempdir().unwrap();
+    let inner = forge.path().join("gh");
+    // The registry also asks `repo view` which repository it is in.
+    let answers = "case \"$2\" in */issues/1[789]|*/issues/20) echo '{\"body\":\"\",\
+                   \"user\":{\"login\":\"loom-fleet-dispatch[bot]\",\"type\":\"Bot\"},\
+                   \"author_association\":\"OWNER\"}';; *) exit 1;; esac";
+    crate::exec_test_support::write_executable(
+        &inner,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = 'repo view' ]; then git -C '{}' remote get-url origin \
+             | sed -e 's#^https://github.com/##' -e 's#\\.git$##'; exit; fi\n{answers}\n",
+            root.display()
+        ),
+    );
+    let scope = crate::write_scope_test_support::WritableRoot::register_with_gh(root, &inner);
     env.config.repository = format!("https://github.com/{}.git", scope.repo);
     save(&env.dir.join("workspace.json"), &env.config).unwrap();
     super::super::session_lifecycle::mark_session_managed(

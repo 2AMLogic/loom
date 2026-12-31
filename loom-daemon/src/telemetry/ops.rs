@@ -568,6 +568,8 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.removal.branch",
     "loom.reaper.removal.tip",
     "loom.reaper.removal.bytes",
+    "loom.reaper.removal.age_secs",
+    "loom.reaper.removal.pr_state",
     // #17557: `loom.burst` spans — one per edge of a captain-managed burst
     // (`fleet_burst::telemetry::KEYS`): the event (`started` / `extended` /
     // `stopped` / `expired` / `refused`), the interval id, who asked, through

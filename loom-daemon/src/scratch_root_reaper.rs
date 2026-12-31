@@ -85,6 +85,8 @@ use crate::host_wide_cooldown::PerRepoCooldown;
 
 mod mount_boundary;
 mod process_activity;
+#[cfg(unix)]
+mod sessions;
 
 #[cfg(target_os = "linux")]
 pub(crate) use process_activity::directory_in_use_in_namespace;
@@ -1160,6 +1162,14 @@ static WALK_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 pub fn schedule(repo_root: &Path) -> bool {
     schedule_with(repo_root, |root| {
         let _ = run_for(root);
+        // Only the host daemon installs this bus. A CLI running in a tool
+        // shell cannot request deletion with caller-supplied session state.
+        #[cfg(unix)]
+        if let Some(bus) = BUS.get() {
+            if let Err(err) = sessions::run_for(root, bus) {
+                log::warn!("session scratch scan for {} deferred: {err:#}", root.display());
+            }
+        }
     })
 }
 

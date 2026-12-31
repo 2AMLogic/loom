@@ -427,6 +427,70 @@ fn ratification_key_span_rubric_attributes_survive_export() {
     );
 }
 
+/// #18088: what the parser saw in a `no_verdict` review, and where the output
+/// is, reach the store past the record's bound, the OTLP encoder and the
+/// gateway collector's span `keep_keys` — and the review's words do not.
+#[test]
+fn ratification_no_verdict_attributes_survive_export() {
+    use crate::role_runner::ratification_dispatch::{Dispatched, SessionRef};
+    use crate::role_runner::ratification_lane::no_verdict::{
+        NoVerdictFound, KEY_DIAGNOSTIC, KEY_EXECUTION, KEY_LOG_ANCHOR, KEY_REVIEW_LINES,
+    };
+    use crate::role_runner::ratification_lane::{key_span, Key};
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let execution = "role-ratification-market-2026-12-29T23:00:00.123456789Z";
+    let anchor = "2026-12-29T23:00:00.200Z";
+    let dispatched = Dispatched {
+        market_output: Some("## Market-key review: b\nSENTINEL-18088\n".into()),
+        market_session: Some(SessionRef {
+            execution: Some(execution.into()),
+            log_anchor: Some(anchor.into()),
+        }),
+        ..Dispatched::default()
+    };
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+
+    let mut record =
+        key_span("example-org/part-repo", 810, head, Key::Market, "no_verdict", None, Utc::now());
+    NoVerdictFound::of(Key::Market, &dispatched).stamp(&mut record.attributes);
+    let request = build_traces_request(&[TelemetryEnvelope::new(
+        "host",
+        TelemetryRecord::Span(record),
+    )])
+    .unwrap();
+    let json = serde_json::to_value(
+        ExportTraceServiceRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
+    )
+    .unwrap();
+    let attrs = json["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+        .as_array()
+        .unwrap();
+    for (key, value) in [
+        (KEY_DIAGNOSTIC, "verdict_line_missing"),
+        (KEY_REVIEW_LINES, "2"),
+        (KEY_EXECUTION, execution),
+        (KEY_LOG_ANCHOR, anchor),
+    ] {
+        assert!(
+            attrs
+                .iter()
+                .any(|pair| pair["key"] == key && pair["value"]["stringValue"] == value),
+            "OTLP lost {key}: {attrs:?}"
+        );
+        assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
+    }
+    assert!(!json.to_string().contains("SENTINEL-18088"), "{json}");
+}
+
 /// #15329: each failed post the attempt bound counts is one
 /// `ratification_lane.post_failed` span, so it must reach the store under
 /// that name — the one a per-failure query filters on — with the repo, PR,

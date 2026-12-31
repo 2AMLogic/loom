@@ -17,8 +17,26 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-30
+
+- **PR #18097**: Reap abandoned session scratch directories from the host daemon
+- **PR #18100**: Remove unused log_warn and YELLOW from check-runtime-capabilities.sh
+- **PR #18094**: Resolve Claude project hooks from checkouts with separate Git metadata
+- **PR #18091**: fix: pin step-only acceptance checks to the merged PR head
+- **PR #18093**: feat(ratification): say what the parser saw on a no_verdict key span
+- **PR #18073**: Release a Builder lease by editing its comment, not by posting a second one
+- **Issue #18084** (closed): session-scratch: reap dead ~/.cache/loom/session-scratch/<session-id> directories after session exit
+- **Issue #18099** (closed): Remove unused log_warn and YELLOW from check-runtime-capabilities.sh
+- **Issue #18068** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **Issue #18092** (closed): Claude hook launcher picks the wrong workspace for a separate git directory
+- **Issue #18089** (closed): Step-only AC pass: Builder checks origin/<default> but stamps the merged PR head, so later-commit evidence can close an issue
+- **Issue #18088** (closed): [title redacted]
+- **Issue #18064** (closed): Release a Builder lease by editing its comment, not by posting a second one
+
 ### 2026-12-29
 
+- **PR #18085**: feat(merge-pr): prepare and verify a merge-batch candidate from approved PR heads (#17953)
+- **PR #18078**: feat(fleet-dispatch): read the captain's record for an item; claim reconciliation reads it first (#18047)
 - **PR #18079**: docs: ADR-0029, the contract for unattended merge batches
 - **PR #18077**: test(resync): load source_index_names in the skill-retirement cases
 - **PR #18076**: Fix Champion skill lookup in the shipped terminal-verdict test
@@ -36,6 +54,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block
 - **PR #17968**: fix(resync): prove a retired generated skill by the marker's position, not its presence
 - **PR #18039**: seat-reclaim: reap idle work/ scratch, pytest trees, and uv cache
+- **Issue #17953** (closed): Prepare and verify a candidate from approved PR heads
 - **Issue #17952** (closed): ADR: define the contract for unattended merge batches
 - **Issue #18075** (closed): Resync parity test passes while its landing helper source_index_names is missing
 - **Issue #18074** (closed): Champion terminal-verdict test reads the source-only skill path in consumer checkouts
@@ -4469,28 +4488,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **Issue #13369** (closed): test flake: loom-daemon-update floor-confirm/fetch fail in Native Port Suites (embedded commit mismatch)
 - **Issue #13343** (closed): CI: macos-check fails during macOS 14 runner brownout; image retires 2026-11-02
 - **Issue #12318** (closed): Claim refusals report back: `POST /v1/mirror/recheck` when the live claim read disagrees with the drawn snapshot
-
-### 2026-10-30
-
-- **Issue #12319** (closed): Wakes: a change in a served repo ticks the step tick early (trigger attribute, one worklist read per wake), gated on mirror health
-- **Issue #13275** (closed): Measure the "not measured" flow-review rows with store access: #10855 skips, #11493 usage, #10128 firings
-- **Issue #13190** (closed): Ratification lane: post verdicts through the signing broker (ratify_review) and document the lane
-- **Issue #13166** (closed): write-scope: a repo created after daemon start is still refused 'not-in-installation' 19h later on 0.19.1221 (the #13153 refresh does not clear it)
-- **PR #13334**: fix: rebase-stacked-children handles parent branches of any name
-- **Issue #13333** (closed): rebase-stacked-children.sh silently no-ops on parent branches not named feature/issue-N
-- **PR #13326**: test: share one forge-probing registry builder across outcome_journal tests
-- **Issue #13263** (closed): Dedupe four identical outcome_journal test registry builders into test_support
-- **Issue #13193** (closed): Champion resync waiver never eligible: resync_upstream_path lacks .agents/skills and .loom/roles
-- **PR #13315**: refactor: remove orphaned feed-client helpers and stale docs
-- **PR #13312**: fix: treat merge-queue queue_cleared as queue-wide, signal plan-gated rules reads
-- **PR #13310**: fix: ignore quoted spans in dependency parsing, quote edge lines in cycle report
-- **PR #13302**: test: pin PR write-gate reads to Gate and assert listing transport per mode
-- **PR #13311**: test: cover a new repo after the snapshot through the cached write-scope probe
-- **PR #13280**: feat: daemon lands its own resync PR through the merge queue
-- **Issue #13314** (closed): Remove dead pub fns left by feed-client removal: run_is_past_retention, uname_m, halted_reason
-- **Issue #13309** (closed): Merge-queue revoke: treat GitHub queue_cleared as a queue-wide removal, not dropped-unknown + loom:operator
-- **Issue #13303** (closed): Champion cycle detector reads "Blocks #N" / quoted text as a dependency (false cycle stalled sg13g2-sram#27)
-- **Issue #13268** (closed): Resync must land without the Champion merge path on repos that refuse direct pushes
 
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
 

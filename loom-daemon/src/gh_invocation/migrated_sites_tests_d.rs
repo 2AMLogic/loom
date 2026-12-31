@@ -98,6 +98,8 @@ fn every_mapped_claim_name_is_an_inventoried_op() {
         "prless.hold_label",
         "guard.lease_comment",
         "guard.lease_yield_comment",
+        "guard.step_lease_release",
+        "guard.step_lease_yield",
         "quarantine.comment",
         "watchdog.gaveup_comment",
         "watchdog.stale_comment",
