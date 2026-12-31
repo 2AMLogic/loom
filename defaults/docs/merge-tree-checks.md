@@ -62,8 +62,11 @@ the checks before another merge attempt.
 
 A GitHub App permission 403 makes the merge helper repeat the request with
 a stronger credential, inside that one attempt. With checks configured, the
-checks run again against the current base before each repeat. Unless they
-pass, no repeat is sent and `merge-pr.sh` exits 5.
+checks run again against the current base before each repeat. No repeat is
+sent, and `merge-pr.sh` exits 5, unless they pass (or `--allow-red-tree`
+overrides them), the config still declares the same checks, and the PR still
+targets the branch that was checked. The override and any failure to post its
+audit comment are printed to stderr.
 
 The forge request pins the head SHA only. The base can still move between
 the checks and the first merge call without the forge reporting it.

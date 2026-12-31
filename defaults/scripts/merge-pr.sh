@@ -1133,11 +1133,13 @@ _check_tree_checks() {
   [[ -f "$config" && "$n" != "0" ]] || return 0
   TREE_CHECKS_DECLARED=true
   base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"
+  base_ref="${base_ref:-${DEFAULT_BRANCH_NAME:-main}}"
   [[ "$DRY_RUN" != "true" ]] || flags+=(--dry-run)
   [[ "$ALLOW_RED_TREE" != "true" ]] || flags+=(--allow-red-tree)
-  local cmd=("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr tree-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "$PR_HEAD_SHA" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" --config "$config" ${flags[@]+"${flags[@]}"})
+  local cmd=("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr tree-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "$PR_HEAD_SHA" --base-ref "$base_ref" --config "$config" ${flags[@]+"${flags[@]}"})
   # forge_merge_pr re-runs this before a credential retry, possibly in merge-exec's child shell.
-  LOOM_MERGE_RETRY_GUARD="$(printf '%q ' "${cmd[@]}")"; export LOOM_MERGE_RETRY_GUARD
+  LOOM_MERGE_RETRY_GUARD="$(printf '%q ' _forge_tree_checks_retry_guard "$config" "$(jq -c '.merge.treeChecks' "$config" 2>/dev/null)" "$REPO_NWO" "$PR_NUMBER" "$base_ref" "${cmd[@]}")"; export LOOM_MERGE_RETRY_GUARD
+  exec 9>&2 # the retry guard reports here; merge-exec's own stderr is discarded
   msg="$("${cmd[@]}")" || rc=$?
   [[ $rc -eq 0 && "$msg" == "LOOM-TREE-CHECKS-CLEAN" ]] && return 0
   [[ $rc -eq 0 && "$msg" == "LOOM-TREE-CHECKS-BYPASSED"* ]] && { warning "$msg"; return 0; }

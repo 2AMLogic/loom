@@ -6,7 +6,7 @@
 //! | no checks declared / all passed | `LOOM-TREE-CHECKS-CLEAN` | 0 |
 //! | a check failed, `--allow-red-tree` | `LOOM-TREE-CHECKS-BYPASSED …` (audit comment posted) | 0 |
 //! | a check failed | the refusal with the check's real output (comment posted) | 1 |
-//! | could not build the tree / run a check | the reason | 2 |
+//! | could not read `--config`, build the tree or run a check | the reason | 2 |
 //!
 //! `--dry-run` never posts a comment. Exit 2 must refuse the merge: a guard
 //! that cannot run is not a pass. Callers only invoke this when the config
@@ -70,7 +70,15 @@ impl TreeChecksArgs {
             .config
             .clone()
             .unwrap_or_else(|| root.join(".loom/config.json"));
-        let json = std::fs::read_to_string(&cfg_path).ok();
+        let json = match std::fs::read_to_string(&cfg_path) {
+            Ok(json) => Some(json),
+            // A named config that cannot be read is not "no checks declared".
+            Err(e) if self.config.is_some() => {
+                println!("tree-checks could not run: cannot read {}: {e}", cfg_path.display());
+                std::process::exit(2);
+            }
+            Err(_) => None,
+        };
         match evaluate(
             &root,
             json.as_deref(),

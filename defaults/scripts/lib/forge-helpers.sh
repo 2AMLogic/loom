@@ -1307,11 +1307,9 @@ _forge_cmd_attempt() {
 # _LOOM_PERM_RETRY_GUARD (#18111): that command must pass immediately before
 # every repeat, or the ladder stops without sending it.
 _forge_cmd_retry() {
-  local verdict
   if [[ -n "${_LOOM_PERM_RETRY_GUARD:-}" ]]; then
     # The guard is its own operation: it must not inherit the write's booking.
-    verdict="$(eval "env -u LOOM_GH_BOOKED -u LOOM_GH_SANCTIONED_SCRIPT $_LOOM_PERM_RETRY_GUARD" 2>/dev/null </dev/null)" || verdict=""
-    if [[ "$verdict" != "LOOM-TREE-CHECKS-CLEAN" && "$verdict" != "LOOM-TREE-CHECKS-BYPASSED"* ]]; then
+    if ! (unset LOOM_GH_BOOKED LOOM_GH_SANCTIONED_SCRIPT; eval "$_LOOM_PERM_RETRY_GUARD") >/dev/null 2>&1 </dev/null; then
       # The merge loop's moved-base wording: it holds (exit 5) on every executor.
       echo "Base branch was modified or could not be re-verified; credential retry not sent." >"$3"
       : >"$4"
@@ -1319,6 +1317,27 @@ _forge_cmd_retry() {
     fi
   fi
   _forge_cmd_attempt "$@"
+}
+
+# _forge_tree_checks_retry_guard CONFIG CHECKS NWO PR BASE_REF CMD...
+# The merge.treeChecks retry guard (#18111). CMD must report that the checks
+# passed or were overridden, CONFIG must still declare exactly CHECKS (an
+# unreadable or edited config is no evidence that they ran), and the PR must
+# still target BASE_REF, the branch CMD checked. The base is read last, so a
+# retarget during the checks is seen. The override verdict and CMD's stderr go
+# to fd 9 (merge-pr.sh's stderr): the caller discards this shell's own output.
+_forge_tree_checks_retry_guard() {
+  local config="$1" checks="$2" nwo="$3" pr="$4" base_ref="$5" verdict
+  shift 5
+  { true >&9; } 2>/dev/null || exec 9>/dev/null
+  verdict="$("$@" 2>&9)" || return 1
+  case "$verdict" in
+    LOOM-TREE-CHECKS-CLEAN) ;;
+    LOOM-TREE-CHECKS-BYPASSED*) printf 'WARNING: credential retry: %s\n' "$verdict" >&9 ;;
+    *) return 1 ;;
+  esac
+  [[ "$(jq -c '.merge.treeChecks' "$config")" == "$checks" ]] || return 1
+  [[ "$(forge_get_pr_nocache "$nwo" "$pr" | jq -r '.base.ref // empty')" == "$base_ref" ]]
 }
 
 forge_cmd_perm_safe() {
