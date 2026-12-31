@@ -5450,8 +5450,14 @@ zero), a Docker data root this host cannot see is skipped, and so is a
 read-only filesystem. The data root counts only for an engine on a stock system
 or rootless socket. On Linux, Loom checks that the socket peer is dockerd
 and that its data directory has the same device and inode through the peer's
-process root and through Loom's own filesystem. If verification fails or is
-unavailable, Loom skips this probe and the image reclaim's free-space rule.
+process root and through Loom's own filesystem. A peer that is not dockerd, or
+a directory that does not match, skips this probe and the image reclaim's
+free-space rule. When `/proc` refuses the check (a daemon that is not root beside
+a root dockerd, or a socket-activated listener), the socket and hostname checks
+stand and Loom measures `DockerRootDir` by path, for both.
+
+The floor is read from the daemon's own workspace config, whichever repo is
+being reclaimed, because the hold is one per daemon.
 
 **Edges:** a volume goes low below the floor and recovers only **above the
 floor plus 2 GiB** (a fifth of the floor when that is less). A volume no larger

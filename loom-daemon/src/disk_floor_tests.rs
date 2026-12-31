@@ -167,7 +167,7 @@ fn entering_requests_one_reclaim_and_recovery_after_it_resumes() {
 
     // The reclaim freed space: the next evaluation resumes dispatch.
     test_override::SAMPLES.with(|s| *s.borrow_mut() = single_volume(60));
-    assert!(!still_held(dir.path()));
+    assert!(!still_held());
     assert!(!is_held());
     request_reclaim();
     assert!(!take_reclaim_request(), "no request survives the hold");
@@ -178,7 +178,7 @@ fn entering_requests_one_reclaim_and_recovery_after_it_resumes() {
 fn still_held_never_engages_a_hold() {
     let dir = tempfile::tempdir().unwrap();
     let _pinned = pin(single_volume(1));
-    assert!(!still_held(dir.path()));
+    assert!(!still_held());
     assert!(!is_held() && !take_reclaim_request());
 }
 
@@ -314,12 +314,12 @@ esac
     std::fs::create_dir(&peer).unwrap();
     let root = peer.join("root");
     std::fs::create_dir(&root).unwrap();
-    assert!(verified_storage(&peer, dir.path()).is_none(), "no ancestor fallback");
+    assert!(verified_storage(&peer, dir.path()).is_err(), "no ancestor fallback");
     let other = root.join(dir.path().strip_prefix("/").unwrap());
     std::fs::create_dir_all(other.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(dir.path(), &other).unwrap();
     assert!(
-        verified_storage(&peer, dir.path()).is_none(),
+        verified_storage(&peer, dir.path()).is_err(),
         "an absolute link stays in the peer root"
     );
     std::fs::rename(&other, peer.join("link")).unwrap();
@@ -327,7 +327,7 @@ esac
     let run = || {
         crate::docker_image_clean::reset_state_for_test();
         crate::docker_image_clean::run_with_engine(dir.path(), || {
-            query_engine_with(|_| Some(peer.clone())).flatten()
+            query_engine_with(|_| Ok(peer.clone())).flatten()
         })
     };
 
@@ -343,6 +343,17 @@ esac
     write_docker("unix:///var/run/docker.sock", &this_host);
     let local = run();
     let local_calls = std::fs::read_to_string(&calls).unwrap();
+    // A daemon that is not root cannot read a root dockerd's `/proc` entry:
+    // the data root is still measured, and the pressure tier still removes.
+    write_docker("unix:///var/run/docker.sock", &this_host);
+    crate::docker_image_clean::reset_state_for_test();
+    let denied = || -> std::io::Result<std::path::PathBuf> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    };
+    let measured = query_engine_with(|_| denied()).flatten();
+    let unprivileged = crate::docker_image_clean::run_with_engine(dir.path(), || {
+        query_engine_with(|_| denied()).flatten()
+    });
     // The context moves to an engine whose storage cannot be measured.
     write_docker("tcp://10.0.0.2:2376", &this_host);
     let remote = run();
@@ -357,6 +368,9 @@ esac
         }
     }
 
+    let measured = measured.expect("an unreadable peer is still an engine");
+    assert_eq!((measured.data_root.as_path(), measured.free_gb), (dir.path(), Some(1)));
+    assert_eq!(unprivileged.removed.len(), 1, "{unprivileged:?}");
     assert!(forwarded.removed.is_empty(), "{forwarded:?}");
     assert_eq!(local.removed.len(), 1, "{local_calls}");
     let mut fields = local_calls.split_terminator('\0');
@@ -378,6 +392,45 @@ esac
     assert!(!other_calls.contains("rmi"), "{other_calls:?}");
     assert!(remote.removed.is_empty(), "{remote_calls}");
     assert!(!remote_calls.contains("rmi"), "{remote_calls}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_unreadable_peer_is_told_apart_from_another_program() {
+    use std::os::unix::fs::PermissionsExt;
+    // This test binary: readable, and not dockerd.
+    let own = dockerd_process("/proc/self".into()).unwrap_err();
+    assert_eq!(own.kind(), std::io::ErrorKind::InvalidData);
+
+    let dir = tempfile::tempdir().unwrap();
+    let process = dir.path().join("1234");
+    std::fs::create_dir(&process).unwrap();
+    std::fs::set_permissions(&process, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root ignores the mode, so there is nothing to observe there.
+    if std::fs::read_dir(&process).is_err() {
+        let denied = dockerd_process(process.clone()).unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        let storage = verified_storage(&process, dir.path()).unwrap_err();
+        assert_eq!(storage.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+    std::fs::set_permissions(&process, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn every_evaluation_reads_the_floor_from_the_first_root() {
+    let config = |floor: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        let json = format!(r#"{{"autonomous":{{"diskAdmissionFloorGb":{floor}}}}}"#);
+        std::fs::write(dir.path().join(".loom/config.json"), json).unwrap();
+        dir
+    };
+    let (daemon, other) = (config(10), config(0));
+    let _pinned = pin(single_volume(4));
+    assert!(evaluate(daemon.path()));
+    // Another root that disables the floor neither lifts the hold nor flaps it.
+    assert!(evaluate(other.path()));
+    assert!(still_held());
 }
 
 #[test]

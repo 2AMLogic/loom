@@ -17,7 +17,9 @@
 //! # Floor and hysteresis
 //!
 //! `autonomous.diskAdmissionFloorGb` (env `LOOM_DISK_ADMISSION_FLOOR_GB`),
-//! default 10 GiB, `0` disables. A volume goes low below the floor and
+//! default 10 GiB, `0` disables. The latch is one per daemon, so the floor (and
+//! the set of volumes) is read from one configuration root: the daemon's own
+//! workspace, never the repo being reclaimed. A volume goes low below the floor and
 //! recovers only above the floor plus a fifth of it, at most 2 GiB. A volume
 //! too small ever to exceed that recovery threshold is judged against at most
 //! a quarter of its own size instead, so a small tmpfs `/tmp` cannot hold the
@@ -30,6 +32,7 @@
 //! what noticed). See [`crate::eager_reclaim`] for what the request bypasses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::disk_headroom::Capacity;
@@ -160,12 +163,23 @@ impl Latch {
 struct State {
     latch: Latch,
     reclaim_requested: bool,
+    /// The daemon's configuration root: see [`State::config_root`].
+    root: Option<PathBuf>,
     /// Tickets handed to readings, and the newest one published.
     issued: u64,
     published: u64,
 }
 
 impl State {
+    /// The one root every evaluation reads the floor from. The first caller
+    /// pins it: the dispatch and role loops, which both pass the daemon's
+    /// workspace.
+    fn config_root(&mut self, requested: &Path) -> PathBuf {
+        self.root
+            .get_or_insert_with(|| requested.to_path_buf())
+            .clone()
+    }
+
     /// A ticket taken before a reading starts.
     fn begin(&mut self) -> u64 {
         self.issued += 1;
@@ -264,8 +278,8 @@ fn measure(fallback_root: &Path) -> (u64, Vec<Sample>) {
 
 /// Probe every volume and return whether new dispatch is held. Blocking.
 pub fn evaluate(fallback_root: &Path) -> bool {
-    let ticket = with_state(State::begin);
-    let (floor_gb, samples) = measure(fallback_root);
+    let (root, ticket) = with_state(|state| (state.config_root(fallback_root), state.begin()));
+    let (floor_gb, samples) = measure(&root);
     with_state(|state| state.publish(ticket, &samples, floor_gb))
 }
 
@@ -273,8 +287,8 @@ pub fn evaluate(fallback_root: &Path) -> bool {
 /// readings on the blocking pool. Readings that could not be taken leave the
 /// last verdict standing.
 pub async fn check(fallback_root: &Path) -> bool {
-    refresh_docker_root(fallback_root).await;
-    let root = fallback_root.to_path_buf();
+    let root = with_state(|state| state.config_root(fallback_root));
+    refresh_docker_root(&root).await;
     let ticket = with_state(State::begin);
     #[cfg(not(test))]
     let measured = tokio::task::spawn_blocking(move || measure(&root))
@@ -296,9 +310,12 @@ pub fn is_held() -> bool {
 }
 
 /// Whether an engaged hold is still warranted right now: the reclaim pass's
-/// between-tier check. Never engages a hold that is not already in force.
-pub fn still_held(fallback_root: &Path) -> bool {
-    is_held() && evaluate(fallback_root)
+/// between-tier check. Never engages a hold that is not already in force. It
+/// takes no root: the pass may be reclaiming a repo whose config sets another
+/// floor.
+pub fn still_held() -> bool {
+    let root = with_state(|state| state.root.clone().filter(|_| state.latch.held()));
+    root.is_some_and(|root| evaluate(&root))
 }
 
 /// Take the pending reclaim request, if any.
@@ -549,45 +566,71 @@ fn docker_stdout(args: &[&str]) -> Option<String> {
     }
 }
 
-/// A socket path and a hostname can match even across mount namespaces.
-/// Identify the listener and compare the directory as resolved through its
-/// process root with the one we would probe. Proxies and inaccessible peers
-/// provide no evidence for pressure-based deletion.
+/// A socket path and a hostname can match even across mount namespaces, so
+/// where `/proc` allows it, identify the listener and compare the directory as
+/// resolved through its process root with the one we would probe.
+///
+/// A `PermissionDenied` error from this or [`verified_storage`] means "cannot
+/// look", the normal case for a daemon that is not root beside a root dockerd:
+/// the caller then measures by path. Any other error is evidence against the
+/// path (a proxy, another mount namespace), and nothing is measured.
 #[cfg(target_os = "linux")]
-fn engine_process(endpoint: &str) -> Option<PathBuf> {
+fn engine_process(endpoint: &str) -> io::Result<PathBuf> {
     use std::os::unix::net::UnixStream;
 
-    let socket = UnixStream::connect(endpoint.strip_prefix("unix://")?).ok()?;
-    let peer = rustix::net::sockopt::socket_peercred(&socket).ok()?;
-    let process = PathBuf::from(format!("/proc/{}", peer.pid.as_raw_pid()));
-    let executable = std::fs::read_link(process.join("exe")).ok()?;
-    (executable.file_name()? == "dockerd").then_some(process)
+    let socket = endpoint
+        .strip_prefix("unix://")
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let socket = UnixStream::connect(socket)?;
+    let peer = rustix::net::sockopt::socket_peercred(&socket)?;
+    let pid = peer.pid.as_raw_pid();
+    // Socket activation: the listener is the service manager, which says
+    // nothing about the engine behind it.
+    if pid == 1 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    dockerd_process(PathBuf::from(format!("/proc/{pid}")))
+}
+
+/// `process` (a `/proc/<pid>` directory) when it runs dockerd.
+#[cfg(target_os = "linux")]
+fn dockerd_process(process: PathBuf) -> io::Result<PathBuf> {
+    let executable = std::fs::read_link(process.join("exe"))?;
+    if executable.file_name().is_some_and(|name| name == "dockerd") {
+        Ok(process)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn engine_process(_: &str) -> Option<PathBuf> {
-    None
+fn engine_process(_: &str) -> io::Result<PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_os = "linux")]
-fn verified_storage(process: &Path, data_root: &Path) -> Option<std::fs::File> {
+fn verified_storage(process: &Path, data_root: &Path) -> io::Result<std::fs::File> {
     use rustix::fs::{open, openat2, Mode, OFlags, ResolveFlags};
     use std::os::unix::fs::MetadataExt;
 
     // Resolve absolute symlinks under dockerd's root as well. Following them
     // from /proc/<pid>/root with ordinary stat could escape to Loom's root.
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let root = open(process.join("root"), flags, Mode::empty()).ok()?;
-    let engine = openat2(root, data_root, flags, Mode::empty(), ResolveFlags::IN_ROOT).ok()?;
+    let root = open(process.join("root"), flags, Mode::empty())?;
+    let engine = openat2(root, data_root, flags, Mode::empty(), ResolveFlags::IN_ROOT)?;
     let directory = std::fs::File::from(engine);
-    let storage = directory.metadata().ok()?;
-    let local = data_root.metadata().ok()?;
-    (local.dev() == storage.dev() && local.ino() == storage.ino()).then_some(directory)
+    let storage = directory.metadata()?;
+    let local = data_root.metadata()?;
+    if local.dev() == storage.dev() && local.ino() == storage.ino() {
+        Ok(directory)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn verified_storage(_: &Path, _: &Path) -> Option<std::fs::File> {
-    None
+fn verified_storage(_: &Path, _: &Path) -> io::Result<std::fs::File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// `None` when Docker could not be asked; `Some(None)` when the engine stores
@@ -596,7 +639,9 @@ fn query_local_engine() -> Option<Option<LocalEngine>> {
     query_engine_with(engine_process)
 }
 
-fn query_engine_with(peer: impl FnOnce(&str) -> Option<PathBuf>) -> Option<Option<LocalEngine>> {
+fn query_engine_with(
+    peer: impl FnOnce(&str) -> io::Result<PathBuf>,
+) -> Option<Option<LocalEngine>> {
     // Unit-test builds never ask the host's Docker, only a test double.
     #[cfg(test)]
     std::env::var_os(crate::docker_bin::DOCKER_BIN_ENV)?;
@@ -630,14 +675,22 @@ fn query_engine_with(peer: impl FnOnce(&str) -> Option<PathBuf>) -> Option<Optio
     if !data_root.is_absolute() {
         return Some(None);
     }
-    let engine = peer(&endpoint)
-        .and_then(|process| verified_storage(&process, &data_root))
-        .map(|directory| LocalEngine {
-            endpoint,
-            free_gb: crate::disk_headroom::free_gb(&data_root, Some(&directory)),
-            data_root,
-        });
-    Some(engine)
+    let directory = match peer(&endpoint).and_then(|process| verified_storage(&process, &data_root))
+    {
+        Ok(directory) => Some(directory),
+        // Unverifiable, not disproven: the local-socket and hostname checks
+        // stand, so measure the path itself (never an ancestor of it).
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
+        Err(_) => return Some(None),
+    };
+    if directory.is_none() && !data_root.is_dir() {
+        return Some(None);
+    }
+    Some(Some(LocalEngine {
+        endpoint,
+        free_gb: crate::disk_headroom::free_gb(&data_root, directory.as_ref()),
+        data_root,
+    }))
 }
 
 /// Test-only: pin the volumes [`evaluate`] sees on the current thread.

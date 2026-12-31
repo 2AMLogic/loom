@@ -925,7 +925,7 @@ fn run_for_with(repo_root: &Path, hold_entry: bool) -> EagerReclaimReport {
         free_gb: &free_gb,
         git_tmp: &git_tmp,
         idle_targets: &idle_targets,
-        hold_engaged: &crate::disk_floor::still_held,
+        hold_engaged: &|_| crate::disk_floor::still_held(),
     };
 
     let report = run_pass(repo_root, &inputs, &passes);
