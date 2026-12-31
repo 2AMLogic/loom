@@ -194,7 +194,7 @@ pub(crate) fn pr_at_head(
     branch: &str,
     tip: &str,
 ) -> PrAtHead {
-    finished_pr_request(repo_root, host, slug, branch)
+    finished_pr_request(repo_root, host, slug, slug, branch)
         .and_then(super::gh::bounded_via)
         .filter(|out| out.status.success())
         .and_then(|out| serde_json::from_slice::<Vec<PrRowRest>>(&out.stdout).ok())
@@ -277,21 +277,34 @@ pub(crate) fn finished_pr_at_head(
     branch: &str,
     tip: &str,
 ) -> bool {
-    finished_pr_request(repo_root, host, slug, branch)
+    finished_pr_rows(repo_root, host, slug, slug, branch)
+        .is_some_and(|rows| finished_pr_in_rows(&rows, slug, slug, branch, tip).is_some())
+}
+
+/// Unconditional branch listing for exact-head confirmation. The request
+/// encodes the branch as one query parameter, including unusual ref names.
+pub(crate) fn finished_pr_rows(
+    repo_root: &Path,
+    host: &str,
+    slug: &str,
+    head_slug: &str,
+    branch: &str,
+) -> Option<Vec<PrRowRest>> {
+    finished_pr_request(repo_root, host, slug, head_slug, branch)
         .and_then(super::gh::bounded_via)
         .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice::<Vec<PrRowRest>>(&out.stdout).ok())
-        .is_some_and(|rows| finished_pr_in_rows(&rows, slug, branch, tip))
+        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
 }
 
 fn finished_pr_request(
     repo_root: &Path,
     host: &str,
     slug: &str,
+    head_slug: &str,
     branch: &str,
 ) -> Option<GhInvocation> {
     let target = GhTarget::repo(slug).ok()?;
-    let (owner, _) = slug.split_once('/')?;
+    let (owner, _) = head_slug.split_once('/')?;
     let mut url = pulls_url(host, slug)?;
     url.query_pairs_mut()
         .append_pair("state", "all")
@@ -399,39 +412,38 @@ pub(crate) fn pr_by_number_in_row(row: &PrRowRest, slug: &str, pr: u64, tip: &st
     }
 }
 
-fn finished_pr_in_rows(rows: &[PrRowRest], slug: &str, branch: &str, tip: &str) -> bool {
+pub(crate) fn finished_pr_in_rows<'a>(
+    rows: &'a [PrRowRest],
+    slug: &str,
+    head_slug: &str,
+    branch: &str,
+    tip: &str,
+) -> Option<&'a PrRowRest> {
     if rows.len() >= 100 {
-        return false;
+        return None;
     }
-    let mut finished = false;
+    let mut finished = None;
     for row in rows {
         if !row
             .base_full_name()
             .is_some_and(|base| base.eq_ignore_ascii_case(slug))
         {
-            return false;
+            return None;
         }
-        let Some(head) = row.head.as_ref() else {
-            return false;
-        };
-        let Some(head_repository) = head
+        let head = row.head.as_ref()?;
+        let head_repository = head
             .repo
             .as_ref()
-            .and_then(|repo| repo.full_name.as_deref())
-        else {
-            return false;
-        };
-        if !head_repository.eq_ignore_ascii_case(slug) {
+            .and_then(|repo| repo.full_name.as_deref())?;
+        if !head_repository.eq_ignore_ascii_case(head_slug) {
             continue;
         }
         if head.branch.as_deref() != Some(branch) {
-            return false;
+            return None;
         }
-        // The host reaper prefers a merge anywhere in a branch's history.
-        // Forced removal of dirty private work is narrower: a newer open PR
-        // on the same branch must take precedence over any historical merge.
+        // A newer open PR on the same branch takes precedence over a historical merge.
         if !row.state.eq_ignore_ascii_case("closed") {
-            return false;
+            return None;
         }
         let status =
             clean::classify_pr_row(&row.state, row.merged_at.as_deref(), row.closed_at.as_deref());
@@ -441,7 +453,7 @@ fn finished_pr_in_rows(rows: &[PrRowRest], slug: &str, branch: &str, tip: &str) 
                 PrStatus::Merged { .. } | PrStatus::ClosedNoMerge { closed_at: Some(_) }
             )
         {
-            finished = true;
+            finished.get_or_insert(row);
         }
     }
     finished
@@ -567,14 +579,26 @@ test -z "${GH_REPO+x}"
 printf '%s\n' '[{"state":"closed","closed_at":"2026-11-18T21:12:00Z","base":{"repo":{"full_name":"Owner/Repo"}},"head":{"ref":"feature/a&b#c+%d=e","sha":"abc","repo":{"full_name":"Owner/Repo"}}}]'
 "#,
         );
-        let request =
-            finished_pr_request(dir.path(), "forge.example", "Owner/Repo", "feature/a&b#c+%d=e")
-                .unwrap()
-                .program(&gh);
+        let request = finished_pr_request(
+            dir.path(),
+            "forge.example",
+            "Owner/Repo",
+            "Owner/Repo",
+            "feature/a&b#c+%d=e",
+        )
+        .unwrap()
+        .program(&gh);
         let output = crate::worktree_ops::gh::bounded_via(request).unwrap();
         assert!(output.status.success(), "{output:?}");
         let rows: Vec<PrRowRest> = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(finished_pr_in_rows(&rows, "Owner/Repo", "feature/a&b#c+%d=e", "abc"));
+        assert!(finished_pr_in_rows(
+            &rows,
+            "Owner/Repo",
+            "Owner/Repo",
+            "feature/a&b#c+%d=e",
+            "abc"
+        )
+        .is_some());
     }
 
     fn row(state: &str, repository: &str, branch: &str, tip: &str) -> Value {
@@ -589,7 +613,7 @@ printf '%s\n' '[{"state":"closed","closed_at":"2026-11-18T21:12:00Z","base":{"re
     fn finished_pr_proves_exact_repository_branch_and_head() {
         let qualifies = |rows| {
             let rows: Vec<PrRowRest> = serde_json::from_value(rows).unwrap();
-            finished_pr_in_rows(&rows, "org/repo", "topic", "abc")
+            finished_pr_in_rows(&rows, "org/repo", "org/repo", "topic", "abc").is_some()
         };
         let mut closed = row("closed", "Org/Repo", "topic", "abc");
         closed["closed_at"] = json!("2026-11-18T21:12:00Z");
