@@ -277,7 +277,8 @@ dispatch, and posts nothing to the PR.
   holding it has aged out, so three other attempts never release it early.
 - **The ledger.** Counted attempts are recorded per host and workspace in
   `.loom/state/ratification-lane/attempts.json` (`{repo, pr, head_sha, key,
-  class, at}` per attempt, `at` being when its session ended; written
+  class, at, cause, wall_ms}` per attempt, `at` being when its session ended
+  and the last two as [below](#cause-and-session-wall-time-18106); written
   atomically as soon as a PR's sessions have recorded an attempt, so a
   daemon that exits mid-pass keeps them; `.loom/state/` is never tracked). Each pass drops attempts older than the window and attempts for
   a PR the forge's open-PR listing no longer shows at that head (closed, or
@@ -633,6 +634,53 @@ Parse rules version 3 requires exactly two columns in the row list. It
 discards earlier attempt records and kept reviews, so the lane retries
 under the new contract.
 
+### Cause and session wall time (#18106)
+
+Each counted attempt records why its session left no posted review and how
+long the session ran, and the same two facts are on the key span, so neither
+needs a join or a host's log. `ratification-lane status` prints them after the
+attempt's class (`no_verdict cause=verdict_line_missing wall=42.3s`).
+
+- **Cause** (`cause`, `loom.ratification.cause`) is a closed token, set only
+  where the class does not say it all. For `no_verdict` it is the parser's
+  [diagnostic](#diagnosing-a-no_verdict-18088). For `invocation_failed` it is
+  the session's `loom.failure_class` (`exit-<n>`, `timeout-ceiling`,
+  `session-limit`, …), `host-load` for a session the role timeout stopped on a
+  saturated host, or `unclassified`.
+- **Wall time** (`wall_ms`, `loom.ratification.session.wall_ms`) is measured
+  around the invocation alone, on a monotonic clock. A key with no session (a
+  kept review, a failed pre-dispatch re-read, `capped`, `deferred`) has none.
+  The key span itself stays an instant.
+
+A record an earlier daemon wrote has neither field, loads as before and counts
+as before. No review text is in either.
+
+**The accounting does not read them.** A `no_verdict` session exited
+successfully and wrote the key's heading, which is evidence that its CLI ran.
+A launch refusal or a non-zero exit already has its own class. A reviewer that
+stopped because of its environment and one that stopped on purpose differ only
+in the review's words, which the lane does not interpret. So there is no
+positive evidence on which to move a `no_verdict` to the uncounted host
+failures, and a short wall time is not that evidence: a disclosure stop can be
+quick.
+
+**Rubric `mismatch` and `no_verdict`** have not been compared: no rates have
+been measured, so this document claims no link between them. This query gives
+both rates once a telemetry reader is available:
+
+```sql
+SELECT attributes_string['loom.ratification.rubric'] AS rubric,
+       countIf(attributes_string['loom.ratification.outcome'] = 'no_verdict') AS no_verdict,
+       count() AS sessions,
+       no_verdict / sessions AS rate
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.key'
+  AND attributes_string['loom.ratification.rubric'] IN ('match', 'mismatch')
+  AND attributes_string['loom.ratification.outcome'] != 'pre_launch_failed'
+  AND timestamp >= now() - INTERVAL 7 DAY
+GROUP BY rubric
+```
+
 ### Missing-key retry (#14797)
 
 A key is **complete** for a head when a trusted comment (the same trust
@@ -970,6 +1018,8 @@ through the ops sink, carrying
 | `loom.ratification.rubric` | a dispatched key only: `mismatch`, `match`, `absent` or `failed` — what the [rubric check](#stale-target-rubric-17448) found before its session (#17499) |
 | `loom.ratification.rubric.target_blob` | a `mismatch` only: the stale rubric's blob SHA in the PR's tree at that head |
 | `loom.ratification.rubric.central_blob` | a `mismatch` only: the pinned central rubric's blob SHA it was compared with |
+| `loom.ratification.session.wall_ms` | a key whose session was invoked: its wall time in milliseconds ([cause and wall time](#cause-and-session-wall-time-18106)) |
+| `loom.ratification.cause` | a `no_verdict` or `invocation_failed` outcome only: why the session left no review |
 | `loom.ratification.no_verdict.diagnostic` | a `no_verdict` outcome only: what the parser detected ([diagnosing](#diagnosing-a-no_verdict-18088)) |
 | `loom.ratification.no_verdict.review_lines` | a `no_verdict` outcome only: how many lines the parser read as the review, heading included |
 | `loom.ratification.no_verdict.execution` | a `no_verdict` outcome only: the session's `loom.sweep_id` on its `loom.role_attempt` span, when it had one |
@@ -1353,12 +1403,16 @@ head, read from the workspace's ledger with the same rule the lane applies:
 ```
 Attempts on this host (/path/to/repo/.loom/state/ratification-lane/attempts.json):
   ee: CAPPED until 2026-11-23T10:00:00Z — 3/3 counted withheld at this head in the last 24h
-    2026-11-22T10:00:00Z verdict_placeholder
-    2026-11-22T11:00:00Z verdict_invalid
+    2026-11-22T10:00:00Z verdict_placeholder wall=412.0s
+    2026-11-22T11:00:00Z invocation_failed cause=exit-1 wall=8.3s
     2026-11-22T12:00:00Z verdict_invalid
   market: 0/3 counted withheld at this head in the last 24h
   (launch refusals and host failures are not counted; see loom.ratification.<key>.pre_launch_failed. Delete the file to reset.)
 ```
+
+Each attempt line is its time and class, then the [cause and session wall
+time](#cause-and-session-wall-time-18106) its record carries; a record without
+them (the third above, written by an earlier daemon) prints neither.
 
 A capped key is dispatched again at the printed time, or at once on a new
 head. A key held by a review that ended without a verdict (#17687) says
