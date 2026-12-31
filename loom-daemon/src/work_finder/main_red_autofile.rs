@@ -1142,9 +1142,9 @@ impl AutofileForge for GhForge<'_> {
             .collect())
     }
 
+    // A close writes its comment last, so no later pass would: held, it is owed.
     fn comment(&mut self, issue: u32, body: &str) -> Result<(), String> {
-        crate::forge_comment::post_comment(self.gh, Some(self.root), self.nwo, issue, false, body)
-            .map(|_| ())
+        crate::gh_invocation::owed::post_comment(self.gh, self.root, self.nwo, issue, false, body)
     }
 
     fn close(&mut self, issue: u32, not_planned: bool) -> Result<(), String> {

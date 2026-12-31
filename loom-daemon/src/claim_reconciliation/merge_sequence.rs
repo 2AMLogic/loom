@@ -82,12 +82,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::Output;
 
 use anyhow::Result;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 
 use super::gh_call;
+use crate::gh_invocation::GhInvocation;
 use crate::merge_pr::sequence::{
     evaluate, fetch_predecessor, fetch_trusted_bodies, marker_text, parse, KeepReason,
     PredecessorState, SequenceMarker, Verdict,
@@ -725,11 +727,22 @@ pub struct MergeSequenceStats {
 /// pass. There is no read arm: the label side of [`apply_edge`] comes from the
 /// tick-start REST listing (#10507), so this pass spends no GraphQL read here.
 fn gh_pr(gh_bin: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    gh_pr_via(gh_call::output, gh_bin, root, args)
+}
+
+/// [`gh_pr`] through `run`: [`gh_call::output_or_owe`] for a comment that no
+/// later pass writes again (#18046).
+fn gh_pr_via(
+    run: fn(GhInvocation) -> Result<Output>,
+    gh_bin: &Path,
+    root: &Path,
+    args: &[&str],
+) -> Result<Vec<u8>> {
     let inv = match args.first().copied() {
         Some("comment") => gh_call::write("sequence.pr_comment", gh_bin, root),
         _ => gh_call::write("sequence.pr_edit", gh_bin, root),
     };
-    let out = gh_call::output(inv.args(["pr"]).args(args).args(gh_call::loom_repo_flag()))?;
+    let out = run(inv.args(["pr"]).args(args).args(gh_call::loom_repo_flag()))?;
     if !out.status.success() {
         return Err(anyhow::anyhow!(
             "gh pr {} failed in {}: {}",
@@ -932,7 +945,7 @@ pub fn plan_report(gh_bin: &Path, root: &Path) -> Result<PlanReport> {
 fn release_hold(gh_bin: &Path, root: &Path, number: u32, body: &str) -> Result<()> {
     let n = number.to_string();
     gh_pr(gh_bin, root, &["edit", &n, "--remove-label", SEQUENCE_LABEL])?;
-    gh_pr(gh_bin, root, &["comment", &n, "--body", body])?;
+    gh_pr_via(gh_call::output_or_owe, gh_bin, root, &["comment", &n, "--body", body])?;
     Ok(())
 }
 

@@ -992,8 +992,9 @@ impl LandedForge for GhLandedForge {
         let path = format!("{}/comments", self.issue_path(issue));
         let field = format!("body={body}");
         let w = gh_call::write("landed.comment", &self.gh_bin, &self.root);
-        self.run(w.args(["api", "-X", "POST", path.as_str(), "-f", field.as_str()]))
-            .is_ok()
+        // The labels are already swapped: held, the comment is owed (#18046).
+        gh_call::output_or_owe(w.args(["api", "-X", "POST", path.as_str(), "-f", field.as_str()]))
+            .is_ok_and(|o| o.status.success())
     }
 }
 

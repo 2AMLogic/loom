@@ -701,7 +701,7 @@ impl SweepRegistry {
         let mut comment = vec!["issue", "comment", &issue_arg, "--body", body];
         let repo_flag = crate::claim_reconciliation::gh_call::loom_repo_flag();
         comment.extend(repo_flag.iter().map(String::as_str));
-        if let Err(e) = self.gh_write("noop_hold.comment", comment) {
+        if let Err(e) = self.gh_comment_or_owe("noop_hold.comment", comment) {
             log::debug!("sweep_registry: no-op hold comment for #{issue} failed: {e}");
         }
     }

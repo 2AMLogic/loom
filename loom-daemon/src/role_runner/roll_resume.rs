@@ -283,7 +283,13 @@ pub(crate) fn release_claim(
         let inv = gh_call::write(op, gh, root)
             .args(args)
             .args(repo_flag.iter().map(String::as_str));
-        match gh_call::output(inv) {
+        // The requeue comment follows the released label: held, it is owed.
+        let ran = if op == "roll.role_requeue_comment" {
+            gh_call::output_or_owe(inv)
+        } else {
+            gh_call::output(inv)
+        };
+        match ran {
             Ok(out) if out.status.success() => Ok(()),
             Ok(out) => {
                 Err(format!("{op} exited {:?}: {}", out.status.code(), gh_call::stderr(&out)))

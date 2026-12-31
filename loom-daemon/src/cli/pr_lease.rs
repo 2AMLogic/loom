@@ -1923,10 +1923,11 @@ impl Ctx {
         if !self.common.write_deferred || !write_permit::asking_enabled() {
             return Ok(None);
         }
-        let answer = write_permit::acquire(
+        let answer = write_permit::acquire_for(
             &self.gh.root,
             crate::fleet_dispatch::write_budget::DEFAULT_WRITER,
             crate::fleet_dispatch::write_budget::Class::Verdict,
+            Some("pr_lease.comment"),
             DEFERRED_PERMIT_WAIT,
         );
         let permit = match answer {

@@ -152,7 +152,7 @@ pub(super) use host::{
 pub(super) use host::{spawn_with, Ended};
 use memory::FailureKind;
 pub use memory::{Memory, OUTAGE_HOLD_CAP};
-use w2::attempt;
+use w2::{attempt, sweep_owed};
 
 /// Event-bus topic a resync failure that needs a person is published on.
 pub const ALERT_TOPIC: &str = "fleet_sync.workspace_resync";
@@ -662,6 +662,9 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
     }
     pass.workspaces = reports.into_iter().flatten().collect();
     if mode == Mode::Write && gate.is_ok() {
+        if scan.online {
+            sweep_owed(env, &pass.workspaces, memory);
+        }
         // W3 first: dispatch into it is (or will be) held until it is resynced.
         candidates.sort_by_key(|c| {
             pass.workspaces

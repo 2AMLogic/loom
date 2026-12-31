@@ -425,7 +425,8 @@ pub fn post_comment(
     let call = gh_call::write("intake.demote_comment", gh_bin, root)
         .args(["api", "-X", "POST", &path, "-f", &field])
         .args(host_args(host));
-    gh_call::output(call).is_ok_and(|o| o.status.success())
+    // Its labels already moved (the caller demotes first): held, it is owed.
+    gh_call::output_or_owe(call).is_ok_and(|o| o.status.success())
 }
 
 /// The inline path's forge: `gh api` on `{owner}/{repo}` from a workspace

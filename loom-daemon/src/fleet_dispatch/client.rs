@@ -315,6 +315,12 @@ pub struct CallFacts {
     /// Whether the refusal is a no-progress hold (`cooldown`): then the
     /// span carries `hold_until`.
     pub hold: bool,
+    /// The budget class of the content-creating write a permit was asked
+    /// for (`verdict` / `proposal`), so a write that went out unpaced is
+    /// identified (#18046).
+    pub write_class: Option<&'static str>,
+    /// That write's operation name, when the asking site names one.
+    pub operation: Option<String>,
 }
 
 /// The span for `facts`, ended at `at`. Pure.
@@ -392,6 +398,12 @@ pub fn span(facts: &CallFacts, at: DateTime<Utc>) -> SpanRecord {
         if facts.hold {
             put("loom.fleet_dispatch.hold_until", super::telemetry::hold_until(at, retry));
         }
+    }
+    if let Some(class) = facts.write_class {
+        put("loom.fleet_dispatch.write_class", class.to_string());
+    }
+    if let Some(operation) = &facts.operation {
+        put("loom.fleet_dispatch.operation", operation.clone());
     }
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     let started_at =
@@ -660,6 +672,8 @@ mod tests {
             held_by: Some("host-b".into()),
             retry_after_s: Some(90),
             hold: true,
+            write_class: None,
+            operation: None,
         };
         let span = span(&facts, Utc::now());
         assert_eq!(span.name.as_str(), "loom.fleet_dispatch.call");

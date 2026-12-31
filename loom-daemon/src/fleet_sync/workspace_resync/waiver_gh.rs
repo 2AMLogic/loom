@@ -682,19 +682,21 @@ impl Landing for Gh<'_> {
     }
 
     fn comment(&self, number: u32, body: &str) -> Result<(), String> {
-        self.gh(
-            "resync_waiver.comment",
-            AccessIntent::Write,
-            &[
-                "api",
-                "-X",
-                "POST",
-                &format!("repos/{}/issues/{number}/comments", self.nwo),
-                "-f",
-                &format!("body={body}"),
-            ],
-        )
-        .map(|_| ())
+        let path = format!("repos/{}/issues/{number}/comments", self.nwo);
+        let field = format!("body={body}");
+        let op = Operation::new("resync_waiver.comment");
+        let inv = GhInvocation::new(op, AccessIntent::Write, GhTarget::None, GH_TIMEOUT)
+            .args(["api", "-X", "POST", &path, "-f", &field])
+            .current_dir(self.root);
+        // It records a merge already made: held, it is owed (#18046).
+        let out = crate::gh_invocation::owed::run(inv)
+            .into_result()
+            .map_err(|e| format!("gh (resync_waiver.comment): {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
     }
 
     fn merge(&self, number: u32, head: &str) -> Result<(), String> {

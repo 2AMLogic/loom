@@ -153,6 +153,34 @@ fn an_unreachable_captain_fails_open_and_is_counted() {
     assert_eq!(fallbacks(), before + 1);
 }
 
+/// #18046: the span of a write that goes unpaced names its class and, when
+/// the asking site has one, its operation.
+#[test]
+#[serial]
+fn an_unpaced_writes_span_identifies_the_write() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    enable(dir.path(), &TestServer::dead_url(), true);
+    let (answer, captured) = crate::observability::ops::capture::capture(|| {
+        acquire_for(
+            dir.path(),
+            "app-1",
+            Class::Verdict,
+            Some("verdict.stale_comment"),
+            Duration::from_secs(5),
+        )
+    });
+    assert!(matches!(answer, Answer::FailOpen { .. }), "{answer:?}");
+    let span = captured
+        .spans
+        .iter()
+        .find(|s| s.attributes.contains_key("loom.fleet_dispatch.write_class"))
+        .expect("the fail-open is spanned");
+    assert_eq!(span.attributes["loom.fleet_dispatch.result"], "error");
+    assert_eq!(span.attributes["loom.fleet_dispatch.write_class"], "verdict");
+    assert_eq!(span.attributes["loom.fleet_dispatch.operation"], "verdict.stale_comment");
+}
+
 /// A refusal stands when the re-ask fails: a hold never turns into leave to
 /// write. A time past the wait budget is returned at once.
 #[test]

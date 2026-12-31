@@ -67,12 +67,15 @@
 //! master `LOOM_STALE_CLAIM_RECONCILE` switch like the verdict pass.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use anyhow::{anyhow, Result};
 
 use super::open_pr_listing::{self, RestPull};
 use super::{forge, gh_call, VERDICT_HOLD_LABELS, VERDICT_MARKER_PREFIX};
+use crate::gh_invocation::owed::Stands;
+use crate::gh_invocation::GhInvocation;
 use crate::rate_limit_breaker::report::{BreakerHandle, ProbeMode};
 
 /// Kill switch for this pass (`0`/`false`/`no`/`off` disables). Defaults ON.
@@ -358,11 +361,22 @@ fn orphan_signal_or_unknown(gh_bin: &Path, root: &Path, pr: &ConflictPr) -> bool
 /// Run `gh pr <args…>` in `root` with the per-root credential and `LOOM_REPO`
 /// applied, returning stdout on success.
 fn gh_pr(gh_bin: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    gh_pr_via(gh_call::output, gh_bin, root, args)
+}
+
+/// [`gh_pr`] through `run`: [`gh_call::output_or_owe`] for a comment that no
+/// later pass writes again (#18046).
+fn gh_pr_via(
+    run: impl FnOnce(GhInvocation) -> Result<Output>,
+    gh_bin: &Path,
+    root: &Path,
+    args: &[&str],
+) -> Result<Vec<u8>> {
     let inv = match args.first().copied() {
         Some("comment") => gh_call::write("review_conflict.pr_comment", gh_bin, root),
         _ => gh_call::write("review_conflict.pr_edit", gh_bin, root),
     };
-    let out = gh_call::output(inv.args(["pr"]).args(args).args(gh_call::loom_repo_flag()))?;
+    let out = run(inv.args(["pr"]).args(args).args(gh_call::loom_repo_flag()))?;
     if !out.status.success() {
         return Err(anyhow!(
             "gh pr {} failed in {}: {}",
@@ -451,7 +465,7 @@ fn flag(gh_bin: &Path, root: &Path, number: u32, head_sha: &str, removed: &[&str
 /// Relabel first, then comment — the cleared marker must not land unless the
 /// labels actually moved, or the next tick would read it as "not ours" and
 /// strand the PR.
-fn clear(gh_bin: &Path, root: &Path, number: u32) -> Result<()> {
+pub(crate) fn clear(gh_bin: &Path, root: &Path, number: u32) -> Result<()> {
     let n = number.to_string();
     gh_pr(
         gh_bin,
@@ -476,8 +490,34 @@ fn clear(gh_bin: &Path, root: &Path, number: u32) -> Result<()> {
          ---\n\
          *Automated by loom-daemon claim reconciliation (#8922)*"
     );
-    gh_pr(gh_bin, root, &["comment", &n, "--body", &body])?;
+    // The labels have moved, so no later pass writes this: held, it is owed.
+    let (gh, at) = (gh_bin.to_path_buf(), root.to_path_buf());
+    gh_pr_via(
+        |inv| gh_call::output_or_owe_if(inv, || until_reflagged(gh, at, number)),
+        gh_bin,
+        root,
+        &["comment", &n, "--body", &body],
+    )?;
     Ok(())
+}
+
+/// A held cleared marker stands only while no newer flag has landed: posted
+/// after one, it would read as the newest and strand that flag's labels. With
+/// no count of the flags it retires, it is not posted at all.
+fn until_reflagged(gh: PathBuf, root: PathBuf, number: u32) -> Stands {
+    let flags = move || {
+        let bodies = forge::fetch_comment_bodies(&gh, &root, number)?;
+        Some(
+            bodies
+                .iter()
+                .filter(|b| b.contains(BASE_CONFLICT_MARKER))
+                .count(),
+        )
+    };
+    match flags() {
+        Some(retired) => Box::new(move || flags().map(|now| now <= retired)),
+        None => Box::new(|| Some(false)),
+    }
 }
 
 /// Counters for one workspace.

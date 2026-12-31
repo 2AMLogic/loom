@@ -294,7 +294,10 @@ pub(super) fn attempt(
             report.floor = None;
             report.reason = None;
             settle_current(env, &root, &candidate.branch, &commit, report, memory);
-            supersede::close_superseded(&claimant, env.running, None);
+            if supersede::close_superseded(&claimant, env.running, None) {
+                let owed = (candidate.nwo.clone(), commit);
+                memory.unswept.insert(root.clone(), owed);
+            }
             report.reason = Some("already current once the claim was held; no commit".to_string());
         }
         Ok(Done::NoWrite(refusal)) => {
@@ -336,11 +339,53 @@ pub(super) fn attempt(
                 log::Level::Warn,
             );
             memory.mark_pr_open(&report.root);
-            supersede::close_superseded(&claimant, env.running, number);
+            // Held: owed once the PR merges and no later attempt is made.
+            if supersede::close_superseded(&claimant, env.running, number) {
+                let owed = (candidate.nwo.clone(), candidate.commit.clone());
+                memory.unswept.insert(root.clone(), owed);
+            }
         }
         Err(e) => fail_attempt(env, &candidate.nwo, report, &e, memory, scan),
     }
     true
+}
+
+/// Retry the cleanup a hold left owed on a workspace that is now current,
+/// under the claim like the first try (#18046).
+pub(super) fn sweep_owed(env: &Env<'_>, workspaces: &[WorkspaceReport], memory: &mut Memory) {
+    for report in workspaces.iter().filter(|w| w.state == WState::W0) {
+        let root = &report.root;
+        let Some((nwo, commit)) = memory.unswept.get(root).cloned() else {
+            continue;
+        };
+        if (env.may_write)(root, &nwo).is_err() || (env.gate)().is_err() {
+            continue;
+        }
+        let forge = (env.forge)(root, &nwo);
+        let version = env.running.to_string();
+        let claimant = Claimant {
+            read: forge.as_read(),
+            write: forge.as_write(),
+            repo: &nwo,
+            host: env.host,
+            version: &version,
+            stale_after: stale_after(env.interval),
+        };
+        let acquired =
+            git::tree_of(root, &commit).and_then(|tree| claimant.acquire(&tree, (env.clock)()));
+        let Ok(Acquire::Won(held)) = acquired else {
+            continue;
+        };
+        let _claim = ClaimGuard {
+            claimant: &claimant,
+            held: &held,
+            clock: env.clock,
+            nwo: &nwo,
+        };
+        if !supersede::close_superseded(&claimant, env.running, None) {
+            memory.unswept.remove(root);
+        }
+    }
 }
 
 /// Remember that `root` is current at `commit`, so the next tick asks nobody.

@@ -174,15 +174,23 @@ fn resync_version(pr: &Pull) -> Option<Version> {
 /// `running` itself is closed only when there is none (the checkout is
 /// already current, so it has nothing left to add). A PR above `running` is
 /// never touched.
-pub(super) fn close_superseded(claimant: &Claimant<'_>, running: Version, keep: Option<u64>) {
+///
+/// Returns whether cleanup is still owed: the list could not be read, or a
+/// hold turned a comment away.
+pub(super) fn close_superseded(
+    claimant: &Claimant<'_>,
+    running: Version,
+    keep: Option<u64>,
+) -> bool {
     let nwo = claimant.repo;
     let pulls = match open_page(claimant, 1) {
         Ok(pulls) => pulls,
         Err(e) => {
             log::warn!("workspace_resync: {nwo}: listing resync PRs to supersede: {e:#}");
-            return;
+            return true;
         }
     };
+    let mut owed = false;
     for pr in &pulls {
         let number = pr.number;
         let Some(version) = resync_version(pr) else {
@@ -202,11 +210,24 @@ pub(super) fn close_superseded(claimant: &Claimant<'_>, running: Version, keep: 
                  to v{version}."
             ),
         };
-        close_one(claimant, number, version, &pr.head.branch, &reason);
+        owed |= close_one(claimant, number, version, &pr.head.branch, &reason);
     }
+    owed
 }
 
-fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, branch: &str, reason: &str) {
+/// Whether `answer` is a write hold turning the comment away.
+fn is_held(answer: &str) -> bool {
+    crate::gh_invocation::owed::held_wait(answer).is_some()
+}
+
+/// Returns whether the PR was left open for a later pass to comment on.
+fn close_one(
+    claimant: &Claimant<'_>,
+    number: u64,
+    version: Version,
+    branch: &str,
+    reason: &str,
+) -> bool {
     let nwo = claimant.repo;
     let ok = |r: anyhow::Result<crate::fleet_store::fetch::Reply>| {
         r.is_ok_and(|r| (200..300).contains(&r.status))
@@ -216,6 +237,16 @@ fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, branch: &st
         &format!("repos/{nwo}/issues/{number}/comments"),
         &serde_json::json!({ "body": reason }),
     );
+    let held = match &commented {
+        Ok(reply) => !(200..300).contains(&reply.status) && is_held(&reply.body),
+        Err(e) => is_held(&format!("{e:#}")),
+    };
+    if held {
+        // Closing now would lose the reason: the PR stays open, and a later
+        // pass comments and closes it (#18046).
+        log::info!("workspace_resync: {nwo}: superseded resync PR #{number} is held");
+        return true;
+    }
     if !ok(commented) {
         log::warn!("workspace_resync: {nwo}: could not comment on superseded resync PR #{number}");
     }
@@ -228,7 +259,7 @@ fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, branch: &st
         // Leave the branch: deleting it under an open PR would close it
         // anyway, but a failed close should look the same next pass.
         log::warn!("workspace_resync: {nwo}: could not close superseded resync PR #{number}");
-        return;
+        return false;
     }
     log::info!("workspace_resync: {nwo}: closed superseded resync PR #{number} (v{version})");
     let deleted = claimant.write.write(
@@ -239,4 +270,5 @@ fn close_one(claimant: &Claimant<'_>, number: u64, version: Version, branch: &st
     if !ok(deleted) {
         log::warn!("workspace_resync: {nwo}: could not delete branch {branch}");
     }
+    false
 }

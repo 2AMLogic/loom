@@ -371,6 +371,7 @@ two are now two classes:
 |---|---|---|---|
 | `post_failed` | the forge refused the post or a read | yes — 3 per 24 h, then capped | not kept: the key is reviewed again |
 | `read_shed` | the router shed a read: nothing was sent | no | kept on the host and posted by the next served pass |
+| `write_held` | a content-creation hold turned a comment away (#18046): the captain said to wait, or GitHub refused it | no | kept on the host and posted by a pass after the hold |
 
 `read_shed` is one class on the tick, in the key span and nowhere else: it
 never reaches the ledger, so no cap ever holds a key for a shed, and it
@@ -872,7 +873,7 @@ the span.
 
 The two `posted` fields sum to `loom.ratification.posted`, the two
 `superseded` fields to `loom.ratification.superseded`, and the other
-eighteen to `loom.ratification.withheld`. A trusted marker for the current
+twenty to `loom.ratification.withheld`. A trusted marker for the current
 head skips that key, and a PR whose file list, candidate file or comment
 history is unreadable counts once in `loom.ratification.unreadable`. Neither
 case adds a key outcome.
@@ -912,7 +913,7 @@ WITH
   ['ee', 'market'] AS review_keys,
   ['posted', 'pre_launch_failed', 'invocation_failed', 'output_missing',
    'verdict_invalid', 'verdict_placeholder', 'post_failed', 'read_shed',
-   'verdict_too_long', 'no_verdict', 'superseded'] AS outcomes,
+   'verdict_too_long', 'no_verdict', 'write_held', 'superseded'] AS outcomes,
   arrayConcat(
     ['loom.ratification.posted', 'loom.ratification.withheld',
      'loom.ratification.superseded'],
@@ -938,9 +939,9 @@ WITH
   )
 SELECT count() AS ticks,
        countIf(NOT complete) AS incomplete_ticks,
-       countIf(complete AND (n[1] != n[4] + n[15]
-         OR n[3] != n[14] + n[25]
-         OR n[2] != arraySum(arraySlice(n, 4, 22)) - n[4] - n[15] - n[14] - n[25])) AS unreconciled_ticks,
+       countIf(complete AND (n[1] != n[4] + n[16]
+         OR n[3] != n[15] + n[27]
+         OR n[2] != arraySum(arraySlice(n, 4, 24)) - n[4] - n[16] - n[15] - n[27])) AS unreconciled_ticks,
        mapFromArrays(fields,
          arrayResize(sumForEach(arrayMap(x -> if(complete, x, toUInt64(0)), n)),
                      length(fields), toUInt64(0))) AS totals
@@ -949,9 +950,9 @@ FROM decoded;
 
 The reconciliation reads the fields in `fields` order (ClickHouse arrays are
 1-based): `n[1]` is `posted`, `n[2]` `withheld`, `n[3]` `superseded`; each
-key's block is eleven fields, `posted` at `n[4]` (ee) and `n[15]` (market),
-`superseded` at `n[14]` and `n[25]`, so the eighteen withheld columns are
-`n[4]..n[25]` less those four.
+key's block is twelve fields, `posted` at `n[4]` (ee) and `n[16]` (market),
+`superseded` at `n[15]` and `n[27]`, so the twenty withheld columns are
+`n[4]..n[27]` less those four.
 
 ### Per-key spans (#16859)
 
@@ -978,7 +979,7 @@ through the ops sink, carrying
 The outcome is `posted`, `superseded`, or a withheld class
 (`pre_launch_failed`, `invocation_failed`, `output_missing`,
 `verdict_invalid`, `verdict_placeholder`, `post_failed`, `read_shed`,
-`verdict_too_long`, `no_verdict`) for a key the pass attempted or posted
+`verdict_too_long`, `no_verdict`, `write_held`) for a key the pass attempted or posted
 from a kept review, `capped` or `deferred` for a missing key it did not
 dispatch, and `stale` for a kept review the pass dropped because the PR is
 at another head (`stale` is on the key span alone: nothing was dispatched,

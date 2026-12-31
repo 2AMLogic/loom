@@ -123,7 +123,7 @@ last point before it is sent:
 | An **issue creation**: Architect / Hermit / Guide proposals, Curator filings, Builder issues, watchdog escalations, epics | `scripts/create-issue.sh` (behind the fleet filing slot #13918) → `loom-daemon forge create-issue` (`forge_create_issue.rs`); in-daemon creators reach the facade the same way | `proposal` | **Yes**, in the facade, inside the filing lock. Held: `forge create-issue` exits `75` (`write_deferred`), the code `create-issue.sh` already returns for a deferred burst — nothing filed, the duplicate checks unchanged | **Yes**: proposals are the Worker's `create_issue` under the bounded-broker option |
 | A **role's comment** on an issue or PR (Curator, Champion, a Doctor's note) | `scripts/post-comment.sh` and `forge_gh_comment_rl_safe` (`forge comment`, gated in the facade); a role agent's own `gh issue comment` / `gh pr comment` through the `gh` front | `verdict` | **Yes**, both paths | **Yes**: ordinary issue and PR comments are the Worker's under the bounded-broker option |
 | **PR reviews and review comments** | a role agent's `gh pr review`, `gh api POST …/reviews`, `…/comments`, `…/replies` through the `gh` front; a daemon site through the facade | `verdict` | **Yes**: the content routes are the same rule (`CONTENT_ROUTES`) on both paths | Possibly, with #17576 |
-| **Reconciliation comments**: a re-anchored or unanchored verdict, a CI-gate recovery note, a dependency classification note, a claims-room drain | `claim_reconciliation/{verdict_invalidation,unanchored_verdict,ci_gate_recovery}.rs`, `dep_classify/apply.rs`, `fleet/drain_reset.rs`, `worktree_ops/gh.rs` | `verdict` | **Yes**, in the facade. Held: the call is `Unavailable::WriteDeferred`, nothing is sent, and the site's next pass posts it | Possibly, with #17576 |
+| **Reconciliation comments**: a re-anchored or unanchored verdict, a CI-gate recovery note, a dependency classification note, a claims-room drain | `claim_reconciliation/{verdict_invalidation,unanchored_verdict,ci_gate_recovery}.rs`, `dep_classify/apply.rs`, `fleet/drain_reset.rs`, `worktree_ops/gh.rs` | `verdict` | **Yes**, in the facade. Held: the call is `Unavailable::WriteDeferred`, nothing is sent; [below](#a-held-or-refused-comment-18046) says what writes it later | Possibly, with #17576 |
 
 ### Why a merge is still charged (#17602)
 
@@ -218,11 +218,43 @@ asked about. A held write the daemon facade would have sent comes back as
 `Unavailable::WriteDeferred`, whose text begins `write_deferred:` — the
 `forge comment` and `forge create-issue` verbs exit 75 on it.
 
+### A held or refused comment (#18046)
+
+GitHub words the content-creation block two ways: `blocked from content
+creation` over REST and `was submitted too quickly` over GraphQL.
+`writer_limit::is_content_creation_block` matches both, so either one is
+reported as blocked (arming the hold, from the probe too), and neither is
+re-sent through the GraphQL `addComment` fallback: the block is on the App, and
+only an exhausted quota leaves GraphQL with budget.
+
+A comment the running daemon could not post because of a hold is written again:
+
+- a writer whose comment is its first write leaves its state unchanged, and
+  its next pass writes it;
+- a writer that has already moved the state, or that runs once, posts through
+  `gh_invocation/owed.rs`, which queues the comment and posts it after the
+  hold (one FIFO per process, never trimmed, tried every 30 s, stopping at the
+  first one still held; in memory, so a daemon restart drops it). A held
+  "base conflict cleared" marker is not posted if a newer flag has landed;
+- a superseded resync PR stays open while its comment is held, and a later
+  pass comments and closes it, also when the workspace is already current;
+- the ratification lane keeps the parsed review (`write_held`,
+  [ratification-lane.md](ratification-lane.md)).
+
+A one-shot command (`forge comment`, `merge-pr`, `dep-classify`, a fleet
+drain) has no process left to post later, so its comment is not queued.
+
 ## Telemetry
 
 - `/v1/write-permit` is a `loom.fleet_dispatch.call` span on both sides:
   `result` `granted` (with `reason` = the class) or `refused` with `reason`
   `write_held` / `write_queued` and `retry_after_s`.
+- The worker's span also carries `loom.fleet_dispatch.write_class` and, where
+  the asking site names one, `loom.fleet_dispatch.operation`. A write that goes
+  unpaced because the captain could not be asked is that span with `result`
+  `error`, so it is identified (#18046). A one-shot process with no ops sink
+  (`forge comment`, the `gh` front) logs the same two facts and exports no
+  span.
 - For a refused claim, the `/v1/claim` span records the refusal reason and
   the worker's `loom.dispatch.step` span records the corresponding
   `loom.dispatch.reason`. With fleet write pacing off, the budget never

@@ -237,7 +237,7 @@ impl SweepRegistry {
             .args(["--repo", slug])
             .arg("--body")
             .arg(body);
-        match self.run_counted(comment) {
+        match self.run_or_owe(comment) {
             Ok(Some(output)) if output.status.success() => true,
             Ok(Some(output)) => {
                 log::warn!(

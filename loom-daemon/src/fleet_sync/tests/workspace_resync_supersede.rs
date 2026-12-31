@@ -159,6 +159,47 @@ fn pull_requests_that_are_not_this_daemons_resync_are_left_alone() {
     assert!(comments(&fx).is_empty());
 }
 
+/// #18046: a comment a hold turned away is not lost to the close after it.
+#[test]
+fn a_held_comment_leaves_the_pull_request_open_for_the_next_pass() {
+    let fx = Fixture::new(STALE);
+    refuse_main_only(&fx);
+    resync_pr(&fx, 7, "0.19.879");
+    fx.forge
+        .fault("POST repos/acme/app/issues/7/comments", Fault::ContentBlock);
+    let host = Host::new(&fx, "host-a");
+
+    host.pass();
+    assert!(fx.forge.closed.borrow().is_empty());
+    assert!(comments(&fx).is_empty());
+
+    host.now.set(t0() + ChronoDuration::hours(7));
+    host.pass();
+    assert_eq!(*fx.forge.closed.borrow(), vec![7]);
+    assert_eq!(comments(&fx).len(), 1);
+}
+
+/// #18046: the cleanup is still owed when the next pass finds nothing to
+/// resync.
+#[test]
+fn a_held_cleanup_is_retried_once_the_workspace_is_current() {
+    let fx = Fixture::new(STALE);
+    resync_pr(&fx, 4, RUNNING);
+    fx.forge
+        .fault("POST repos/acme/app/issues/4/comments", Fault::ContentBlock);
+    let host = Host::new(&fx, "host-a");
+    *host.before_claim.borrow_mut() = Some(Box::new(|| fx.resync_from_seed()));
+
+    assert_eq!(only(&host.pass()).state, WState::W0);
+    assert!(fx.forge.closed.borrow().is_empty());
+
+    host.now.set(t0() + ChronoDuration::hours(7));
+    assert_eq!(only(&host.pass()).state, WState::W0);
+    assert_eq!(*fx.forge.closed.borrow(), vec![4]);
+    assert_eq!(comments(&fx).len(), 1);
+    assert!(host.memory.borrow().unswept.is_empty());
+}
+
 #[test]
 fn a_failed_close_is_logged_and_does_not_change_the_pass() {
     let fx = Fixture::new(STALE);

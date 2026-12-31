@@ -238,7 +238,29 @@ pub(crate) fn loom_repo_flag() -> Vec<String> {
 /// error when it could not be started, collected, or outlived its deadline.
 pub(crate) fn output(inv: GhInvocation) -> Result<Output> {
     let op = inv.operation().as_str();
-    match inv.run() {
+    answered(op, inv.run())
+}
+
+/// [`output`] for a comment whose pass will not write it again (#18046): held
+/// by a content-creation block, it is posted after the hold
+/// ([`crate::gh_invocation::owed`]).
+pub(crate) fn output_or_owe(inv: GhInvocation) -> Result<Output> {
+    let op = inv.operation().as_str();
+    answered(op, crate::gh_invocation::owed::run(inv))
+}
+
+/// [`output_or_owe`] for a comment a later event can overtake
+/// ([`crate::gh_invocation::owed::run_if`]).
+pub(crate) fn output_or_owe_if(
+    inv: GhInvocation,
+    bind: impl FnOnce() -> crate::gh_invocation::owed::Stands,
+) -> Result<Output> {
+    let op = inv.operation().as_str();
+    answered(op, crate::gh_invocation::owed::run_if(inv, bind))
+}
+
+fn answered(op: &str, outcome: CmdOutcome) -> Result<Output> {
+    match outcome {
         CmdOutcome::Ran(out) => Ok(out),
         CmdOutcome::Unavailable(u) => Err(anyhow!("failed to invoke gh ({op}): {u}")),
     }

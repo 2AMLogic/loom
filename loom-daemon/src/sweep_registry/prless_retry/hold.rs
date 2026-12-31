@@ -438,7 +438,7 @@ impl SweepRegistry {
         let repo_flag = crate::claim_reconciliation::gh_call::loom_repo_flag();
         comment.extend(repo_flag.iter().map(String::as_str));
         let timeout = reap_gh_timeout();
-        match self.gh_write("prless.comment", comment) {
+        match self.gh_comment_or_owe("prless.comment", comment) {
             Ok(Some(_)) => {}
             Ok(None) => log::debug!(
                 "sweep_registry: PR-less retry {what} for #{issue} exceeded {}s, killed (#3973)",

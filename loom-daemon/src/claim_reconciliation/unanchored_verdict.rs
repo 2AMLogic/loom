@@ -152,7 +152,7 @@ fn requeue_unanchored_approval(gh_bin: &Path, root: &Path, pr: &VerdictPr) -> Re
     }
     let head = pr.head_sha.as_deref().unwrap_or("unknown");
     let body = requeue_body(head) + &disarmed.map(|l| format!("\n{l}")).unwrap_or_default();
-    let out = gh_call::output(
+    let out = gh_call::output_or_owe(
         gh_call::write("verdict.requeue_unanchored_comment", gh_bin, root)
             .args(["pr", "comment", &n, "--body", &body])
             .args(gh_call::loom_repo_flag()),
