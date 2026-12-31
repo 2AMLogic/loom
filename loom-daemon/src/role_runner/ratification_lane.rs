@@ -176,6 +176,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
 
+pub mod key_session;
 pub mod no_verdict;
 
 /// Where an instruction set is pinned (fetched in step 2, only parsed here).
@@ -2931,10 +2932,9 @@ fn account_posts(
     use ratification_attempts::{backoff_for, counts_toward_cap, lock, AttemptRecord, KeySlot};
     let mut dirty = false;
     for (key, post) in posts {
-        let found = matches!(post, KeyPost::Withheld(WithheldClass::NoVerdict, _))
-            .then(|| no_verdict::NoVerdictFound::of(*key, dispatched));
+        let session = key_session::KeySession::of(*key, post, dispatched);
         let rubric = dispatched.rubric(*key);
-        record_key(target_repo, pr, head_sha, *key, post.wire(), rubric, found.as_ref());
+        record_key(target_repo, pr, head_sha, *key, post.wire(), rubric, Some(&session));
         let KeyPost::Withheld(class, _) = post else {
             continue;
         };
@@ -2946,6 +2946,8 @@ fn account_posts(
                 key: key.wire().to_string(),
                 class: class.wire().to_string(),
                 at: ended,
+                cause: Some(session.cause.unwrap_or_else(|| class.wire().to_string())),
+                wall_ms: session.wall_ms,
             });
             dirty = true;
             // One event per failed post just counted (#15329).
@@ -3263,12 +3265,12 @@ fn record_key(
     key: Key,
     outcome: &str,
     rubric: Option<&super::ratification_dispatch::RubricFound>,
-    no_verdict: Option<&no_verdict::NoVerdictFound>,
+    session: Option<&key_session::KeySession>,
 ) {
     if crate::observability::ops::spans_exported() {
         let mut span = key_span(repo, pr, head_sha, key, outcome, rubric, chrono::Utc::now());
-        if let Some(found) = no_verdict {
-            found.stamp(&mut span.attributes);
+        if let Some(session) = session {
+            session.stamp(&mut span.attributes);
         }
         crate::observability::ops::emit_span(span);
     }
@@ -3421,8 +3423,10 @@ pub const KEY_RUBRIC_CENTRAL_BLOB: &str = "loom.ratification.rubric.central_blob
 /// are on `ratification_lane.key` and on `ratification_lane.post_failed`
 /// ([`post_failed_span`]); the three rubric keys are on `ratification_lane.key`
 /// alone, for a dispatched key, and the four [`no_verdict`] keys on a
-/// `no_verdict` one alone.
-pub const KEY_SPAN_KEYS: [&str; 9] = [
+/// `no_verdict` one alone. The two [`key_session`] keys are on
+/// `ratification_lane.key`: the wall time on a key whose session ran, the
+/// cause on a `no_verdict` or `invocation_failed` one.
+pub const KEY_SPAN_KEYS: [&str; 11] = [
     KEY_REVIEW_KEY,
     KEY_OUTCOME,
     KEY_RUBRIC,
@@ -3432,6 +3436,8 @@ pub const KEY_SPAN_KEYS: [&str; 9] = [
     no_verdict::KEY_REVIEW_LINES,
     no_verdict::KEY_EXECUTION,
     no_verdict::KEY_LOG_ANCHOR,
+    key_session::KEY_CAUSE,
+    key_session::KEY_WALL_MS,
 ];
 /// The selection decision on a `ratification_lane.select` span (#17492): a
 /// [`Decision::token`].
@@ -6321,6 +6327,8 @@ cat "${{0%/*}}/$body"
                 key: "ee".into(),
                 class: "output_missing".into(),
                 at: chrono::Utc::now(),
+                cause: None,
+                wall_ms: None,
             });
         }
         ratification_attempts::save(&ratification_attempts::ledger_path(&primary), &ledger)
@@ -6421,6 +6429,8 @@ cat "${{0%/*}}/$body"
                 key: "ee".into(),
                 class: "output_missing".into(),
                 at: now - chrono::TimeDelta::seconds(seconds_ago),
+                cause: None,
+                wall_ms: None,
             });
         }
         ratification_attempts::save(&ratification_attempts::ledger_path(root), &ledger).unwrap();

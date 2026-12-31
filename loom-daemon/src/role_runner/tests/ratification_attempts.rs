@@ -28,6 +28,8 @@ fn rec(pr: u64, head: &str, key: Key, minutes: i64) -> AttemptRecord {
         key: key.wire().into(),
         class: "verdict_invalid".into(),
         at: t0() + TimeDelta::minutes(minutes),
+        cause: None,
+        wall_ms: None,
     }
 }
 
@@ -59,6 +61,36 @@ fn ledger_round_trips_and_a_missing_file_is_empty() {
     ] {
         assert!(text.contains(field), "{field}: {text}");
     }
+}
+
+/// #18106: a ledger written before records carried a cause and a wall time
+/// still loads, with its attempts still counted.
+#[test]
+fn a_ledger_without_cause_or_wall_time_still_counts_its_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = ledger_path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text = format!(
+        r#"{{"rules":{LEDGER_RULES},"attempts":[{{"repo":"o/r","pr":7,"head_sha":"{HEAD}",
+            "key":"ee","class":"no_verdict","at":"2026-11-22T10:00:00Z"}}]}}"#
+    );
+    std::fs::write(&path, text).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.attempts,
+        [AttemptRecord {
+            class: "no_verdict".into(),
+            ..rec(7, HEAD, Key::Ee, 0)
+        }]
+    );
+    assert_eq!(
+        loaded.capped_until("o/r", 7, HEAD, Key::Ee, t0()),
+        Some(t0() + TimeDelta::hours(24))
+    );
+    // Saved again, the old record gains no field.
+    save(&path, &loaded).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("cause") && !text.contains("wall_ms"), "{text}");
 }
 
 #[test]
