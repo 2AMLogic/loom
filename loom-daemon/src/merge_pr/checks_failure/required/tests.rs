@@ -5,6 +5,7 @@ use serde_json::json;
 
 fn run(name: &str, status: &str, conclusion: Option<&str>, started: Option<&str>) -> CheckRun {
     CheckRun {
+        app_id: None,
         name: name.into(),
         status: status.into(),
         settled: status == "completed",

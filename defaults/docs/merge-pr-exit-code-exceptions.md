@@ -266,16 +266,19 @@ Caller notes:
 
 The release writes wait for the required-context gate (#14101), but on a
 merge-queue repository `loom/merge-authorization` is posted only by the queue
-handoff, whose protected-file gate asks for the release first. So the release
-is recorded while the gate still holds, when **all** of these are proven:
+handoff, whose protected-file gate asks for the release first. Champion also
+handles the handoff if authorization is already green. An attended release
+requires all of the following:
 
 - `champion.mergeMode` resolves to `queue` (`forge merge-queue mode`);
 - the base branch has a `merge_queue` rule that requires
   `loom/merge-authorization`;
-- that context is unreported, and it is the only required context not green;
-  no `--allow-*-required` override is in use;
-- the final PR read confirms the same head, base branch and base commit
-  that the release accepted.
+- every required context is green, with an exception for an unreported
+  `loom/merge-authorization`. No `--allow-*-required` flag is in use.
+  For a check bound to a GitHub App, the release needs a green check run
+  from that App. A commit status alone does not prove its publisher;
+- the final PR read confirms the accepted head, base branch and base commit
+  and the labels still permit an operator release.
 
 | What happened | Written | Exit | Who acts next |
 |---|---|---|---|

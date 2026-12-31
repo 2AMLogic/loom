@@ -183,6 +183,7 @@ echo "Testing --release-hold defers its writes past the required-context gate (#
 HOLD_FUNCS="$WORK/hold-funcs.sh"
 awk '/^_HOLD_RELEASE_PENDING=false/ || /^_release_champion_hold\(\) \{/ || /^_apply_champion_hold_release\(\) \{/ { print }' "$MERGE_PR_SRC" > "$HOLD_FUNCS"
 [[ "$(wc -l < "$HOLD_FUNCS")" -eq 3 ]] || { echo "FATAL: could not extract the --release-hold functions" >&2; exit 2; }
+sed -n '/^_queue_hold_release() {/,/^}/p' "$MERGE_PR_SRC" >> "$HOLD_FUNCS"
 # shellcheck disable=SC1090
 source "$HOLD_FUNCS"
 
@@ -200,6 +201,7 @@ make_hold_stub() {
     local path="$WORK/daemon-hold"
     {
         echo '#!/usr/bin/env bash'
+        echo 'if [[ "$1 $2" == "merge-pr --help" ]]; then exit 0; fi'
         echo 'if [[ "$1 $2" == "merge-pr release-hold" ]]; then printf "LOOM-HOLD-RELEASE-OK\nAUDIT-BODY\n"; exit 0; fi'
         echo 'if [[ "$HOLD_REQUIRED" == "unreported" ]]; then echo "LOOM-REQUIRED-CHECKS-HOLD required status-check context(s) not concluded green on head deadbeef: \`loom/merge-authorization\` (not reported) (#10688)."; exit 3; fi'
         echo 'echo LOOM-REQUIRED-CHECKS-CLEAN'

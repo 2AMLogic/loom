@@ -113,7 +113,11 @@ impl Host for FakeHost {
         Ok(MergeMode::Direct)
     }
 
-    fn queue_required_checks(&self, _repo: &str, _base_ref: &str) -> Result<Vec<String>, String> {
+    fn queue_required_checks(
+        &self,
+        _repo: &str,
+        _base_ref: &str,
+    ) -> Result<queue_release::QueueChecks, String> {
         panic!("a direct-mode repository is asked for no queue")
     }
 

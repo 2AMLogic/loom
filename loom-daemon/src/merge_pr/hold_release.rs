@@ -394,6 +394,7 @@ fn valid_operator_login(op: &str) -> bool {
 #[must_use]
 pub fn evaluate(
     pr: &str,
+    base_ref: &str,
     labels: &str,
     comments: &str,
     head_sha: &str,
@@ -407,6 +408,13 @@ pub fn evaluate(
             "Merge blocked: --release-hold refused for PR #{pr}: {why} Nothing was written."
         ))
     };
+    if base_ref.is_empty()
+        || base_ref
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return refuse("the target branch could not be read.");
+    }
     if !valid_operator_login(operator) {
         return refuse("the releasing operator's forge login could not be read.");
     }
@@ -476,7 +484,7 @@ pub fn evaluate(
         Guard::Release(note) => note,
         Guard::Refuse(why) => return refuse(&why),
     };
-    Decision::Release(release_body(
+    let audit = release_body(
         operator,
         head_sha,
         &hold,
@@ -484,7 +492,9 @@ pub fn evaluate(
         &approved,
         approved_carried,
         &guard_note,
-    ))
+    );
+    let base = crate::forge_cmd::url_encode(base_ref);
+    Decision::Release(format!("{audit}\n\n<!-- {RELEASED_MARKER} head={head_sha} base={base} -->"))
 }
 
 /// The audit comment for a release (#13517): who released what, what was
@@ -548,8 +558,7 @@ fn release_body(
         "**Champion hold released by operator** @{operator} released the human-merge hold on \
          this PR and {lead}\n\n\
          `merge-pr.sh --release-hold` verified: {verified}.\n\n\
-         {guard_note}\n\n\
-         <!-- {RELEASED_MARKER} head={head_sha} -->"
+         {guard_note}"
     )
 }
 

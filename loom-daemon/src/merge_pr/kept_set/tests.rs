@@ -258,6 +258,7 @@ fn assert_ready_for_review_and_release(f: &Fake) {
     assert_eq!(wanted.exclude_runtimes, ["claude"]);
     let release = hold_release::evaluate(
         "7",
+        "main",
         &f.labels.borrow().join("\n"),
         &bodies.join("\n"),
         HEAD,

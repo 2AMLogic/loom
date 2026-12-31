@@ -101,8 +101,8 @@ impl Pull {
                 .get("labels")?
                 .as_array()?
                 .iter()
-                .filter_map(|l| l.get("name")?.as_str().map(str::to_string))
-                .collect(),
+                .map(|l| l.get("name")?.as_str().map(str::to_string))
+                .collect::<Option<_>>()?,
             body: text("/body").unwrap_or_default().to_string(),
             author: text("/user/login").unwrap_or_default().to_string(),
             author_is_bot: text("/user/type") == Some("Bot"),
@@ -390,10 +390,11 @@ fn decide_protected(
 /// this head, else the newest one of all when only the base branch was merged
 /// in since.
 fn released(src: &dyn Source, pull: &Pull, comments: &[Value]) -> Option<Basis> {
+    let target = crate::forge_cmd::url_encode(&pull.base_ref);
     let releases: Vec<(String, String)> = comments
         .iter()
         .filter(|c| src.is_operator(c))
-        .filter_map(release_in)
+        .filter_map(|comment| release_in(comment, &target))
         .collect();
     let basis = |(by, head): &(String, String)| Basis::OperatorRelease {
         by: by.clone(),
@@ -411,13 +412,13 @@ fn released(src: &dyn Source, pull: &Pull, comments: &[Value]) -> Option<Basis> 
 /// The marker must be a line of its own, outside a code fence, in a comment a
 /// person posted. A role's comment never is a release, even one that quotes
 /// the marker: `merge-pr.sh --release-hold` posts under the operator's login.
-fn release_in(comment: &Value) -> Option<(String, String)> {
+fn release_in(comment: &Value, target: &str) -> Option<(String, String)> {
     let text = |p: &str| comment.pointer(p).and_then(Value::as_str);
     let (body, login) = (text("/body")?, text("/user/login")?);
     let visible = park_record::blank_block_code(body);
     let (mut found, mut rest) = (None, Vec::new());
     for line in visible.lines().map(str::trim) {
-        match released_head(line) {
+        match released_head(line, target) {
             Some(head) => found = Some(head.to_string()),
             None => rest.push(line),
         }
@@ -432,12 +433,19 @@ fn release_in(comment: &Value) -> Option<(String, String)> {
 }
 
 /// The head a line that is exactly a release marker names.
-fn released_head(line: &str) -> Option<&str> {
-    line.strip_prefix("<!-- ")?
+fn released_head<'a>(line: &'a str, target: &str) -> Option<&'a str> {
+    let fields = line
+        .strip_prefix("<!-- ")?
         .strip_prefix(RELEASED_MARKER)?
         .strip_prefix(" head=")?
-        .strip_suffix(" -->")
-        .filter(|h| (7..=40).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .strip_suffix(" -->")?;
+    // Head-only records predate branch binding and are also the manual Gitea format.
+    let head = match fields.split_once(" base=") {
+        Some((head, base)) if base == target => head,
+        Some(_) => return None,
+        None => fields,
+    };
+    ((7..=40).contains(&head.len()) && head.bytes().all(|b| b.is_ascii_hexdigit())).then_some(head)
 }
 
 // ------------------------------------------------------------------ the hold

@@ -38,6 +38,7 @@ use super::github::{classify_failure, safe_detail, FailureClass};
 use crate::cmd_out::{decode_json, Query};
 use crate::forge_merge_config::BranchRule;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::merge_group_ci::eligibility::{required_sources, Source};
 use crate::telemetry::kinds::merge_queue_regime::QueueRegime;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -113,6 +114,8 @@ pub struct Capability {
     pub queue_rulesets: Vec<u64>,
     /// Required status-check contexts, sorted and de-duplicated.
     pub required_checks: Vec<String>,
+    /// The publisher binding of each required rule entry, including overlapping rulesets.
+    pub required_sources: Vec<(String, Source)>,
     /// The queue regime from the `merge_queue` rule's `parameters` (#12675).
     pub regime: QueueRegime,
 }
@@ -208,16 +211,9 @@ pub(crate) fn evaluate_capability(
             branch: branch.to_string(),
         });
     }
-    let mut required_checks: Vec<String> = rules
-        .iter()
-        .filter(|r| r.kind == "required_status_checks")
-        .filter_map(|r| r.parameters.as_ref())
-        .filter_map(|p| p.get("required_status_checks"))
-        .filter_map(serde_json::Value::as_array)
-        .flatten()
-        .filter_map(|c| c.get("context").and_then(serde_json::Value::as_str))
-        .map(str::to_string)
-        .collect();
+    let required_sources = required_sources(rules);
+    let mut required_checks: Vec<String> =
+        required_sources.iter().map(|(c, _)| c.clone()).collect();
     required_checks.sort();
     required_checks.dedup();
     if required_checks.is_empty() {
@@ -229,6 +225,7 @@ pub(crate) fn evaluate_capability(
         branch: branch.to_string(),
         queue_rulesets,
         required_checks,
+        required_sources,
         regime: regime_across(rules),
     })
 }

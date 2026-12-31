@@ -4,21 +4,26 @@
 //! The deferred release writes (#14101) wait for the required-context gate.
 //! On a merge-queue repository that gate cannot pass before the release:
 //! `loom/merge-authorization` is posted only by the queue handoff, and the
-//! handoff's protected-file gate asks for the release first. So when that one
-//! unreported context is all the gate waits for, and the queue is proven, the
-//! release is recorded and the merge is left to Champion. Nothing here merges,
-//! enqueues or posts a status.
+//! handoff's protected-file gate asks for the release first. Champion handles
+//! the merge both when all checks are green and when only authorization is
+//! unreported. The attended command records the release for that handoff.
 //!
 //! Every other state keeps the hold: an unread queue proves nothing.
 
 use crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
 use crate::forge_merge_queue::mode::MergeMode;
+use crate::merge_group_ci::eligibility::Source;
 use crate::merge_pr::checks_failure::required::{
-    self, context_state, Bypassed, Named, State, Status, Verdict,
+    self, app_check_state, context_state, State, Verdict,
 };
 use crate::merge_pr::kept_set::Pull;
 use crate::merge_pr::merge_precondition::Host;
-use crate::merge_pr::stale_checks::CheckRun;
+
+/// Requirements from the queue rulesets and classic branch protection.
+pub struct QueueChecks {
+    pub rules: Vec<(String, Source)>,
+    pub classic: Vec<(String, Source)>,
+}
 
 /// The PR comparison the operator accepted and the head checked for merge.
 pub struct At<'a> {
@@ -35,78 +40,107 @@ pub struct At<'a> {
 /// What to do with a release the required-context gate holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// Not the queue shape: the ordinary hold, and its ordinary advice.
+    /// Direct mode uses the ordinary attended merge path.
     NotApplicable,
     /// A queue repository, but the release may not be recorded; why not.
     Keep(String),
+    /// The required-check gate refused the release (exit 1).
+    Blocked(String),
     /// Record the release and leave the merge to Champion.
     Record,
 }
 
-/// Decide for the contexts a `Hold` verdict waits on.
+/// Decide the attended release before either entry path can attempt a direct merge.
+/// Direct-mode callers continue through their ordinary required-check gate.
 #[must_use]
-pub fn decide(
+pub fn decide_live(
     host: &dyn Host,
     at: &At<'_>,
-    waiting: &Named,
-    bypassed: &Bypassed,
-    runs: &[CheckRun],
-    statuses: &[Status],
+    allow_red: &[String],
+    allow_missing: &[String],
 ) -> Decision {
-    let unreported = waiting.iter().any(|(c, _)| c == REQUIRED_CHECK_CONTEXT)
-        && context_state(REQUIRED_CHECK_CONTEXT, runs, statuses) == State::Missing;
-    if !unreported {
-        return Decision::NotApplicable;
-    }
     match host.merge_mode() {
         Ok(MergeMode::Direct) => return Decision::NotApplicable,
         Ok(MergeMode::Queue) => {}
         Err(why) => return Decision::Keep(why),
     }
-    let others: Named = waiting
-        .iter()
-        .filter(|(c, _)| c != REQUIRED_CHECK_CONTEXT)
-        .cloned()
-        .collect();
-    if !others.is_empty() {
-        return Decision::Keep(format!(
-            "other required context(s) are not green on head {} either: {}",
-            at.checked_head,
-            required::list(&others)
-        ));
-    }
-    if !bypassed.is_empty() {
+    if !allow_red.is_empty() || !allow_missing.is_empty() {
         return Decision::Keep(
-            "a required-context override is in use, and a queue release takes none".to_string(),
+            "a required-context override was requested, and a queue release takes none".into(),
         );
     }
-    let queue_required = match host.queue_required_checks(at.repo, at.base_ref) {
+    let (required, runs, statuses) =
+        match host.required_checks(at.repo, at.base_ref, at.checked_head) {
+            Ok(inputs) => inputs,
+            Err(why) => {
+                return Decision::Blocked(format!(
+                    "Merge blocked: required contexts could not be read: {why}"
+                ))
+            }
+        };
+    for note in required::status_disagreements(at.pr, at.checked_head, &required, &runs) {
+        host.note(&note);
+    }
+    let auth = REQUIRED_CHECK_CONTEXT;
+    if !required.iter().any(|name| name == auth) {
+        return Decision::Keep(format!(
+            "the required-context gate did not report a rule for `{auth}`"
+        ));
+    }
+    let auth_state = context_state(auth, &runs, &statuses);
+    match required::assess(&required, &runs, &statuses, &[], &[]) {
+        Verdict::Clean => {}
+        Verdict::Hold { waiting, .. }
+            if waiting.len() == 1 && waiting[0].0 == auth && auth_state == State::Missing => {}
+        Verdict::Hold { waiting, .. } => {
+            return Decision::Keep(format!(
+                "required checks are not green on head {}: {}",
+                at.checked_head,
+                required::list(&waiting)
+            ))
+        }
+        Verdict::Refuse { red, .. } => {
+            return Decision::Blocked(required::refusal(at.pr, at.checked_head, &red))
+        }
+        Verdict::Bypassed(_) => unreachable!("queue release takes no overrides"),
+    }
+    let sources = match host.queue_required_checks(at.repo, at.base_ref) {
+        Ok(sources) => sources,
         Err(why) => {
             return Decision::Keep(format!(
                 "no merge queue could be proven on `{}`: {why}",
                 at.base_ref
             ))
         }
-        Ok(required) if !required.iter().any(|c| c == REQUIRED_CHECK_CONTEXT) => {
-            return Decision::Keep(format!(
-                "the merge-queue rules on `{}` do not require `{REQUIRED_CHECK_CONTEXT}`",
-                at.base_ref
-            ))
-        }
-        Ok(required) => required,
     };
-    // The queue preflight reads the rules again. A newly required context
-    // must also be green in the evidence for this head, without overrides.
-    match required::assess(&queue_required, runs, statuses, &[], &[]) {
-        Verdict::Hold { waiting, .. } if waiting.len() == 1 => {}
-        Verdict::Hold { waiting, .. } | Verdict::Refuse { red: waiting, .. } => {
+    if !sources.rules.iter().any(|(name, _)| name == auth) {
+        return Decision::Keep(format!(
+            "the merge-queue rules on `{}` do not require `{auth}`",
+            at.base_ref
+        ));
+    }
+    // Rules may have changed since the first read. Check each rule entry,
+    // including multiple Apps bound to the same context. A combined commit
+    // status does not attest a GitHub App ID.
+    for (name, source) in sources.rules.iter().chain(&sources.classic) {
+        let (state, publisher) = match source {
+            Source::Unresolved(_) => {
+                return Decision::Keep(format!(
+                    "the required publisher of `{name}` could not be established"
+                ))
+            }
+            _ if name == auth && auth_state == State::Missing => continue,
+            Source::Any => (context_state(name, &runs, &statuses), String::new()),
+            Source::App(app) => {
+                (app_check_state(name, *app, &runs), format!(" from GitHub App {app}"))
+            }
+        };
+        if state != State::Green {
             return Decision::Keep(format!(
-                "the queue checks on head {} are still outstanding: {}",
-                at.checked_head,
-                required::list(&waiting)
-            ))
+                "required check `{name}`{publisher} is not green on head {}",
+                at.checked_head
+            ));
         }
-        _ => return Decision::Keep("the queue checks no longer match the hold".into()),
     }
     // Use the same comparison as the kept-set gate. A retarget or an
     // advancing base can change the diff while the head stays put.
@@ -130,31 +164,10 @@ pub fn decide(
             at.release_head
         ));
     }
-    Decision::Record
-}
-
-/// [`decide`] from the live required-context gate, for the shell path that
-/// runs the gate and the writes itself (`merge-pr queue-release`).
-#[must_use]
-pub fn decide_live(
-    host: &dyn Host,
-    at: &At<'_>,
-    allow_red: &[String],
-    allow_missing: &[String],
-) -> Decision {
-    let (required, runs, statuses) =
-        match host.required_checks(at.repo, at.base_ref, at.checked_head) {
-            Ok(gate) => gate,
-            Err(why) => {
-                return Decision::Keep(format!("the required contexts could not be read: {why}"))
-            }
-        };
-    match required::assess(&required, &runs, &statuses, allow_red, allow_missing) {
-        Verdict::Hold { waiting, bypassed } => {
-            decide(host, at, &waiting, &bypassed, &runs, &statuses)
-        }
-        _ => Decision::NotApplicable,
+    if !super::labels::hold_shape(&pull.labels.join("\n")) {
+        return Decision::Keep("the PR labels no longer show an approved Champion hold".into());
     }
+    Decision::Record
 }
 
 /// What the operator reads after a recorded release: who acts next.
@@ -173,7 +186,7 @@ not re-run --release-hold. Exiting 5: not merged by this run."
 pub fn kept_message(pr: &str, why: &str) -> String {
     format!(
         "Merge held: --release-hold did NOT record a release of PR #{pr} for the merge queue: \
-{why}. The hold stands (loom:blocked left in place, no audit comment). Fix that, then re-run \
+{why}. No audit comment or label change was made. Fix that, then re-run \
 `merge-pr.sh {pr} --release-hold`; `{REQUIRED_CHECK_CONTEXT}` may stay unreported. Exiting 5: not \
 merged."
     )

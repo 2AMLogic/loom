@@ -19,6 +19,8 @@ use chrono::{DateTime, Utc};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRun {
     pub name: String,
+    /// GitHub App that published the check run, when the forge identifies it.
+    pub app_id: Option<u64>,
     /// `completed`, `in_progress`, `queued`, … — preserved verbatim so a
     /// settled row whose raw `status` disagreed can still report it (#15371).
     pub status: String,

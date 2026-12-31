@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::*;
 use crate::merge_pr::checks_failure::required::Inputs as GateInputs;
+use crate::merge_pr::checks_failure::required::Status;
 use crate::merge_pr::merge_precondition::{self, Inputs, Outcome, Record};
 use crate::merge_pr::stale_checks::CheckRun;
 
@@ -22,7 +23,8 @@ const LABEL: &str = "LABEL loom:blocked";
 struct FakeHost {
     gate: Result<GateInputs, String>,
     mode: Result<MergeMode, String>,
-    queue: Result<Vec<String>, String>,
+    queue: Result<Vec<(String, Source)>, String>,
+    labels: Vec<&'static str>,
     /// The head each successive PR read answers; the last one repeats. An
     /// empty head is an unreadable read.
     heads: Vec<&'static str>,
@@ -41,7 +43,8 @@ impl FakeHost {
         Self {
             gate: Ok(gate(&[AUTHZ, "ci"], &[("ci", Some("success"))], &[])),
             mode: Ok(MergeMode::Queue),
-            queue: Ok(vec![AUTHZ.to_string(), "ci".to_string()]),
+            queue: Ok(sources(&[AUTHZ, "ci"])),
+            labels: vec!["loom:pr", "loom:blocked"],
             heads: vec![HEAD],
             live_base: json!({"ref": "main", "sha": BASE}),
             reads: Cell::new(0),
@@ -53,12 +56,20 @@ impl FakeHost {
     }
 }
 
+fn sources(names: &[&str]) -> Vec<(String, Source)> {
+    names
+        .iter()
+        .map(|name| (name.to_string(), Source::Any))
+        .collect()
+}
+
 /// `runs` settle with the given conclusion, or are still running.
 fn gate(required: &[&str], runs: &[(&str, Option<&str>)], statuses: &[(&str, &str)]) -> GateInputs {
     (
         required.iter().map(ToString::to_string).collect(),
         runs.iter()
             .map(|(name, conclusion)| CheckRun {
+                app_id: None,
                 name: (*name).to_string(),
                 status: if conclusion.is_some() {
                     "completed".into()
@@ -92,7 +103,7 @@ impl Host for FakeHost {
         } else {
             json!({
                 "number": 42,
-                "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+                "labels": self.labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
                 "head": {"sha": head},
                 "base": self.live_base,
             })
@@ -118,9 +129,12 @@ impl Host for FakeHost {
     fn merge_mode(&self) -> Result<MergeMode, String> {
         self.mode.clone()
     }
-    fn queue_required_checks(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
+    fn queue_required_checks(&self, _: &str, _: &str) -> Result<QueueChecks, String> {
         self.queue_reads.set(self.queue_reads.get() + 1);
-        self.queue.clone()
+        self.queue.clone().map(|rules| QueueChecks {
+            rules,
+            classic: Vec::new(),
+        })
     }
     fn repin(&self, _: &str, _: &str) {
         self.writes.borrow_mut().push("REPIN".into());
@@ -217,7 +231,7 @@ fn a_gate_that_is_not_the_queue_shape_keeps_the_ordinary_hold() {
         assert_eq!(outcome, Outcome::Hold, "{name}");
         assert!(host.writes.borrow().is_empty(), "{name}");
         assert_eq!(host.queue_reads.get(), 0, "{name}");
-        assert!(said(&records).contains("was NOT released"), "{name}");
+        assert!(!records.iter().any(Record::is_write_claim), "{name}");
     }
 }
 
@@ -258,7 +272,9 @@ fn a_queue_repository_without_positive_evidence_keeps_the_hold() {
         ),
         ("bad mode", case(&|h| h.mode = Err("bad mode".into()))),
         ("no merge queue could be proven", case(&|h| h.queue = Err("HTTP 403".into()))),
-        ("do not require", case(&|h| h.queue = Ok(vec!["ci".into()]))),
+        ("do not require", case(&|h| h.queue = Ok(sources(&["ci"])))),
+        ("labels", case(&|h| h.labels.push("loom:frozen"))),
+        ("labels", case(&|h| h.labels = vec!["loom:blocked"])),
         ("base changed", case(&|h| h.live_base["ref"] = json!("release"))),
         ("base changed", case(&|h| h.live_base["sha"] = json!(MOVED))),
         ("could not be re-read", case(&|h| h.live_base = json!({"sha": BASE}))),
@@ -280,7 +296,7 @@ fn a_queue_repository_without_positive_evidence_keeps_the_hold() {
 #[test]
 fn later_queue_rules_must_also_be_satisfied_on_the_checked_head() {
     let mut host = FakeHost::new();
-    host.queue = Ok(vec![AUTHZ.into(), "ci".into(), "lint".into()]);
+    host.queue = Ok(sources(&[AUTHZ, "ci", "lint"]));
     for runs in [
         vec![("ci", Some("success"))],
         vec![("ci", Some("success")), ("lint", None)],
@@ -296,6 +312,28 @@ fn later_queue_rules_must_also_be_satisfied_on_the_checked_head() {
     host.gate = Ok(gate(&[AUTHZ, "ci"], &[("ci", Some("success"))], &[("lint", "success")]));
     let (outcome, _) = drive(&inputs(), &host);
     assert_eq!(outcome, Outcome::Hold);
+    assert_eq!(*host.writes.borrow(), [comment(), LABEL.to_string()]);
+}
+
+#[test]
+fn each_bound_publisher_must_have_its_own_green_run() {
+    let mut host = FakeHost::new();
+    host.queue = Ok(vec![
+        (AUTHZ.into(), Source::Any),
+        ("ci".into(), Source::App(42)),
+        ("ci".into(), Source::App(99)),
+    ]);
+    let (_, runs, _) = host.gate.as_mut().unwrap();
+    runs[0].app_id = Some(42);
+    let (_, records) = drive(&inputs(), &host);
+    assert!(said(&records).contains("GitHub App 99"));
+    assert!(host.writes.borrow().is_empty());
+    let (_, runs, _) = host.gate.as_mut().unwrap();
+    runs.push(CheckRun {
+        app_id: Some(99),
+        ..runs[0].clone()
+    });
+    drive(&inputs(), &host);
     assert_eq!(*host.writes.borrow(), [comment(), LABEL.to_string()]);
 }
 
@@ -343,7 +381,7 @@ fn the_live_decision_matches_the_native_one() {
     assert_eq!(decide_live(&host, &at, &[], &[]), Decision::Record);
     let mut clean = FakeHost::new();
     clean.gate = Ok(gate(&["ci"], &[("ci", Some("success"))], &[]));
-    assert_eq!(decide_live(&clean, &at, &[], &[]), Decision::NotApplicable);
+    assert!(matches!(decide_live(&clean, &at, &[], &[]), Decision::Keep(_)));
     let mut overridden = FakeHost::new();
     overridden.gate = Ok(gate(&[AUTHZ, "lint"], &[("lint", Some("failure"))], &[]));
     let kept = decide_live(&overridden, &at, &["lint".to_string()], &[]);

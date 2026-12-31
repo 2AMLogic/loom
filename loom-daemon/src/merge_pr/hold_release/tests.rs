@@ -52,6 +52,7 @@ fn base_merge_from(from: &'static str) -> impl Fn(&str) -> Lineage {
 
 fn run(name: &str, conclusion: &str, completed_at: Option<&str>) -> CheckRun {
     CheckRun {
+        app_id: None,
         name: name.into(),
         status: "completed".into(),
         settled: true,
@@ -89,7 +90,17 @@ fn fresh(check: &str, base: &str) -> Freshness {
 }
 
 fn eval(f: &Freshness, allow: bool) -> Decision {
-    evaluate("5", LBL, &comments(H, H, "approved"), H, "alice", Ok(f), allow, &unmoved())
+    evaluate(
+        "5",
+        "main",
+        LBL,
+        &comments(H, H, "approved"),
+        H,
+        "alice",
+        Ok(f),
+        allow,
+        &unmoved(),
+    )
 }
 
 // --- the #13517 decision, unchanged ---------------------------------------------
@@ -98,7 +109,7 @@ fn eval(f: &Freshness, allow: bool) -> Decision {
 fn releases_at_matching_heads() {
     let d = eval(&fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z"), false);
     assert!(matches!(&d, Decision::Release(b) if b.contains("@alice") && b.contains(H)));
-    // #16907: an unmoved head's audit comment is byte-identical to what it was.
+    // The audit names the branch as well as the unchanged approved head.
     let Decision::Release(b) = d else {
         panic!("expected a release")
     };
@@ -111,7 +122,7 @@ fn releases_at_matching_heads() {
              the Champion hold-state head and the Judge-approved head both equal `{H}`.\n\n\
              **Stale-check guard (#16144):** required check `ci` completed 2026-11-22T10:00:00Z, \
              after `main` tip {BASE} was committed at 2026-11-22T09:00:00Z.\n\n\
-             <!-- champion:hold-released-by-operator head={H} -->"
+             <!-- champion:hold-released-by-operator head={H} base=main -->"
         )
     );
 }
@@ -121,6 +132,7 @@ fn refuses_moved_hold_head() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments("1234567", H, "approved"),
         H,
@@ -143,6 +155,7 @@ fn refuses_moved_judge_head() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, "1234567", "approved"),
         H,
@@ -159,6 +172,7 @@ fn refuses_rejected_or_missing_verdict() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "changes-requested"),
         H,
@@ -170,7 +184,7 @@ fn refuses_rejected_or_missing_verdict() {
     assert!(matches!(d, Decision::Refuse(_)));
     let only_hold = format!("<!-- champion:hold-state head={H} -->");
     assert!(matches!(
-        evaluate("5", LBL, &only_hold, H, "alice", Ok(&f), false, &unmoved()),
+        evaluate("5", "main", LBL, &only_hold, H, "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
 }
@@ -180,7 +194,7 @@ fn refuses_missing_marker() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let c = format!("<!-- loom:verdict-sha sha={H} verdict=approved -->");
     assert!(matches!(
-        evaluate("5", LBL, &c, H, "alice", Ok(&f), false, &unmoved()),
+        evaluate("5", "main", LBL, &c, H, "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
 }
@@ -198,18 +212,18 @@ fn refuses_extra_contradicting_label() {
         let l = format!("{LBL}{extra}\n");
         assert!(
             matches!(
-                evaluate("5", &l, &c, H, "alice", Ok(&f), false, &unmoved()),
+                evaluate("5", "main", &l, &c, H, "alice", Ok(&f), false, &unmoved()),
                 Decision::Refuse(_)
             ),
             "{extra}"
         );
     }
     assert!(matches!(
-        evaluate("5", "loom:pr\n", &c, H, "alice", Ok(&f), false, &unmoved()),
+        evaluate("5", "main", "loom:pr\n", &c, H, "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
     assert!(matches!(
-        evaluate("5", "loom:blocked\n", &c, H, "alice", Ok(&f), false, &unmoved()),
+        evaluate("5", "main", "loom:blocked\n", &c, H, "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
 }
@@ -219,11 +233,11 @@ fn refuses_unknown_operator_or_head() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let c = comments(H, H, "approved");
     assert!(matches!(
-        evaluate("5", LBL, &c, H, " ", Ok(&f), false, &unmoved()),
+        evaluate("5", "main", LBL, &c, H, " ", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
     assert!(matches!(
-        evaluate("5", LBL, &c, "", "alice", Ok(&f), false, &unmoved()),
+        evaluate("5", "main", LBL, &c, "", "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
 }
@@ -235,6 +249,7 @@ fn a_base_merge_descendant_of_both_heads_releases_and_names_both_heads() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let Decision::Release(b) = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         MERGED,
@@ -272,6 +287,7 @@ fn either_record_may_be_the_one_that_moved() {
     // still on the head the merge was made on.
     let Decision::Release(b) = evaluate(
         "5",
+        "main",
         LBL,
         &comments(MERGED, H, "approved"),
         MERGED,
@@ -290,6 +306,7 @@ fn either_record_may_be_the_one_that_moved() {
     // And the reverse.
     let Decision::Release(b) = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, MERGED, "approved"),
         MERGED,
@@ -312,6 +329,7 @@ fn an_abbreviated_verdict_sha_still_names_the_head_on_record() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, &H[..7], "approved"),
         MERGED,
@@ -335,7 +353,17 @@ fn the_lineage_is_asked_only_about_a_recorded_head_that_moved() {
         Lineage::BaseMerge
     };
     assert!(matches!(
-        evaluate("5", LBL, &comments(H, H, "approved"), MERGED, "alice", Ok(&f), false, &reader),
+        evaluate(
+            "5",
+            "main",
+            LBL,
+            &comments(H, H, "approved"),
+            MERGED,
+            "alice",
+            Ok(&f),
+            false,
+            &reader
+        ),
         Decision::Release(_)
     ));
     assert_eq!(*asked.borrow(), vec![H.to_string(), H.to_string()]);
@@ -347,6 +375,7 @@ fn the_lineage_is_asked_only_about_a_recorded_head_that_moved() {
     };
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, "1234567", "approved"),
         MERGED,
@@ -362,6 +391,7 @@ fn the_lineage_is_asked_only_about_a_recorded_head_that_moved() {
     assert!(matches!(
         evaluate(
             "5",
+            "main",
             LBL,
             &comments(MERGED, H, "changes-requested"),
             MERGED,
@@ -388,7 +418,17 @@ fn a_prefix_equal_recorded_head_is_the_same_head() {
         }
     };
     assert!(matches!(
-        evaluate("5", LBL, &comments(H, H, "approved"), short, "alice", Ok(&f), false, &reader),
+        evaluate(
+            "5",
+            "main",
+            LBL,
+            &comments(H, H, "approved"),
+            short,
+            "alice",
+            Ok(&f),
+            false,
+            &reader
+        ),
         Decision::Release(_)
     ));
 }
@@ -464,6 +504,7 @@ fn a_red_required_context_is_not_evidence() {
     // the red; this guard only declines to count the green as a success.
     let mut f = fresh("2026-11-28T10:00:00Z", "2026-11-26T09:00:00Z");
     f.runs.push(CheckRun {
+        app_id: None,
         name: "ci".into(),
         status: "completed".into(),
         settled: true,
@@ -532,6 +573,7 @@ fn no_required_context_or_no_green_one_is_left_to_the_required_context_gate() {
     // Required, but pending: the gate holds it (exit 5), nothing is stale.
     let pending = Freshness {
         runs: vec![CheckRun {
+            app_id: None,
             name: "ci".into(),
             status: "in_progress".into(),
             settled: false,
@@ -664,6 +706,7 @@ fn unreadable_rows_refuse_unless_overridden() {
 fn unreadable_forge_refuses_unless_overridden() {
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         H,
@@ -682,6 +725,7 @@ fn unreadable_forge_refuses_unless_overridden() {
     assert!(m.contains("An unreadable guard is not permission to merge"), "{m}");
     let Decision::Release(b) = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         H,
@@ -701,6 +745,7 @@ fn the_marker_checks_refuse_before_the_guard_is_consulted() {
     // An unreadable forge never masks the actionable refusal.
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments("1234567", H, "approved"),
         H,
@@ -719,8 +764,17 @@ fn the_marker_checks_refuse_before_the_guard_is_consulted() {
 #[test]
 fn a_non_base_merge_head_refuses_with_the_unchanged_head_moved_messages() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
-    let d =
-        evaluate("5", LBL, &comments(H, H, "approved"), MERGED, "alice", Ok(&f), false, &moved());
+    let d = evaluate(
+        "5",
+        "main",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &moved(),
+    );
     assert_eq!(
         d,
         Decision::Refuse(format!(
@@ -732,6 +786,7 @@ fn a_non_base_merge_head_refuses_with_the_unchanged_head_moved_messages() {
     );
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(MERGED, H, "approved"),
         MERGED,
@@ -755,6 +810,7 @@ fn a_lineage_that_answers_for_another_head_carries_nothing() {
     let other = "1234567890abcdef1234567890abcdef12345678";
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         MERGED,
@@ -769,6 +825,7 @@ fn a_lineage_that_answers_for_another_head_carries_nothing() {
     // And one record carried does not carry the other.
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(MERGED, H, "approved"),
         MERGED,
@@ -786,8 +843,17 @@ fn a_lineage_that_answers_for_another_head_carries_nothing() {
 fn an_unreadable_lineage_refuses_names_the_cause_and_no_override_reaches_it() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let shallow = |_: &str| Lineage::Unreadable("the clone is shallow".into());
-    let d =
-        evaluate("5", LBL, &comments(H, H, "approved"), MERGED, "alice", Ok(&f), false, &shallow);
+    let d = evaluate(
+        "5",
+        "main",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &shallow,
+    );
     assert_eq!(
         d,
         Decision::Refuse(format!(
@@ -799,6 +865,7 @@ fn an_unreadable_lineage_refuses_names_the_cause_and_no_override_reaches_it() {
     );
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(MERGED, H, "approved"),
         MERGED,
@@ -823,6 +890,7 @@ fn an_unreadable_lineage_refuses_names_the_cause_and_no_override_reaches_it() {
     let stale = fresh("2026-11-22T10:00:00Z", "2026-12-01T09:00:00Z");
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         MERGED,
@@ -836,6 +904,7 @@ fn an_unreadable_lineage_refuses_names_the_cause_and_no_override_reaches_it() {
     );
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         MERGED,
@@ -854,6 +923,7 @@ fn the_stale_check_guard_still_governs_a_carried_head() {
     let stale = fresh("2026-11-22T10:00:00Z", "2026-12-01T09:00:00Z");
     let d = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         MERGED,
@@ -869,6 +939,7 @@ fn the_stale_check_guard_still_governs_a_carried_head() {
     assert!(m.contains("`gh pr update-branch 5`"), "{m}");
     let Decision::Release(b) = evaluate(
         "5",
+        "main",
         LBL,
         &comments(H, H, "approved"),
         MERGED,
@@ -1530,7 +1601,7 @@ fn accepts_plausible_logins() {
     let c = comments(H, H, "approved");
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     for op in ["alice", "a", "a-human", "rjwalters", "alice_emu", "A1"] {
-        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false, &unmoved());
+        let d = evaluate("5", "main", LBL, &c, H, op, Ok(&f), false, &unmoved());
         assert!(matches!(&d, Decision::Release(b) if b.contains(&format!("@{op} "))), "{op}");
     }
 }
@@ -1556,7 +1627,7 @@ fn refuses_implausible_operator_logins() {
         long.as_str(),
     ];
     for op in forbidden {
-        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false, &unmoved());
+        let d = evaluate("5", "main", LBL, &c, H, op, Ok(&f), false, &unmoved());
         assert!(
             matches!(&d, Decision::Refuse(m) if m.contains("forge login could not be read")),
             "{op:?} must be refused"

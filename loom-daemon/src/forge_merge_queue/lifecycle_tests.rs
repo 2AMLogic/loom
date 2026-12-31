@@ -2027,13 +2027,14 @@ fn a_missing_merge_decision_record_reaches_the_caller() {
 }
 
 /// The audit comment `merge-pr.sh --release-hold` writes for `head` (#18107).
-fn release_audit(head: &str) -> String {
+fn release_audit(head: &str, base: &str) -> String {
     use crate::merge_pr::hold_release::{evaluate, Decision, Freshness, Lineage};
     let comments = format!(
         "<!-- champion:hold-state head={head} -->\n<!-- loom:verdict-sha sha={head} verdict=approved -->"
     );
     match evaluate(
         "7",
+        base,
         "loom:pr\nloom:blocked",
         &comments,
         head,
@@ -2052,7 +2053,7 @@ fn a_recorded_operator_release_is_authorized_and_enqueued_by_the_handoff() {
     use crate::merge_pr::kept_set::tests::released_widening_gate as gate;
     let (gh, ev) = (Gh::new(), MemoryEventSink::default());
     *gh.kept_gate.borrow_mut() =
-        Some(Box::new(gate(SHA1, "operator", "User", release_audit(SHA1))));
+        Some(Box::new(gate(SHA1, "operator", "User", release_audit(SHA1, "main"))));
     assert!(matches!(hand(&gh, &ev), Ok(EnqueueOutcome::Enqueued { .. })));
     assert_eq!(gh.queued.borrow().as_deref(), Some(SHA1));
     assert_eq!(gh.head_status.borrow().get(SHA1), Some(&StatusState::Success));
@@ -2062,16 +2063,18 @@ fn a_recorded_operator_release_is_authorized_and_enqueued_by_the_handoff() {
 #[test]
 fn a_forged_inapplicable_or_outrun_release_is_never_authorized() {
     use crate::merge_pr::kept_set::tests::released_widening_gate as gate;
-    for (why, head, login, kind, named) in [
-        ("a bot's comment", SHA1, "operator", "Bot", SHA1),
-        ("not an operator", SHA1, "outsider", "User", SHA1),
-        ("another head", SHA1, "operator", "User", SHA2),
-        ("a head moved by an unreviewed diff", SHA2, "operator", "User", SHA1),
+    for (why, head, login, kind, named, base) in [
+        ("a bot's comment", SHA1, "operator", "Bot", SHA1, "main"),
+        ("not an operator", SHA1, "outsider", "User", SHA1, "main"),
+        ("another head", SHA1, "operator", "User", SHA2, "main"),
+        ("a head moved by an unreviewed diff", SHA2, "operator", "User", SHA1, "main"),
+        ("retargeted after release", SHA1, "operator", "User", SHA1, "release/v1"),
     ] {
         let (gh, ev) = (Gh::new(), MemoryEventSink::default());
         *gh.head.borrow_mut() = head.into();
         *gh.comments.borrow_mut() = vec![verdict(head)];
-        *gh.kept_gate.borrow_mut() = Some(Box::new(gate(head, login, kind, release_audit(named))));
+        *gh.kept_gate.borrow_mut() =
+            Some(Box::new(gate(head, login, kind, release_audit(named, base))));
         let got = handoff(&ctx(&gh, &ev, MergeMode::Queue, t0()), PR, head, &required_ok);
         assert!(matches!(got, Err(HandoffFailure::KeptSet(_))), "{why}: {got:?}");
         assert!(gh.queued.borrow().is_none(), "{why}");

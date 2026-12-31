@@ -442,6 +442,58 @@ fn fetch_required_with(
     Ok((seen, notices))
 }
 
+/// Classic protection's publisher bindings for an attended queue release.
+pub(crate) fn classic_required_sources(
+    gh: &str,
+    nwo: &str,
+    base_ref: &str,
+) -> Result<Vec<(String, crate::merge_group_ci::eligibility::Source)>, String> {
+    use crate::merge_group_ci::eligibility::Source;
+    use serde_json::Value;
+
+    let (owner, repo) = split_nwo(nwo)?;
+    let query = "query($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { branchProtectionRule { requiredStatusChecks { context app { databaseId } } } } } }";
+    let raw = gh_api(
+        gh,
+        nwo,
+        &[
+            "graphql",
+            &format!("-fquery={query}"),
+            &format!("-Fowner={owner}"),
+            &format!("-Fname={repo}"),
+            &format!("-Fref=refs/heads/{base_ref}"),
+        ],
+    )?;
+    let response: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let rule = response
+        .pointer("/data/repository/ref/branchProtectionRule")
+        .ok_or("classic branch protection was unreadable")?;
+    if rule.is_null() {
+        return Ok(Vec::new());
+    }
+    rule.get("requiredStatusChecks")
+        .and_then(Value::as_array)
+        .ok_or("classic required checks were unreadable")?
+        .iter()
+        .map(|entry| {
+            let name = entry
+                .get("context")
+                .and_then(Value::as_str)
+                .ok_or("a classic required check has no context")?;
+            let source = match entry.get("app") {
+                Some(Value::Null) => Source::Any,
+                app => Source::App(
+                    app.and_then(|a| a.get("databaseId"))
+                        .and_then(Value::as_u64)
+                        .filter(|id| *id > 0)
+                        .ok_or("a classic required check has an unreadable App binding")?,
+                ),
+            };
+            Ok((name.to_string(), source))
+        })
+        .collect()
+}
+
 /// The check-runs rollup for the PR head, projected to the guard's fields —
 /// fully paginated, and failing closed on a short read (#8987).
 ///
@@ -490,6 +542,7 @@ failing closed rather than evaluating the freshness guard on a subset (#8987)",
                 _ => None,
             };
             Ok(CheckRun {
+                app_id: v.pointer("/app/id").and_then(serde_json::Value::as_u64),
                 name: str_of("name").unwrap_or_default().to_string(),
                 status: str_of("status").unwrap_or_default().to_string(),
                 settled: crate::merge_pr::check_runs_rollup::is_settled(v),

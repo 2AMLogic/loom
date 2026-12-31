@@ -136,7 +136,8 @@ case "$which" in
            on { print }
            on && /^unset _MP_RC _MP_WRITE_CLAIMED$/ { ok=1; exit }
            END { if (!ok) exit 99 }' "$mp" >> "$D/wrapper.sh"
-      awk '/^(_check_expected_head|_check_required_checks|_queue_hold_release|_apply_champion_hold_release)\(\) \{/ { print }' "$mp" > "$D/retained.sh"
+      awk '/^(_check_expected_head|_check_required_checks|_apply_champion_hold_release)\(\) \{/ { print }' "$mp" > "$D/retained.sh"
+      sed -n '/^_queue_hold_release() {/,/^}/p' "$mp" >> "$D/retained.sh"
       # shellcheck source=/dev/null
       source "$D/retained.sh"
     fi
@@ -928,6 +929,13 @@ fn the_rust_gate_matches_the_frozen_shell_and_the_fallback() {
         let mut calls = old.lines();
         assert_eq!(calls.next(), Some("merge-pr --help"), "{}/fallback: the probe\n{old}", sc.name);
         let gate_ran = sc.exit != 8 && !sc.gitea;
+        if gate_ran && sc.pending && !sc.dry_run {
+            assert_eq!(
+                calls.next(),
+                Some("merge-pr --help"),
+                "probe the optional queue-release verb"
+            );
+        }
         match (gate_ran, calls.next()) {
             (false, None) => {}
             (true, Some(call)) => assert!(
@@ -936,15 +944,6 @@ fn the_rust_gate_matches_the_frozen_shell_and_the_fallback() {
                 sc.name
             ),
             (_, call) => panic!("{}/fallback: unexpected daemon calls\n{old}\n{call:?}", sc.name),
-        }
-        if sc.pending && sc.exit == 5 {
-            assert!(
-                calls
-                    .next()
-                    .is_some_and(|call| call.starts_with("merge-pr queue-release ")),
-                "{}/fallback: the optional queue release is unavailable on the old daemon\n{old}",
-                sc.name
-            );
         }
         assert!(
             calls.next().is_none(),

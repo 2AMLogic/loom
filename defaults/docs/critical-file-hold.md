@@ -187,7 +187,7 @@ hosts by design. Left alone, a released PR sat green and approved forever, and t
 exit was disabling the ruleset by hand.
 
 The operator records the release with `merge-pr.sh <N> --release-hold` (#18107:
-audit comment, label off, exit 5, nothing merged) or by removing `loom:blocked`
+audit comment for the head and target branch, label off, exit 5) or by removing `loom:blocked`
 by hand (#9016). A permission-widening change needs the first: the queue's
 protected-file gate admits it only on the audit record
 (see [kept-set-gate](kept-set-gate.md)).

@@ -27,6 +27,7 @@
 //! `lib/forge-helpers.sh` (the slice 2-7 bridge, so the #9548 write-scope
 //! vet and the permission ladder stay in one place).
 
+use crate::merge_pr::queue_release::QueueChecks;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -133,10 +134,16 @@ impl Host for SystemHost {
             .map_err(|e| e.to_string())
     }
 
-    fn queue_required_checks(&self, repo: &str, base_ref: &str) -> Result<Vec<String>, String> {
-        github_preflight(&self.gh, repo, Some(base_ref))
-            .map(|capability| capability.required_checks)
-            .map_err(|e| e.to_string())
+    fn queue_required_checks(&self, repo: &str, base_ref: &str) -> Result<QueueChecks, String> {
+        let capability =
+            github_preflight(&self.gh, repo, Some(base_ref)).map_err(|e| e.to_string())?;
+        let classic = crate::merge_pr::stale_checks::fetch::classic_required_sources(
+            &self.gh, repo, base_ref,
+        )?;
+        Ok(QueueChecks {
+            rules: capability.required_sources,
+            classic,
+        })
     }
 
     fn repin(&self, ref_name: &str, sha: &str) {

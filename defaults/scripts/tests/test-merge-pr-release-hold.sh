@@ -380,6 +380,10 @@ done
 labels() { jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$S/labels"; }
 pr_doc() {
     local head base=main; head="$(cat "$S/head")"
+    if [ -e "$S/labels.after" ]; then
+        [ ! -e "$S/initial_read" ] || cp "$S/labels.after" "$S/labels"
+        touch "$S/initial_read"
+    fi
     # Retarget after the initial read without touching the head.
     if [ -e "$S/retarget" ]; then
         [ ! -e "$S/initial_read" ] || base=release
@@ -428,7 +432,8 @@ case "$PATHARG" in
     "$R"/pulls/7/files*) emit '[{"filename":"defaults/credentials.md","status":"modified","patch":"+allow additional access"}]' ;;
     graphql)
         case "$*" in
-            *branchProtectionRule*) emit '{"data":{"repository":{"ref":{"branchProtectionRule":null}}}}' ;;
+            *branchProtectionRule*)
+                if [[ -e "$S/classic.json" ]]; then emit "$(cat "$S/classic.json")"; else emit '{"data":{"repository":{"ref":{"branchProtectionRule":null}}}}'; fi ;;
             *enqueuePullRequest*)
                 [[ "$*" == *"expectedHeadOid=$(cat "$S/head")"* ]] || exit 1
                 echo "ENQUEUE $(cat "$S/head")" >>"$S/writes"
@@ -521,7 +526,7 @@ champion_pass() {
 
 # check_run <name> <conclusion | ""> -> one check-run row ("" = still running).
 check_run() {
-    jq -cn --arg n "$1" --arg c "$2" '{name: $n, status: (if $c == "" then "in_progress" else "completed" end),
+    jq -cn --arg n "$1" --arg c "$2" '{name: $n, app: {id: 42}, status: (if $c == "" then "in_progress" else "completed" end),
         conclusion: (if $c == "" then null else $c end), started_at: "2026-12-02T00:00:00Z",
         completed_at: (if $c == "" then null else "2026-12-02T00:01:00Z" end)}'
 }
@@ -538,7 +543,7 @@ queue_reset() { # a held, Judge-approved PR on a queue repo whose only gap is th
          body: "Approved.\n<!-- loom:verdict-sha sha=\($h) verdict=approved -->"}]' >"$S/comments.json"
     jq -n '[{type: "merge_queue", ruleset_id: 1, parameters: {}},
             {type: "required_status_checks", ruleset_id: 1, parameters: {required_status_checks:
-                [{context: "ci"}, {context: "loom/merge-authorization"}]}}]' >"$S/rules.json"
+                [{context: "ci", integration_id: 42}, {context: "loom/merge-authorization"}]}}]' >"$S/rules.json"
     echo "{\"total_count\":1,\"check_runs\":[$(check_run ci success)]}" >"$S/checks.json"
     echo '{"total_count":0,"statuses":[]}' >"$S/status.json"
 }
@@ -574,7 +579,15 @@ for path in native retained; do
     assert_eq absent "$(label)" "$path: the release removed the hold"
     assert_eq alice "$(jq -r 'last.user.login' "$T/s/comments.json")" "$path: the forge recorded the operator as author"
     assert_eq User "$(jq -r 'last.user.type' "$T/s/comments.json")" "$path: the author is a human operator"
+    assert_grep "champion:hold-released-by-operator head=$H base=main -->" "$T/s/comments.json" "$path: audit binds the released head and target branch"
     champion_pass
+
+    queue_reset
+    echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success"}]}' >"$T/s/status.json"
+    queue_run "$path"
+    assert_eq 5 "$RC" "$path: the all-green queue release also exits 5"
+    assert_eq "$RECORDED" "$WRITES" "$path: all green records only the release"
+    assert_contains "$OUT" "Champion hands PR #7 to the merge queue" "$path: all green names the next actor"
 
     queue_reset; queue_run "$path" --dry-run
     assert_eq 0 "$RC" "$path: --dry-run exits 0"
@@ -585,7 +598,7 @@ for path in native retained; do
     assert_eq "" "$WRITES" "$path: direct mode writes nothing"
     assert_contains "$OUT" "was NOT released" "$path: direct mode says the hold stands"
 
-    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved" "retargeted"; do
+    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved" "retargeted" "frozen" "approval-withdrawn" "wrong-app" "missing-app" "status-only" "classic-app"; do
         queue_reset; want=5
         case "$case" in
             extra-pending) echo "{\"total_count\":1,\"check_runs\":[$(check_run ci "")]}" >"$T/s/checks.json" ;;
@@ -598,6 +611,16 @@ for path in native retained; do
             # The head moves after the script's first read, before the audit write.
             head-moved) echo 1 >"$T/s/head.reads"; echo "$MOVED" >"$T/s/head.after" ;;
             retargeted) touch "$T/s/retarget" ;;
+            frozen) printf 'loom:pr\nloom:blocked\nloom:frozen\n' >"$T/s/labels.after" ;;
+            approval-withdrawn) echo loom:blocked >"$T/s/labels.after" ;;
+            wrong-app) jq '.check_runs[0].app.id = 99' "$T/s/checks.json" >"$T/s/r" && mv "$T/s/r" "$T/s/checks.json" ;;
+            missing-app) jq 'del(.check_runs[0].app)' "$T/s/checks.json" >"$T/s/r" && mv "$T/s/r" "$T/s/checks.json" ;;
+            status-only)
+                echo '{"total_count":0,"check_runs":[]}' >"$T/s/checks.json"
+                echo '{"total_count":1,"statuses":[{"context":"ci","state":"success","creator":{"id":42}}]}' >"$T/s/status.json" ;;
+            classic-app)
+                echo '{"data":{"repository":{"ref":{"branchProtectionRule":{"requiredStatusCheckContexts":["ci"],"requiredStatusChecks":[{"context":"ci","app":{"databaseId":99}}]}}}}}' >"$T/s/classic.json" ;;
+
         esac
         queue_run "$path"
         assert_eq "$want" "$RC" "$path: $case -> exit $want"

@@ -1,15 +1,16 @@
 //! `loom-daemon merge-pr queue-release` (#18107): may the `--release-hold`
-//! that the required-context gate just held be recorded for the merge queue?
+//! being requested be recorded for the merge queue?
 //!
-//! The retained shell path of `merge-pr.sh` asks this before it exits 5; the
+//! The retained shell path of `merge-pr.sh` asks this before its direct gate; the
 //! native path asks the same question inside `merge-pr merge-precondition`.
 //! Read-only: the caller makes the release writes.
 //!
 //! | outcome | stdout | exit |
 //! |---|---|---|
 //! | record it | `LOOM-QUEUE-RELEASE-RECORD`, then what to tell the operator | 0 |
-//! | not the queue shape | — | 1 |
+//! | direct mode | `LOOM-QUEUE-RELEASE-DIRECT` | 1 |
 //! | queue repository, do not record | `LOOM-QUEUE-RELEASE-KEEP`, then why | 3 |
+//! | unreadable or red required context | `LOOM-QUEUE-RELEASE-BLOCKED`, then why | 4 |
 //!
 //! Logic: [`crate::merge_pr::queue_release`].
 
@@ -88,7 +89,14 @@ impl QueueReleaseArgs {
                 println!("{KEEP}\n{}", queue_release::kept_message(&self.pr, &why));
                 std::process::exit(3)
             }
-            Decision::NotApplicable => std::process::exit(1),
+            Decision::Blocked(why) => {
+                println!("LOOM-QUEUE-RELEASE-BLOCKED\n{why}");
+                std::process::exit(4)
+            }
+            Decision::NotApplicable => {
+                println!("LOOM-QUEUE-RELEASE-DIRECT");
+                std::process::exit(1)
+            }
         }
     }
 }

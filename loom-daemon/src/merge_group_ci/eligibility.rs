@@ -199,7 +199,7 @@ pub struct Eligibility {
 }
 
 /// Every `required_status_checks` entry of `rules` as `(context, source)`.
-fn required_sources(rules: &[Rule]) -> Vec<(String, Source)> {
+pub(crate) fn required_sources(rules: &[Rule]) -> Vec<(String, Source)> {
     rules
         .iter()
         .filter(|r| r.kind == "required_status_checks")

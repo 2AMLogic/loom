@@ -308,7 +308,11 @@ pub trait Host {
 
     /// The contexts the merge queue on `base_ref` requires (#18107); `Err`
     /// when no queue is proven there.
-    fn queue_required_checks(&self, repo: &str, base_ref: &str) -> Result<Vec<String>, String>;
+    fn queue_required_checks(
+        &self,
+        repo: &str,
+        base_ref: &str,
+    ) -> Result<queue_release::QueueChecks, String>;
 
     /// `git -C <root> update-ref <ref> <sha> 2>/dev/null || true`.
     fn repin(&self, ref_name: &str, sha: &str);
@@ -394,6 +398,36 @@ pub fn run(
     }
 
     if inputs.forge_type == "github" {
+        if let (false, Some(release)) = (dry_run, &inputs.hold_release) {
+            let at = queue_release::At {
+                repo: &inputs.repo,
+                pr,
+                base_ref: &inputs.base_ref,
+                base_sha: &inputs.base_sha,
+                release_head: &inputs.head_sha,
+                checked_head: &precondition,
+            };
+            match queue_release::decide_live(
+                host,
+                &at,
+                &inputs.allow_red_required,
+                &inputs.allow_missing_required,
+            ) {
+                queue_release::Decision::NotApplicable => {}
+                queue_release::Decision::Blocked(why) => return Ok(Outcome::Blocked(why)),
+                queue_release::Decision::Keep(why) => {
+                    emit(Record::StderrWarning(queue_release::kept_message(pr, &why)))?;
+                    return Ok(Outcome::Hold);
+                }
+                queue_release::Decision::Record => {
+                    if let Some(failed) = write_release(inputs, host, release, &mut emit)? {
+                        return Ok(failed);
+                    }
+                    emit(Record::StderrWarning(queue_release::recorded_message(pr)))?;
+                    return Ok(Outcome::Hold);
+                }
+            }
+        }
         let (required, runs, statuses) = match host.required_checks(
             &inputs.repo,
             &inputs.base_ref,
@@ -445,7 +479,7 @@ is healthy."
                     Ok(record) => emit(record)?,
                 }
             }
-            Verdict::Hold { waiting, bypassed } => {
+            Verdict::Hold { waiting, .. } => {
                 let held = format!(
                     "Merge held: PR #{pr} — {}",
                     required::hold_reason(&precondition, &waiting)
@@ -455,34 +489,6 @@ is healthy."
                         "[dry-run] Would HOLD merge of PR #{pr} (exit 5): {held}"
                     )))?;
                 } else {
-                    if let Some(release) = inputs.hold_release.as_ref() {
-                        let at = queue_release::At {
-                            repo: &inputs.repo,
-                            pr,
-                            base_ref: &inputs.base_ref,
-                            base_sha: &inputs.base_sha,
-                            release_head: &inputs.head_sha,
-                            checked_head: &precondition,
-                        };
-                        match queue_release::decide(
-                            host, &at, &waiting, &bypassed, &runs, &statuses,
-                        ) {
-                            queue_release::Decision::NotApplicable => {}
-                            queue_release::Decision::Keep(why) => {
-                                emit(Record::StderrWarning(queue_release::kept_message(pr, &why)))?;
-                                return Ok(Outcome::Hold);
-                            }
-                            queue_release::Decision::Record => {
-                                if let Some(failed) =
-                                    write_release(inputs, host, release, &mut emit)?
-                                {
-                                    return Ok(failed);
-                                }
-                                emit(Record::StderrWarning(queue_release::recorded_message(pr)))?;
-                                return Ok(Outcome::Hold);
-                            }
-                        }
-                    }
                     emit(Record::StderrWarning(held))?;
                     emit(Record::StderrWarning(EXITING_5.to_string()))?;
                     if inputs.release_hold {

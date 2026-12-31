@@ -329,6 +329,7 @@ proceeds anyway; the warning above is still the log record)"
         };
         match hold_release::evaluate(
             pr,
+            &inputs.base_ref,
             &labels,
             &comments,
             &inputs.head_sha,

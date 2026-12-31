@@ -340,8 +340,8 @@ queue-release open -"
 # retained shell steps it runs instead carry the required-context gate through
 # its own fail-open verb, so the verb raises no floor. Its forge-read failures
 # DO refuse, but only a binary that has the verb can report one.
-# queue-release (#18107) is `open`: it is asked only while the required-context gate is already
-# holding a --release-hold, and a binary without it leaves that hold exactly as before.
+# queue-release (#18107) is optional. An older daemon retains its ordinary
+# required-context gate, which holds while authorization is unreported.
 # post-merge-bookkeeping (#15714) is `open`: it runs only on a host with no
 # live daemon, after the merge, and a binary without the verb changes no
 # issue and names the manual remedy.
