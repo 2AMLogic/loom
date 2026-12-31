@@ -236,9 +236,9 @@ pub struct AttemptRecord {
     /// reason text.
     pub class: String,
     pub at: DateTime<Utc>,
-    /// Why the session ended with no posted review, where `class` alone does
-    /// not say (#18106, [`super::ratification_lane::key_session`]): a closed
-    /// token. Absent on a record an earlier daemon wrote.
+    /// A closed token explaining the outcome (#18106): the session's cause
+    /// ([`super::ratification_lane::key_session`]) or the withheld class.
+    /// Absent on records written before causes were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
     /// The session's wall time in milliseconds (#18106). Absent when no

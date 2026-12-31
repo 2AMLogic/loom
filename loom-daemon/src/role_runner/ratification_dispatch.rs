@@ -186,7 +186,7 @@ pub struct SessionRef {
     /// The timestamp in the header that opens the session's section of
     /// `.loom/logs/role-ratification-<key>.log`.
     pub log_anchor: Option<String>,
-    /// The invocation's wall time in milliseconds.
+    /// The invocation's wall time in milliseconds, when the session ran.
     pub wall_ms: Option<u64>,
 }
 
@@ -693,14 +693,15 @@ impl ReviewTarget<'_> {
                 crate::observability::lifecycle::usage_owed::take();
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
+                let refused_before_launch = failed_before_launch(&outcome, runner, raw.as_deref());
                 session = Some(SessionRef {
                     execution: runner.trace_context().map(|t| t.execution),
                     log_anchor: runner.log_anchor(),
-                    wall_ms: Some(wall_ms),
+                    wall_ms: (!refused_before_launch).then_some(wall_ms),
                 });
                 // #15911: and close the session's telemetry now, for the same reason.
                 close_session(runner, key, started_at, &outcome);
-                let (result, failure) = if failed_before_launch(&outcome, runner, raw.as_deref()) {
+                let (result, failure) = if refused_before_launch {
                     (
                         KeyOutcome::FailedClosed(format!("session did not succeed: {outcome:?}")),
                         Some(AttemptFailure::PreLaunch),

@@ -2946,7 +2946,7 @@ fn account_posts(
                 key: key.wire().to_string(),
                 class: class.wire().to_string(),
                 at: ended,
-                cause: session.cause,
+                cause: Some(session.cause.unwrap_or_else(|| class.wire().to_string())),
                 wall_ms: session.wall_ms,
             });
             dirty = true;

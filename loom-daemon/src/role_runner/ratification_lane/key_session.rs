@@ -1,7 +1,7 @@
 //! What one key's session leaves on record beside its outcome (#18106): why it
-//! ended with no posted review, and how long it ran. The same two facts go on
-//! the key's `ratification_lane.key` span and on a counted attempt in the
-//! ledger. A closed token and a duration — never a word of the review.
+//! ended with no posted review, and how long it ran. The lane stamps these
+//! details on `ratification_lane.key` and records them for counted attempts,
+//! using the withheld class as the fallback cause in the ledger.
 //!
 //! Neither changes the accounting. A short session is not evidence of a host
 //! fault, and nothing here reads one as such.
@@ -16,8 +16,7 @@ use crate::telemetry::trace::TraceAttributes;
 /// `invocation_failed` key alone: the [`NoVerdictFound::diagnostic`], or the
 /// session's failure class.
 pub const KEY_CAUSE: &str = "loom.ratification.cause";
-/// How long the key's session ran, in milliseconds of wall time, on every key
-/// whose session was invoked. The span itself is an instant.
+/// The session's wall time in milliseconds. The span itself is an instant.
 pub const KEY_WALL_MS: &str = "loom.ratification.session.wall_ms";
 
 /// The cause of a failed session the runner classed no further.
@@ -31,7 +30,7 @@ pub struct KeySession {
     /// `None` where the withheld class is the whole cause, or nothing was
     /// withheld.
     pub cause: Option<String>,
-    /// `None` when no session was invoked.
+    /// `None` when no session ran.
     pub wall_ms: Option<u64>,
     /// The parser's detail, on a `no_verdict` key.
     pub no_verdict: Option<NoVerdictFound>,

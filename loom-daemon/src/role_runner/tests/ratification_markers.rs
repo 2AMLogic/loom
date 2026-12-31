@@ -5519,6 +5519,16 @@ mod bound {
         let records = bench.records();
         let classes: Vec<_> = records.iter().map(|r| r.class.as_str()).collect();
         assert_eq!(classes, ["no_verdict", "verdict_invalid"], "{records:?}");
+        assert_eq!(records[1].cause.as_deref(), Some("verdict_invalid"));
+        let status = crate::cli::ratification_lane_cmd::attempts_block_of(
+            &bench.ledger,
+            "o/r",
+            7,
+            HEAD,
+            mins(1),
+        );
+        assert!(status.contains("verdict_invalid cause=verdict_invalid wall="), "{status}");
+
         r.market = format!("## Market-key review: b\nNo verdict: {SENTINEL}.\n");
         let spans = lane_spans_of(|| {
             bench.run(
@@ -5586,6 +5596,21 @@ mod bound {
             .clone()
             .bounded()
             .attributes
+    }
+
+    #[test]
+    fn a_prelaunch_refusal_span_has_no_session_wall_time() {
+        use crate::role_runner::ratification_lane::key_session::KEY_WALL_MS;
+
+        let bench = Bench::new();
+        let mut r = Scripted::new(Ends::PreLaunch, Ends::Review);
+        let spans = lane_spans_of(|| bench.pass(&Heads::one(), &mut r, mins(0)));
+        let ee = key_attributes(&spans, "ee");
+        assert_eq!(ee[KEY_OUTCOME], "pre_launch_failed");
+        assert!(!ee.contains_key(KEY_WALL_MS), "{ee:?}");
+        let market = key_attributes(&spans, "market");
+        assert_eq!(market[KEY_OUTCOME], "posted");
+        assert!(market[KEY_WALL_MS].parse::<u64>().is_ok());
     }
 
     /// #18106: a counted attempt records why its session left no review and
