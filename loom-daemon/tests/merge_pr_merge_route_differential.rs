@@ -40,6 +40,8 @@ fn merge_pr_path() -> PathBuf {
 /// `$3` = live merge-pr.sh, `$4` = scenario dir.
 const DRIVER: &str = r#"
 set -euo pipefail
+# This fixture supplies the forge. Inheriting a live gateway probes the host's gh.
+unset LOOM_GH_GATEWAY_DIR
 mode="$1"; fixture="$2"; mp="$3"; D="$4"; T="$D/trace"
 info() { printf 'info\t%s\n' "$*" >>"$T"; }
 success() { printf 'success\t%s\n' "$*" >>"$T"; }
@@ -55,6 +57,7 @@ eval "$(grep '^_classify_merge_response()' "$mp")"
 eval "$(grep '^_mr_say()' "$mp")"
 LOOM_DAEMON_BIN="$D/bin"
 REPO_NWO=o/r; PR_NUMBER=42; GH=gh; PR_BRANCH=feature/x; REPO_ROOT=/repo
+TREE_CHECKS_DECLARED=false
 MERGE_PRECONDITION_SHA=approved; REPO_MERGE_METHOD=squash; SCRIPT_DIR=/s
 if [[ "$mode" == retired ]]; then
   # shellcheck source=/dev/null
