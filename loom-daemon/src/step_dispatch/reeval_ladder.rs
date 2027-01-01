@@ -41,6 +41,14 @@
 //! A Champion verdict that moves the item (`merged`, `rejected`, `promoted`,
 //! …) removes the marker ([`clear`]), so a later hold starts again at 1 h.
 //!
+//! # A cleared dependency park (#18137)
+//!
+//! An issue rung carries the release Champion evaluated. Gather supplies
+//! one only for a confirmed resolution of every named blocker or a return
+//! to ordinary promotion. A `blocked` outcome stamps that release, so it
+//! lifts the timer only once, including on another host. Label changes and
+//! partial resolutions can end a captain hold but never lift a park's rung.
+//!
 //! # A rung is written against a head (#16798)
 //!
 //! The ladder spaces re-evaluations of an item that stays as it were. A PR
@@ -154,6 +162,17 @@ pub struct HoldObservation {
 }
 
 impl HoldObservation {
+    /// Issues have no head, reviews or PR thread. Only the identity of
+    /// the release matters to their rung.
+    pub(crate) fn issue(release: u64) -> Self {
+        Self {
+            release,
+            reviews: None,
+            inputs: None,
+            thread: None,
+        }
+    }
+
     /// A head-only rung predates input-aware evaluations. A verified release
     /// gets one look, after which the new rung carries what that run saw.
     /// An `inputs` hash missing on either side (inputs unread, or a marker
@@ -200,13 +219,13 @@ impl Reeval {
         }
     }
 
-    /// A verified release lifts this PR's rung until a re-evaluation records
-    /// the same evidence. An unread head or an unobserved release stays timed.
+    /// A verified release lifts the rung until a re-evaluation records
+    /// the same evidence. A PR also needs a known current head.
     #[must_use]
     pub fn binds_for_draw(&self, head: Option<&str>, seen: Option<HoldObservation>) -> bool {
         self.binds_at(head)
-            && !(self.step == StepRole::ChampionMerge
-                && head.is_some()
+            && !((self.step == StepRole::ChampionPromote
+                || (self.step == StepRole::ChampionMerge && head.is_some()))
                 && seen.is_some_and(|current| current.changed_since(self.observation)))
     }
 

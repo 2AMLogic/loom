@@ -262,7 +262,7 @@ fn state(entity: &str, row: &Value) -> Option<&'static str> {
     }
 }
 
-fn merged(row: &Value) -> bool {
+pub(crate) fn merged(row: &Value) -> bool {
     row.get("merged") == Some(&Value::Bool(true))
         || matches!(
             row.get("merged_at").and_then(Value::as_str),

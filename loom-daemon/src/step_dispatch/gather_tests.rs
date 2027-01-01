@@ -4,6 +4,9 @@
 use super::*;
 use crate::work_finder::step_item::{Step, Verdict};
 
+#[path = "gather/issue_blockers_tests.rs"]
+mod issue_blockers;
+
 fn final_review_page(json: &[u8]) -> Option<crate::comment_trust::records::reviews::ReviewPage> {
     Some(crate::comment_trust::records::reviews::ReviewPage {
         records: serde_json::from_slice(json).ok()?,

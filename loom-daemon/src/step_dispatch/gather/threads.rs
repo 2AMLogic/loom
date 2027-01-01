@@ -18,7 +18,7 @@ use std::time::Instant;
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(super) struct ForgeRepo {
     pub(super) slug: String,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     endpoint: Endpoint,
 }
 
@@ -135,6 +135,58 @@ impl ForgeRepo {
 
     pub(super) fn is_github(&self) -> bool {
         matches!(self.endpoint, Endpoint::GitHub(_))
+    }
+
+    /// Only roster remotes on the listing's own forge name blockers here.
+    pub(super) fn remote_slug(&self, url: &str) -> Option<String> {
+        let gitea_host;
+        let host = match &self.endpoint {
+            Endpoint::GitHub(host) => host.as_str(),
+            Endpoint::Gitea(base) => {
+                gitea_host = crate::forge_cmd::parse_host(base)?;
+                &gitea_host
+            }
+            Endpoint::Unavailable => return None,
+        };
+        crate::forge_slug::github_slug_from_url(url, host)
+    }
+
+    /// A conditional issue read also distinguishes merged and abandoned
+    /// PRs. Share the notifier's ETag store and state vocabulary.
+    pub(super) fn blocker_state(
+        &self,
+        gh: &Path,
+        slug: &str,
+        number: u64,
+    ) -> Option<crate::stale_blocked::batch::RefState> {
+        use crate::forge_etag_store::{cached_get, ConditionalRead};
+        let path = format!("repos/{slug}/issues/{number}");
+        let _discovery = crate::gh_invocation::purpose::discovery();
+        let body = match &self.endpoint {
+            Endpoint::GitHub(_) => cached_get(
+                ConditionalRead::new(
+                    "step.blockers",
+                    crate::forge_call_stats::ops::ISSUE_VIEW_STATE,
+                )
+                .item_scoped()
+                .deferrable(crate::forge_identity::ReadClass::Hygiene),
+                gh,
+                Some(&self.root),
+                Some(slug),
+                &path,
+                "stale-",
+            )
+            .ok()??,
+            Endpoint::Gitea(_) => {
+                let (status, value) = crate::gitea_read::read(&self.root, &path).ok()?;
+                if status != 200 {
+                    return None;
+                }
+                return super::blockers::gitea_state(&value);
+            }
+            Endpoint::Unavailable => return None,
+        };
+        crate::stale_blocked::batch::parse_ref_state(&body).ok()
     }
 
     /// Resolve a ready issue's declaration on the forge that supplied the

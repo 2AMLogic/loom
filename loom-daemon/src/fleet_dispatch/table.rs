@@ -89,14 +89,15 @@
 //! A no-progress ([`INPUT_HOLD_OUTCOMES`]), [`CHAMPION_HELD`] or `ci_wait` release may carry
 //! the step's [`Inputs`]: its kind (the step wire name, since several kinds
 //! share one launch role; only an [`input_fingerprint::is_scoped`] kind is
-//! accepted) and an [`InputFingerprint`] of what the PR looked like after the
-//! run. The hold stores them. A failure (`failed`, `fast_fail`) or any other
+//! accepted) and an [`InputFingerprint`] of what the step evaluated.
+//! The hold stores them. A failure (`failed`, `fast_fail`) or any other
 //! outcome stores none, so a crash never parks an item until something
 //! changes. A claim that carries inputs of the same kind is then compared
 //! with them ([`InputFingerprint::compare`]):
 //!
-//! - **equal**: refused [`RefusalReason::Unchanged`] with no launch. While
-//!   the hold is in force it simply stands; once it has ended it is re-armed
+//! - **equal**: refused [`RefusalReason::Unchanged`] while the hold stands.
+//!   Issue rechecks keep their existing deadlines (#12513, #18137).
+//!   Once a PR hold has ended it is re-armed
 //!   at the next rung of the ladder, so unchanged draws back off
 //!   exponentially. The backoff is bounded: once a hold at the ladder's
 //!   last rung ends, the claim is decided by time alone and granted, so a
@@ -732,7 +733,12 @@ impl Inputs {
     }
 
     fn compare_claim(&self, claimed: &Self, role: &str) -> Comparison {
-        if self.kind == claimed.kind {
+        // A Curator unpark can change the step without changing the role.
+        if self.kind == claimed.kind
+            || (role == "champion_promote"
+                && input_fingerprint::issue_kind(&self.kind)
+                && input_fingerprint::issue_kind(&claimed.kind))
+        {
             return self.fingerprint.compare(&claimed.fingerprint, &self.kind);
         }
         // Removing the hold label changes the classifier's kind while the
@@ -1267,12 +1273,21 @@ impl Table {
         let stored = c.inputs.as_ref();
         let champion_hold =
             matches!(c.set_by_outcome.as_str(), CHAMPION_HELD | "champion_first_hold");
-        let comparison =
-            if champion_hold && step == "champion_merge" && inputs.releases_hold(stored) {
-                Comparison::Changed
-            } else {
-                stored.map_or(Comparison::Incomparable, |s| s.compare_claim(inputs, step))
-            };
+        // A legacy issue no-op had no inputs. A confirmed release gets a
+        // first look even then. Failures and worker holds stay independent.
+        let park_cleared = step == "champion_promote"
+            && c.set_by_outcome == "noop"
+            && input_fingerprint::issue_kind(&inputs.kind)
+            && inputs.fingerprint.hold_observation.is_some_and(|seen| {
+                seen.changed_since(stored.and_then(|s| s.fingerprint.hold_observation))
+            });
+        let comparison = if park_cleared
+            || (champion_hold && step == "champion_merge" && inputs.releases_hold(stored))
+        {
+            Comparison::Changed
+        } else {
+            stored.map_or(Comparison::Incomparable, |s| s.compare_claim(inputs, step))
+        };
         match comparison {
             Comparison::Incomparable => InputCheck::Unknown,
             Comparison::Changed => {
@@ -1280,6 +1295,9 @@ impl Table {
                 InputCheck::Changed
             }
             Comparison::Equal if c.until > now => InputCheck::Unchanged(Box::new(c)),
+            // The forge ladder already spaces mandatory issue rechecks
+            // (#12513). Equal inputs never extend their captain deadline.
+            Comparison::Equal if step == "champion_promote" => InputCheck::Unknown,
             Comparison::Equal => {
                 // A `ci_wait` hold re-arms flat and keeps its streak: CI
                 // changes the inputs on its own schedule, and a refused host
