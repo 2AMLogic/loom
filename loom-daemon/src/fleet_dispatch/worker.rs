@@ -900,14 +900,17 @@ pub fn release_inputs(
     reason: Option<&str>,
     gate: Option<&str>,
 ) -> Option<Inputs> {
-    use crate::step_dispatch::input_fingerprint::{release_carries_inputs, release_ci_requirement};
+    use crate::step_dispatch::input_fingerprint::{
+        issue_kind, release_carries_inputs, release_ci_requirement,
+    };
     let claimed = claimed?;
     let fp = &claimed.fingerprint;
     let sequencing_wait = claimed.kind.starts_with("champion_")
         && outcome.trim() == "ci_wait"
         && gate.map(str::trim) == Some("sequenced_hold");
     if release_carries_inputs(&claimed.kind, outcome, reason, gate)
-        && fp.is_complete_for(&claimed.kind)
+        // A failed blocker read still leaves an independently observed label set.
+        && (fp.is_complete_for(&claimed.kind) || (issue_kind(&claimed.kind) && fp.labels.is_some()))
         && (!sequencing_wait || fp.sequenced)
         && release_ci_requirement(&claimed.kind, reason, gate).is_none_or(|ci| fp.ci == ci)
     {

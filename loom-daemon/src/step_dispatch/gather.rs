@@ -77,14 +77,14 @@
 //!   body the listing carries, is compared with the head the open-PR listing
 //!   already gave; one written at another head does not hold the PR.
 //!
+//! - **Champion issue steps** (#18137, [`blockers`]): read each distinct
+//!   named blocker once under the tick deadline, using the open listing
+//!   where possible. Resolution advances the draw only. Champion still
+//!   re-checks the blockers itself (#12078, `champion-targeted.md`).
+//!
 //! A read that fails or runs out of budget leaves its fact at the value that
 //! passes the item (a held PR without its marker reads as `blocked`): never a
 //! step the forge did not vouch for.
-//!
-//! A dependency park's blockers are **not** read here (#12078): a curated,
-//! dependency-parked issue is a Champion re-evaluate on every draw, and
-//! Champion re-checks the blockers itself (`champion-targeted.md`, `--issue`
-//! step 1).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -942,6 +942,7 @@ impl InputSource<'_> {
         Ok(Observed {
             fingerprint: InputFingerprint {
                 head: Some(head.clone()),
+                blockers: None,
                 base,
                 labels: Some(labels_field(row.labels.iter().map(String::as_str))),
                 sequenced: row
@@ -976,7 +977,7 @@ fn fill_step_inputs<'a>(
     for item in items {
         let Some(step) = item
             .step()
-            .filter(|s| super::input_fingerprint::is_scoped(s.as_str()))
+            .filter(|s| super::input_fingerprint::SCOPED_KINDS.contains(&s.as_str()))
         else {
             continue;
         };
@@ -1483,6 +1484,7 @@ fn take_input_read(budget: &std::cell::Cell<usize>) -> Option<()> {
     (budget.get() > 0).then(|| budget.set(budget.get() - 1))
 }
 
+mod blockers;
 mod declarations;
 mod reviews;
 mod threads;
@@ -2017,14 +2019,6 @@ pub fn list(
         },
     );
     snapshot.note_step_inputs(&counts);
-    snapshot.note_live_reads(
-        landed_reads + lift_reads,
-        marker_reads
-            + (MAX_MARKER_READS - backstop_budget.get()) as u64
-            + u64::try_from(hold_reads).unwrap_or(u64::MAX)
-            + u64::try_from(MAX_INPUT_READS - input_budget.get()).unwrap_or(u64::MAX),
-        ci_fallbacks.get(),
-    );
     let promote: Vec<u32> = items
         .iter()
         .filter(|i| i.step() == Some(Step::ChampionPromote))
@@ -2052,6 +2046,20 @@ pub fn list(
             log::debug!("work_finder: {slug}: {gated} curated issue(s) held by the author gate");
         }
     }
+    let blocker_reads = if stale_listing {
+        0
+    } else {
+        blockers::gather(&mut items, &rows, &repo, &gh_bin)
+    };
+    snapshot.note_live_reads(
+        landed_reads + lift_reads,
+        marker_reads
+            + blocker_reads
+            + (MAX_MARKER_READS - backstop_budget.get()) as u64
+            + u64::try_from(hold_reads).unwrap_or(u64::MAX)
+            + u64::try_from(MAX_INPUT_READS - input_budget.get()).unwrap_or(u64::MAX),
+        ci_fallbacks.get(),
+    );
     Ok(Some(Listed {
         queue_mode,
         slug,

@@ -1,23 +1,22 @@
-//! The inputs a PR step saw, as one comparable value (#16722).
+//! The inputs a PR or Champion issue step saw, as one comparable value.
 //!
-//! The captain's no-progress hold ([`crate::fleet_dispatch::table`], #12541)
-//! decides by time alone: once a hold ends, the next draw launches a session
-//! even when nothing about the PR changed since the last run found nothing to
-//! do, and a hold never ends early when something did change. An
-//! [`InputFingerprint`] lets the captain decide by the inputs instead: the
-//! worker sends one with a no-progress `release` (what the PR looked like
-//! after the run) and with each `claim` (what the draw sees now), and the
-//! captain refuses a claim whose inputs equal the stored ones and drops the
-//! hold at once when they differ.
+//! Workers send an [`InputFingerprint`] with each comparable no-progress
+//! release and each new claim. The captain can end a hold early when an
+//! input changes ([`crate::fleet_dispatch::table`], #16722, #18137).
 //!
 //! # Fields
 //!
 //! Each field is `Some(value)` when it was read (an empty set has a value of
 //! its own, see [`labels_field`] and [`trusted_field`]) and `None` when it
 //! could not be read (a failed or budget-truncated read). The two are never
-//! confused: a fingerprint with any field the kind uses unread is
+//! confused: a PR fingerprint with any field the kind uses unread is
 //! **incomplete**, and an incomplete fingerprint on either side compares as
 //! [`Comparison::Incomparable`], which keeps the time-only behaviour.
+//!
+//! Issue promotion and re-evaluation share a hold (#18137). Their inputs
+//! are the normalized labels and the named blockers' states. A label
+//! change is independent of a failed blocker read. Missing states never
+//! establish a change or equality.
 //!
 //! - `head`: the PR head SHA.
 //! - `base`: the base branch SHA. Used for the kinds in [`BASE_KINDS`]: the
@@ -52,15 +51,18 @@ use crate::short_hash::short_sha16 as digest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The step kinds (the [`crate::work_finder::step_item::Step`] wire names)
-/// whose no-progress runs are compared by input (#16722). Any other kind
-/// keeps the time-only hold.
+/// PR step kinds compared by input, also the scope of the PR read counters.
 pub const SCOPED_KINDS: [&str; 4] = [
     "judge",
     "doctor",
     "champion_merge",
     "champion_hold_reevaluate",
 ];
+
+/// Both issue kinds run under the same `champion_promote` role.
+pub(crate) fn issue_kind(kind: &str) -> bool {
+    matches!(kind, "champion_promote" | "champion_reevaluate")
+}
 
 /// The scoped kinds for which the base SHA is an input: the ordinary merge,
 /// and the Doctor (a no-op on a red base it inherited waits for the fix to
@@ -124,7 +126,7 @@ impl CiSeen {
     }
 }
 
-/// The inputs one PR step saw. See the module docs.
+/// The inputs one step saw. See the module docs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputFingerprint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +135,10 @@ pub struct InputFingerprint {
     pub base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<String>,
+    /// Sorted, repository-qualified blocker identities and confirmed states.
+    /// An observed empty set has a digest. An incomplete read has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blockers: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +164,7 @@ pub struct InputFingerprint {
 impl PartialEq for InputFingerprint {
     fn eq(&self, other: &Self) -> bool {
         self.released_hold == other.released_hold
+            && self.blockers == other.blockers
             && self.hold_observation == other.hold_observation
             && (&self.head, &self.base, &self.labels, &self.checks, &self.trusted)
                 == (&other.head, &other.base, &other.labels, &other.checks, &other.trusted)
@@ -171,7 +178,7 @@ impl Eq for InputFingerprint {}
 pub enum Comparison {
     /// Every input the kind uses was read on both sides, and all match.
     Equal,
-    /// Every input the kind uses was read on both sides, and one differs.
+    /// A comparable input differs.
     Changed,
     /// The kind is out of scope, or an input was not read on one side: the
     /// fingerprints prove nothing either way.
@@ -181,7 +188,7 @@ pub enum Comparison {
 /// Whether `kind` is compared by input.
 #[must_use]
 pub fn is_scoped(kind: &str) -> bool {
-    SCOPED_KINDS.contains(&kind)
+    SCOPED_KINDS.contains(&kind) || issue_kind(kind)
 }
 
 /// Whether `kind`'s base SHA is an input ([`BASE_KINDS`]).
@@ -204,7 +211,8 @@ pub fn needs_base(kind: &str) -> bool {
 ///
 /// The Doctor's `no_fix_needed` ending found nothing to repair in the
 /// feedback it read. Its release needs a receipt for the proof it posted.
-/// The Champion kinds send on a `requeued`
+/// Champion issue steps send on a `blocked` verdict. Their park and
+/// rung are outside the fingerprint. Champion PR steps send on a `requeued`
 /// stop at a gate whose wait ends on an input the fingerprint reads
 /// ([`INPUT_GATES`]; the gate rides beside the outcome word, so
 /// [`release_carries_inputs`] takes it apart), and a hold re-evaluation that
@@ -212,7 +220,9 @@ pub fn needs_base(kind: &str) -> bool {
 /// posts nothing). A first hold, a `skipped` stop and a `requeued` stop at
 /// any other gate write to the PR or turn on a read, a placement or a wait
 /// no input records, so they send none.
-pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
+pub const INPUT_RELEASES: [(&str, &str, &str); 9] = [
+    ("champion_promote", "noop", "blocked"),
+    ("champion_reevaluate", "noop", "blocked"),
     // CI was still running at the head (`ci_pending`): the captain's flat
     // `ci_wait` hold, lifted by the rollup changing.
     ("judge", "ci_wait", "ci_pending"),
@@ -296,8 +306,8 @@ pub fn release_ci_requirement(
 }
 
 impl InputFingerprint {
-    /// The inputs `kind` uses, in a fixed order; `None` for an unread one.
-    fn used(&self, kind: &str) -> Vec<Option<&str>> {
+    /// The inputs a PR kind uses, in a fixed order.
+    fn pr_inputs(&self, kind: &str) -> Vec<Option<&str>> {
         let mut v = vec![
             self.head.as_deref(),
             self.labels.as_deref(),
@@ -317,6 +327,9 @@ impl InputFingerprint {
     /// is a malformed read, not an observation.
     #[must_use]
     pub fn is_complete_for(&self, kind: &str) -> bool {
+        if issue_kind(kind) {
+            return self.labels.is_some() && self.blockers.is_some();
+        }
         let shas_ok = self.head.as_deref().is_some_and(|h| !h.is_empty())
             && (!needs_base(kind) || self.base.as_deref().is_some_and(|b| !b.is_empty()));
         let components = if kind == "champion_hold_reevaluate" {
@@ -335,22 +348,27 @@ impl InputFingerprint {
                     .count()
                     == components
             });
-        shas_ok && trusted_read && self.used(kind).iter().all(Option::is_some)
+        shas_ok && trusted_read && self.pr_inputs(kind).iter().all(Option::is_some)
     }
 
     /// Compact identity for a worker-side cooldown. Include exactly the fields
     /// the captain compares, plus the kind (two Champion kinds share a role).
     pub(crate) fn revision(&self, kind: &str) -> Option<u64> {
+        if issue_kind(kind) {
+            // Labels are comparable even when blocker state was unavailable.
+            return revision(&(kind, self.labels.as_ref()?, self.blockers));
+        }
         if !is_scoped(kind) || !self.is_complete_for(kind) {
             return None;
         }
-        revision(&(kind, self.used(kind)))
+        revision(&(kind, self.pr_inputs(kind)))
     }
 
     /// Identity of a claim for the worker's cached captain refusal. A
     /// release-only claim gets one recheck even after an unread claim.
     pub(crate) fn claim_revision(&self, kind: &str) -> Option<u64> {
-        if let Some(seen) = self.hold_observation {
+        // A park's release alone omits the label changes the captain sees.
+        if let Some(seen) = self.hold_observation.filter(|_| !issue_kind(kind)) {
             return revision(&(kind, &self.head, seen));
         }
         self.revision(kind).or_else(|| {
@@ -371,10 +389,18 @@ impl InputFingerprint {
     /// Compare `self` with `other` for a step of `kind` (module docs).
     #[must_use]
     pub fn compare(&self, other: &Self, kind: &str) -> Comparison {
+        if issue_kind(kind) {
+            return match (&self.labels, &other.labels, self.blockers, other.blockers) {
+                (Some(a), Some(b), _, _) if a != b => Comparison::Changed,
+                (Some(_), Some(_), Some(a), Some(b)) if a == b => Comparison::Equal,
+                (Some(_), Some(_), Some(_), Some(_)) => Comparison::Changed,
+                _ => Comparison::Incomparable,
+            };
+        }
         if !is_scoped(kind) || !self.is_complete_for(kind) || !other.is_complete_for(kind) {
             return Comparison::Incomparable;
         }
-        if self.used(kind) == other.used(kind) {
+        if self.pr_inputs(kind) == other.pr_inputs(kind) {
             Comparison::Equal
         } else {
             Comparison::Changed
@@ -412,7 +438,7 @@ pub fn is_bookkeeping_label(name: &str) -> bool {
         .contains(&name)
 }
 
-/// The `labels` field for a PR carrying `labels`: retired names read as their
+/// The `labels` field for an item carrying `labels`: retired names read as their
 /// replacement (a retired label with none is dropped), claim labels left out,
 /// then sorted and de-duplicated, so the order the forge lists them in and an
 /// unmigrated alias never read as a change. No labels at all is an observed
