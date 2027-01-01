@@ -24,9 +24,8 @@
 #      allowlist and both independently re-derive the file list via the
 #      paginated files API (never `gh pr view --json files`, and never by
 #      trusting a marker/label).
-#   4. Guide's docs-PR body (the Step 5 verb's template since #15851) emits
-#      the informational marker but the shipped Judge/Champion markdown
-#      never gates eligibility on it.
+#   4. Judge and Champion never grant eligibility on the strength of a
+#      docs-only marker in the PR body.
 #
 # Usage:
 #   ./.loom/scripts/tests/test-docs-only-fast-path.sh
@@ -378,7 +377,7 @@ assert_doc_lacks "$CHAMPION_MD" \
 
 retired "Guide's docs-PR body template and keyword-safety source pins" \
     "Judge and Champion never trust a PR's fast-path marker or allow a docs-only PR to close issues" \
-    "Guide living-document PR generation is retired (#18124); `loom-daemon guide create-docs-pr` is a rollout-safe no-op" \
+    "Guide living-document PR generation is retired (#18124). \`loom-daemon guide create-docs-pr\` is a no-op during rollout." \
     "Judge and Champion's diff-shape allowlist and closingIssuesReferences checks verified directly in this suite"
 
 echo
@@ -981,7 +980,7 @@ assert_eq "$(worklog_fn_block "$JUDGE_MD")" "$(worklog_fn_block "$JUDGE_SKILL_MD
 
 retired "Guide's verify_work_log_provenance() prompt pin (#13760)" \
     "a docs-only PR touching WORK_LOG.md cannot smuggle foreign-repo entries past fast-path review" \
-    "Guide living-document maintenance (`guide-documents.md`) is retired (#18124)" \
+    "Guide living-document maintenance (\`guide-documents.md\`) is retired (#18124)" \
     "Judge's independent docs_only_fast_path_worklog_check() verified directly above"
 
 echo

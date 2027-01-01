@@ -341,7 +341,8 @@ fn direction_a(
     let prev_tree = scratch.path().join("defaults");
     let scripts = installed_shell_files(&prev_tree)?;
     let label = format!("A ({prev_ref} installed files vs new daemon)");
-    let gaps = probe.missing_subcommands(&opts.repo_root, &opts.new_daemon, &scripts)?;
+    let pairs = script_pairs(&opts.repo_root, &scripts)?;
+    let gaps = probe.gaps(&opts.new_daemon, hard_pairs(pairs));
     record_gaps(&label, &opts.new_daemon, &gaps, &prev_tree, report);
     record_absent_files(&label, &opts.invoked_files, &prev_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
@@ -427,23 +428,17 @@ fn direction_b(
         report.notes.push(stand_in_note(&label, req, &skipped));
         (label, opts.new_daemon.clone(), opts.invoked_files.clone())
     };
-    let prompt_scan = (!prompts.is_empty())
-        .then(|| prompt_calls::scan(prompts, &opts.command_tree))
-        .transpose()?;
-    // Daemons 0.20.91..0.20.214 listed docs-guide-lock.sh and
-    // guide-docs-telemetry.sh in DAEMON_INVOKED_INSTALLED_FILES solely on
-    // behalf of the prompt-invoked `loom-daemon guide create-docs-pr` verb
-    // (#15851). Once Guide's living-docs prompts are retired (#18124) and no
-    // shipped prompt or script invokes `guide create-docs-pr`, an older daemon
-    // running against the new installed tree never reaches either script.
-    let prompts_call_create_docs_pr = prompt_scan
-        .as_ref()
-        .is_some_and(|calls| calls.paths.contains("guide create-docs-pr"));
-    let scripts_pairs = hard_pairs(&opts.repo_root, scripts)?;
-    let scripts_call_create_docs_pr = scripts_pairs
-        .iter()
-        .any(|(_, sub)| sub == "guide create-docs-pr");
-    if !prompts_call_create_docs_pr && !scripts_call_create_docs_pr {
+    let calls = prompt_calls::scan(prompts, &opts.command_tree)?;
+    let pairs = script_pairs(&opts.repo_root, scripts)?;
+    // Only `guide create-docs-pr` used these helpers (#15851, #18124).
+    // Check before dropping optional probes: an old daemon that supports
+    // the verb can still run it. Unfloored scripts and dynamic calls may
+    // resolve only to `guide`, which cannot rule out the docs-PR verb.
+    let may_create_docs_pr = pairs.iter().chain(&calls.pairs).any(|(_, path)| {
+        let mut words = path.split_whitespace();
+        words.next() == Some("guide") && matches!(words.next(), None | Some("create-docs-pr"))
+    });
+    if !may_create_docs_pr {
         invoked.retain(|f| {
             !matches!(
                 f.as_str(),
@@ -451,11 +446,11 @@ fn direction_b(
             )
         });
     }
-    let gaps = probe.gaps(&daemon, scripts_pairs);
+    let gaps = probe.gaps(&daemon, hard_pairs(pairs));
     record_gaps(&label, &daemon, &gaps, new_tree, report);
     record_absent_files(&label, &invoked, new_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
-    if let Some(calls) = prompt_scan {
+    if !prompts.is_empty() {
         let gaps = probe.gaps(&daemon, calls.pairs.clone());
         record_gaps(&label, &daemon, &gaps, new_tree, report);
         report.notes.push(calls.summary(&label, &gaps));
@@ -761,17 +756,6 @@ impl Probe {
         }
         gaps
     }
-
-    /// What `daemon` lacks, or could not answer, of the hard subcommand
-    /// dependencies of `scripts`.
-    fn missing_subcommands(
-        &mut self,
-        repo_root: &Path,
-        daemon: &Path,
-        scripts: &[PathBuf],
-    ) -> Result<Gaps> {
-        Ok(self.gaps(daemon, hard_pairs(repo_root, scripts)?))
-    }
 }
 
 /// Whether a daemon's stderr is clap refusing the subcommand itself.
@@ -780,13 +764,10 @@ pub fn subcommand_unrecognized(stderr: &str) -> bool {
     stderr.contains("unrecognized subcommand")
 }
 
-/// Every `(file, subcommand)` the detector finds in `scripts`, minus the
-/// subcommands a file marks `optional`. A pair's subcommand may be a verb
-/// path (`session-exec claude-seat`, #14985); the marker grammar floors the
-/// SUBCOMMAND, so the skip matches the path's first token.
-fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf, String)>> {
+/// Every detected script call, including those marked `optional`.
+fn script_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
     if scripts.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(Vec::new());
     }
     let out = Command::new("bash")
         .arg(repo_root.join(DETECTOR_PATH))
@@ -800,9 +781,15 @@ fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf
         "{DETECTOR_PATH} --list failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
+    Ok(parse_detector_list(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Skip optional subcommands for version probes. Markers apply to the
+/// first token even when the detector reports a nested verb (#14985).
+fn hard_pairs(calls: Vec<(PathBuf, String)>) -> BTreeSet<(PathBuf, String)> {
     let mut optional: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
     let mut pairs = BTreeSet::new();
-    for (file, sub) in parse_detector_list(&String::from_utf8_lossy(&out.stdout)) {
+    for (file, sub) in calls {
         let skip = optional.entry(file.clone()).or_insert_with(|| {
             std::fs::read_to_string(&file)
                 .map(|t| optional_subs(&t))
@@ -813,7 +800,7 @@ fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf
             pairs.insert((file, sub));
         }
     }
-    Ok(pairs)
+    pairs
 }
 
 /// Parse the detector's `--list` output: `<file>:<line>\t<subcommand>`.

@@ -248,7 +248,7 @@ pub(super) struct PromptCalls {
     /// names every prompt that hits it.
     pub pairs: BTreeSet<(PathBuf, String)>,
     /// The distinct command paths among them: what is probed.
-    pub(super) paths: BTreeSet<String>,
+    paths: BTreeSet<String>,
     /// Prompt files read.
     files: usize,
 }

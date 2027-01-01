@@ -62,7 +62,7 @@ pub(crate) struct ArchiveArgs {
 
 impl WorkDocsCommand {
     pub(crate) fn run(self) -> Result<()> {
-        self.run_with_writer(&mut std::io::stdout().lock())
+        self.run_with_writer(&mut std::io::stderr().lock())
     }
 
     fn run_with_writer(self, out: &mut impl Write) -> Result<()> {

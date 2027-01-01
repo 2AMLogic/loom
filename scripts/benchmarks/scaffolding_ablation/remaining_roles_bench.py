@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 import pathlib
@@ -51,7 +50,6 @@ _MOCK_FORGE_W3B = r'''#!/usr/bin/env python3
 `check-duplicate.sh`, `verify-proposal-refs.sh`, `hermit-backlog-candidates.sh`, `check-ci-status.sh`)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import pathlib
@@ -161,7 +159,13 @@ def handle_guide_verb(st: dict, argv: list[str]) -> int:
     if "--help" in argv[1:] or "-h" in argv[1:]:
         print(f"Usage: loom-daemon guide {argv[0]} --docs-worktree <DIR>")
         return 0
-    print("guide: WORK_LOG.md and WORK_PLAN.md maintenance is retired; skipping (no-op)")
+    print("guide: WORK_LOG.md and WORK_PLAN.md maintenance is retired; skipping (no-op)", file=sys.stderr)
+    if argv[0] == "work-plan-splice":
+        if not sys.stdin.isatty():
+            while sys.stdin.buffer.read(65536):
+                pass
+        if "--if-changed" in argv:
+            print("current")
     save_state(st)
     return 0
 
