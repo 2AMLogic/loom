@@ -47,6 +47,10 @@ pub(crate) struct MergeExecArgs {
     #[arg(long, requires = "checked_base_ref")]
     checked_base_sha: Option<String>,
 
+    /// Hold a retry for a fresh pass through the configured merge tree checks.
+    #[arg(long)]
+    tree_checks_declared: bool,
+
     /// Repository merge method (`squash`, `merge`, `rebase`).
     #[arg(long, value_name = "METHOD", default_value = "squash")]
     merge_method: String,
@@ -91,6 +95,7 @@ impl MergeExecArgs {
             pr_number: self.pr,
             precondition_sha: self.precondition_sha,
             checked_base: self.checked_base_ref.zip(self.checked_base_sha),
+            tree_checks_declared: self.tree_checks_declared,
             merge_method: self.merge_method,
             max_retries: self.max_retries,
             initial_delay_secs: self.delay,

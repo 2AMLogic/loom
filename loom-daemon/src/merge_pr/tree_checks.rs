@@ -14,9 +14,9 @@
 //!
 //! # Contract
 //!
-//! * `merge.treeChecks` unset, `[]` or not an array of non-empty strings with
-//!   at least one entry means NO checks: [`Outcome::Clean`] before any git or
-//!   network call is made.
+//! * `merge.treeChecks` unset or `[]` means no checks: [`Outcome::Clean`]
+//!   before any git or network call. A malformed list makes the verdict
+//!   [`Outcome::Unknown`].
 //! * Otherwise the merge tree is built WITHOUT touching the primary checkout
 //!   or any issue worktree: `git fetch` the base and the PR head, verify the
 //!   fetched head is the head being merged, `git merge-tree --write-tree`, and
@@ -42,6 +42,8 @@ use std::time::Duration;
 pub const CLEAN: &str = "LOOM-TREE-CHECKS-CLEAN";
 /// Prefix of the stdout line printed when `--allow-red-tree` overrode a failure.
 pub const BYPASSED: &str = "LOOM-TREE-CHECKS-BYPASSED";
+/// Prefix of the optional receipt naming the base the checks actually used.
+pub const CHECKED_BASE: &str = "LOOM-TREE-CHECKS-BASE";
 /// Default per-check timeout.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Ends the `Failed` output of a check that was killed on timeout; see
@@ -205,14 +207,14 @@ pub fn merge_tree_with(
 
 /// Build the merge tree of `origin/<base_ref>` and the PR head and extract it
 /// into a fresh temp dir. `remote` is the git remote to fetch from.
-pub fn build_tree(
+fn build_tree(
     repo_root: &Path,
     remote: &str,
     pr: &str,
     base_ref: &str,
     head_sha: &str,
-) -> Result<tempfile::TempDir, String> {
-    let tree = merge_tree(repo_root, remote, pr, base_ref, head_sha)?.tree_sha;
+) -> Result<(tempfile::TempDir, String), String> {
+    let MergeTree { base_sha, tree_sha } = merge_tree(repo_root, remote, pr, base_ref, head_sha)?;
     let dir = tempfile::Builder::new()
         .prefix("loom-tree-checks-")
         .tempdir()
@@ -227,7 +229,7 @@ pub fn build_tree(
     let tar_file = File::create(&tar).map_err(|e| format!("temp tar: {e}"))?;
     let status = Command::new("git")
         .current_dir(repo_root)
-        .args(["archive", "--format=tar", &tree])
+        .args(["archive", "--format=tar", &tree_sha])
         .stdout(Stdio::from(tar_file))
         .status();
     let extracted = match status {
@@ -252,7 +254,7 @@ pub fn build_tree(
             let _ = std::os::unix::fs::symlink(&nm, dir.path().join("node_modules"));
         }
     }
-    Ok(dir)
+    Ok((dir, base_sha))
 }
 
 fn tail(s: &str) -> String {
@@ -334,7 +336,8 @@ pub fn is_timeout(output: &str) -> bool {
     output.trim_end().ends_with(TIMED_OUT_SUFFIX) && output.contains("\n(timed out after ")
 }
 
-/// Whole gate: no checks means no git, no network, no temp dir.
+/// Return the verdict and the base used by the checks, if a tree was built.
+/// No checks means no git, no network, no temp dir and no checked base.
 pub fn evaluate(
     repo_root: &Path,
     config_json: Option<&str>,
@@ -342,20 +345,20 @@ pub fn evaluate(
     pr: &str,
     base_ref: &str,
     head_sha: &str,
-) -> Outcome {
+) -> (Outcome, Option<String>) {
     let Some(json) = config_json else {
-        return Outcome::Clean;
+        return (Outcome::Clean, None);
     };
     let cfg = match parse_config(json) {
         Ok(c) => c,
-        Err(e) => return Outcome::Unknown(e),
+        Err(e) => return (Outcome::Unknown(e), None),
     };
     if cfg.checks.is_empty() {
-        return Outcome::Clean;
+        return (Outcome::Clean, None);
     }
     match build_tree(repo_root, remote, pr, base_ref, head_sha) {
-        Ok(dir) => run_checks(dir.path(), &cfg),
-        Err(e) => Outcome::Unknown(e),
+        Ok((dir, base_sha)) => (run_checks(dir.path(), &cfg), Some(base_sha)),
+        Err(e) => (Outcome::Unknown(e), None),
     }
 }
 
