@@ -368,9 +368,9 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
-    /// The trusted holds, with the approved head they cover, that Doctor's held
-    /// hand-back accepts (#18136). Another approval of that head clears
-    /// `hold_head` for Champion's recheck and leaves this in place.
+    /// The held approval and trusted notice history used to check the PR's
+    /// parks for Doctor hand-back (#18136). Another approval of that head
+    /// clears `hold_head` for Champion's recheck and leaves this in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_hold: Option<crate::doctor_handback::held_review::ApprovedHold>,
     /// Latest trusted critical-file acknowledgement of the operator removing `loom:blocked`.

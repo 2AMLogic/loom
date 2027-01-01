@@ -1353,14 +1353,17 @@ cat "$file"
     assert_eq!(draw(json!({"mergeable":true,"head":{"sha":B}})), Step::ChampionHoldReevaluate);
     assert_eq!(draw(conflict(B)), Step::Doctor);
     // Two more holds at the same head, each with its own park record.
-    use crate::champion_hold::HoldKind;
-    *parks.borrow_mut() = [
-        HoldKind::CriticalFile,
-        HoldKind::MergeRisk,
-        HoldKind::Ratification,
-    ]
-    .map(|kind| crate::park_record::render_park(&[], Some("champion"), None, Some(kind.reason())))
-    .join("\n");
+    use crate::champion_hold::HoldKind::{CriticalFile, MergeRisk, Ratification};
+    let set_parks = |kinds: &[crate::champion_hold::HoldKind]| {
+        *parks.borrow_mut() = kinds
+            .iter()
+            .map(|kind| {
+                crate::park_record::render_park(&[], Some("champion"), None, Some(kind.reason()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    };
+    set_parks(&[CriticalFile, MergeRisk, Ratification]);
     comments.extend([hold(6, "merge-risk", B), hold(7, "ratification", B)]);
     list(B, "loom:pr", &comments);
     assert_eq!(draw(conflict(B)), Step::Doctor);
@@ -1375,6 +1378,48 @@ cat "$file"
     list(B, "loom:pr", &comments);
     assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
     assert_eq!(probes(), before, "a released hold spends no mergeability read");
+
+    // Champion appends park records. The merge-risk notice at A still
+    // accounts for its record after ratification holds the new approval at B.
+    set_parks(&[MergeRisk, Ratification]);
+    let mut comments = vec![
+        approval(1, A),
+        hold(2, "merge-risk", A),
+        approval(3, B),
+        hold(4, "ratification", B),
+    ];
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    // A recorded release leaves the ratification record behind too.
+    comments.push(comment(5, crate::champion_hold::ratification::RELEASED_MARKER.into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+    comments.push(hold(6, "merge-risk", B));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+
+    // A stricter hold at A cannot mask the binding notice or its release at B.
+    set_parks(&[CriticalFile, MergeRisk]);
+    let mut comments = vec![
+        approval(1, A),
+        notice(2, A),
+        approval(3, B),
+        hold(4, "merge-risk", B),
+    ];
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    comments.push(comment(5, "ok to merge".into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+
+    // A notice from an outsider cannot explain even a historical park.
+    comments.pop();
+    comments[1]["author_association"] = json!("NONE");
+    comments[1]["user"]["login"] = json!("outsider");
+    list(B, "loom:pr", &comments);
+    let before = probes();
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+    assert_eq!(probes(), before);
 }
 
 #[test]

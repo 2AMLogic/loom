@@ -145,13 +145,18 @@ pub fn standing_hold<S: AsRef<str>>(comments: &[S]) -> Option<HoldKind> {
         .find(|kind| standing_notice(comments, *kind).is_some())
 }
 
+/// A trusted notice explains Champion's park record even after the hold ends.
+pub(crate) fn latest_notice<S: AsRef<str>>(comments: &[S], kind: HoldKind) -> Option<usize> {
+    comments
+        .iter()
+        .rposition(|c| c.as_ref().starts_with(kind.notice_marker()))
+}
+
 /// Where the notice of a standing `kind` hold sits in the trusted `comments`:
 /// the newest one, unless that episode has ended ([`standing_hold`]'s rule for
 /// one kind). Holds of different kinds can stand together.
 pub(crate) fn standing_notice<S: AsRef<str>>(comments: &[S], kind: HoldKind) -> Option<usize> {
-    let notice = comments
-        .iter()
-        .rposition(|c| c.as_ref().starts_with(kind.notice_marker()))?;
+    let notice = latest_notice(comments, kind)?;
     (!comments[notice..].iter().any(|c| kind.ended_by(c.as_ref()))).then_some(notice)
 }
 

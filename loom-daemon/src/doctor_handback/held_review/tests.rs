@@ -1,4 +1,5 @@
 use super::*;
+use crate::champion_hold::standing_hold;
 use serde_json::json;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -276,24 +277,84 @@ fn coexisting_champion_holds_route_one_repair_and_all_stay_in_force() {
         forge.trusted.push(comment(4, "maintainer", body));
         assert_eq!(route(&mut forge, Mode::Doctor, B), outcome, "{body}");
     }
-    let human = "<!-- loom:park Blocked by: (unstated) by=human reason=\"wait\" -->";
-    let blocker = "<!-- loom:park Blocked by: #7 by=champion reason=\"dependency\" -->";
-    for extra in [human, blocker, &park(CriticalFile)] {
+    // Even a recognized reason cannot turn an independent park into a hold.
+    for extra in [
+        park(MergeRisk).replace("by=champion", "by=human"),
+        park(MergeRisk).replace("(unstated)", "#7"),
+        park(MergeRisk).replace("by=champion", "by=champion transient=capacity"),
+        park(CriticalFile),
+    ] {
         let mut forge = held_by(MergeRisk, Ratification);
         forge.park = format!("{}\n{extra}", forge.park);
         assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible, "{extra}");
         assert!(forge.writes.is_empty());
     }
-    // The second record needs its own standing notice at the approved head.
-    for second in [
-        notice(3, MergeRisk, C),
-        comment(3, "fleet[bot]", champion_hold::MERGE_RISK_CLEARED_MARKER),
+    // A clear marker alone is no evidence that Champion wrote the park.
+    let mut forge = held_by(MergeRisk, Ratification);
+    forge.trusted[1] = comment(2, "fleet[bot]", champion_hold::MERGE_RISK_CLEARED_MARKER);
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible);
+    assert!(forge.writes.is_empty());
+}
+
+/// #18136: the body keeps older Champion records. Only a standing notice at
+/// the approved head can identify the repair, even if an older hold is stricter.
+#[test]
+fn historical_champion_parks_do_not_bind_the_repair_to_an_old_notice() {
+    use HoldKind::{CriticalFile, MergeRisk, Ratification};
+    for (older, end, current) in [
+        (MergeRisk, None, Ratification),
+        (MergeRisk, Some(champion_hold::MERGE_RISK_CLEARED_MARKER), Ratification),
+        (Ratification, Some(champion_hold::ratification::RELEASED_MARKER), MergeRisk),
+        (CriticalFile, None, MergeRisk),
     ] {
-        let mut forge = Fixture::new(MergeRisk);
-        forge.trusted[1] = second;
-        forge.trusted.push(notice(4, Ratification, A));
-        forge.park = format!("{}\n{}", park(MergeRisk), park(Ratification));
-        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible);
+        let mut forge = Fixture::new(current);
+        forge.park = format!("{}\n{}", park(older), park(current));
+        forge.trusted = vec![notice(1, older, C)];
+        if let Some(marker) = end {
+            forge.trusted.push(comment(2, "fleet[bot]", marker));
+        }
+        forge.trusted.push(comment(
+            3,
+            "fleet[bot]",
+            &format!("<!-- loom:verdict-sha sha={A} verdict=approved -->"),
+        ));
+        forge.trusted.push(notice(4, current, A));
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Requeued, "{older:?} {end:?}");
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+        assert_eq!(
+            forge.writes,
+            [
+                "intent",
+                "+loom:review-requested",
+                "-loom:pr",
+                "-loom:treating"
+            ]
+        );
+        let trusted = crate::comment_trust::records::bodies(&forge.trusted);
+        assert!(trusted
+            .last()
+            .unwrap()
+            .starts_with(&format!("{PREFIX}from={A} to={B} hold=4 -->")));
+        assert_eq!(standing_notice(&trusted, older).is_some(), end.is_none());
+        assert!(standing_notice(&trusted, current).is_some());
+    }
+}
+
+#[test]
+fn a_pending_release_cannot_be_bypassed_by_selecting_another_head() {
+    use HoldKind::{CriticalFile, MergeRisk, Ratification};
+    for (older, current, phrase) in [
+        (Ratification, CriticalFile, "lift this hold"),
+        (CriticalFile, MergeRisk, "ok to merge"),
+    ] {
+        let mut forge = Fixture::new(current);
+        forge.trusted.insert(0, notice(0, older, C));
+        forge.trusted.push(comment(3, "maintainer", phrase));
+        assert_eq!(
+            route(&mut forge, Mode::Doctor, B),
+            Outcome::Ineligible,
+            "{older:?} {current:?}"
+        );
         assert!(forge.writes.is_empty());
     }
 }
