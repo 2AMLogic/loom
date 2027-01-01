@@ -66,40 +66,15 @@ fn classify(
         return None;
     }
     let bodies = crate::comment_trust::records::bodies(comments);
-    if bodies.len() != comments.len() || champion_hold::doctor_stopped(&bodies, thrash_heads) {
+    if champion_hold::doctor_stopped(&bodies, thrash_heads) {
         return None;
     }
     let kind = standing_hold(&bodies)?;
-    let records = crate::park_record::parse(park_body);
-    if records.iter().any(|park| {
-        park.blocker.is_some()
-            || park.by.as_deref() != Some(champion_hold::HOLD_BY)
-            || park.reason.as_deref() != Some(kind.reason())
-    }) {
-        return None;
-    }
-    let hold_marker = match kind {
-        HoldKind::CriticalFile => champion_hold::CRITICAL_FILE_HOLD_MARKER,
-        HoldKind::MergeRisk => champion_hold::MERGE_RISK_HOLD_MARKER,
-        HoldKind::Ratification => champion_hold::ratification::HOLD_MARKER,
-    };
     let from = unreleased_hold_head(&bodies)?;
-    let approved = extract_latest_verdict_sha(&bodies, VerdictKind::Approved)?;
-    if same_sha(&from, expected)
-        || !same_sha(&from, &approved)
-        || !full_sha(expected)
-        || !full_sha(&from)
-    {
+    if same_sha(&from, expected) || !full_sha(expected) || !park_allows(park_body, kind) {
         return None;
     }
-    let index = bodies
-        .iter()
-        .rposition(|body| body.starts_with(hold_marker))?;
-    let head = crate::merge_pr::hold_state::recorded_head(&bodies[index])?;
-    if !same_sha(&head, &from) {
-        return None;
-    }
-    let hold = comments[index].get("id")?.as_u64()?;
+    let (index, hold) = approved_notice(&bodies, comments, kind, &from)?;
     let intent = Intent {
         from,
         to: expected.to_ascii_lowercase(),
@@ -110,6 +85,47 @@ fn classify(
         .iter()
         .any(|body| body.lines().next() == Some(marker.as_str()));
     Some((intent, recorded))
+}
+
+/// Only this hold's own reason-only records can accompany a held repair.
+/// The dispatcher checks the same rule before sending Doctor (#18136).
+pub(crate) fn park_allows(park_body: &str, kind: HoldKind) -> bool {
+    crate::park_record::parse(park_body).iter().all(|park| {
+        park.blocker.is_none()
+            && park.by.as_deref() == Some(champion_hold::HOLD_BY)
+            && park.reason.as_deref() == Some(kind.reason())
+    })
+}
+
+/// Locate the standing notice (thread position and forge id) that can anchor
+/// a repair. Both dispatch and hand-back require its unreleased head to match
+/// the latest approval, including after a previous repair and re-approval.
+pub(crate) fn approved_notice(
+    bodies: &[String],
+    comments: &[Value],
+    kind: HoldKind,
+    from: &str,
+) -> Option<(usize, u64)> {
+    if bodies.len() != comments.len() || !full_sha(from) {
+        return None;
+    }
+    let approved = extract_latest_verdict_sha(bodies, VerdictKind::Approved)?;
+    if !same_sha(from, &approved) {
+        return None;
+    }
+    let hold_marker = match kind {
+        HoldKind::CriticalFile => champion_hold::CRITICAL_FILE_HOLD_MARKER,
+        HoldKind::MergeRisk => champion_hold::MERGE_RISK_HOLD_MARKER,
+        HoldKind::Ratification => champion_hold::ratification::HOLD_MARKER,
+    };
+    let index = bodies
+        .iter()
+        .rposition(|body| body.starts_with(hold_marker))?;
+    let head = crate::merge_pr::hold_state::recorded_head(&bodies[index])?;
+    if !same_sha(&head, from) {
+        return None;
+    }
+    Some((index, comments[index].get("id")?.as_u64()?))
 }
 
 fn full_sha(value: &str) -> bool {

@@ -93,7 +93,7 @@ pub(super) fn with_label(rows: Vec<RestPull>, label: &str) -> Vec<RestPull> {
 /// reported here (AC5). While the breaker is suppressing, the read is skipped
 /// outright and answers [`Mergeable::Unknown`], so one trip mid-pass stops
 /// the pass's remaining per-PR reads instead of spending N doomed calls.
-pub(super) fn mergeable_of(
+pub(crate) fn mergeable_of(
     gh_bin: &Path,
     root: &Path,
     number: u32,

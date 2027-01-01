@@ -65,7 +65,8 @@ pub const CRITICAL_FILE_HOLD_REASON: &str = "champion critical-file hold";
 pub const HOLD_BY: &str = "champion";
 
 /// Which of Champion's holds stands on a PR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HoldKind {
     MergeRisk,
     CriticalFile,

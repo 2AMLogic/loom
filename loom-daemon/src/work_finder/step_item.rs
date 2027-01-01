@@ -54,6 +54,7 @@
 //! | PR in GitHub's merge queue | pass `queued` |
 //! | issue's linked PR is another item's | pass `shared_pr` |
 //! | PR `loom:sequenced` without both `loom:changes-requested` and `loom:merge-conflict` | pass `sequenced` |
+//! | PR `loom:pr` + `loom:blocked` + trusted hold covering the approved head, confirmed conflict at that head, hand-back allowed and Doctor uncapped (#18136) | Doctor, hold intact |
 //! | PR `loom:pr` + `loom:blocked` + a waiting protected hold, no newer park record in the body, Doctor cycle not capped, the newest verdict an approval one runtime short of the two-runtime proof (#16709, #17365) | Judge (independent second review, on another runtime) |
 //! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, no newer park record in the body | Champion hold re-evaluation |
 //! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
@@ -352,6 +353,10 @@ pub struct PullInput {
     /// The PR is a draft (#12499): an unlabelled one is not drawn for review.
     #[serde(default)]
     pub draft: bool,
+    /// The head for which the forge confirmed a conflict this tick (#18136).
+    /// A label alone cannot establish this fact after a repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_head: Option<String>,
     /// Markers read from the PR's trusted comments.
     #[serde(default)]
     pub markers: PullMarkers,
@@ -363,6 +368,10 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
+    /// A trusted hold notice eligible for Doctor's held hand-back at
+    /// `hold_head` (#18136). An intervening verdict requires a new notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_hold: Option<crate::champion_hold::HoldKind>,
     /// Latest trusted critical-file acknowledgement of the operator removing `loom:blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_release_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1231,6 +1240,16 @@ pub(crate) fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdic
             pr.markers.blocked_release_at,
         );
         if hold && has(labels, APPROVED) && !changes_requested && !superseded {
+            // #18136: the repair changes the head. Request independent
+            // review of the result through Doctor's held hand-back.
+            if pr
+                .conflicting_head
+                .as_deref()
+                .zip(pr.held_repair_head())
+                .is_some_and(|(head, held)| head.eq_ignore_ascii_case(held))
+            {
+                return step(ItemState::Held, Step::Doctor);
+            }
             // #16709: a protected PR one runtime short of its two-runtime
             // proof gets the independent second Judge first; once that
             // verdict lands (a release signal for the hold), Champion
@@ -1687,8 +1706,18 @@ impl PullMarkers {
         let record_due = thrash.record_due;
         let explicit_cycle_cap = champion_hold::doctor_cycle_capped(bodies);
         let doctor_cycle_capped = explicit_cycle_cap || stopped;
+        let approved_hold = standing.and_then(|kind| {
+            crate::doctor_handback::held_review::approved_notice(
+                bodies,
+                trusted.records(),
+                kind,
+                hold_head.as_deref()?,
+            )?;
+            Some(kind)
+        });
         Self {
             champion_hold: standing.is_some(),
+            approved_hold,
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             hold_releases: champion_hold::hold_releases(trusted.records()),
             retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,
@@ -1783,6 +1812,27 @@ pub(crate) fn branch_metadata_unverified(row: &crate::forge_pull_listing::RestPu
 }
 
 impl PullInput {
+    /// A held approval worth probing for conflicts. Match the hand-back's
+    /// label, park and trusted notice requirements before spending a read.
+    /// A partial hand-back (both approval and review labels) is recovery's.
+    pub(crate) fn held_repair_head(&self) -> Option<&str> {
+        use crate::doctor_handback::held_review;
+        let kind = self.markers.approved_hold?;
+        if self.queued
+            || self.markers.hold_thread_stale
+            || self.markers.doctor_cycle_capped
+            || self.markers.orphan_stack_replaced != Some(false)
+            || !held_review::candidate(&self.labels)
+            || is_claimed(&self.labels, true, None)
+            || has(&self.labels, SEQUENCED)
+            || has(&self.labels, REVIEW_REQUESTED)
+            || !held_review::park_allows(self.body.as_deref().unwrap_or_default(), kind)
+        {
+            return None;
+        }
+        self.markers.hold_head.as_deref()
+    }
+
     fn granted_doctor(&self, labels: &[String]) -> bool {
         self.markers.cycle_grant.is_some() && self.grant_refusal(labels).is_none()
     }
@@ -1840,6 +1890,7 @@ impl PullInput {
             linkage_unverified: branch_metadata_unverified(row),
             queued,
             draft: row.draft,
+            conflicting_head: None,
             markers,
         }
     }

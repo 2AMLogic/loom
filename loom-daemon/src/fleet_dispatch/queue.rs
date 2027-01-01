@@ -162,6 +162,7 @@ fn pull_input(slug: &str, p: &RestPull) -> step_item::PullInput {
         linkage_unverified: step_item::branch_metadata_unverified(p),
         queued: false,
         draft: p.draft,
+        conflicting_head: None,
         markers: step_item::PullMarkers::default(),
     }
 }

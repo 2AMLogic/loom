@@ -56,7 +56,8 @@ Full convention and rationale: `.loom/docs/untrusted-external-content.md`. A mar
 ### PR Fix Mode
 
 If `<number>` is provided (e.g., `/loom-doctor 123`), fix that PR directly and skip `Finding Work`:
-1. **Gate before any claim (#11863, #14939)**: verify it is an open PR via `loom-daemon forge pr view <number> --json number,state,labels,headRefOid,mergeable` (reads `GITEA_URL` and `GITEA_TOKEN` on Gitea checkouts; non-zero exit refuses an issue number). Refuse `closed`, `loom:frozen`, any `loom:operator*`, or `loom:pr` without `loom:merge-conflict` (`class=refused`).
+1. **Gate before any claim (#11863, #14939)**: verify it is an open PR via `loom-daemon forge pr view <number> --json number,state,labels,headRefOid,mergeable` (reads `GITEA_URL` and `GITEA_TOKEN` on Gitea checkouts; non-zero exit refuses an issue number). Refuse `closed`, `loom:frozen`, any `loom:operator*`, or an unheld `loom:pr` without `loom:merge-conflict` (`class=refused`).
+   For `loom:pr` + `loom:blocked`, require live `CONFLICTING` and the [trusted Champion hold checks](./references/doctor-finding-work.md#other-prs-needing-attention) even if `loom:merge-conflict` is absent or stale (#18136). Keep both labels through repair. Step 11 requests fresh review under the hold. Never add `loom:changes-requested` on this path.
 2. **Claim the PR exactly as in Work Process step 2**, then run the worktree setup in [`doctor-worktree.md`](./references/doctor-worktree.md).
 3. Fix all feedback/CI/conflicts and complete via Step 11 (`forge doctor-handback`).
 4. End with the outcome line from `.loom/docs/targeted-role-invocation.md`: `LOOM_STEP_OUTCOME role=doctor target=<n> class=<verdict|noop|refused|failed> reason=<token>`. Full edge cases: [`doctor-reference.md`](./references/doctor-reference.md#pr-fix-mode).

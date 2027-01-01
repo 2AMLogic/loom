@@ -603,24 +603,21 @@ This criterion is deliberately kept **in addition to** the merge-risk judgment i
 ## Held-PR Health Pass and Held-PR Census
 
 **A merge-risk hold governs *merging*. It does not suspend *health reporting*.**
-Before #6720 the sticky-hold bail-out skipped the `mergeable`, `recency` and `ci-green` criteria on a held PR,
-and `recency`'s stale route is the only path from `loom:pr` to Doctor (held: only if
-`HELD_CI_FAILING=true`, #6852): 20 of 21 held
-PRs sat `CONFLICTING` with Doctor's queue empty (2026-08-22).
+Before #6720 the sticky-hold check skipped `mergeable`, `recency` and
+`ci-green`. On 2026-08-22, 20 of 21 held PRs sat `CONFLICTING` with
+Doctor's queue empty.
 
 ---
 
-**Why a notice and not an immediate route to Doctor.** Doctor's *Priority 1*
-queue is exactly "`loom:pr` + `CONFLICTING`", and it excludes every park —
-`loom:blocked` (the hold's label since #11861) included, as `loom:operator` was
-before (#5978) — so autonomous Finding Work never rebases and force-pushes a
-held PR. That exclusion is correct and this section does **not** reverse it: a
-held+conflicting PR is *surfaced* here, and only becomes Doctor's work through
-the recency route below (only if `HELD_CI_FAILING=true`, #6852), which lands it
-on `loom:changes-requested` (Doctor's
-*Priority 2* queue, which serves `loom:changes-requested` + `loom:blocked` with
-a standing trusted Champion hold marker, #11861).
-Conflict alone is a report; conflict plus staleness is a route.
+**Doctor repairs the conflict under the hold (#13505, #18136).** Champion
+posts the notice and leaves the labels alone. The daemon checks mergeability
+at the approved head under a trusted merge-risk, ratification or critical-file
+hold. A confirmed conflict goes to Doctor before another Judge review or
+Champion re-evaluation. Doctor keeps `loom:pr` and `loom:blocked` through
+repair. The verified hand-back replaces `loom:pr` with
+`loom:review-requested` for the new head and keeps `loom:blocked` (#14714).
+This path never adds `loom:changes-requested`. Staleness alone still waits
+under #6852.
 
 ---
 

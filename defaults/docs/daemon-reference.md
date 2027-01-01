@@ -4872,6 +4872,18 @@ open `loom:review-requested` and `loom:merge-conflict` PRs.
 | `loom:blocked` / `loom:operator` / `loom:frozen` | Never touched. |
 | `loom:reviewing` / `loom:treating` | Left to the agent in flight. |
 
+**Approved PRs under a Champion hold (#18136).** The step dispatcher checks
+these separately on GitHub. It makes up to eight conditional single-PR reads
+per repository per tick, rotating through larger sets. When the trusted
+merge-risk, ratification or critical-file hold and the latest approval cover
+the live head, a confirmed conflict takes priority over a second Judge or
+Champion re-evaluation. A missing or inconclusive read leaves the usual
+decision in place. A conflict label alone cannot trigger this repair.
+
+Doctor keeps `loom:pr` and `loom:blocked` during repair. The verified hand-back
+replaces `loom:pr` with `loom:review-requested` and leaves the hold in force.
+A later conflict after re-approval needs a hold notice covering that new head.
+
 #### Orphaned stacked children (parent closed unmerged, #12760)
 
 `merge-pr.sh` reconciles stacked children when a parent **merges**. A parent

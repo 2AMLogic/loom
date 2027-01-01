@@ -775,17 +775,16 @@ rm -f "$S"
 echo
 
 # ---------------------------------------------------------------------
-echo "Test 3: held + CONFLICTING but NOT stale — surfaced, not routed"
-# Doctor's Priority 1 queue (loom:pr + CONFLICTING) deliberately excludes
-# loom:blocked (#5978) so autonomous work never force-pushes a held PR.
-# Conflict alone is therefore a report; conflict PLUS staleness is a route.
+echo "Test 3: Champion reports a held conflict without changing labels"
+# The dispatcher draws Doctor directly for a confirmed conflict under a
+# standing Champion hold (#13505, #18136). Champion only posts the notice.
 S=$(state_new)
 state_add "marker:champion:merge-risk-hold" "$S"
 state_add "label:loom:blocked" "$S"
 OUT=$(champion_pr_pass "$S" true "" false CONFLICTING 3 pass)
 assert_contains "$OUT" "COMMENT:champion:held-pr-conflict-notice" "the conflict is reported"
 assert_lacks "$OUT" "LABEL_ADD:loom:changes-requested" \
-    "a merely-conflicting held PR is NOT routed to Doctor (respects #5978)"
+    "Champion leaves the approval in place for Doctor to repair under the hold"
 assert_eq "loom:blocked,loom:pr" "$(state_labels "$S")" "labels are unchanged by a conflict report"
 rm -f "$S"
 echo

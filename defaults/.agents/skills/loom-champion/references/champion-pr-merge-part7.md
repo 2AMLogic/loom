@@ -11,8 +11,8 @@
 ## Held-PR Health Pass (#6720)
 
 **A merge-risk hold governs *merging*. It does not suspend *health reporting*.**
-`recency`'s stale route is the only path from `loom:pr` to Doctor (held: only if
-`HELD_CI_FAILING=true`, #6852), so a held PR whose mechanical state goes bad must still be reported.
+Doctor can repair a confirmed conflict while the hold stands (#13505).
+The separate recency route for stale held PRs still requires failing CI (#6852).
 
 ### When this pass runs
 
@@ -66,15 +66,10 @@ if [ "$MERGEABLE" = "CONFLICTING" ] && [ "${MERGE_BLOCKED_BY_HOLD:-false}" = tru
 
 This PR is on a merge-risk hold (see the \`champion:merge-risk-hold\` notice above) **and** \`main\` has since moved: \`mergeable\` now reads \`CONFLICTING\`.
 
-The hold is unchanged and still governs the merge — this notice reports *health*, not permission. It is posted so the conflict is visible without anyone enumerating \`mergeable\` by hand.
-
-**What happens next, without any human action:**
-- The hold keeps binding; Champion will not auto-merge a conflicted PR either way (the mergeable criterion).
-- The PR waits on the hold; it goes to Doctor (\`loom:changes-requested\`, hold kept) only if CI also fails (#6852).
-
-**What a human can do now**, if this should not keep waiting:
-- Rebase it yourself, or
-- Clear the hold (start a comment with \`clear the hold — <why>\`) and let the normal conflict/Doctor flow take over.
+**Doctor can repair this conflict while the merge stays blocked.** No manual
+label change or CI failure is needed. Doctor keeps \`loom:pr\` and
+\`loom:blocked\` during repair. After a verified push the new head goes to
+Judge for fresh review with \`loom:blocked\` still in force.
 
 ---
 *Automated by Champion role*"
@@ -84,15 +79,15 @@ The hold is unchanged and still governs the merge — this notice reports *healt
 fi
 ```
 
-**Why a notice and not an immediate route to Doctor.** Doctor's *Priority 1*
-queue is exactly "`loom:pr` + `CONFLICTING`", and it excludes every park —
-`loom:blocked` (the hold's label since #11861) included — so autonomous Finding
-Work never rebases and force-pushes a held PR. That exclusion stands: a
-held+conflicting PR is *surfaced* here, and only becomes Doctor's work through
-the recency route below (only if `HELD_CI_FAILING=true`, #6852), which lands it
-on `loom:changes-requested` (Doctor's *Priority 2* queue, which serves
-`loom:changes-requested` + `loom:blocked` with a standing trusted Champion hold
-marker, #11861). Conflict alone is a report; conflict plus staleness is a route.
+**Doctor repairs the conflict under the hold (#13505, #18136).** Champion
+posts the notice and leaves the labels alone. The daemon checks mergeability
+at the approved head under a trusted merge-risk, ratification or critical-file
+hold. A confirmed conflict goes to Doctor before another Judge review or
+Champion re-evaluation. Doctor keeps `loom:pr` and `loom:blocked` through
+repair. The verified hand-back replaces `loom:pr` with
+`loom:review-requested` for the new head and keeps `loom:blocked` (#14714).
+This path never adds `loom:changes-requested`. Staleness alone still waits
+under #6852.
 
 ### `ci-green` under a hold — report a broken build, and flag genuine feedback (#6852)
 
@@ -146,13 +141,10 @@ depends on `HELD_CI_FAILING` from `ci-green` above:
   the notice marker's per-episode key (#6860), and its behavior is byte-for-byte
   what #6720 shipped: route to Doctor, keep the hold.
 - **Hold-only** (`HELD_CI_FAILING=false`, or unset because `ci-green` never ran a fresh
-  read this pass): this PR's *only* blocker is the standing hold itself — no
-  failing check, no other red safety criterion. Routing it to Doctor buys
-  nothing: `main` will keep moving faster than the human merge decision
-  resolves, so the PR would simply go conflicting and stale again next round —
-  the "rebase treadmill" (#6848/#6852). Use the **"Hold-only Stale PR —
-  suspend the route"** block in "PR Rejection Workflow" below instead: it
-  reports the state once per episode and changes **no label at all**.
+  read this pass). Use the **"Hold-only Stale PR — suspend the route"** block
+  below. It reports the state once per episode and changes **no label at all**.
+  The separate conflict check still sends a confirmed conflict to Doctor
+  under the hold (#13505).
 
 Two invariants apply on **both** branches, both load-bearing:
 
