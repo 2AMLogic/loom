@@ -1451,6 +1451,13 @@ fn prepare_worker<'a>(
                 opencode_seat::exec_command(&daemon, root, &selection, &args.args, &|name| {
                     nonempty_env(name).is_some()
                 });
+            // The item scope of the host's `accounts.session.seatEnv`, which
+            // the seat's exec forwards by name. No host secret path: the
+            // session runs in the seat container.
+            crate::seat_env::apply_to_launch(&mut command, root, &runtime, &args.args, false)
+                .map_err(|error| {
+                    LaunchError::config(format!("seat environment refused: {error:#}"))
+                })?;
             let mut log = attach_log(&mut command, options.log.as_deref())
                 .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
             opencode_seat::write_launch_log(&mut log, &name, attempt.map(|span| span.context()))
@@ -1986,6 +1993,22 @@ fn prepare_worker<'a>(
         launch_account.as_deref(),
     );
     command.env("LOOM_RUNTIME", &runtime);
+    // The host's `accounts.session.seatEnv`: the item this launch works
+    // (`LOOM_REPO` / `LOOM_ISSUE`) and, for a session that runs on the host
+    // itself, its seat class's own secret file path. A copy re-executed in a
+    // container keeps what its seat was created with: a host path means
+    // nothing there. Nothing is set without the block.
+    // Replay keeps the repository its proof bound.
+    if replay_proof.is_none() {
+        crate::seat_env::apply_to_launch(
+            &mut command,
+            root,
+            &runtime,
+            &args.args,
+            nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_none(),
+        )
+        .map_err(|error| LaunchError::config(format!("seat environment refused: {error:#}")))?;
+    }
     // #10607: the same sink variables every tmux session gets (W5,
     // `agent_session::isolation`), so the worker's `gh` front books into this
     // host's sink whatever TMPDIR its runtime pins. An absent directory is

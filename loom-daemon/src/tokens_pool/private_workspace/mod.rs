@@ -33,6 +33,8 @@ mod recover_tests;
 mod repository;
 pub(crate) mod seat_reclaim;
 #[cfg(test)]
+mod seat_secret_tests;
+#[cfg(test)]
 mod tests;
 pub mod transport;
 #[cfg(test)]
@@ -182,6 +184,16 @@ pub struct Config {
     /// `validate_settings` until recreated or rolled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gh_gateway: Option<PathBuf>,
+    /// The Codex seat class's secret file the container was last created
+    /// with, from the host's `accounts.session.seatEnv`
+    /// ([`crate::seat_env`]): bound read-only at
+    /// [`crate::seat_env::IN_SEAT_PATH`], with its variable set to that path.
+    /// Recorded so a recreation installs the same bind and
+    /// `validate_settings` expects it. Absent in state written before it and
+    /// when nothing was configured at create time, so an existing container
+    /// keeps validating until it is recreated or rolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_secret: Option<crate::seat_env::SecretBind>,
     /// The configured `accounts.session.image` the container was last created
     /// from by an operator `start` (#14451). `None` for the stock image or an
     /// explicit `--image` of another image. Recorded so an unattended

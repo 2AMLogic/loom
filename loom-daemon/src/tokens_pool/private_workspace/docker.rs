@@ -209,6 +209,7 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
         + bundle::PROFILE_CONTROLS.len()
         + usize::from(config.gh_config.is_some())
         + usize::from(config.gh_gateway.is_some())
+        + usize::from(config.seat_secret.is_some())
         + config.extra_mounts.len()
         // One read-only bind per origin object mirror the container was
         // created with (#14680): each is verified below against its exact
@@ -243,6 +244,14 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
             GH_GATEWAY => config.gh_gateway.as_ref().is_some_and(|path| {
                 mount["Type"] == "bind"
                     && bind_source_matches(config, mount, path)
+                    && mount["RW"] == false
+            }),
+            // The seat class's secret file (`accounts.session.seatEnv`):
+            // exactly the recorded host file, read-only. Another class's
+            // file, or a writable bind, fails here.
+            crate::seat_env::IN_SEAT_PATH => config.seat_secret.as_ref().is_some_and(|bind| {
+                mount["Type"] == "bind"
+                    && bind_source_matches(config, mount, &bind.source)
                     && mount["RW"] == false
             }),
             // The hook registration, Codex's trust state and Loom's readiness
@@ -843,6 +852,18 @@ pub(super) fn session_env(repository: &str) -> Vec<String> {
 
 pub(crate) const REPLACES_LABEL: &str = "loom.roll-replaces";
 
+/// The `docker run` arguments of a seat's secret file: a read-only bind of
+/// the recorded host file at the fixed in-seat path, and its variable set to
+/// that path. Pure, and one source with `validate_settings`' expectation.
+pub(super) fn seat_secret_args(bind: &crate::seat_env::SecretBind) -> [String; 4] {
+    [
+        "--mount".into(),
+        bind.mount_spec(),
+        "--env".into(),
+        bind.env_assignment(),
+    ]
+}
+
 pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&str>) -> Result<()> {
     let volumes = command(&["volume", "ls", "--format", "{{.Name}}"])?;
     if retained.is_some() || volumes.lines().any(|name| name == config.volume) {
@@ -960,6 +981,24 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
             "--env".into(),
             format!("{}={GH_GATEWAY}", crate::forge_gateway::DIR_ENV),
         ]);
+    }
+    // The seat class's secret file, read-only at its fixed in-seat path, and
+    // the variable that names that path. Only the path enters the
+    // environment; the file is never opened here. Docker would create a
+    // missing bind source as a directory, so a source that is no longer a
+    // regular file refuses the creation.
+    if let Some(bind) = &config.seat_secret {
+        if !bind
+            .source
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
+            bail!(
+                "seat secret file {} is not a regular file; refusing to bind it",
+                bind.source.display()
+            );
+        }
+        args.extend(seat_secret_args(bind));
     }
     if let Some(id) = retained {
         args.extend(["--label".into(), format!("{REPLACES_LABEL}={id}")]);

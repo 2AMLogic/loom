@@ -11803,6 +11803,107 @@ See `loom-daemon/src/tokens_pool/session_image.rs`,
 `session_reconcile_skew.rs`; how to build a derived image is in
 `docker/session/README.md`.
 
+### Seat environment and per-class secret files (`accounts.session.seatEnv`)
+
+A host can give every agent session a small set of environment variables and
+each seat class (`codex`, `claude`, `opencode`) its own read-only secret file,
+for example the address of a service the sessions call and the key file each
+class presents to it. One block configures it:
+
+```json
+{
+  "accounts": {
+    "session": {
+      "seatEnv": {
+        "passthrough": ["EXAMPLE_SERVICE_URL"],
+        "secretFile": {
+          "variable": "EXAMPLE_SERVICE_KEY_FILE",
+          "classes": {
+            "codex": "/home/loom/.local/share/loom/seat-secrets/codex.key",
+            "claude": "/home/loom/.local/share/loom/seat-secrets/claude.key",
+            "opencode": "/home/loom/.local/share/loom/seat-secrets/opencode.key"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+**The block is read from the machine-level defaults file only**
+(`~/.local/share/loom/config/defaults.json`, or `LOOM_CONFIG_DEFAULTS_FILE`).
+A repository's own configuration tiers are ignored for this key, so a
+repository cannot choose which host file a session is pointed at or which host
+variables reach it. Without the block, a session's environment and a seat's
+mounts are exactly what they were before the setting existed.
+
+| Key | Value |
+|---|---|
+| `passthrough` | Names of variables in the launcher's own environment (the daemon's, or the shell an attended sweep runs from). Loom stores no values for them. |
+| `secretFile.variable` | The variable a session reads to find its class's file. |
+| `secretFile.classes` | One absolute host path per seat class. A class may be left out; it then gets no file. |
+
+What each kind of session receives:
+
+| Session | `passthrough` names | `secretFile.variable` |
+|---|---|---|
+| Host-native (Claude, OpenCode, Codex run on the host) | Inherited from the launcher, as always | Set to the host path of the session's own class file |
+| Private-clone Codex seat (a container) | Forwarded by name on the job's `docker exec`, so a value is never on a command line | Set when the container is created, to the fixed in-seat path `/run/loom-seat/secret`, where the `codex` file is bound read-only |
+| Host-mounted Codex, Claude or OpenCode seat container | Forwarded by name on the exec | Not set. These containers do not bind the file yet |
+| Ephemeral native containment (`runtimes.containment.native`) and contained Claude | Not forwarded | Not set |
+
+**A class receives only its own file.** A session whose class has no file, or
+whose runtime is not one of the three classes, has the variable removed from
+its environment, so a value inherited from the launcher never names another
+class's file. On a host the files sit in one directory owned by one user, so
+this keeps a session from being *pointed at* another class's file; it is not a
+file-permission boundary between host-native sessions. A Codex seat container
+has only its own file mounted. The seat runs as uid 1000, so on Linux the file
+must be owned by that uid, as the seat's profile directory already is.
+
+**`LOOM_REPO` and `LOOM_ISSUE`.** While the block is present (an empty `{}` is
+enough), a session that works one issue or pull request also gets
+`LOOM_REPO` (`owner/name` of the checkout's `origin`, or an inherited
+`LOOM_REPO`) and `LOOM_ISSUE` (the issue or pull request number). The number
+comes from, in order: the launch's own role prompt when it names exactly one
+number (`/loom:builder 42`, `/loom:champion --pr 7`), the daemon's step id,
+the sweep's claim marker, then an inherited `LOOM_ISSUE`. The prompt comes
+first so that a worker launched by another session (a sweep on an issue
+running a Judge on its pull request) names its own item. A launch that names
+no single item, such as a pull request set, gets neither variable.
+
+**Refusals.** A secret file is accepted only when all of these hold:
+
+* the path is absolute and has no `..`;
+* it is a regular file, not a symlink or a directory, and it exists;
+* it resolves inside the seat secrets directory,
+  `~/.local/share/loom/seat-secrets` (`LOOM_SEAT_SECRETS_DIR` overrides it);
+* it is not under `~/.aws`, as written or once symlinks are resolved;
+* no group or other user can access it (mode `0600` or `0400`).
+
+`passthrough` names and `secretFile.variable` must match `[A-Z_][A-Z0-9_]*`
+and cannot be a name Loom, a harness, Git, `gh`, Cargo or the container engine
+owns, nor a cloud or model-provider credential variable (`AWS_*`,
+`ANTHROPIC_*`, `OPENAI_*`, `GH_*`, `LOOM_*`, `PATH`, `HOME` and the like).
+`passthrough` cannot list `secretFile.variable`. An unknown key or class name
+is an error.
+
+A malformed block or a refused file **refuses the launch** of a host-native
+session of that class, and refuses the creation of a private-clone Codex seat,
+with a message that names the path. Other classes still launch. Loom never
+opens a secret file: only its path enters an environment, and no message or
+log line contains its content.
+
+**When a change takes effect.** A host-native session reads the block at each
+launch. A private-clone seat records the file it was created with in
+`workspace.json` (`seat_secret`) and keeps it until the container is recreated:
+after `accounts session stop` and a new `start`, or at the next image roll. A
+roll that finds the new file refused keeps the old bind and logs a warning.
+An operator `start` over a running container logs a warning when the
+configured file differs from the bound one. Docker binds the file itself, so
+replace a key by writing the existing file in place; a file swapped in by
+rename is not seen by a running container.
+
 ### Codex session-container reconciler (#10453)
 
 The daemon restarts dead Codex session containers itself

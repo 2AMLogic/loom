@@ -2296,6 +2296,7 @@ mod tests {
                 profile: profile.clone(),
                 gh_config: None,
                 gh_gateway: None,
+                seat_secret: None,
                 session_image: None,
                 extra_mounts: Vec::new(),
                 mirror_binds: Vec::new(),

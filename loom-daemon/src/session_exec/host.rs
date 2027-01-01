@@ -473,6 +473,9 @@ pub(super) fn seat_context_env() -> Vec<String> {
             env.push(name.to_owned());
         }
     }
+    // The host's `accounts.session.seatEnv`: its passthrough names and the
+    // item scope, by name like everything above.
+    crate::seat_env::extend_exec_env(&mut env);
     env
 }
 

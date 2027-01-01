@@ -41,6 +41,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         if let Some((root, config)) = session_for_container(&roots, &args.container) {
             authorize_unleased(&mut args, &root, &config, &forge_auth::ExecAuth::resolve);
         }
+        crate::seat_env::extend_exec_env(&mut args.env);
         run_with_admission(args, admission)
     };
     let (Some(root), Some(name)) = (root, name) else {
@@ -120,6 +121,10 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         eprintln!("private session: {life}");
     }
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
+    // The host's `accounts.session.seatEnv` passthrough names and item scope,
+    // bare: `docker` copies each value from this process. The secret file's
+    // variable is not among them; the seat was created with it.
+    crate::seat_env::extend_exec_env(&mut args.env);
     // #18035: the step-end settings, resolved where the config tiers are.
     args.env
         .extend(crate::session_exec::seat_target::host_env(&root));
@@ -444,6 +449,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -519,6 +525,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -862,6 +869,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -908,6 +916,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -1055,6 +1064,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

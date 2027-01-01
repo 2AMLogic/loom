@@ -649,6 +649,7 @@ fn start_batch(
             profile,
             gh_config,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -752,6 +753,10 @@ fn start_batch(
         };
         config.extra_mounts = configured.extra_mounts;
         config.gh_gateway = resolve_gh_gateway(workspace);
+        // The Codex seat class's secret file, from the host tier alone. A
+        // refused source refuses the creation: a seat made without it would
+        // run every job without the file the host configured, silently.
+        config.seat_secret = resolve_seat_secret()?;
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -973,6 +978,21 @@ fn daemon_owned_gh_config(workspace: &Path, primary_root: Option<&Path>, path: &
             path.strip_prefix(&owners)
                 .is_ok_and(|rest| rest.components().count() == 1)
         })
+}
+
+/// The Codex seat class's secret file a newly created or rolled private
+/// session binds read-only at [`crate::seat_env::IN_SEAT_PATH`], from the
+/// host's `accounts.session.seatEnv`. `None` without the setting or when the
+/// class has no file.
+fn resolve_seat_secret() -> Result<Option<crate::seat_env::SecretBind>> {
+    let Some(configured) = crate::seat_env::read_host()? else {
+        return Ok(None);
+    };
+    configured.container_bind(
+        crate::seat_env::SeatClass::Codex,
+        crate::seat_env::secrets_dir().as_deref(),
+        dirs::home_dir().as_deref(),
+    )
 }
 
 /// The host's published gateway read-profile directory
@@ -1453,6 +1473,16 @@ fn roll_under_lease(
     held()?;
     let mut target_config = config.clone();
     target_config.gh_gateway = resolve_gh_gateway(workspace);
+    // A roll is a recreation, so it takes the host's current seat secret
+    // file. One that is refused now never stops the roll: the seat keeps the
+    // bind it had, and the refusal is logged.
+    match resolve_seat_secret() {
+        Ok(bind) => target_config.seat_secret = bind,
+        Err(error) => log::warn!(
+            "private session {}: seat secret file not updated on this roll: {error:#}",
+            config.account
+        ),
+    }
     if onto_pin {
         // From here the seat runs the pin: a later recovery recreates it
         // from the same image.
@@ -1487,6 +1517,8 @@ fn check_extra_mounts(workspace: &Path, config: &Config) -> Result<()> {
         PathBuf::from(PROFILE),
         PathBuf::from(GH_CONFIG),
         PathBuf::from(GH_GATEWAY),
+        // The seat class's secret file: an extra mount must never shadow it.
+        PathBuf::from(crate::seat_env::IN_SEAT_PATH),
         // The origin mirror bind namespace (#14680): an operator extra mount
         // must never squat on a mirror's `MIRRORS/<slug>/objects` path.
         PathBuf::from(MIRRORS),
@@ -1511,6 +1543,16 @@ fn warn_if_config_drifted(workspace: &Path, config: &Config) {
         log::warn!(
             "private session {}: accounts.session image/extraMounts differ from the running \
              container's; they apply after `accounts session stop` and a new `start`",
+            config.account
+        );
+    }
+    // Same for the seat class's secret file: a container keeps the bind it
+    // was created with.
+    if resolve_seat_secret().is_ok_and(|bind| bind != config.seat_secret) {
+        log::warn!(
+            "private session {}: accounts.session.seatEnv secret file differs from the running \
+             container's; it applies after `accounts session stop` and a new `start`, or at the \
+             next image roll",
             config.account
         );
     }
