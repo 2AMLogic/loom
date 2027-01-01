@@ -327,7 +327,11 @@ post-merge-cleanup open -
 release-hold open -
 pre-merge-guards open -
 review-signal-guards open -
-merge-precondition open -"
+merge-precondition open -
+tree-preflight open -"
+# tree-preflight (#8191) is open. Binaries lacking it take the retained
+# tree-checks and partial-conflict paths, with their original floors.
+# Once dispatched the gate cannot be replayed after a possible comment.
 # review-signal-guards (#8191 slice) is `open` although the guards it runs
 # (loom-pr-guard, verdict-contradiction) are `closed`: a binary lacking the
 # verb is never dispatched — merge-pr.sh probes `merge-pr --help` and runs the

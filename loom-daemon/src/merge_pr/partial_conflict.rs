@@ -25,10 +25,9 @@
 //! three-way source attribution for the warning — all inside a loop that a
 //! `|| true` caller ran with `errexit` off.
 //!
-//! [`plan`] makes the whole per-issue ladder one function. The forge reads —
-//! the commit messages, `forge_pr_close_targets`, and each issue's fresh
-//! `gh api` body — stay in the shell, which hands them over in one NUL-framed
-//! [`Frame`] on stdin.
+//! [`super::tree_preflight`] gathers the commit messages, sidebar close
+//! targets and fresh issue reads into a [`Frame`] and calls [`plan`] directly.
+//! The compatibility path passes the same frame on stdin with NUL separators.
 //!
 //! # Fidelity
 //!
