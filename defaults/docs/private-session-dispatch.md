@@ -394,11 +394,11 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   head branch, head repository and base repository are the checkout's
   branch and the clone's verified repository), and Git must prove in the
   clone that the head's history reaches the checked-out commit
-  (`merge-base --is-ancestor`, replace refs and grafts ignored, nothing
-  fetched). A commit the merged head does not reach stays as
+  (`merge-base --is-ancestor`, replace refs and grafts ignored, no lazy
+  fetch; a head the clone lacks is fetched by the second look below). A commit the merged head does not reach stays as
   `commit not in the merged PR's history`, published elsewhere or not; a
-  head the clone does not hold (a partial clone is not allowed to fetch it
-  to answer), one that is missing or not an object ID, or a history Git
+  head the clone does not hold and could not fetch, one that is not a commit
+  or not an object ID, or a history Git
   cannot walk — including a shallow clone that does not show the commit —
   stays as `PR status unknown (…)` naming which, and the
   pass goes on to the next checkout. An open PR on the branch still wins
@@ -541,6 +541,22 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   Git repository (<path>)`; a directory the search cannot read keeps it as
   `nested Git repository check incomplete (<path>: <error>)`. The path is
   relative to the clone.
+- **The seat pass's second look** (#18062): a checkout that only a fetch
+  could clear (a merged PR head the clone lacks, or saved work in `ORIG_HEAD`,
+  a root ref or a reflog that nothing local proves published) is inspected
+  again after every removal that needs no fetch. Every gate runs again. The
+  fetch reads objects from the clone's verified origin and writes no ref. A
+  failed fetch keeps the checkout and the pass goes on. A commit in no
+  advertised ref and no merged PR history still stays (#17513).
+- **What a walk keeps is sized** (#18062): after the removals, each kept
+  checkout is measured (a kept checkout inside another is counted once), and
+  the host logs `holds, by keep reason:` per seat and for the whole walk. A
+  checkout that could not be measured is `unsized`, never zero, as is every
+  checkout reported by an older session image. Checkouts a spent budget left
+  unevaluated are not listed. Sizing takes at most 90s a seat. Neither
+  fetching nor sizing starts more than 420s into the pass or after an
+  admission's budget is spent, so the report reaches the host inside the
+  exec's 600s limit.
 - **Idle Cargo output** (#17678). The same pass frees `.fingerprint`, `build`,
   `deps` and `incremental` under `target/debug` and `target/release` of a
   checkout it keeps, a clone's own or a linked worktree. Everything else in
