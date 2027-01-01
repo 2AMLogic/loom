@@ -1,5 +1,5 @@
 //! `loom-daemon merge-pr kept-set` (#17672): the protected-file gate
-//! for a caller about to merge. `merge-pr.sh` does not call it yet (#17672).
+//! `merge-pr.sh` asks before every merge.
 //!
 //! | outcome | first stdout line | exit |
 //! |---|---|---|
@@ -54,8 +54,8 @@ pub(crate) struct KeptSetArgs {
     /// Write nothing.
     #[arg(long)]
     dry_run: bool,
-    /// The caller let the gate's own `loom:blocked` past its guards: merge
-    /// only if that hold is still the only one.
+    /// Admit a blocked PR only if the gate owns its only hold. Direct merges
+    /// always request this check, including when the PR started unblocked.
     #[arg(long)]
     own_hold_admitted: bool,
     /// An operator release of this head was just posted: wait for it to be

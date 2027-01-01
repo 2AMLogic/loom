@@ -322,7 +322,8 @@ pr_state=$(gh pr view "$pr_number" --json state,mergedAt --jq '.state')
 - If issue was blocked for non-dependency reasons → Check comments for context
 - **PR-side (#10937)**: a standing Champion hold (`loom-daemon champion-hold
   classify` → `state=champion-hold`) is a human evidence gate: never unblock it
-  because a recorded `Blocked by` closed
+  because a recorded `Blocked by` closed. This includes `detail=kept-set`: only the
+  protected-file gate or an operator release can end that hold.
 - **PR-side (#8925)**: `pr_has_superseding_block` true → keep blocked, even if
   every declared blocker closed; a `loom:blocked` that is a policy hold, not a
   dependency wait (an operator/quarantine call) → leave it, do not write a

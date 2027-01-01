@@ -187,8 +187,11 @@ for _role in builder judge curator doctor champion guide auditor architect hermi
     esac
     # Champion alone has a higher ceiling (#17869): its contract states the
     # merge-risk and recency merge gates, the steps stay in the long file.
+    # #17672 adds the protected-file hold and queue outcomes (3965 B expanded).
+    # This per-role ceiling and the directory total in .github/prompt-budgets.json
+    # are separate bounds: growing a contract has to satisfy both.
     _max=3500
-    [[ "$_role" == champion ]] && _max=3800
+    [[ "$_role" == champion ]] && _max=4000
     if (( ${#_exp} > 400 && ${#_exp} < _max )); then
         PASS=$((PASS + 1))
         printf '  PASS: minimal %s size within <%d B budget (%d B)\n' "$_role" "$_max" "${#_exp}"

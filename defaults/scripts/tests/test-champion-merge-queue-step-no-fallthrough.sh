@@ -180,6 +180,20 @@ run_case "$BROKER" '' 3
 check "broker_unavailable -> no direct merge, typed marker (no stall, no PR notice), outcome rc=7" \
   eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE pr=42: LOOM-MERGE-QUEUE-REFUSED pr=42 reason=broker_unavailable" && has "(rc=3)" && hasnt STALL && [[ $(ncomments) -eq 0 ]] && has "CHAMPION-MERGE-OUTCOME pr=42 rc=7"'
 
+echo "--- #17672: the protected-file gate's refusal ---"
+reset_comments
+run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42 reason=kept_set\nmerge-queue: handoff of PR #42 refused: [KEPT_SET] Merge held. Nothing fell back to a direct merge.\n' '' 1
+check "kept_set -> no direct merge, a hold (no stall, no second PR notice), outcome rc=10" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HOLD-SKIP pr=42: LOOM-MERGE-QUEUE-REFUSED pr=42 reason=kept_set" && hasnt STALL && [[ $(ncomments) -eq 0 ]] && has "CHAMPION-MERGE-OUTCOME pr=42 rc=10"'
+
+run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42 reason=head_moved\nhead changed\n' '' 3
+check "moved queue head -> re-evaluate the head, no hold or stall" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt HOLD-SKIP && hasnt STALL && has "CHAMPION-MERGE-OUTCOME pr=42 rc=8" && [[ $(ncomments) -eq 0 ]]'
+
+run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42 reason=kept_set_unavailable\nHTTP 502\n' '' 3
+check "unavailable file evidence -> retry silently, with no stall notice" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt HOLD-SKIP && hasnt STALL && has "CHAMPION-MERGE-OUTCOME pr=42 rc=5" && [[ $(ncomments) -eq 0 ]]'
+
 reset_comments
 run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42\nmerge-queue: handoff of PR #42 refused: [AUTHZ_REFUSED] denied. Nothing fell back to a direct merge.\n' '' 3
 check "an untyped REFUSED -> still a stall, with one notice" \
