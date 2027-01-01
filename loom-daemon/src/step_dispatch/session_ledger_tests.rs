@@ -38,7 +38,7 @@ fn ledger(records: Vec<SessionRecord>) -> Ledger {
 }
 
 fn run(l: &Ledger, role: StepRole, now: i64, cfg: &Config, reachable: bool) -> Decision {
-    decide(l, 7, role, at(now), HOST, cfg, &|_| reachable)
+    decide(l, 7, role, at(now), HOST, cfg, &|r| reachable.then_some(r.context_size))
 }
 
 fn reason(d: &Decision) -> Option<FreshReason> {
@@ -229,7 +229,7 @@ fn a_seat_stored_claude_record_resumes_and_an_unreachable_pin_runs_fresh() {
     // The launch pins the seat (#14981), so a reachable seat store resumes...
     assert_eq!(reason(&run(&seats, StepRole::Judge, 5, &cfg, true)), None);
     // ...and one that cannot be reached (store gone, or the pinned account
-    // unusable, which `decide_for` folds into `store_reachable`) is Fresh.
+    // unusable, which `decide_for` folds into `live_size`) is Fresh.
     assert_eq!(
         reason(&run(&seats, StepRole::Judge, 5, &cfg, false)),
         Some(FreshReason::StoreUnreachable)
@@ -452,6 +452,62 @@ fn builder_step_links_its_session_to_opened_pr_for_doctor_but_never_judge() {
 
     // Judge on PR #25 never inherits the author's context.
     assert_eq!(reason(&decide_for(&ws, 25, StepRole::Judge)), Some(FreshReason::NoRecord));
+
+    // The issue alias must see growth in the same Claude transcript.
+    std::fs::File::options()
+        .write(true)
+        .open(proj.join(format!("{SID}.jsonl")))
+        .unwrap()
+        .set_len(DEFAULT_CONTEXT_CAP + 1)
+        .unwrap();
+    assert_eq!(
+        reason(&decide_for(&ws, 10, StepRole::Builder)),
+        Some(FreshReason::OverContextCap)
+    );
+}
+
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_config_env)]
+fn builder_retry_checks_the_live_rollout_after_doctor_continues_the_session() {
+    use crate::roll_pause::resume::CapturedHandle;
+    let _env = crate::env_test_support::EnvGuard::set(ENABLED_ENV, "1");
+    let ws = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(home.path().join("auth.json"), "{}").unwrap();
+    let rollout = sessions.join(format!("rollout-test-{SID}.jsonl"));
+    std::fs::write(&rollout, "{}").unwrap();
+    let handle = CapturedHandle {
+        runtime: "codex".into(),
+        session_id: SID.into(),
+        session_store: Some(home.path().display().to_string()),
+        account: None,
+        container: None,
+        sandbox: Some("workspace-write".into()),
+        cwd: None,
+        captured_at: Utc::now().to_rfc3339(),
+    };
+    let root = ws.path();
+    record_codex_ended(root, 10, StepRole::Builder, &handle, Some(25), Utc::now());
+    assert!(matches!(decide_for(root, 25, StepRole::Doctor), Decision::Resume(_)));
+    let file = std::fs::File::options().write(true).open(&rollout).unwrap();
+    file.set_len(DEFAULT_CONTEXT_CAP).unwrap();
+    assert!(matches!(decide_for(root, 10, StepRole::Builder), Decision::Resume(_)));
+    file.set_len(DEFAULT_CONTEXT_CAP + 1).unwrap();
+    record_codex_ended(root, 25, StepRole::Doctor, &handle, None, Utc::now());
+    for (item, role) in [(25, StepRole::Doctor), (10, StepRole::Builder)] {
+        let decision = decide_for(root, item, role);
+        assert_eq!(reason(&decision), Some(FreshReason::OverContextCap), "{role}");
+        assert!(matches!(
+            decision,
+            Decision::Fresh {
+                handoff: Some(_),
+                ..
+            }
+        ));
+    }
 }
 
 #[test]
@@ -544,31 +600,26 @@ fn codex_handle_settles_into_ledger_measures_rollout_and_checks_seat_health() {
     assert_eq!(resumed.container.as_deref(), Some("loom-codex-session-seat01"));
     assert_eq!(resumed.sandbox.as_deref(), Some("danger-full-access"));
 
-    // A container-only store need not expose sessions/ on the host. A host
-    // launch must still find the rollout at dispatch, even if it was measured
-    // successfully when the step ended.
+    // Session containers mount the profile from this host. Losing either
+    // the entire tree or just the rollout must prevent a resume.
     let sessions = seat_dir.join("sessions");
     let moved = seat_dir.join("moved");
-    std::fs::rename(&sessions, &moved).unwrap();
-    assert!(matches!(decide_for(&ws, 26, StepRole::Doctor), Decision::Resume(_)));
     let mut host = saved.clone();
     for record in &mut host.records {
         record.container = None;
     }
-    save(&ws, &host).unwrap();
-    let assert_unreachable = || {
-        let d = decide_for(&ws, 26, StepRole::Doctor);
-        assert_eq!(reason(&d), Some(FreshReason::StoreUnreachable));
-        assert!(matches!(d, Decision::Fresh { handoff: Some(h), .. } if h.contains("#26")));
-    };
-    assert_unreachable();
-    std::fs::rename(&moved, &sessions).unwrap();
-    assert!(matches!(decide_for(&ws, 26, StepRole::Doctor), Decision::Resume(_)));
     let rollout = rollout_dir.join(format!("rollout-2026-12-31T10-00-00-{CODEX_SID}.jsonl"));
-    std::fs::rename(&rollout, &moved).unwrap();
-    assert_unreachable();
-    std::fs::rename(&moved, &rollout).unwrap();
-    save(&ws, &saved).unwrap();
+    for ledger in [&host, &saved] {
+        save(&ws, ledger).unwrap();
+        for missing in [&sessions, &rollout] {
+            std::fs::rename(missing, &moved).unwrap();
+            let d = decide_for(&ws, 26, StepRole::Doctor);
+            assert_eq!(reason(&d), Some(FreshReason::StoreUnreachable));
+            assert!(matches!(d, Decision::Fresh { handoff: Some(h), .. } if h.contains("#26")));
+            std::fs::rename(&moved, missing).unwrap();
+            assert!(matches!(decide_for(&ws, 26, StepRole::Doctor), Decision::Resume(_)));
+        }
+    }
 
     // Session container down -> fail-safe Fresh(StoreUnreachable) with handoff.
     {

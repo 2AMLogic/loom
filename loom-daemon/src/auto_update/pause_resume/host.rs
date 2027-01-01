@@ -192,7 +192,6 @@ pub(crate) fn session_checks(
         &launch.runtime,
         &launch.session_id,
         launch.session_store.as_deref(),
-        launch.container.as_deref(),
     )
     .map_err(|why| RollResumeRefusal::new(REASON_STORE, why))?;
     if let Some(container) = &launch.container {

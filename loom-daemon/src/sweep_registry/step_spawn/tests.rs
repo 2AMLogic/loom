@@ -5678,6 +5678,70 @@ fn a_fallback_relaunchs_given_up_runtimes_join_the_launch_exclusions() {
 #[test]
 #[serial]
 #[serial_test::serial(loom_config_env)]
+fn saved_codex_step_cannot_override_a_new_sandbox_policy() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+    let _env = EnvGuard::set(session_ledger::ENABLED_ENV, "1")
+        .and_set("LOOM_CODEX_SANDBOX", None)
+        .and_set("LOOM_CODEX_SESSION_EXEC", None)
+        .and_set("LOOM_CODEX_CONTAINER_SANDBOX", None);
+    let ws = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    let id = uuid::Uuid::new_v4().to_string();
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(home.path().join("auth.json"), "{}").unwrap();
+    std::fs::write(sessions.join(format!("rollout-test-{id}.jsonl")), "{}").unwrap();
+    let request = StepSpawnRequest::new(9250, StepRole::Judge);
+    let mut record = SessionRecord {
+        item: request.item,
+        role: request.role,
+        host: crate::host_identity::lease_host_identity(),
+        runtime: "codex".into(),
+        session_id: id,
+        account: None,
+        session_store: Some(home.path().display().to_string()),
+        container: None,
+        sandbox: Some("workspace-write".into()),
+        ended_at: Utc::now(),
+        context_size: 2,
+    };
+    let save = |r: &SessionRecord| {
+        session_ledger::save(
+            ws.path(),
+            &Ledger {
+                records: vec![r.clone()],
+            },
+        )
+        .unwrap();
+    };
+    let resume = || SweepRegistry::step_session_resume_for(ws.path(), &request, Some("codex"));
+    save(&record);
+    assert!(resume().is_some(), "the daemon requests workspace-write by default");
+    {
+        let _restart = EnvGuard::set("LOOM_CODEX_SANDBOX", "read-only");
+        assert!(resume().is_none(), "a saved mode cannot undo read-only");
+        record.sandbox = None;
+        save(&record);
+        assert!(resume().is_none(), "a missing mode cannot clear read-only");
+        record.sandbox = Some("read-only".into());
+        save(&record);
+        assert!(resume().is_some());
+    }
+    record.sandbox = Some("danger-full-access".into());
+    save(&record);
+    assert!(resume().is_none(), "an expired host override cannot survive a restart");
+    record.container = Some("loom-codex-session-test".into());
+    std::fs::write(home.path().join(".session-managed.json"), "{}").unwrap();
+    save(&record);
+    assert_eq!(resume().unwrap().requested_sandbox(), None, "only posture can grant access");
+    let _sandbox = EnvGuard::set("LOOM_CODEX_CONTAINER_SANDBOX", "codex");
+    assert!(resume().is_none(), "the container now keeps the Codex sandbox");
+}
+
+#[test]
+#[serial]
+#[serial_test::serial(loom_config_env)]
 fn codex_step_session_resume_threads_container_and_sandbox_and_rejects_runtime_mismatch() {
     use crate::env_test_support::EnvGuard;
     use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
@@ -5717,6 +5781,9 @@ fn codex_step_session_resume_threads_container_and_sandbox_and_rejects_runtime_m
     let _profile_root = ProfileRootEnv::set(&profiles);
     let _env = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults_file)
         .and_set("LOOM_PROMPT_PROFILE", Some("minimal".as_ref()))
+        .and_set("LOOM_CODEX_SANDBOX", None)
+        .and_set("LOOM_CODEX_SESSION_EXEC", Some("1".as_ref()))
+        .and_set("LOOM_CODEX_CONTAINER_SANDBOX", Some("codex".as_ref()))
         .and_set(session_ledger::ENABLED_ENV, None);
 
     session_ledger::save(
@@ -5782,7 +5849,10 @@ fn codex_step_session_resume_threads_container_and_sandbox_and_rejects_runtime_m
     assert_eq!(env_val("LOOM_CODEX_HOME").as_deref(), Some(seat_dir.to_str().unwrap()));
     assert_eq!(env_val("LOOM_ACCOUNT_NAME").as_deref(), Some("seat01"));
     assert_eq!(env_val("LOOM_CODEX_SESSION_EXEC").as_deref(), Some("1"));
-    assert_eq!(env_val("LOOM_CODEX_SANDBOX").as_deref(), Some("workspace-write"));
+    assert!(
+        !cmd.get_envs().any(|(key, _)| key == "LOOM_CODEX_SANDBOX"),
+        "a new step must inherit the current sandbox unchanged"
+    );
     let prompt = crate::roll_pause::resume::codex_resume_prompt(
         CODEX_SID,
         env_val("LOOM_RESUME_PROMPT").as_deref(),

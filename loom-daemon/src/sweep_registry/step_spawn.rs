@@ -460,6 +460,11 @@ pub(crate) struct StepLaunch {
 }
 
 impl StepLaunch {
+    /// The saved session that survived runtime and seat admission.
+    pub(crate) fn resume(&self) -> Option<&super::resume_handle::RollResumeLaunch> {
+        self.command.resume.as_ref()
+    }
+
     /// The runtime the launch admitted (`LOOM_RUNTIME` of the child), if any.
     pub(crate) fn runtime(&self) -> Option<&str> {
         self.admission.admitted.as_ref().map(|a| a.runtime.as_str())
@@ -672,6 +677,45 @@ pub(crate) fn step_prompt(
     )
 }
 
+/// Match the sandbox a fresh daemon step would get from spawn-codex.sh.
+/// The daemon passes --dangerously-skip-permissions (workspace-write).
+/// A container boundary still needs the adapter's live posture check.
+fn codex_step_sandbox_matches(
+    record: &crate::step_dispatch::session_ledger::SessionRecord,
+) -> bool {
+    let setting = |key: &str, default: &str| {
+        std::env::var_os(key)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default.into())
+    };
+    let requested = setting("LOOM_CODEX_SANDBOX", "workspace-write");
+    let Some(mode @ ("read-only" | "workspace-write" | "danger-full-access")) = requested.to_str()
+    else {
+        return false;
+    };
+    let container = match setting("LOOM_CODEX_SESSION_EXEC", "auto").to_str() {
+        Some("0") => false,
+        Some("1") => true,
+        Some("auto") => record.session_store.as_deref().is_some_and(|home| {
+            crate::tokens_pool::session_lifecycle::is_session_managed(Path::new(home))
+        }),
+        _ => return false,
+    };
+    if container != record.container.is_some() {
+        return false;
+    }
+    let effective = if container {
+        match setting("LOOM_CODEX_CONTAINER_SANDBOX", "off").to_str() {
+            Some("off") => "danger-full-access",
+            Some("codex") => mode,
+            _ => return false,
+        }
+    } else {
+        mode
+    };
+    record.sandbox.as_deref() == Some(effective)
+}
+
 /// The adapter takes a resume prompt verbatim. When changing roles the
 /// previous session has never received the new role's instructions, and a
 /// minimal launch may have the role's slash command disabled.
@@ -866,7 +910,7 @@ impl SweepRegistry {
         let sweep_id = sweep_id.to_string();
         self.apply_dispatch_stagger();
         let log_path = self.compute_step_log_path(item, role);
-        let resume = launch.command.resume.as_ref();
+        let resume = launch.resume();
         let mut request = request.clone();
         request.resumed = resume.is_some();
         let request = &request;
@@ -935,6 +979,13 @@ impl SweepRegistry {
         let (item, role) = (request.item, request.role);
         match ledger::decide_for(root, item, role) {
             Decision::Resume(record) if admitted_runtime.is_none_or(|rt| record.runtime == rt) => {
+                if record.runtime == "codex" && !codex_step_sandbox_matches(&record) {
+                    log::info!(
+                        "sweep_registry: {role} step on #{item} runs fresh (sandbox_changed): {}",
+                        ledger::handoff(&record, role)
+                    );
+                    return None;
+                }
                 let Some(prompt) = step_resume_prompt(root, &record, role) else {
                     log::info!(
                         "sweep_registry: {role} step on #{item} runs fresh (role instructions unavailable): {}",
@@ -953,6 +1004,7 @@ impl SweepRegistry {
                     account: record.account.clone(),
                     container: record.container.clone(),
                     sandbox: record.sandbox.clone(),
+                    inherit_codex_sandbox: true,
                     lease_sweep_id: None,
                 })
             }

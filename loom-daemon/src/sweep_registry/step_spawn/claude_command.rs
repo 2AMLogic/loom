@@ -42,12 +42,12 @@ impl ContainmentPreparer for StepPreparer<'_> {
                 SweepRegistry::step_session_resume_for(root, self.request, Some("codex"))
             {
                 if let Some(store) = resume.session_store.as_deref() {
-                    match self.seats.contain_pinned(
+                    match self.seats.contain_with_pin(
                         role,
                         explicit,
                         model,
                         rejection.clone(),
-                        Path::new(store),
+                        Some(Path::new(store)),
                     ) {
                         Ok(admitted) => {
                             self.command.resume = Some(resume);
@@ -661,6 +661,7 @@ mod tests {
                         account: account.map(Into::into),
                         container: None,
                         sandbox: None,
+                        inherit_codex_sandbox: true,
                         lease_sweep_id: None,
                     }),
                     ..Default::default()

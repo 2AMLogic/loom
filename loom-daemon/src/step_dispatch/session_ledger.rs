@@ -122,7 +122,7 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
     pub ended_at: DateTime<Utc>,
-    /// Bytes of the session transcript when the step ended.
+    /// Transcript bytes at step end, refreshed when resuming.
     pub context_size: u64,
 }
 
@@ -211,9 +211,8 @@ pub enum Decision {
     },
 }
 
-/// Decide how a step of `role` on `item` launches. `store_reachable` answers
-/// whether a record's session store can be read (`session_store_reachable`);
-/// it is only called for a record that passed every other check. Pure.
+/// Decide how a step of `role` on `item` launches. `live_size` returns the
+/// transcript length for a reachable session, after the cheap ledger checks.
 #[must_use]
 pub fn decide(
     ledger: &Ledger,
@@ -222,7 +221,7 @@ pub fn decide(
     now: DateTime<Utc>,
     local_host: &str,
     cfg: &Config,
-    store_reachable: &dyn Fn(&SessionRecord) -> bool,
+    live_size: &dyn Fn(&SessionRecord) -> Option<u64>,
 ) -> Decision {
     let fresh = |reason, held: Option<&SessionRecord>| Decision::Fresh {
         reason,
@@ -246,13 +245,21 @@ pub fn decide(
     }
     // A transcript written inside a persistent seat resumes only in that seat
     // (#14371). The launch pins the record's account and store (#14981), so a
-    // seat-stored record resumes like any other; `store_reachable` is also
+    // seat-stored record resumes like any other; `live_size` is also
     // where a pin that cannot be honoured (account gone, bad-marked,
     // exhausted) resolves Fresh with a handoff, instead of a failed launch.
-    if !store_reachable(record) {
+    let Some(size) = live_size(record) else {
         return fresh(FreshReason::StoreUnreachable, Some(record));
+    };
+    // A Doctor on the PR can extend the Builder's transcript without
+    // rewriting its issue record. Check every alias against the live file.
+    if size > cfg.context_cap {
+        return fresh(FreshReason::OverContextCap, Some(record));
     }
-    Decision::Resume(record.clone())
+    Decision::Resume(SessionRecord {
+        context_size: size,
+        ..record.clone()
+    })
 }
 
 /// The newest record on `item` that `role` may resume: the first of
@@ -401,16 +408,7 @@ pub fn take_session(root: &Path, sweep_id: &str) -> Option<NotedSession> {
 /// Bytes of `session_id`'s Claude transcript under `config_dir`'s `projects`.
 #[must_use]
 pub fn claude_transcript_size(config_dir: &Path, session_id: &str) -> u64 {
-    let name = format!("{session_id}.jsonl");
-    std::fs::read_dir(config_dir.join("projects"))
-        .map(|dirs| {
-            dirs.filter_map(Result::ok)
-                .filter_map(|d| std::fs::metadata(d.path().join(&name)).ok())
-                .map(|m| m.len())
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
+    crate::roll_pause::resume::claude_transcript_size(config_dir, session_id).unwrap_or(0)
 }
 
 /// The live-captured handle file path for step `sweep_id` under `root`, when
@@ -728,14 +726,13 @@ pub fn decide_for(root: &Path, item: u32, role: StepRole) -> Decision {
         &crate::host_identity::lease_host_identity(),
         &cfg,
         &|r| {
-            crate::roll_pause::resume::session_store_reachable(
+            let size = crate::roll_pause::resume::session_transcript_size(
                 &r.runtime,
                 &r.session_id,
                 r.session_store.as_deref(),
-                r.container.as_deref(),
             )
-            .is_ok()
-                && pinned_account_usable(root, r)
+            .ok()?;
+            pinned_account_usable(root, r).then_some(size)
         },
     )
 }

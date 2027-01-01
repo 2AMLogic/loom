@@ -335,6 +335,18 @@ pub(crate) fn codex_rollout_size(sessions: &Path, session_id: &str) -> Option<u6
     walk(sessions, session_id, 4)
 }
 
+/// Largest matching Claude transcript under the account's projects directory.
+pub(crate) fn claude_transcript_size(config: &Path, session_id: &str) -> Option<u64> {
+    let name = format!("{session_id}.jsonl");
+    std::fs::read_dir(config.join("projects"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|dir| std::fs::metadata(dir.path().join(&name)).ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
+        .max()
+}
+
 /// H5's "the session store is reachable" check (#10832; design §4, reason
 /// `session-store-unavailable`): can a resume of `session_id` find the saved
 /// session where the runtime will look for it?
@@ -344,9 +356,8 @@ pub(crate) fn codex_rollout_size(sessions: &Path, session_id: &str) -> Option<u6
 ///   `claude-wrapper.sh` uses to decide between `--session-id` and `--resume`.
 /// * **Codex**: `session_store` is the account's `CODEX_HOME`. It must be
 ///   recorded, exist, and hold a usable `auth.json` (what `spawn-codex.sh`
-///   itself requires of a pinned profile). Only a recorded container can
-///   keep its entire `sessions/` tree off the host. A visible tree must
-///   hold the session's rollout.
+///   itself requires of a pinned profile) and the session's rollout.
+///   Both host-mode and private-clone containers bind the host profile.
 ///
 /// # Errors
 /// What is missing, for the requeue record.
@@ -354,8 +365,16 @@ pub fn session_store_reachable(
     runtime: &str,
     session_id: &str,
     session_store: Option<&str>,
-    container: Option<&str>,
 ) -> Result<(), String> {
+    session_transcript_size(runtime, session_id, session_store).map(|_| ())
+}
+
+/// Check reachability and measure the live transcript in the same lookup.
+pub(crate) fn session_transcript_size(
+    runtime: &str,
+    session_id: &str,
+    session_store: Option<&str>,
+) -> Result<u64, String> {
     if !valid_session_id(session_id) {
         return Err(format!("`{session_id}` is not a session id"));
     }
@@ -372,12 +391,8 @@ pub fn session_store_reachable(
             return Err(format!("{} has no usable auth.json", home.display()));
         }
         let sessions = home.join("sessions");
-        let container_only = container.is_some_and(|name| !name.trim().is_empty())
-            && matches!(sessions.try_exists(), Ok(false));
-        if !container_only && codex_rollout_size(&sessions, session_id).is_none() {
-            return Err(format!("no rollout for the session under {}", sessions.display()));
-        }
-        return Ok(());
+        return codex_rollout_size(&sessions, session_id)
+            .ok_or_else(|| format!("no rollout for the session under {}", sessions.display()));
     }
     let config = session_store
         .filter(|s| !s.trim().is_empty())
@@ -387,18 +402,9 @@ pub fn session_store_reachable(
     let Some(config) = config else {
         return Err("no Claude config directory resolves".to_string());
     };
-    let projects = config.join("projects");
-    let transcript = format!("{session_id}.jsonl");
-    let found = std::fs::read_dir(&projects).is_ok_and(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .any(|e| e.path().join(&transcript).is_file())
-    });
-    if found {
-        Ok(())
-    } else {
-        Err(format!("no transcript {transcript} under {}", projects.display()))
-    }
+    claude_transcript_size(&config, session_id).ok_or_else(|| {
+        format!("no transcript {session_id}.jsonl under {}", config.join("projects").display())
+    })
 }
 
 #[cfg(test)]

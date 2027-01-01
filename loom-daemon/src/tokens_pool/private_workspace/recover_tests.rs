@@ -5963,6 +5963,8 @@ fn step_resume_cannot_bypass_a_busy_operator_pin() {
         .and_set("LOOM_RUNTIME", Some("codex".as_ref()))
         .and_set("LOOM_RUNTIME_JUDGE", None)
         .and_set("LOOM_CODEX_SESSION_PROBE", Some("0".as_ref()))
+        .and_set("LOOM_CODEX_SANDBOX", None)
+        .and_set("LOOM_CODEX_CONTAINER_SANDBOX", None)
         .and_set(session_ledger::ENABLED_ENV, Some("1".as_ref()));
     let (_tokens_dir, _tokens) = token_pool();
     for role in [StepRole::Builder, StepRole::Judge] {
@@ -5977,7 +5979,7 @@ fn step_resume_cannot_bypass_a_busy_operator_pin() {
         let config = SweepRegistryConfig::new(root.to_owned());
         let request = StepSpawnRequest::new(8715, role);
         let launch = || SweepRegistry::resolve_step_launch(&config, &request, None);
-        let _busy = lease::Lease::acquire(&env.dir).unwrap();
+        let busy_alice = lease::Lease::acquire(&env.dir).unwrap();
         let session_id = uuid::Uuid::new_v4().to_string();
         let sessions = bob.profile.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
@@ -5994,7 +5996,7 @@ fn step_resume_cannot_bypass_a_busy_operator_pin() {
                     account: Some("bob".into()),
                     session_store: Some(bob.profile.display().to_string()),
                     container: Some(container_name("bob")),
-                    sandbox: None,
+                    sandbox: Some("danger-full-access".into()),
                     ended_at: chrono::Utc::now(),
                     context_size: 2,
                 }],
@@ -6007,8 +6009,33 @@ fn step_resume_cannot_bypass_a_busy_operator_pin() {
         ));
         {
             let _matching = EnvGuard::set("LOOM_CODEX_PROFILE", "bob");
-            assert_eq!(launch().unwrap().selection.unwrap().name, "bob");
+            env.with(|engine| engine.calls.clear());
+            let step = launch().unwrap();
+            assert_eq!(step.resume().unwrap().account.as_deref(), Some("bob"));
+            let selection = step
+                .selection
+                .as_ref()
+                .expect("pinned seat must stay leased");
+            assert_eq!(selection.name, "bob");
+            assert_eq!(selection.lease().unwrap().dir, bob.dir);
+            assert!(lease::Lease::acquire(&bob.dir).is_err());
+            if role == StepRole::Builder {
+                use crate::runtime_preference::ContainmentPreparer;
+                let admitted = step.admission.admitted.as_ref().unwrap();
+                assert_eq!(admitted.execution.as_ref().unwrap().account, selection.name);
+                // An earlier static admission cannot stand in for a lost lease.
+                let mut empty = containment::Preparer::new(
+                    root,
+                    JobKind::Sweep,
+                    Some(8715),
+                    "lost".into(),
+                    Box::new(|_, _| None),
+                );
+                assert!(empty.reserve_seat(admitted, None).is_err());
+            }
+            assert_eq!(prepared_seats(&env), ["bob"], "{role} prepared its seat twice");
         }
+        drop(super::tests::reacquire(&bob.dir));
         for (key, pin) in [
             ("LOOM_CODEX_PROFILE", std::ffi::OsStr::new("alice")),
             ("LOOM_CODEX_HOME", env.config.profile.as_os_str()),
@@ -6018,6 +6045,27 @@ fn step_resume_cannot_bypass_a_busy_operator_pin() {
             assert!(launch().is_err(), "{role} must honor {key} even when Alice is busy");
             drop(super::tests::reacquire(&bob.dir));
         }
+        drop(busy_alice);
+        if role == StepRole::Builder {
+            env.seed_volume();
+            env.seed_container(CONTAINER_ID, true);
+            env.with(|engine| engine.calls.clear());
+            let _busy_bob = super::tests::reacquire(&bob.dir);
+            let step = launch().unwrap();
+            assert!(step.resume().is_none(), "Alice cannot inherit Bob's session");
+            assert_eq!(step.selection.as_ref().unwrap().name, "alice");
+            assert_eq!(prepared_seats(&env), ["alice"]);
+        }
+        // A private container bind-mounts this profile. A missing tree is
+        // just as conclusive as a missing rollout within the tree.
+        std::fs::rename(&sessions, bob.profile.join("moved")).unwrap();
+        assert!(matches!(
+            session_ledger::decide_for(root, request.item, role),
+            session_ledger::Decision::Fresh {
+                reason: session_ledger::FreshReason::StoreUnreachable,
+                handoff: Some(_)
+            }
+        ));
     }
 }
 

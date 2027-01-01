@@ -532,23 +532,12 @@ impl Selection {
         need: ForgeNeed,
         probe: bool,
     ) -> Result<Option<Self>> {
-        Self::prepare_with(
-            root,
-            "codex",
-            model,
-            kind,
-            issue,
-            owner,
-            SeatPolicy::Contained { role },
-            need,
-            probe,
-            None,
-        )
+        Self::prepare_contained_with_pin(root, model, kind, issue, owner, role, need, probe, None)
     }
 
-    /// [`Self::prepare_contained`] pinned to one recorded Codex profile (#18123).
+    /// [`Self::prepare_contained`] with an optional recorded Codex profile.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_contained_pinned(
+    pub(super) fn prepare_contained_with_pin(
         root: &Path,
         model: Option<&str>,
         kind: JobKind,
@@ -557,7 +546,7 @@ impl Selection {
         role: &str,
         need: ForgeNeed,
         probe: bool,
-        pinned_profile: &Path,
+        pinned_profile: Option<&Path>,
     ) -> Result<Option<Self>> {
         Self::prepare_with(
             root,
@@ -569,7 +558,7 @@ impl Selection {
             SeatPolicy::Contained { role },
             need,
             probe,
-            Some(pinned_profile),
+            pinned_profile,
         )
     }
 
@@ -1147,6 +1136,11 @@ impl Selection {
                 "execution": admitted.execution,
             }),
         )
+    }
+
+    pub(super) fn matches_profile(&self, path: &Path) -> bool {
+        path.canonicalize()
+            .is_ok_and(|profile| profile == self.profile)
     }
 
     pub(super) fn lease(&self) -> Option<&lease::Lease> {
