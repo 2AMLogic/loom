@@ -1103,7 +1103,16 @@ pub(super) async fn resolve_visibility(slug: &str) -> RepoVisibility {
     }
 }
 
-/// Sample the two host-level record kinds that have no corresponding bus
+/// Keep one queue entry per signal so a log retry leaves accepted gauges alone.
+pub(super) fn offer_host_health(queue: &dyn QueueSink, health: TelemetryEnvelope) {
+    let snapshot = crate::telemetry::kinds::scope_orphans::scope_snapshot(&health);
+    queue.offer(health);
+    if let Some(snapshot) = snapshot {
+        queue.offer(snapshot);
+    }
+}
+
+/// Sample the host-level record kinds that have no corresponding bus
 /// event and push them onto `queue`. `slug_cache` is the same per-workspace
 /// slug memoization `handle_event` uses, threaded through so the periodic
 /// `managed_repos` roster sample does not re-shell out to `gh repo view` for
@@ -1152,7 +1161,10 @@ async fn sample_snapshots(
         worktree_volume,
     )
     .await;
-    queue.offer(TelemetryEnvelope::new(host_id, TelemetryRecord::HostHealth(health_record)));
+    offer_host_health(
+        queue,
+        TelemetryEnvelope::new(host_id, TelemetryRecord::HostHealth(health_record)),
+    );
     // This host's export view (Issue #11124): per-exporter queue depth,
     // cumulative drops and last flush. Facts only; every host emits its own.
     queue.offer(TelemetryEnvelope::new(

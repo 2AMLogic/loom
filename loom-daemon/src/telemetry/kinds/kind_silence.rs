@@ -68,6 +68,8 @@ pub const KIND_SILENCE: &[(&str, Option<i64>)] = &[
     ("daemon.exit", None),
     ("daemon.run_state_request", None),
     ("scope.memory", None),
+    // Only hosts with a readable agents slice can report a census.
+    ("scope.orphans", None),
     ("step.stderr", None),
     // Only on a host that reads a fleet store (`fleet.repo`): a host without
     // one runs no fleet-sync pass and legitimately emits none (#17854).

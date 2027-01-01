@@ -1630,6 +1630,7 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `daemon.exit` | observability/daemon_exit.rs | daemon | logs |  |
 | `daemon.run_state_request` | observability/run_state_request.rs | daemon | logs |  |
 | `scope.memory` | observability/ops/scope_memory.rs | daemon | logs |  |
+| `scope.orphans` | observability/collector.rs | daemon | logs | [Listed orphan scopes](telemetry-schema.md#scopeorphans) on each measured host census, including empty lists. |
 | `host.status` | observability/collector.rs | daemon | metrics (gauges) |  |
 | `checkout.freshness` | fleet_sync/checkout_ff/freshness.rs, daemon_root_freshness.rs | daemon | logs |  |
 | `merge_queue.event` | forge_merge_queue/events.rs | daemon | logs |  |
