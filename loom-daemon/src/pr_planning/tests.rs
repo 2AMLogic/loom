@@ -706,3 +706,31 @@ fn judge_queue_refuses_a_half_applied_verdict_transition() {
     conflicted["mergeable"] = json!(false);
     assert_eq!(ids(&ordered_queue(vec![conflicted], PrRole::Doctor, true, &policy())), vec![5]);
 }
+
+#[test]
+fn a_merge_batch_candidate_is_reviewed_and_never_repaired_or_merged() {
+    let candidate = |label: &str| {
+        let mut row = pr(7, "autonomous", &[label]);
+        row["head"] = json!({"ref": "loom/batch/main"});
+        row
+    };
+    for prefer in [false, true] {
+        let queue = |role, label: &str| {
+            let rows = vec![candidate(label), pr(8, "autonomous", &[label])];
+            ids(&ordered_queue(rows, role, prefer, &policy()))
+        };
+        // Its Judge review is an ordinary review.
+        assert_eq!(queue(PrRole::Judge, "loom:review-requested"), vec![7, 8]);
+        // A rejected candidate is withdrawn, not handed to Doctor; an
+        // approved one lands as a batch or not at all.
+        assert_eq!(queue(PrRole::Doctor, "loom:changes-requested"), vec![8]);
+        assert_eq!(queue(PrRole::Champion, "loom:pr"), vec![8]);
+    }
+    // A branch that only resembles the namespace is an ordinary PR.
+    let mut lookalike = pr(9, "autonomous", &["loom:pr"]);
+    lookalike["head"] = json!({"ref": "feature/loom/batch/main"});
+    assert_eq!(
+        ids(&ordered_queue(vec![lookalike], PrRole::Champion, false, &policy())),
+        vec![9]
+    );
+}

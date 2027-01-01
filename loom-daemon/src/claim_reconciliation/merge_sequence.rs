@@ -197,6 +197,11 @@ impl SequencePr {
         if self.draft {
             return false;
         }
+        // A merge-batch candidate is never ordered against ordinary PRs
+        // (#17954, ADR-0029 §8): its members are reserved behind it instead.
+        if crate::merge_pr::batch::is_candidate_branch(&self.head_ref) {
+            return false;
+        }
         if super::VERDICT_HOLD_LABELS.iter().any(|l| self.has(l)) {
             return false;
         }

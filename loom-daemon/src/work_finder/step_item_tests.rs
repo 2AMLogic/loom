@@ -2056,3 +2056,37 @@ fn capabilities_split_across_environments_draw_nothing() {
     };
     assert_eq!(classify(&inputs)[0].verdict, Verdict::Pass(PassReason::CapabilityMissing));
 }
+
+#[test]
+fn a_merge_batch_candidate_takes_a_judge_review_and_no_other_step() {
+    let verdict = |head: &str, ls: &[&str]| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 17954,
+                labels: labels(ls),
+                head_ref: Some(head.to_string()),
+                base_ref: Some("main".to_string()),
+                same_repo: true,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+        .verdict
+    };
+    let candidate = "loom/batch/main";
+    assert_eq!(verdict(candidate, &[REVIEW_REQUESTED]), Verdict::Step(Step::Judge));
+    let stages: [&[&str]; 3] = [&[APPROVED], &[CHANGES_REQUESTED], &[]];
+    for stage in stages {
+        assert_eq!(
+            verdict(candidate, stage),
+            Verdict::Pass(PassReason::BatchCandidate),
+            "{stage:?}"
+        );
+    }
+    assert_eq!(PassReason::BatchCandidate.as_str(), "batch_candidate");
+    // An ordinary branch keeps every step.
+    let ordinary = "feature/issue-17954";
+    assert_eq!(verdict(ordinary, &[APPROVED]), Verdict::Step(Step::ChampionMerge));
+    assert_eq!(verdict(ordinary, &[CHANGES_REQUESTED]), Verdict::Step(Step::Doctor));
+}

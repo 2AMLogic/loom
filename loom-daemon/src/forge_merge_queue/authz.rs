@@ -103,6 +103,13 @@ pub struct AuthzFacts {
     /// The PR changes a protected (kept-set) file and nothing admits it at
     /// this head (#17672, [`crate::merge_pr::kept_set`]).
     pub kept_set_held: Fact<bool>,
+    /// `loom:sequenced` is present: the PR is reserved by a merge batch or a
+    /// consolidation, or ordered behind another PR (#9378, #17954). The label
+    /// is the gate here as on the direct path; no marker is read.
+    pub sequenced: Fact<bool>,
+    /// The PR is a merge-batch candidate (its head is a `loom/batch/` branch,
+    /// #17954). It is never queued as an ordinary entry.
+    pub batch_candidate: Fact<bool>,
 }
 
 impl AuthzFacts {
@@ -117,6 +124,8 @@ impl AuthzFacts {
             human_hold: Fact::Known(false),
             contradiction: Fact::Known(false),
             kept_set_held: Fact::Known(false),
+            sequenced: Fact::Known(false),
+            batch_candidate: Fact::Known(false),
         }
     }
 }
@@ -136,6 +145,11 @@ pub enum DenyReason {
     /// A protected file changed without two runtimes' approvals, an operator
     /// release or a carve-out (#17672).
     KeptSetHeld,
+    /// The PR carries `loom:sequenced` (#17954): a reserved batch member or an
+    /// ordered PR is not enqueued by an ordinary path.
+    Sequenced,
+    /// The PR is a merge-batch candidate (#17954, ADR-0029 §7).
+    BatchCandidate,
     /// A required fact could not be determined; the name of the fact.
     Undeterminable(&'static str),
     /// No grant exists for this PR.
@@ -164,6 +178,15 @@ impl fmt::Display for DenyReason {
                 f,
                 "it changes protected files without approvals from two runtimes or an operator \
                  release at this head"
+            ),
+            DenyReason::Sequenced => write!(
+                f,
+                "it carries `loom:sequenced`: it is reserved by a merge batch or ordered behind \
+                 another PR"
+            ),
+            DenyReason::BatchCandidate => write!(
+                f,
+                "it is a merge-batch candidate, which only the batch landing gate may enqueue"
             ),
             DenyReason::Undeterminable(what) => write!(f, "could not determine {what}"),
             DenyReason::NoGrant => write!(f, "no authorization grant exists"),
@@ -197,13 +220,15 @@ pub fn evaluate(facts: &AuthzFacts, approved_sha: &str) -> AuthzDecision {
         None => why.push(DenyReason::Undeterminable("head")),
     }
     // (fact, name, deny-when, reason)
-    let flags: [(&Fact<bool>, &'static str, bool, DenyReason); 6] = [
+    let flags: [(&Fact<bool>, &'static str, bool, DenyReason); 8] = [
         (&facts.approved_label, "approval label", false, DenyReason::ApprovalLabelRevoked),
         (&facts.verdict_current, "verdict freshness", false, DenyReason::StaleVerdict),
         (&facts.reviewing_claim, "reviewing claim", true, DenyReason::ReviewingClaim),
         (&facts.human_hold, "human hold", true, DenyReason::HumanHold),
         (&facts.contradiction, "contradicting labels", true, DenyReason::Contradiction),
         (&facts.kept_set_held, "protected files", true, DenyReason::KeptSetHeld),
+        (&facts.sequenced, "sequencing hold", true, DenyReason::Sequenced),
+        (&facts.batch_candidate, "head branch", true, DenyReason::BatchCandidate),
     ];
     for (fact, name, deny_when, reason) in flags {
         match fact.known() {

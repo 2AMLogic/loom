@@ -106,7 +106,8 @@ impl Fixture {
         );
         fx.write(
             "pull",
-            &json!({"number": 1, "state": "open", "merged": false, "head": {"sha": HEAD},
+            &json!({"number": 1, "state": "open", "merged": false,
+                    "head": {"sha": HEAD, "ref": "feature/issue-1"},
                     "base": {"ref": "main", "sha": BASE}, "labels": [{"name": "loom:pr"}],
                     "changed_files": 1, "comments": 2})
             .to_string(),

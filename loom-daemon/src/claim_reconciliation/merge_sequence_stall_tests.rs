@@ -80,6 +80,14 @@ fn a_human_held_head_past_the_bound_releases_soft_holds_only() {
         decide(&marker(5, Some("pass"), "cons-ab12cd34"), &head, true),
         HoldAction::HoldSoft
     );
+    // Merge-batch reservations are released by the batch lifecycle alone
+    // (#17954, ADR-0029 §5): a stalled candidate never stall-releases them.
+    assert_eq!(
+        decide(&marker(5, Some("pass"), "batch-ab12cd34"), &head, true),
+        HoldAction::HoldSoft
+    );
+    assert!(is_reservation_plan("batch-ab12cd34") && is_reservation_plan("cons-ab12cd34"));
+    assert!(!is_reservation_plan("seq-a") && !is_reservation_plan("manual"));
     // Within the bound ⇒ hold.
     let recent = pr(5, "2026-09-30T00:00:00Z", "2026-10-03T06:00:00Z", &["loom:operator"]);
     assert_eq!(stall_cause(&recent, now(), BOUND), None);

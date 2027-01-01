@@ -319,6 +319,11 @@ pub fn parse_snapshot(pr: u32, text: &str) -> Result<PrSnapshot, String> {
         number: pr,
         state,
         head_sha: head.to_string(),
+        head_ref: v
+            .pointer("/head/ref")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         labels,
         merged_at: v
             .get("merged_at")

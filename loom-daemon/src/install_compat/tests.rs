@@ -367,6 +367,29 @@ fn requires_daemon_covers_the_champion_hold_recency_gate() {
     assert_eq!(classify(&installed, &capable), Compat::Compatible);
 }
 
+const MERGE_BATCH_MINIMUM: &str = "0.20.217";
+
+/// #17954: both Champion prompts call `merge-pr batch-publish`, which
+/// v0.20.216 lacks, and the merge-batch fleet-floor rule reads this claim as
+/// the first daemon that refuses to merge a candidate or a reserved member as
+/// an ordinary PR. The claim must never drop below that daemon.
+#[test]
+fn requires_daemon_covers_the_merge_batch_verb() {
+    let batch = v(MERGE_BATCH_MINIMUM);
+    assert!(
+        v(REQUIRES_DAEMON) >= batch,
+        "REQUIRES_DAEMON {REQUIRES_DAEMON} is below loom-daemon {batch}, the first release \
+         with merge-pr batch-publish"
+    );
+    let stale = DaemonCompat {
+        running: v("0.20.216"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    let installed = meta(Some("0.20.217"), Some(REQUIRES_DAEMON));
+    assert_eq!(classify(&installed, &stale), Compat::NeedsNewerDaemon);
+}
+
 /// #17966: the source checkout is exempt from daemon resync. Its dispatch
 /// floor must cover the shipped prompts, even before a release bump. The
 /// publisher permits only loom_version to change in the install stamp.

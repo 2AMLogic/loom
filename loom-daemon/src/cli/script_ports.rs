@@ -814,6 +814,14 @@ pub(crate) enum MergePrCommand {
     /// Read-only; exit 1 when the open-PR listing fails.
     AgedHolds(super::merge_pr_sequence::AgedHoldsArgs),
 
+    /// One step of the merge-batch lifecycle (#17954, contract ADR-0029), run
+    /// by the Champion merge pass: with `champion.mergeBatch` on, publish ONE
+    /// candidate PR per repository from the PRs passed as `--passed N@<head>`
+    /// and reserve its members, or recover, verify or abort the candidate in
+    /// flight. Off by default, and then it reads and writes nothing. Never
+    /// merges; prints one `LOOM-MERGE-BATCH …` line and exits 0.
+    BatchPublish(super::merge_pr_batch::BatchPublishArgs),
+
     /// Prepare a combined candidate PR from an eligible group of component
     /// PRs (#9688, contract ADR-0023): verify eligibility fresh, construct
     /// the candidate in a scratch worktree, push, create ONE candidate PR
@@ -1112,6 +1120,7 @@ impl MergePrCommand {
             MergePrCommand::SequenceEval(args) => args.run(),
             MergePrCommand::SequencePlan(args) => args.run(),
             MergePrCommand::AgedHolds(args) => args.run(),
+            MergePrCommand::BatchPublish(args) => args.run(),
             MergePrCommand::ConsolidatePrepare(args) => args.run(),
             MergePrCommand::ConsolidateAbort(args) => args.run(),
             MergePrCommand::ConsolidateReconcile(args) => args.run(),

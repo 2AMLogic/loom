@@ -136,6 +136,16 @@ fn reservations_and_every_other_decision_are_left_alone() {
     // Consolidation reservations keep ADR-0023's contract.
     let cons = marker(20, 10, Some(SOURCE_PASS), "cons-ab12cd34");
     assert_eq!(decide(&cons, &follower, &listing), HoldAction::HoldSoft);
+    // Merge-batch reservations keep ADR-0029's contract (#17954): the batch
+    // lifecycle alone releases them, whatever the candidate's readiness.
+    let batch = marker(20, 10, Some(SOURCE_PASS), "batch-ab12cd34");
+    assert_eq!(decide(&batch, &follower, &listing), HoldAction::HoldSoft);
+    let ready = pr(10, "2026-10-01T00:00:00Z", &[APPROVED_LABEL]);
+    let p = open_at_pin(10, &Utc::now().to_rfc3339());
+    assert_eq!(
+        with_readiness(HoldAction::HoldSoft, &batch, Some(&p), &follower, Some(&ready)),
+        HoldAction::HoldSoft
+    );
     // Predecessor outside the listing: fail closed.
     assert_eq!(
         decide(&soft(20, 10), &follower, std::slice::from_ref(&follower)),
@@ -260,6 +270,8 @@ fn hold_reason_names_the_first_condition_keeping_a_hold() {
     assert!(
         why(&marker(20, 10, Some(SOURCE_PASS), "cons-1"), Some(&p), None).contains("consolidation")
     );
+    assert!(why(&marker(20, 10, Some(SOURCE_PASS), "batch-1"), Some(&p), None)
+        .contains("merge-batch reservation"));
     assert!(why(&soft(20, 10), Some(&p), None).contains("outside this tick's listing"));
     assert!(why(&soft(20, 10), None, Some(&ready_head)).contains("not read open"));
     assert!(why(&soft(20, 10), Some(&p), Some(&ready_head)).contains("is ready"));

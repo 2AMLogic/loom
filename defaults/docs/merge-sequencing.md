@@ -32,6 +32,11 @@ What is still ordered, and still held by `merge-pr.sh`:
   never writes, re-plans or releases them on its own.
 - **Consolidation reservations** (`cons-` plans) and the sticky operator
   release below.
+- **Merge-batch reservations** (`batch-` plans, ADR-0029, #17954). A member
+  of a batch is held behind the batch's candidate PR, and only
+  `loom-daemon merge-pr batch-publish` releases it. The pass never retires or
+  stall-releases one, and never orders a `loom/batch/<default-branch>`
+  candidate against other PRs.
 
 **Holds recorded before #12775.** A recorded hold is released, once, with a
 comment saying the automatic ordering was retired, **only on positive

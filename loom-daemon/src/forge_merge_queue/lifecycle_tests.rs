@@ -47,6 +47,8 @@ fn verdict(sha: &str) -> String {
 
 struct Gh {
     head: RefCell<String>,
+    /// The PR's head branch name.
+    head_ref: RefCell<String>,
     state: Cell<PrState>,
     labels: RefCell<Vec<String>>,
     comments: RefCell<Vec<String>>,
@@ -82,6 +84,7 @@ impl Gh {
     fn new() -> Self {
         Self {
             head: RefCell::new(SHA1.into()),
+            head_ref: RefCell::new("feature/issue-1".into()),
             state: Cell::new(PrState::Open),
             labels: RefCell::new(vec!["loom:pr".into()]),
             comments: RefCell::new(vec![verdict(SHA1)]),
@@ -247,6 +250,7 @@ impl LifecycleForge for Gh {
             number: pr,
             state: self.state.get(),
             head_sha: self.head.borrow().clone(),
+            head_ref: self.head_ref.borrow().clone(),
             labels: self.labels.borrow().clone(),
             merged_at: (self.state.get() == PrState::Merged)
                 .then(|| ts(t0() + Duration::minutes(30))),

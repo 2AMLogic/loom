@@ -51,7 +51,7 @@
 
 use std::collections::BTreeMap;
 
-use super::stall::CONSOLIDATION_PLAN_PREFIX;
+use super::stall::{is_reservation_plan, BATCH_PLAN_PREFIX};
 use super::{
     evaluate, HoldAction, KeepReason, PredecessorState, SequenceMarker, SequencePr, Verdict,
     SOURCE_PASS,
@@ -157,8 +157,7 @@ pub fn with_readiness(
     follower: &SequencePr,
     head: Option<&SequencePr>,
 ) -> HoldAction {
-    let soft = marker.source.as_deref() == Some(SOURCE_PASS)
-        && !marker.plan.starts_with(CONSOLIDATION_PLAN_PREFIX);
+    let soft = marker.source.as_deref() == Some(SOURCE_PASS) && !is_reservation_plan(&marker.plan);
     let in_flight = pred
         .zip(follower.head_sha.as_deref())
         .is_some_and(|(p, fh)| {
@@ -191,7 +190,10 @@ pub fn hold_reason(
     if marker.source.as_deref() != Some(SOURCE_PASS) {
         return "human hold (no `source=pass`): never auto-released".into();
     }
-    if marker.plan.starts_with(CONSOLIDATION_PLAN_PREFIX) {
+    if marker.plan.starts_with(BATCH_PLAN_PREFIX) {
+        return "merge-batch reservation: keeps its own contract".into();
+    }
+    if is_reservation_plan(&marker.plan) {
         return "consolidation reservation: keeps its own contract".into();
     }
     let Some(h) = head else {

@@ -129,6 +129,8 @@ fn why_token(why: &[DenyReason]) -> String {
         DenyReason::HumanHold => "human-hold",
         DenyReason::Contradiction => "contradiction",
         DenyReason::KeptSetHeld => "kept-set-held",
+        DenyReason::Sequenced => "sequenced",
+        DenyReason::BatchCandidate => "batch-candidate",
         DenyReason::Undeterminable(_) => "undeterminable",
         DenyReason::NoGrant => "no-grant",
         DenyReason::GrantForOtherHead { .. } => "grant-for-other-head",

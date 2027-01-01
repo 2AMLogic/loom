@@ -212,6 +212,13 @@ fn a_hard_marker_or_a_consolidation_plan_is_never_released() {
         decide(HoldAction::HoldSoft, &cons, Some(&p), &c, &disjoint()),
         (HoldAction::HoldSoft, 0)
     );
+    // A merge-batch reservation is not an overlap hold (#17954): disjoint
+    // files never release a member from behind its candidate.
+    let batch = marker(10, 9, Some("pass"), "batch-ab12cd34");
+    assert_eq!(
+        decide(HoldAction::HoldSoft, &batch, Some(&p), &c, &disjoint()),
+        (HoldAction::HoldSoft, 0)
+    );
 }
 
 #[test]

@@ -4967,6 +4967,8 @@ priority PR is retried **once** this pass; if that fails too, post the "Merge
 Failed" comment with the concrete refusal and do
 not retry it again this pass. A PR's priority label is copied from its issue; set priority on the issue.
 
+**Merge batches (#17954, ADR-0029; `champion.mergeBatch`, off by default).** Before the first Step 2 of a pass, run `loom-daemon merge-pr batch-publish` from the repo root. `LOOM-MERGE-BATCH DISABLED`, no such line, or a nonzero exit: nothing changes, merge as below. Any other line means batching is configured: copy the line into the pass summary, finish Step 1 for every queue row before Step 2 of any, then run it once more with one `--passed <PR>@<EVALUATED_SHA>` per PR that passed all of Step 1 in this pass (a `--pr N` pass offers its one PR). The verb never merges, and it alone publishes, reserves, aborts and cleans up. Then merge the passing PRs one at a time as usual, whatever it printed: a member it reserved carries `loom:sequenced` behind the candidate, so `merge-pr.sh` and `forge merge-queue step` refuse it (exit 7, re-queue, no notice) and refuse the candidate itself. Never offer, merge, close, relabel or route to Doctor a `loom/batch/<default-branch>` PR; its Judge review is an ordinary review.
+
 The **Capped-PR Recovery Pass** drains the same way (oldest first, one decision per parked PR, continue past individual failures), but only after the `loom:pr` merge queue is empty — merging approved work always outranks reconsidering parked work.
 
 ---

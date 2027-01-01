@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted as a design record (#17952, first child of #17951). **Nothing here is switched on.** Only the selection, construction and graph-check core exists (#17953, `loom-daemon/src/merge_pr/batch.rs`), with no caller. The existing merge rules stay in force until the implementation lands, and no repository may enable batching without the further operator ruling in §7. This record grants no permission and changes no ruleset.
+Accepted as a design record (#17952, first child of #17951). **Nothing here is switched on.** The selection, construction and graph-check core exists (#17953, `loom-daemon/src/merge_pr/batch.rs`), and so does publication: one candidate per repository, member reservations, recovery and abort (#17954, `loom-daemon merge-pr batch-publish`, off unless `champion.mergeBatch` is set). Nothing lands a batch yet (#17955). The existing merge rules stay in force until the implementation lands, and no repository may enable batching without the further operator ruling in §7. This record grants no permission and changes no ruleset.
 
 ## Context
 

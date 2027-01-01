@@ -63,6 +63,19 @@ const APPROVED_LABEL: &str = "loom:pr";
 /// contract is the 72 h expiry only; the stall release never touches them.
 pub const CONSOLIDATION_PLAN_PREFIX: &str = "cons-";
 
+/// Plan-id prefix of merge-batch reservations (ADR-0029 §8). The batch
+/// lifecycle owns their release, exactly as consolidation owns `cons-` plans.
+pub const BATCH_PLAN_PREFIX: &str = "batch-";
+
+/// Whether `plan` is a candidate's reservation (a consolidation or a merge
+/// batch) rather than an ordering this pass generated. Such a hold keeps its
+/// own contract: it is never stall-released, released for readiness or
+/// overlap, or retired as an automatic ordering, whatever its `source=`.
+#[must_use]
+pub fn is_reservation_plan(plan: &str) -> bool {
+    plan.starts_with(CONSOLIDATION_PLAN_PREFIX) || plan.starts_with(BATCH_PLAN_PREFIX)
+}
+
 /// The stall bound, in hours. See [`MERGE_SEQUENCE_STALL_ENV`].
 #[must_use]
 pub fn stall_hours() -> f64 {
@@ -131,7 +144,7 @@ pub fn hold_action_with_stall(
         && follower_approved
         && in_flight
         && head_cause.is_some()
-        && !marker.plan.starts_with(CONSOLIDATION_PLAN_PREFIX)
+        && !is_reservation_plan(&marker.plan)
     {
         HoldAction::ReleaseStalled
     } else {

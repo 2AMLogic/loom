@@ -774,6 +774,10 @@ pub enum PassReason {
     Stacked,
     /// A stacked conflict repair whose trusted thread was not read this tick.
     OrphanStackMarkersUnknown,
+    /// A merge-batch candidate (#17954, ADR-0029 §8) past its Judge review:
+    /// it is withdrawn rather than repaired, and it never lands through an
+    /// ordinary merge, so a Doctor or Champion run would only be refused.
+    BatchCandidate,
 }
 
 impl PassReason {
@@ -807,6 +811,7 @@ impl PassReason {
             Self::Conflicting => "conflicting",
             Self::Stacked => "stacked",
             Self::OrphanStackMarkersUnknown => "orphan_stack_markers_unknown",
+            Self::BatchCandidate => "batch_candidate",
         }
     }
 }
@@ -1213,6 +1218,21 @@ pub(crate) fn needs_orphan_stack_markers(labels: &[String], base: Option<&str>) 
 
 /// The PR rows of the table.
 pub(crate) fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
+    let (state, verdict) = decide_ordinary_pr(pr, labels);
+    // A merge-batch candidate takes a Judge review and no other step (#17954).
+    let candidate = pr
+        .head_ref
+        .as_deref()
+        .is_some_and(crate::merge_pr::batch::is_candidate_branch);
+    match verdict {
+        Verdict::Step(step) if candidate && step != Step::Judge => {
+            (state, Verdict::Pass(PassReason::BatchCandidate))
+        }
+        verdict => (state, verdict),
+    }
+}
+
+fn decide_ordinary_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     let step = |s: ItemState, st: Step| (s, Verdict::Step(st));
     let changes_requested = has(labels, CHANGES_REQUESTED);
     let conflict_repair = changes_requested && has(labels, MERGE_CONFLICT);

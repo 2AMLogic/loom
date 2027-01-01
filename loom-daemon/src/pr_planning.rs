@@ -172,6 +172,15 @@ fn contradictory_review_request(row: &Value) -> Option<&'static str> {
         .find(|l| has_label(row, l))
 }
 
+/// The row's head branch is a merge-batch candidate branch. A row that names
+/// no head branch is an ordinary PR.
+fn batch_candidate(row: &Value) -> bool {
+    row.pointer("/head/ref")
+        .or_else(|| row.get("headRefName"))
+        .and_then(Value::as_str)
+        .is_some_and(crate::merge_pr::batch::is_candidate_branch)
+}
+
 /// Stable role baseline followed by one shared preference. Inputs are REST
 /// pull objects, newest first, with `mergeable` resolved for Doctor conflicts.
 /// Deliberately retain `loom:reviewing` for Judge's existing stale-claim probe;
@@ -240,6 +249,10 @@ pub fn ordered_queue(
         }
         PrRole::Champion => has_label(r, "loom:pr"),
     });
+    // A merge-batch candidate (#17954, ADR-0029 §8) is reviewed like any PR
+    // and nothing else: it is withdrawn rather than repaired, and it never
+    // lands through an ordinary merge.
+    candidates.retain(|r| role == PrRole::Judge || !batch_candidate(r));
     // Match existing role tie-breaks: review/repair listing order; approved
     // conflicts before feedback; Champion oldest first. Sorting is stable.
     match role {
