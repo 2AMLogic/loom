@@ -29,28 +29,13 @@
 //! period elapsed?), so it does not matter which host performed the merge, or
 //! whether a merge script ran at all.
 //!
-//! # Safety: strictly a subset of what `clean --safe` would remove
+//! # Safety
 //!
-//! The decision is [`crate::worktree_ops::clean::classify_worktree`] — the
-//! *same* function the interactive `loom-daemon clean` CLI uses, so there is
-//! no second, drifting copy of the gates. The reaper runs it with
-//! `safe: true, force: false`, which means every one of these preserves a
-//! worktree: a live spawn-loop task or claim-lock, a `.loom-in-use` marker, a
-//! process whose cwd is inside it, an editable pip install pointing into it,
-//! an open issue, an open/unmerged/absent PR, a merge inside the grace period,
-//! and any uncommitted change.
-//!
-//! It adds **one gate the CLI does not have**:
-//! [`CleanOptions::require_managed_sentinel`]. An unattended remover must honor
-//! "user-provisioned worktrees are never removed" — nobody is at the keyboard
-//! to say no — so a worktree without the `.loom-managed` sentinel is skipped
-//! even when every other gate passes.
-//!
-//! Net: for `issue-<N>` worktrees, the reaper can only ever remove a strict
-//! subset of what an operator running `loom-daemon clean --safe` would
-//! remove, which is also what makes missed cleanups idempotently
-//! recoverable — a manual `clean --safe` after the loop already ran simply
-//! finds nothing to do.
+//! Discovery shares the safe-clean classifiers and requires the managed
+//! sentinel. For a registered finished-PR candidate, [`finished`] checks
+//! the fresh PR and checkout identity, preserves uncommitted work in place,
+//! and removes through Git. Idle-open backups and closed issues without a PR
+//! retain their own policies.
 //!
 //! # `pr-<N>` worktrees (issue #5939)
 //!
@@ -400,7 +385,9 @@ pub fn reap_worktrees(
     backup: &dyn Fn(&Path, u32) -> Result<open_backup::BackupRecord, String>,
     remove: &dyn Fn(&Path, u32) -> bool,
 ) -> ReapReport {
-    reap_worktrees_confirmed(repo_root, opts, probes, quarantine, backup, remove, &|_| None)
+    reap_worktrees_confirmed(repo_root, opts, probes, quarantine, backup, remove, &|_, _, _| {
+        Ok(None)
+    })
 }
 
 /// Enumerate `pr-<N>` worktrees under `repo_root`'s worktree root, classify
@@ -427,7 +414,7 @@ pub fn reap_pr_worktrees(
     backup: &dyn Fn(&Path, u32) -> Result<open_backup::BackupRecord, String>,
     remove: &dyn Fn(&Path, u32) -> bool,
 ) -> ReapReport {
-    reap_pr_worktrees_confirmed(repo_root, opts, probes, backup, remove, &|_| None)
+    reap_pr_worktrees_confirmed(repo_root, opts, probes, backup, remove, &|_, _, _| Ok(None))
 }
 
 // ============================================================================
@@ -678,7 +665,7 @@ pub fn reap_worktrees_only(repo_root: &Path, config: &WorktreeReaperConfig) -> R
     // confirmations memoised, W3a), and each issue / PR / branch answer is
     // held for this pass only, so the removal pass and the artifact-reclaim
     // pass below share one read instead of making two. Every removal is
-    // confirmed by one fresh unconditional read first (`confirm_*`).
+    // gated by fresh unconditional reads before mutation.
     let pass = crate::worktree_ops::hygiene_pass::Pass::begin(repo_root);
     // #6652: likewise, one `git worktree list` per pass — see
     // `clean::registered_worktree_paths` doc comment for the fail-closed
@@ -746,7 +733,9 @@ pub fn reap_worktrees_only(repo_root: &Path, config: &WorktreeReaperConfig) -> R
     let backup_issue =
         |path: &Path, issue: u32| backup_open_worktree(repo_root, path, &format!("issue-{issue}"));
 
-    let confirm_issue = |n: u32| pass.confirm_issue(n).keep_reason();
+    let confirm_issue = |path: &Path, n: u32, decision: &WorktreeDecision| {
+        finished::confirm_issue(&pass, registered.as_ref(), path, n, decision)
+    };
     let mut report = reap_worktrees_confirmed(
         repo_root,
         &opts,
@@ -773,16 +762,15 @@ pub fn reap_worktrees_only(repo_root: &Path, config: &WorktreeReaperConfig) -> R
     // local branch can lose anything; by then `confirm_pull` has re-read it.
     let probe_pr = |n: u32| -> clean::PrProbe { pass.pull(n) };
     let pr_status_by_number_fn = |n: u32| probe_pr(n).status;
-    // #6418: the `pr-<N>` counterpart of `branch_reachable_fn` above — the
-    // branch is whatever `gh pr checkout` produced, so it is read from the
-    // worktree itself (`current_branch`) rather than constructed from the PR
-    // number, then checked for remote reachability against `repo_root` (same
-    // shared-refs rationale as the issue-keyed probe).
+    // Idle-open backup requires an attached branch. A finished PR may have
+    // been reviewed at detached HEAD, whose reachability Git can check directly.
     let pr_branch_reachable_fn = |worktree_path: &Path| {
         clean::current_branch(worktree_path).is_some_and(|branch| local_branch_reachable(&branch))
     };
-    let pr_probes =
-        clean::production_pr_probes(&pr_status_by_number_fn, &pr_branch_reachable_fn, Utc::now());
+    let pr_probes = clean::PrWorktreeProbes {
+        head_reachable_from_remotes: &|path| clean::branch_reachable_from_remotes(path, "HEAD"),
+        ..clean::production_pr_probes(&pr_status_by_number_fn, &pr_branch_reachable_fn, Utc::now())
+    };
     // #7590: same shared backoff/tracking wrapper as the issue-keyed
     // `remover` above — a `pr-<N>` worktree is exactly as susceptible to a
     // root-owned, permission-denied nested build-cache directory.
@@ -802,7 +790,9 @@ pub fn reap_worktrees_only(repo_root: &Path, config: &WorktreeReaperConfig) -> R
     // #12458: same backup-before-removal contract for an open PR's worktree.
     let backup_pr =
         |path: &Path, pr: u32| backup_open_worktree(repo_root, path, &format!("pr-{pr}"));
-    let confirm_pr = |n: u32| pass.confirm_pull(n).keep_reason();
+    let confirm_pr = |path: &Path, n: u32, decision: &WorktreeDecision| {
+        finished::confirm_pr(&pass, registered.as_ref(), path, n, decision)
+    };
     let pr_report = reap_pr_worktrees_confirmed(
         repo_root,
         &opts,
@@ -1444,6 +1434,7 @@ mod tests {
             is_managed: &is_managed,
             pr_status: &pr_status,
             branch_reachable_from_remotes: &branch_reachable,
+            head_reachable_from_remotes: &branch_reachable,
             uncommitted: &uncommitted,
             idle_for: &|_: &Path, _: i64| spec.idle,
             now: Utc::now(),
@@ -2301,6 +2292,7 @@ mod tests {
             is_managed: &is_managed,
             pr_status: &pr_status,
             branch_reachable_from_remotes: &branch_reachable,
+            head_reachable_from_remotes: &branch_reachable,
             uncommitted: &uncommitted,
             idle_for: &|_: &Path, _: i64| spec.idle,
             now: Utc::now(),
@@ -2372,6 +2364,7 @@ mod tests {
             is_managed: &is_managed,
             pr_status: &pr_status,
             branch_reachable_from_remotes: &branch_reachable,
+            head_reachable_from_remotes: &branch_reachable,
             uncommitted: &uncommitted,
             idle_for: &|_: &Path, _: i64| spec.idle,
             now: Utc::now(),
@@ -2991,6 +2984,7 @@ mod tests {
     }
 }
 
+mod finished;
 mod private_route;
 #[cfg(any(test, doc))]
 use private_route::reap_worktrees_generic;

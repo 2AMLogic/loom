@@ -236,6 +236,15 @@ pub struct AttemptRecord {
     /// reason text.
     pub class: String,
     pub at: DateTime<Utc>,
+    /// A closed token explaining the outcome (#18106): the session's cause
+    /// ([`super::ratification_lane::key_session`]) or the withheld class.
+    /// Absent on records written before causes were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// The session's wall time in milliseconds (#18106). Absent when no
+    /// session ran, or on a record an earlier daemon wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<u64>,
 }
 
 impl AttemptRecord {

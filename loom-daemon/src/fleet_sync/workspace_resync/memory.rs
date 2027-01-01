@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use super::{Alert, WState, WorkspaceReport, ALERT_AFTER, BACKOFF_CAP};
+use crate::install_compat::Version;
 
 /// Longest a host stays off the network after passes in which no remote
 /// answered.
@@ -57,6 +58,9 @@ pub(super) struct Verdict {
     pub(super) requires_daemon: Option<String>,
     pub(super) reason: Option<String>,
     pub(super) refusal: Option<crate::init::payload::ResyncRefusal>,
+    /// The floor a W1 verdict's resync would raise, when that is all it
+    /// owes (#17974); see [`WorkspaceReport::floor`].
+    pub(super) floor: Option<Version>,
 }
 
 impl Verdict {
@@ -72,7 +76,19 @@ impl Verdict {
         report.requires_daemon.clone_from(&self.requires_daemon);
         report.reason.clone_from(&self.reason);
         report.refusal.clone_from(&self.refusal);
+        report.floor = self.floor;
     }
+}
+
+/// This process's resync of a repo at one version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Resynced {
+    /// The version it installed.
+    pub(super) version: String,
+    /// The commit it landed.
+    pub(super) commit: String,
+    /// It only raised `requires_daemon` (#17974).
+    pub(super) floor: bool,
 }
 
 /// Between a stranded pull request's own error and the latest one after it.
@@ -119,8 +135,9 @@ pub struct Memory {
     /// Where the next pass starts, so a pass that ran out of time does not
     /// starve the workspaces at the end of the list.
     pub(super) cursor: usize,
-    /// The version and commit of this process's one resync of each repo.
-    pub(super) resynced: HashMap<PathBuf, (String, String)>,
+    /// The version and commit of this process's one resync of each repo, and
+    /// whether it only raised the floor (#17974).
+    pub(super) resynced: HashMap<PathBuf, Resynced>,
     /// Workspaces whose remote (or forge) did not answer when last asked.
     pub(super) down: HashSet<PathBuf>,
     /// Whether the payload differs from each checkout's installed files, per
@@ -236,6 +253,7 @@ impl Memory {
                 requires_daemon: report.requires_daemon.clone(),
                 reason: report.reason.clone(),
                 refusal: report.refusal.clone(),
+                floor: report.floor,
             },
         );
     }

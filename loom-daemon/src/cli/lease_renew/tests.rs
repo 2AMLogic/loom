@@ -442,8 +442,8 @@ fn the_exit_line_names_its_reason_and_the_watched_pid() {
 }
 
 #[test]
+#[serial_test::serial]
 fn the_heartbeat_path_is_the_one_the_fence_reads() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let dir = std::path::Path::new("/state/heartbeat");
     let path = heartbeat::path_in(dir, 10238, "y-host", "y-sweep-hb").unwrap();
     let name = path.file_name().unwrap().to_str().unwrap();
@@ -451,7 +451,7 @@ fn the_heartbeat_path_is_the_one_the_fence_reads() {
     let digest = hex::encode(sha2::Sha256::digest(b"y-host|y-sweep-hb"));
     assert!(name.contains(&digest[..16]));
     let temp = tempfile::tempdir().unwrap();
-    std::env::set_var(lease_renewer::STATE_DIR_ENV, temp.path());
+    let _state = crate::env_test_support::EnvGuard::set(lease_renewer::STATE_DIR_ENV, temp.path());
     let mut beat = heartbeat::Heartbeat::of(&plan());
     assert!(beat.path.is_some());
     let mut warned = None;
@@ -474,7 +474,6 @@ fn the_heartbeat_path_is_the_one_the_fence_reads() {
     assert!(text.lines().nth(3).unwrap().starts_with("cycle_at="));
     beat.forget();
     assert!(!beat.path.as_ref().unwrap().exists());
-    std::env::remove_var(lease_renewer::STATE_DIR_ENV);
 }
 
 // --- The detached loop's decisions --------------------------------------------
@@ -482,13 +481,6 @@ fn the_heartbeat_path_is_the_one_the_fence_reads() {
 // Each loop below runs on the real clock (its sleep is whole seconds, as the
 // script's `sleep "$interval"` is) and is bounded by `--max-age`, so a test
 // lasts as many seconds as its loop has cycles.
-
-/// The loop tests set process-wide variables (the state directory, the
-/// dispatch marker), so they take turns.
-fn loop_tests() -> &'static std::sync::Mutex<()> {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    &SERIAL
-}
 
 /// A forge the loop is handed by value while the test keeps a handle.
 #[derive(Clone, Default)]
@@ -540,16 +532,16 @@ fn loop_args(issue: u64, watch_pid: u32, watch_ident: Option<&str>, max_age: u64
 /// back its log.
 fn run_loop_over(args: &LoopArgs, forge: &SharedForge) -> String {
     let state_dir = tempfile::tempdir().unwrap();
-    std::env::set_var(lease_renewer::STATE_DIR_ENV, state_dir.path());
+    let _state =
+        crate::env_test_support::EnvGuard::set(lease_renewer::STATE_DIR_ENV, state_dir.path());
     let mut log = Vec::new();
     run_loop_with(args, &mut log, &|| forge.clone());
-    std::env::remove_var(lease_renewer::STATE_DIR_ENV);
     String::from_utf8(log).unwrap()
 }
 
 #[test]
+#[serial_test::serial]
 fn a_loop_stops_at_the_age_cap_while_its_watch_still_lives() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let forge = SharedForge::default();
     let log = run_loop_over(&loop_args(176291, std::process::id(), None, 1), &forge);
     assert!(
@@ -563,8 +555,8 @@ fn a_loop_stops_at_the_age_cap_while_its_watch_still_lives() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_loop_ends_when_its_watch_does() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let mut child = std::process::Command::new("sleep")
         .arg("0.2")
         .spawn()
@@ -585,8 +577,8 @@ fn a_loop_ends_when_its_watch_does() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_changed_watch_identity_reads_as_dead() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let forge = SharedForge::default();
     let watch = std::process::id();
     let log = run_loop_over(&loop_args(176293, watch, Some("starttime:1"), 30), &forge);
@@ -600,8 +592,8 @@ fn a_changed_watch_identity_reads_as_dead() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_closed_issue_stops_the_loop_at_the_gate() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let forge = SharedForge::default();
     forge.0.borrow_mut().state = Some("closed".into());
     let log = run_loop_over(&loop_args(176294, std::process::id(), None, 20), &forge);
@@ -615,8 +607,8 @@ fn a_closed_issue_stops_the_loop_at_the_gate() {
 }
 
 #[test]
+#[serial_test::serial]
 fn an_unreadable_issue_state_skips_the_patch() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let forge = SharedForge::default();
     forge.0.borrow_mut().state_unreadable = true;
     forge.0.borrow_mut().comments = vec![comment(42, MARKER)];
@@ -639,8 +631,8 @@ fn an_unreadable_issue_state_skips_the_patch() {
 }
 
 #[test]
+#[serial_test::serial]
 fn two_consecutive_lease_misses_end_the_loop() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let forge = SharedForge::default();
     let log = run_loop_over(&loop_args(176296, std::process::id(), None, 20), &forge);
     assert!(
@@ -652,8 +644,8 @@ fn two_consecutive_lease_misses_end_the_loop() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_successful_cycle_resets_the_miss_count() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let forge = SharedForge::default();
     // Cycle 1 finds nothing; cycle 2 renews; cycle 3 misses again.
     {
@@ -676,8 +668,8 @@ fn a_successful_cycle_resets_the_miss_count() {
 }
 
 #[test]
+#[serial_test::serial]
 fn the_own_yield_guard_ends_the_loop() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let forge = SharedForge::default();
     forge.0.borrow_mut().comments = vec![
         comment(55, MARKER),
@@ -693,15 +685,15 @@ fn the_own_yield_guard_ends_the_loop() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_dispatched_loop_reads_no_state_and_asserts_open() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
-    std::env::set_var("LOOM_SWEEP_LEASE_RENEW_SOURCE", "dispatch");
+    let _dispatch =
+        crate::env_test_support::EnvGuard::set("LOOM_SWEEP_LEASE_RENEW_SOURCE", "dispatch");
     let forge = SharedForge::default();
     // Read, this state would stop the loop at its first cycle.
     forge.0.borrow_mut().state = Some("closed".into());
     forge.0.borrow_mut().comments = vec![comment(42, MARKER)];
     let log = run_loop_over(&loop_args(176300, std::process::id(), None, 2), &forge);
-    std::env::remove_var("LOOM_SWEEP_LEASE_RENEW_SOURCE");
     assert_eq!(
         forge.0.borrow().state_reads,
         0,
@@ -712,13 +704,14 @@ fn a_dispatched_loop_reads_no_state_and_asserts_open() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_released_or_superseded_owner_stops_at_its_next_check() {
-    let _serial = loop_tests().lock().unwrap_or_else(|p| p.into_inner());
     let cwd = std::env::current_dir().unwrap();
     let repo = lease_renewer::repo_identity(std::env::var("LOOM_REPO").ok().as_deref(), &cwd);
     for superseded in [true, false] {
         let state_dir = tempfile::tempdir().unwrap();
-        std::env::set_var(lease_renewer::STATE_DIR_ENV, state_dir.path());
+        let _state =
+            crate::env_test_support::EnvGuard::set(lease_renewer::STATE_DIR_ENV, state_dir.path());
         let store = Store::from_env();
         let key = Key {
             repo: repo.clone(),
@@ -757,7 +750,6 @@ fn a_released_or_superseded_owner_stops_at_its_next_check() {
         run_loop_with(&loop_args(176298, std::process::id(), None, 20), &mut log, &|| {
             forge.clone()
         });
-        std::env::remove_var(lease_renewer::STATE_DIR_ENV);
         let log = String::from_utf8(log).unwrap();
         assert!(
             log.contains(needle)

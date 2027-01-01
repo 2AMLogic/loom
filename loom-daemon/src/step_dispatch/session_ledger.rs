@@ -376,6 +376,16 @@ pub fn peek_session(root: &Path, sweep_id: &str) -> Option<NotedSession> {
         .cloned()
 }
 
+/// Whether a step holds this session, including PR steps without an issue lock.
+#[cfg(unix)]
+pub(crate) fn holds_session(id: &str) -> bool {
+    noted()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .any(|session| session.session_id == id)
+}
+
 /// The session noted for `sweep_id`, removed.
 #[must_use]
 pub fn take_session(root: &Path, sweep_id: &str) -> Option<NotedSession> {

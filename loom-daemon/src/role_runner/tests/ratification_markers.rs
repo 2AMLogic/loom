@@ -4424,6 +4424,8 @@ mod bound {
             key: key.wire().into(),
             class: "verdict_invalid".into(),
             at,
+            cause: None,
+            wall_ms: None,
         }
     }
 
@@ -5408,6 +5410,282 @@ mod bound {
         .collect();
         expected.sort();
         assert_eq!(rows, expected);
+    }
+
+    /// Key sessions that write the given text, and report where it is kept.
+    struct Located {
+        ee: String,
+        market: String,
+        last: Key,
+        calls: Vec<String>,
+    }
+
+    impl RoleInvocationRunner for Located {
+        fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+            self.last = if role == MARKET { Key::Market } else { Key::Ee };
+            self.calls.push(role.to_string());
+            RoleTickOutcome::Success
+        }
+        fn last_output(&self) -> Option<String> {
+            Some(match self.last {
+                Key::Ee => self.ee.clone(),
+                Key::Market => self.market.clone(),
+            })
+        }
+        fn trace_context(&self) -> Option<crate::observability::lifecycle::RoleTrace> {
+            let execution = format!("role-ratification-{}-fixture", self.last.wire());
+            Some(crate::observability::lifecycle::RoleTrace {
+                context: crate::telemetry::trace::TraceContext::derived("fixture", &[&execution]),
+                execution,
+                started_at: t0(),
+                failure: None,
+                judge: None,
+            })
+        }
+        fn log_anchor(&self) -> Option<String> {
+            Some(format!("2026-12-29T23:00:00.{}Z", self.last.wire().len()))
+        }
+    }
+
+    /// #18088: a `no_verdict` key span says what the parser saw and where the
+    /// session's output is, and nothing the reviewer wrote. The marker stays
+    /// withheld and the key held. A malformed review keeps `verdict_invalid`
+    /// and carries none of it.
+    #[test]
+    fn a_no_verdict_key_span_says_what_the_parser_saw_and_where_the_output_is() {
+        use crate::role_runner::ratification_lane::no_verdict::{
+            DIAGNOSTIC_MISSING, KEY_DIAGNOSTIC, KEY_EXECUTION, KEY_LOG_ANCHOR, KEY_REVIEW_LINES,
+        };
+        use crate::role_runner::ratification_lane::RunnerRef;
+        const SENTINEL: &str = "SENTINEL-18088";
+
+        let bench = Bench::new();
+        let thread = Threaded::new();
+        let mut r = Located {
+            ee: format!("## EE-key review: {SENTINEL}\n\nNo verdict: {SENTINEL}.\n"),
+            market: format!("## Market-key review: b\n- **Overall verdict:** {SENTINEL}\n"),
+            last: Key::Ee,
+            calls: Vec::new(),
+        };
+        let spans = lane_spans_of(|| {
+            bench.run(
+                &thread,
+                &bench.instr,
+                &thread,
+                &mut RunnerRef(&mut r as &mut dyn RoleInvocationRunner),
+                &move || mins(0),
+            );
+        });
+        assert_eq!(std::mem::take(&mut r.calls), [EE, MARKET]);
+
+        let key_span_of = |spans: &[crate::telemetry::trace::SpanRecord], key: &str| {
+            spans
+                .iter()
+                .find(|s| {
+                    s.name.as_str() == "ratification_lane.key"
+                        && s.attributes[KEY_REVIEW_KEY] == key
+                })
+                .unwrap_or_else(|| panic!("no {key} key span: {spans:?}"))
+                .clone()
+                .bounded()
+        };
+        let ee = key_span_of(&spans, "ee");
+        let carried = |k: &str| ee.attributes.get(k).map(String::as_str);
+        assert_eq!(carried(KEY_OUTCOME), Some("no_verdict"));
+        assert_eq!(carried(KEY_DIAGNOSTIC), Some(DIAGNOSTIC_MISSING));
+        assert_eq!(carried(KEY_REVIEW_LINES), Some("3"));
+        assert_eq!(carried(KEY_EXECUTION), Some("role-ratification-ee-fixture"));
+        assert_eq!(carried(KEY_LOG_ANCHOR), Some("2026-12-29T23:00:00.2Z"));
+
+        let market = key_span_of(&spans, "market");
+        assert_eq!(market.attributes[KEY_OUTCOME], "verdict_invalid");
+        for key in [
+            KEY_DIAGNOSTIC,
+            KEY_REVIEW_LINES,
+            KEY_EXECUTION,
+            KEY_LOG_ANCHOR,
+        ] {
+            assert!(!market.attributes.contains_key(key), "{key} on verdict_invalid");
+        }
+
+        // Nothing the reviewer wrote is on any span or in the fixed notice.
+        assert!(!format!("{spans:?}").contains(SENTINEL), "{spans:?}");
+        let bodies = thread.bodies();
+        assert_eq!(bodies, [no_verdict_notice_body(Key::Ee, HEAD, 7)], "no marker");
+        assert!(!bodies[0].contains(SENTINEL));
+
+        // The accounting and the hold are as before: one record a key, the
+        // `no_verdict` one holding its key and the other still retried.
+        let records = bench.records();
+        let classes: Vec<_> = records.iter().map(|r| r.class.as_str()).collect();
+        assert_eq!(classes, ["no_verdict", "verdict_invalid"], "{records:?}");
+        assert_eq!(records[1].cause.as_deref(), Some("verdict_invalid"));
+        let status = crate::cli::ratification_lane_cmd::attempts_block_of(
+            &bench.ledger,
+            "o/r",
+            7,
+            HEAD,
+            mins(1),
+        );
+        assert!(status.contains("verdict_invalid cause=verdict_invalid wall="), "{status}");
+
+        r.market = format!("## Market-key review: b\nNo verdict: {SENTINEL}.\n");
+        let spans = lane_spans_of(|| {
+            bench.run(
+                &thread,
+                &bench.instr,
+                &thread,
+                &mut RunnerRef(&mut r as &mut dyn RoleInvocationRunner),
+                &move || mins(23 * 60),
+            );
+        });
+        assert_eq!(r.calls, [MARKET], "ee is held for the window");
+        let market = key_span_of(&spans, "market");
+        let carried = |k: &str| market.attributes.get(k).map(String::as_str);
+        assert_eq!(carried(KEY_OUTCOME), Some("no_verdict"));
+        assert_eq!(carried(KEY_DIAGNOSTIC), Some(DIAGNOSTIC_MISSING));
+        assert_eq!(carried(KEY_REVIEW_LINES), Some("2"));
+        assert_eq!(carried(KEY_EXECUTION), Some("role-ratification-market-fixture"));
+        assert_eq!(carried(KEY_LOG_ANCHOR), Some("2026-12-29T23:00:00.6Z"));
+    }
+
+    /// Key sessions that take a moment: the EE one exits non-zero with
+    /// `ee_class`, the market one writes a review with no verdict line.
+    struct Timed {
+        ee_class: &'static str,
+        last: Key,
+    }
+
+    /// How long each [`Timed`] session takes.
+    const TIMED_MS: u64 = 20;
+
+    impl RoleInvocationRunner for Timed {
+        fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+            self.last = if role == MARKET { Key::Market } else { Key::Ee };
+            std::thread::sleep(std::time::Duration::from_millis(TIMED_MS));
+            match self.last {
+                Key::Ee => RoleTickOutcome::Failure("fixture exit".into()),
+                Key::Market => RoleTickOutcome::Success,
+            }
+        }
+        fn last_output(&self) -> Option<String> {
+            (self.last == Key::Market).then(|| written_without_verdict(Key::Market))
+        }
+        fn trace_context(&self) -> Option<crate::observability::lifecycle::RoleTrace> {
+            (self.last == Key::Ee).then(|| crate::observability::lifecycle::RoleTrace {
+                context: crate::telemetry::trace::TraceContext::derived("fixture", &["timed"]),
+                execution: "role-ratification-ee-timed".into(),
+                started_at: t0(),
+                failure: Some(RoleFailure::new(self.ee_class, Some(1), "fixture")),
+                judge: None,
+            })
+        }
+    }
+
+    /// The bounded attributes of `key`'s `ratification_lane.key` span.
+    fn key_attributes(
+        spans: &[crate::telemetry::trace::SpanRecord],
+        key: &str,
+    ) -> crate::telemetry::trace::TraceAttributes {
+        spans
+            .iter()
+            .find(|s| {
+                s.name.as_str() == "ratification_lane.key" && s.attributes[KEY_REVIEW_KEY] == key
+            })
+            .unwrap_or_else(|| panic!("no {key} key span: {spans:?}"))
+            .clone()
+            .bounded()
+            .attributes
+    }
+
+    #[test]
+    fn a_prelaunch_refusal_span_has_no_session_wall_time() {
+        use crate::role_runner::ratification_lane::key_session::KEY_WALL_MS;
+
+        let bench = Bench::new();
+        let mut r = Scripted::new(Ends::PreLaunch, Ends::Review);
+        let spans = lane_spans_of(|| bench.pass(&Heads::one(), &mut r, mins(0)));
+        let ee = key_attributes(&spans, "ee");
+        assert_eq!(ee[KEY_OUTCOME], "pre_launch_failed");
+        assert!(!ee.contains_key(KEY_WALL_MS), "{ee:?}");
+        let market = key_attributes(&spans, "market");
+        assert_eq!(market[KEY_OUTCOME], "posted");
+        assert!(market[KEY_WALL_MS].parse::<u64>().is_ok());
+    }
+
+    /// #18106: a counted attempt records why its session left no review and
+    /// how long it ran, the key span carries both, and `status` reads both
+    /// back from the ledger. A quick exit is counted as it was, and a quick
+    /// verdict-less review holds its key as it did.
+    #[test]
+    fn a_counted_attempt_and_its_key_span_say_why_and_how_long() {
+        use crate::role_runner::ratification_lane::key_session::{KEY_CAUSE, KEY_WALL_MS};
+
+        let bench = Bench::new();
+        let mut r = Timed {
+            ee_class: "exit-1",
+            last: Key::Ee,
+        };
+        let spans = lane_spans_of(|| {
+            bench.pass(&Heads::one(), &mut r, mins(0));
+        });
+
+        let records = bench.records();
+        let found: Vec<_> = records
+            .iter()
+            .map(|r| (r.key.as_str(), r.class.as_str(), r.cause.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("ee", "invocation_failed", Some("exit-1")),
+                ("market", "no_verdict", Some("verdict_line_missing")),
+            ]
+        );
+        for record in &records {
+            assert!(record.wall_ms.is_some_and(|ms| ms >= TIMED_MS), "{record:?}");
+            let attributes = key_attributes(&spans, &record.key);
+            assert_eq!(attributes[KEY_OUTCOME], record.class);
+            assert_eq!(Some(&attributes[KEY_CAUSE]), record.cause.as_ref());
+            assert_eq!(attributes[KEY_WALL_MS], record.wall_ms.unwrap().to_string());
+        }
+
+        let block = crate::cli::ratification_lane_cmd::attempts_block_of(
+            &bench.ledger,
+            "o/r",
+            7,
+            HEAD,
+            mins(1),
+        );
+        for line in [
+            "invocation_failed cause=exit-1 wall=",
+            "no_verdict cause=verdict_line_missing wall=",
+            "market: NO VERDICT — held until",
+        ] {
+            assert!(block.contains(line), "{line}: {block}");
+        }
+    }
+
+    /// #18106: a host-class failure says why and how long on its key span,
+    /// and is still not a counted attempt.
+    #[test]
+    fn a_host_failure_says_why_on_its_span_and_stays_uncounted() {
+        use crate::role_runner::ratification_lane::key_session::{KEY_CAUSE, KEY_WALL_MS};
+
+        let bench = Bench::new();
+        let mut r = Timed {
+            ee_class: "session-limit",
+            last: Key::Ee,
+        };
+        let spans = lane_spans_of(|| {
+            bench.pass(&Heads::one(), &mut r, mins(0));
+        });
+        let ee = key_attributes(&spans, "ee");
+        assert_eq!(ee[KEY_OUTCOME], "invocation_failed");
+        assert_eq!(ee[KEY_CAUSE], "session-limit");
+        assert!(ee[KEY_WALL_MS].parse::<u64>().unwrap() >= TIMED_MS);
+        let keys: Vec<_> = bench.records().into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, ["market"]);
     }
 
     /// #17499: a dispatched key's `ratification_lane.key` span carries what
@@ -6524,6 +6802,8 @@ mod request {
             key: key.wire().into(),
             class: "verdict_invalid".into(),
             at: mins(at),
+            cause: None,
+            wall_ms: None,
         }
     }
 
@@ -7313,6 +7593,8 @@ mod kept {
             key: key.wire().into(),
             class: class.into(),
             at: mins(at),
+            cause: None,
+            wall_ms: None,
         }
     }
 

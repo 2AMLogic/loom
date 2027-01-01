@@ -661,6 +661,104 @@ fn a_stale_repo_is_served_with_its_watermark_recorded() {
     assert_eq!(stats.discovery_forge_reads, 0);
 }
 
+/// #17963: incomplete worklist rows are resolved before a Builder can be
+/// drawn. Exercise the actual worklist decoding, gather and weigh path.
+#[test]
+#[serial]
+fn incomplete_worklist_rows_are_resolved_before_drawing_a_builder() {
+    use crate::env_test_support::EnvGuard;
+    use crate::gh_invocation::test_support::stub;
+    use crate::step_dispatch::{
+        gather,
+        item_draw::{weigh, WeighContext},
+        stage_entry::StageEntryProvider,
+    };
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+    use crate::work_finder::step_item::Step;
+
+    const PROFILE: &str = "cloud-profile:fixture";
+    const MARKER: &str = "<!-- loom:capability=cloud-profile:fixture -->";
+    let member = json!({"number":7,"body":MARKER,"user":{"login":"alice"},"author_association":"MEMBER","comments":0});
+    let mut outsider = member.clone();
+    outsider["author_association"] = json!("NONE");
+    let mut empty = member.clone();
+    empty["body"] = Value::Null;
+    let incomplete = json!({"number":7,"body":MARKER,"user":{"login":"alice"},"comments":0});
+    for (name, listed_body, reply, holds_profile, drawn) in [
+        ("bodyless", None, Some(&empty), false, 1),
+        ("bodyless-failed", None, None, true, 0),
+        ("member", Some(MARKER), Some(&member), false, 0),
+        ("member-capable", Some(MARKER), Some(&member), true, 1),
+        ("outsider", Some(MARKER), Some(&outsider), false, 1),
+        ("unread", Some(MARKER), None, true, 0),
+        ("incomplete", Some(MARKER), Some(&incomplete), true, 0),
+    ] {
+        let reply = reply.map_or_else(|| "exit 1".into(), |value| format!("echo '{value}'"));
+        let dir = tempfile::tempdir().unwrap();
+        let slug = format!("acme/bodyless-{name}");
+        let script =
+            format!("case \"$*\" in *repos/{slug}/issues/7*) {reply} ;; *) exit 1 ;; esac");
+        let gh = stub(dir.path(), "gh", &script);
+        let _env = EnvGuard::set("LOOM_REPO", &slug)
+            .and_set("LOOM_GH_BIN", Some(gh.as_os_str()))
+            .and_set("LOOM_FORGE_TYPE", Some("github".as_ref()));
+        let mut cfg = SweepRegistryConfig::new(dir.path().to_path_buf());
+        cfg.gh_bin = Some(gh);
+        let registry = SweepRegistry::shared(cfg);
+        let mut provider = StageEntryProvider::load(None, 0);
+        let mut item = json!({"number": 7, "type": "issue", "state": "open",
+            "labels": ["loom:issue"],
+            "labels_at": {"loom:issue": "2026-10-16T11:00:00Z"}});
+        if let Some(body) = listed_body {
+            item["body"] = json!(body);
+            item["author"] = json!("alice");
+            item["comments"] = json!(0);
+        }
+        let body = json!({"repos": {slug.as_str(): {
+            "status": "ok",
+            "watermark": {"known": true, "repo": slug.as_str(), "served_at": now(),
+                "last_reconciled_at": "2026-10-16T11:55:00Z"},
+            "items": [item]
+        }}})
+        .to_string();
+        let (base, _) = serve(vec![(200, Some("\"w1\""), body)]);
+        let mut discovery = Discovery::unseeded(BACKSTOP);
+        let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(600));
+        let worklist = discovery.mirror.fetch_from(&active, now());
+        let snap = discovery.snapshot(wl(), State::Mirror(worklist), now());
+        let mut capabilities = crate::capability::HostCapabilities::default();
+        if holds_profile {
+            capabilities.host.insert(PROFILE.into());
+        }
+        let gathered = gather::gather(
+            dir.path(),
+            &registry,
+            &snap,
+            |_| false,
+            &capabilities,
+            &mut provider,
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+        let ctx = WeighContext {
+            now: now(),
+            build_backoff_engaged: false,
+            pool_exhausted_roles: Default::default(),
+            parked_roles: Default::default(),
+            host_id: String::new(),
+            workspace_idx: 0,
+            cooldowns: Default::default(),
+        };
+        let weighing = weigh(&gathered.inputs, &ctx, &Default::default());
+        assert_eq!(weighing.pool.len(), drawn, "{name}");
+        assert!(weighing.pool.iter().all(|d| d.step == Step::Builder));
+        if name == "member-capable" {
+            assert_eq!(gathered.inputs[0].item.required_capabilities, [PROFILE]);
+        }
+    }
+}
+
 #[test]
 #[serial(loom_config_env)]
 fn a_shorter_worklist_bound_holds_builders_while_the_issue_remains_visible() {
@@ -690,6 +788,7 @@ fn a_shorter_worklist_bound_holds_builders_while_the_issue_remains_visible() {
         "watermark": {"known": true, "repo": slug, "served_at": now(),
             "last_reconciled_at": "2026-10-16T11:55:00Z"},
         "items": [{"number": 7, "type": "issue", "state": "open", "labels": ["loom:issue"],
+            "body": "", "author": "alice", "author_association": "MEMBER",
             "labels_at": {"loom:issue": "2026-10-16T11:00:00Z"}}]
     }}})
     .to_string();

@@ -21,15 +21,14 @@
 //! * [`create`] — `loom-daemon scratch dir <name>`, the one-command form of
 //!   the hand recipe.
 //!
-//! # Creating is harmless; removal stays the hook's decision
+//! # Session cleanup
 //!
-//! Removing an allocated directory goes through the hook. [`create`] reads the session id from
-//! `CLAUDE_CODE_SESSION_ID`, which the *caller's* environment supplies and a
-//! caller can therefore forge — and that costs the forger only a directory it
-//! cannot remove, because the hook still requires the id on ITS stdin to match
-//! the marker. The #8460 decision (a guard carve-out, not a daemon-side
-//! remover) is unchanged: the only identity that authorizes deletion is the
-//! one on the hook's stdin.
+//! A session can request removal through the guard using the identity on the
+//! hook's stdin. The caller controls the environment of [`create`], so its
+//! session id authorizes allocation only. Independently, the host daemon's
+//! scheduled scratch reaper discovers abandoned marked directories. It checks
+//! daemon and roll state, tree-wide idleness, mount boundaries and host process
+//! references before removal. `scratchReclaim.dryRun` defaults to preview.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -292,8 +291,13 @@ pub fn marker_session(dir: &Path) -> Option<String> {
     {
         return None;
     }
+    read_marker_session(std::fs::File::open(marker).ok()?)
+}
+
+/// Read an already opened regular marker with the same bounds as the hook.
+pub(crate) fn read_marker_session(mut marker: impl Read) -> Option<String> {
     let mut buf = vec![0u8; MARKER_READ_LIMIT];
-    let n = std::fs::File::open(marker).ok()?.read(&mut buf).ok()?;
+    let n = marker.read(&mut buf).ok()?;
     String::from_utf8_lossy(&buf[..n])
         .split('\n')
         .find_map(|line| line.strip_prefix("session=").map(str::to_string))
@@ -406,21 +410,17 @@ pub fn create(
         .map_err(CreateError::Root)?;
     let dir = root.join(sid);
     std::fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
-    ensure_dir(&dir)?;
     let child = dir.join(name);
-    if has_marker(&dir, sid)? {
-        ensure_dir(&child)?;
-        return Ok(child);
-    }
-
-    // Coordinate first-time adoption without adding a lock file to the directory.
-    // If marker publication fails, no sibling allocator can have reused our new
-    // child while waiting for the marker.
-    let session_dir = std::fs::File::open(&dir).map_err(|e| io_err(&dir, e))?;
-    session_dir.lock().map_err(|e| io_err(&dir, e))?;
+    let session_dir = lock_session_dir(&dir)?;
     let marked = has_marker(&dir, sid)?;
     let created = ensure_dir(&child)?;
-    if !marked {
+    if marked && !created {
+        // Reusing an existing child changes no directory entries. Record the
+        // allocation before releasing the same lock the reaper takes at unlink.
+        session_dir
+            .set_modified(std::time::SystemTime::now())
+            .map_err(|e| io_err(&dir, e))?;
+    } else if !marked {
         if let Err(err) = write_marker(&dir, sid) {
             if created {
                 std::fs::remove_dir(&child).map_err(|e| io_err(&child, e))?;
@@ -429,6 +429,124 @@ pub fn create(
         }
     }
     Ok(child)
+}
+
+/// Serialize adoption and reuse with reclamation. If cleanup won while we
+/// waited, allocate again in the newly named directory.
+fn lock_session_dir(dir: &Path) -> Result<std::fs::File, CreateError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_DIRECTORY,
+    );
+    loop {
+        // Held from the quarantine lookup until the directory is open, so the
+        // reaper cannot move the issued tree away and have it replaced here.
+        #[cfg(unix)]
+        let names = lock_names(dir)?;
+        if let Some(busy) = try_restore_quarantined(dir).map_err(|err| io_err(dir, err))? {
+            // A removal is in progress. Wait without stalling other sessions.
+            #[cfg(unix)]
+            drop(names);
+            busy.lock().map_err(|err| io_err(dir, err))?;
+            continue;
+        }
+        ensure_dir(dir)?;
+        let file = match options.open(dir) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(io_err(dir, err)),
+        };
+        #[cfg(unix)]
+        drop(names);
+        file.lock().map_err(|err| io_err(dir, err))?;
+        // The reaper may have unlinked or quarantined it while we waited.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = file.metadata().map_err(|e| io_err(dir, e))?;
+            match std::fs::symlink_metadata(dir) {
+                Ok(named) if (named.dev(), named.ino()) == (held.dev(), held.ino()) => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(io_err(dir, err)),
+            }
+        }
+        return Ok(file);
+    }
+}
+
+/// Lock the root that `dir` is named in. The reaper takes the same lock,
+/// without waiting, around its quarantine rename.
+#[cfg(unix)]
+fn lock_names(dir: &Path) -> Result<std::fs::File, CreateError> {
+    let root = dir.parent().unwrap_or(dir);
+    let file = std::fs::File::open(root).map_err(|err| io_err(root, err))?;
+    file.lock().map_err(|err| io_err(root, err))?;
+    Ok(file)
+}
+
+/// The name the reaper moves `<root>/<id>` to while it decides on removal. A
+/// leading dot keeps it outside [`plausible_session_id`].
+pub(crate) const QUARANTINE_PREFIX: &str = ".reaping-";
+
+/// Give a quarantined session dir its own name back: for the returning
+/// session, or after an interrupted or abandoned reap. Never waits: during a
+/// removal it returns the locked directory for the caller to wait on or skip.
+/// Never replaces an existing `dir`. Only a directory whose marker names that
+/// session is moved; any other entry under the quarantine name is left alone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn try_restore_quarantined(dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let (Some(root), Some(id)) = (dir.parent(), dir.file_name().and_then(OsStr::to_str)) else {
+        return Ok(None);
+    };
+    let held = root.join(format!("{QUARANTINE_PREFIX}{id}"));
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    let file = match options.open(&held) {
+        Ok(file) => file,
+        Err(err) if err.kind() == NotFound => return Ok(None),
+        // A file or symlink: nothing the reaper put there.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+            return Ok(None)
+        }
+        Err(err) => return Err(err),
+    };
+    if !owned_session_dir(&held, id) {
+        return Ok(None);
+    }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::Error(err)) => return Err(err),
+    }
+    // Judged under the lock, about the directory the lock is held on.
+    let owned = owned_session_dir(&held, id);
+    let locked = file.metadata()?;
+    match std::fs::symlink_metadata(&held) {
+        Ok(named) if owned && (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {}
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    match renameat_with(CWD, &held, CWD, dir, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+    {
+        Err(err) if !matches!(err.kind(), NotFound | AlreadyExists) => Err(err),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn try_restore_quarantined(_: &Path) -> std::io::Result<Option<std::fs::File>> {
+    Ok(None)
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> CreateError {

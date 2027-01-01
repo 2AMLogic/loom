@@ -1078,22 +1078,22 @@ fn classify_idle_open(
 #[must_use]
 pub fn registered_worktree_paths(repo_root: &Path) -> Option<std::collections::HashSet<PathBuf>> {
     let out = Command::new("git")
-        .args(["worktree", "list", "--porcelain"])
+        .args(["worktree", "list", "--porcelain", "-z"])
         .current_dir(repo_root)
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    use std::os::unix::ffi::OsStrExt;
     let mut set = std::collections::HashSet::new();
-    for line in stdout.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            let p = PathBuf::from(path.trim());
+    for field in out.stdout.split(|&b| b == 0) {
+        if let Some(path) = field.strip_prefix(b"worktree ") {
+            let p = PathBuf::from(std::ffi::OsStr::from_bytes(path));
             set.insert(p.canonicalize().unwrap_or(p));
         }
     }
-    Some(set)
+    (!set.is_empty()).then_some(set)
 }
 
 /// Build the production [`WorktreeProbes`] for `repo_root`, wiring each gate to
@@ -1190,14 +1190,10 @@ pub struct PrWorktreeProbes<'a> {
     /// Forge PR status, keyed directly on the PR number (not a branch-name
     /// search — see [`check_pr_status_by_number_rest`]).
     pub pr_status: &'a dyn Fn(u32) -> PrStatus,
-    /// Whether every commit on the worktree's checked-out branch is reachable
-    /// from some remote ref (issue #6418) — the safety criterion gating
-    /// removal of a `ClosedNoMerge` worktree's directory. Keyed by worktree
-    /// path rather than a branch name: unlike `issue-<N>`, the branch a
-    /// `pr-<N>` worktree has checked out is whatever `gh pr checkout`
-    /// produced, not one Loom constructed. Never consulted for any other
-    /// [`PrStatus`].
+    /// Whether the attached branch is fully pushed, for the idle-open backup policy.
     pub branch_reachable_from_remotes: &'a dyn Fn(&Path) -> bool,
+    /// Whether the checked-out commit is fully pushed, for closed-unmerged PRs.
+    pub head_reachable_from_remotes: &'a dyn Fn(&Path) -> bool,
     /// Whether the worktree has uncommitted changes.
     pub uncommitted: &'a dyn Fn(&Path) -> bool,
     /// See [`WorktreeProbes::idle_for`] (issue #12458).
@@ -1283,7 +1279,7 @@ pub fn classify_pr_worktree(
             // #6418: same rationale as `classify_worktree`'s arm — proof the
             // branch is fully pushed to a remote is a hard invariant, never
             // bypassed by `--force`, checked before the (longer) grace period.
-            if !(probes.branch_reachable_from_remotes)(worktree_path) {
+            if !(probes.head_reachable_from_remotes)(worktree_path) {
                 return WorktreeDecision::SkipNotMerged(
                     "PR closed without merge, branch not fully pushed to a remote".to_string(),
                 );
@@ -1348,6 +1344,7 @@ pub fn production_pr_probes<'a>(
         is_managed: &is_loom_managed,
         pr_status: pr_status_fn,
         branch_reachable_from_remotes: branch_reachable_fn,
+        head_reachable_from_remotes: branch_reachable_fn,
         // Wider than the issue-keyed pass's probe (#5939 review): `git diff`
         // alone is blind to untracked files, and `git worktree remove --force`
         // deletes them. A `pr-<N>` worktree's contents come from outside Loom,
@@ -1449,7 +1446,7 @@ fn registered_worktree_git_dir(worktree_path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The unlock half of [`remove_worktree_force`] (issue #14878): re-read the
+/// The unlock half of [`remove_registered_worktree`] (issue #14878): re-read the
 /// registered lock file's reason and mtime immediately before acting, and
 /// unlock only when [`is_stale_initializing_lock`] proves the lock is
 /// git-crash debris rather than an operator hold.
@@ -1485,38 +1482,40 @@ fn unlock_stale_initializing_lock(repo_root: &Path, worktree_path: &Path) -> Res
     Ok(true)
 }
 
-/// One checked `git worktree remove --force` attempt, shared by
+/// One checked `git worktree remove` attempt, shared by
 /// [`cleanup_worktree`] and [`cleanup_pr_worktree`] (issue #14878).
 ///
 /// A plain success returns `Ok(())`. When git refuses because the worktree
 /// is locked, the refusal is offered to [`unlock_stale_initializing_lock`]:
 /// a lock proven to be stale `initializing` crash debris is unlocked and the
-/// ordinary single-force removal retried exactly once — a failed unlock or
+/// original Git removal retried exactly once — a failed unlock or
 /// retry surfaces its own error. Any other lock (a deliberate operator hold,
 /// a fresh add, unverifiable metadata) propagates the original refusal
 /// untouched, so branch cleanup, removal accounting, and the existing orphan
 /// handling in the callers behave exactly as before.
-fn remove_worktree_force(repo_root: &Path, worktree_path: &Path) -> Result<(), String> {
-    let mut remove = Command::new("git");
-    remove
-        .args(["worktree", "remove"])
-        .arg(worktree_path)
-        .arg("--force")
-        .current_dir(repo_root);
-    if let Err(cause) = run_checked(remove) {
+pub(crate) fn remove_registered_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    force: bool,
+) -> Result<(), String> {
+    let remove = || {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(repo_root)
+            .args(["worktree", "remove"])
+            .arg(worktree_path);
+        if force {
+            cmd.arg("--force");
+        }
+        run_checked(cmd)
+    };
+    if let Err(cause) = remove() {
         if !is_locked_worktree_error(&cause) {
             return Err(cause);
         }
         if !unlock_stale_initializing_lock(repo_root, worktree_path)? {
             return Err(cause);
         }
-        let mut retry = Command::new("git");
-        retry
-            .args(["worktree", "remove"])
-            .arg(worktree_path)
-            .arg("--force")
-            .current_dir(repo_root);
-        run_checked(retry).map_err(|retry_cause| {
+        remove().map_err(|retry_cause| {
             format!(
                 "git worktree remove failed after unlocking a stale 'initializing' lock \
                  ({cause}); retry failed: {retry_cause}"
@@ -1624,7 +1623,7 @@ pub fn cleanup_worktree(
         }
         return Ok(CleanupOutcome::Removed);
     }
-    let outcome = if let Err(cause) = remove_worktree_force(repo_root, worktree_path) {
+    let outcome = if let Err(cause) = remove_registered_worktree(repo_root, worktree_path, true) {
         // #5895: git has no record of this path as a worktree at all. Two
         // physical states are possible: the directory still exists on disk
         // (the #5177 untracked-orphan shape, handled below) or it has
@@ -1984,7 +1983,7 @@ pub fn cleanup_pr_worktree(
         }
         return Ok(());
     }
-    if let Err(cause) = remove_worktree_force(repo_root, worktree_path) {
+    if let Err(cause) = remove_registered_worktree(repo_root, worktree_path, true) {
         // #5177: same orphaned-directory fallback as `cleanup_worktree`.
         remove_untracked_worktree_dir(repo_root, worktree_path, &cause)?;
     } else {
@@ -2519,36 +2518,47 @@ fn clean_safe_issue_branch(repo_root: &Path, branch: &str, dry_run: bool) -> Res
     };
     if dry_run {
         println!("  Would delete branch: {branch} ({tip}, {reason})");
-    } else {
-        let Some(holders) = super::branch_holders::branch_holders_checked(repo_root) else {
-            println!("  Cannot establish worktree holders - keeping {branch}");
-            return Ok(false);
-        };
-        if super::branch_holders::skip_if_held_in(&holders, branch) {
-            return Ok(false);
-        }
-        let mut delete = Command::new("git");
-        delete.current_dir(repo_root).args([
-            "update-ref",
-            "--no-deref",
-            "-d",
-            &format!("refs/heads/{branch}"),
-            &tip,
-        ]);
-        run_checked(delete)?;
-        // update-ref deletes the ref and reflog. Remove the tracking settings
-        // that git branch -D normally removes as well.
-        let _ = Command::new("git")
-            .current_dir(repo_root)
-            .args([
-                "config",
-                "--local",
-                "--remove-section",
-                &format!("branch.{branch}"),
-            ])
-            .output();
+    } else if delete_unheld_branch_at(repo_root, branch, &tip)? {
         println!("  Deleted branch: {branch} ({tip}, {reason})");
+    } else {
+        return Ok(false);
     }
+    Ok(true)
+}
+
+/// Delete an unheld branch only at the tip the caller proved recoverable.
+pub(crate) fn delete_unheld_branch_at(
+    repo_root: &Path,
+    branch: &str,
+    tip: &str,
+) -> Result<bool, String> {
+    let Some(holders) = super::branch_holders::branch_holders_checked(repo_root) else {
+        println!("  Cannot establish worktree holders - keeping {branch}");
+        return Ok(false);
+    };
+    if super::branch_holders::skip_if_held_in(&holders, branch) {
+        return Ok(false);
+    }
+    let mut delete = Command::new("git");
+    delete.current_dir(repo_root).args([
+        "update-ref",
+        "--no-deref",
+        "-d",
+        &format!("refs/heads/{branch}"),
+        tip,
+    ]);
+    run_checked(delete)?;
+    // update-ref deletes the ref and reflog. Remove the tracking settings
+    // that git branch -D normally removes as well.
+    let _ = Command::new("git")
+        .current_dir(repo_root)
+        .args([
+            "config",
+            "--local",
+            "--remove-section",
+            &format!("branch.{branch}"),
+        ])
+        .output();
     Ok(true)
 }
 

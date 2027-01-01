@@ -435,6 +435,111 @@ fn park_kind_and_capabilities_read_a_capability_only_park() {
     assert_eq!(park_kind(&blocked, Some(&held)), ParkKind::Quarantine);
 }
 
+/// #17963: a marker on an unblocked `loom:issue` constrains where the Builder
+/// step lands, it does not park the item.
+#[test]
+fn an_unblocked_item_with_a_marker_is_drawn_where_the_host_holds_the_capability() {
+    let marked = IssueInput {
+        number: 11,
+        labels: labels(&["loom:issue"]),
+        capabilities: vec!["cloud-profile:x".to_string()],
+        ..IssueInput::default()
+    };
+    let host = |host: &[&str], seats: &[&str]| HostInput {
+        held_capabilities: host.iter().map(|s| (*s).to_string()).collect(),
+        held_in_seats: vec![seats.iter().map(|s| (*s).to_string()).collect()],
+        ..HostInput::default()
+    };
+    let one = |issue: IssueInput, host: HostInput| {
+        let inputs = Inputs {
+            issues: vec![issue],
+            host,
+            ..Inputs::default()
+        };
+        classify(&inputs).remove(0)
+    };
+    // Held by the host itself: an ordinary Builder step that carries the
+    // requirement to the spawn.
+    let item = one(marked.clone(), host(&["cloud-profile:x"], &[]));
+    assert_eq!(item.verdict, Verdict::Step(Step::Builder));
+    assert_eq!(item.state, ItemState::Ready);
+    assert_eq!(item.lane, Lane::Normal);
+    assert_eq!(item.required_capabilities, vec!["cloud-profile:x".to_string()]);
+    // Held by a seat on the host only: still drawable; the walk lands it there.
+    assert_eq!(
+        one(marked.clone(), host(&[], &["cloud-profile:x"])).verdict,
+        Verdict::Step(Step::Builder)
+    );
+    // Held nowhere on this host: a weight-0 pass, no label change, so the
+    // item waits for a later tick or another host.
+    let passed = one(marked.clone(), host(&["host-sudo"], &[]));
+    assert_eq!(passed.verdict, Verdict::Pass(PassReason::CapabilityMissing));
+    assert_eq!(passed.state, ItemState::Ready);
+    assert!(passed.required_capabilities.is_empty());
+    // Markers are ANDed: one held, one not, is not held.
+    let both = IssueInput {
+        capabilities: vec!["cloud-profile:x".to_string(), "tailnet-access".to_string()],
+        ..marked.clone()
+    };
+    assert_eq!(
+        one(both, host(&["cloud-profile:x"], &[])).verdict,
+        Verdict::Pass(PassReason::CapabilityMissing)
+    );
+    // An unknown value fails closed on an unblocked item too.
+    let typo = IssueInput {
+        capabilities: vec!["cloud-profile:x".to_string()],
+        unknown_capabilities: vec!["host-sud".to_string()],
+        ..marked.clone()
+    };
+    assert_eq!(
+        one(typo, host(&["cloud-profile:x", "host-sud"], &[])).verdict,
+        Verdict::Pass(PassReason::CapabilityMissing)
+    );
+    // An unmarked item is routed as today, whatever the host holds.
+    let plain = IssueInput {
+        capabilities: Vec::new(),
+        ..marked
+    };
+    let item = one(plain, host(&[], &[]));
+    assert_eq!(item.verdict, Verdict::Step(Step::Builder));
+    assert!(item.required_capabilities.is_empty());
+}
+
+/// The propose-only lane (#6893) is unchanged: only the host's own
+/// environment admits a parked capability item, and its step carries the
+/// requirement too, so the spawn keeps it off a seat that lacks it.
+#[test]
+fn a_parked_capability_item_still_needs_the_host_itself_to_hold_it() {
+    let parked = IssueInput {
+        number: 12,
+        labels: labels(&["loom:issue", "loom:blocked"]),
+        park: ParkKind::Capability,
+        capabilities: vec!["host-sudo".to_string()],
+        ..IssueInput::default()
+    };
+    let seats_only = HostInput {
+        held_in_seats: vec![["host-sudo".to_string()].into()],
+        ..HostInput::default()
+    };
+    let inputs = Inputs {
+        issues: vec![parked.clone()],
+        host: seats_only,
+        ..Inputs::default()
+    };
+    assert_eq!(classify(&inputs)[0].verdict, Verdict::Pass(PassReason::CapabilityMissing));
+    let inputs = Inputs {
+        host: HostInput {
+            held_capabilities: ["host-sudo"].iter().map(|s| (*s).to_string()).collect(),
+            ..HostInput::default()
+        },
+        ..inputs
+    };
+    let item = &classify(&inputs)[0];
+    assert_eq!(item.verdict, Verdict::Step(Step::Builder));
+    assert_eq!(item.lane, Lane::Capability);
+    assert_eq!(item.required_capabilities, vec!["host-sudo".to_string()]);
+}
+
 fn trusted(bodies: &[&str]) -> TrustedComments {
     TrustedComments(bodies.iter().map(|b| (*b).to_string()).collect(), Vec::new())
 }
@@ -1929,4 +2034,25 @@ mod cycle_grant {
             assert!(!queue(&parked(&[leftover_hold(None)])), "{name}");
         }
     }
+}
+
+/// One launch runs in one environment: the host holding one value and a seat
+/// the other holds neither pair.
+#[test]
+fn capabilities_split_across_environments_draw_nothing() {
+    let inputs = Inputs {
+        issues: vec![IssueInput {
+            number: 13,
+            labels: labels(&["loom:issue"]),
+            capabilities: vec!["host-sudo".to_string(), "tailnet-access".to_string()],
+            ..IssueInput::default()
+        }],
+        host: HostInput {
+            held_capabilities: ["host-sudo".to_string()].into(),
+            held_in_seats: vec![["tailnet-access".to_string()].into()],
+            ..HostInput::default()
+        },
+        ..Inputs::default()
+    };
+    assert_eq!(classify(&inputs)[0].verdict, Verdict::Pass(PassReason::CapabilityMissing));
 }

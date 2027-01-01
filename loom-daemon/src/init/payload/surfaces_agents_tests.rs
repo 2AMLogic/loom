@@ -31,7 +31,8 @@ fn workspace(root: &Path) -> PathBuf {
     fs::create_dir_all(ws.join(".loom")).unwrap();
     fs::write(
         ws.join(INSTALL_METADATA_PATH),
-        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": []\n}\n",
+        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": [],\n  \
+         \"requires_daemon\": \"0.19.772\"\n}\n",
     )
     .unwrap();
     ws

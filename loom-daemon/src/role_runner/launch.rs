@@ -97,6 +97,11 @@ pub(super) struct TickOutput {
 }
 
 impl TickOutput {
+    /// The timestamp in this tick's role-log header, once it was written.
+    pub(super) fn anchor(&self) -> Option<&str> {
+        self.anchor.as_ref().map(|(_, anchor)| anchor.as_str())
+    }
+
     fn read(&mut self, path: &Path) -> &str {
         self.captured.get_or_insert_with(|| {
             self.anchor

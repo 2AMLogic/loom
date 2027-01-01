@@ -895,6 +895,13 @@ pub trait RoleInvocationRunner {
         None
     }
 
+    /// The timestamp in the role-log header that opens the most recent
+    /// [`invoke`](Self::invoke)'s section (#18088), or `None` when it wrote no
+    /// header. Defaulted so a test double is unaffected.
+    fn log_anchor(&self) -> Option<String> {
+        None
+    }
+
     /// The workspace this runner invokes in, where a session's close-of-tick
     /// telemetry is journalled. `None` for a runner with no workspace: the
     /// ratification lane (#15911) then has nowhere to close a session's
@@ -941,6 +948,7 @@ pub struct ScriptRoleInvocationRunner {
     roll_resume: Option<roll_resume::RoleRollResume>,
     /// Output the most recent invocation appended to its role log (#13502).
     last_output: Option<String>,
+    log_anchor: Option<String>,
 }
 
 impl ScriptRoleInvocationRunner {
@@ -958,6 +966,7 @@ impl ScriptRoleInvocationRunner {
             unlaunched_failure: None,
             roll_resume: None,
             last_output: None,
+            log_anchor: None,
         }
     }
 

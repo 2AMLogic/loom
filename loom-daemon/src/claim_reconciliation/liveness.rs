@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 
 use super::gh_call;
 use super::ClaimedPr;
+use crate::fleet_dispatch::worker::Held;
 
 /// Marker (Issue #4636/#4618) tagging a Judge/Doctor "standing down, not
 /// stomping" comment — evidence of *no* progress (a later pass declining to
@@ -197,10 +198,24 @@ pub enum LivenessSignal {
     /// ([`live_pr_lease_at`], #13727): the renewer only keeps it fresh while
     /// the watched PID is alive.
     PrLease,
+    /// The captain's record holds the item ([`fetch_captain_held`], #18047):
+    /// a row its holder's every heartbeat renews. Read in the same pass, so
+    /// it anchors at the read.
+    Captain,
     /// Only the PR's aggregate `updatedAt` (fail-open fallback).
     UpdatedAt,
     /// No age evidence at all.
     None,
+}
+
+/// The captain's record for `pr_number` (#18047): whether a fleet-mode host
+/// is working it, read through [`crate::fleet_dispatch::worker::held`]. `None`
+/// when this host is not in fleet mode, the captain could not answer, or
+/// it is still rebuilding its table after a start — the caller then keeps
+/// the lease comment as the evidence. Best-effort like the forge reads
+/// beside it; a read renews nothing, so a reader cannot keep an item held.
+pub(crate) fn fetch_captain_held(root: &Path, pr_number: u32) -> Option<Held> {
+    crate::fleet_dispatch::worker::held(root, pr_number)
 }
 
 /// The freshest liveness anchor for `pr` and the signal that supplied it. Ties
@@ -217,6 +232,7 @@ pub fn pr_liveness(pr: &ClaimedPr) -> (Option<DateTime<Utc>>, LivenessSignal) {
         (pr.most_recent_judge_activity_at, LivenessSignal::JudgeComment),
         (pr.most_recent_head_push_at, LivenessSignal::HeadPush),
         (pr.most_recent_pr_lease_at, LivenessSignal::PrLease),
+        (pr.captain_held_at, LivenessSignal::Captain),
     ] {
         if let Some(t) = at {
             // A signal only beats a `UpdatedAt` fallback / `None` or a strictly older anchor.

@@ -58,6 +58,11 @@ An Architecture Decision Record captures an important architectural decision mad
   - **Summary**: The contract for automatically prepared combined PRs (design record for #9687, first stage of the #9063 epic): which groups of PRs are eligible, who owns each step, and how a failed or abandoned attempt recovers. Built on the existing `loom:sequenced` hold and the merge-sequencing pass rather than new primitives
   - **Key Decision**: A consolidation attempt reserves each source PR with a `loom:sequenced` hold whose predecessor is the candidate PR; the ordering pass alone releases reservations when the candidate lands, and any push to the candidate or a source aborts the whole attempt
 
+- [ADR-0029: Unattended merge batches are Judge-reviewed candidates](0029-unattended-merge-batch-contract.md)
+  - **Status**: Accepted (design record for #17952; nothing implemented or enabled)
+  - **Summary**: Contract for batching individually approved PRs: configuration and refused setups, selection and size bounds, mechanical construction, evidence binding and withdrawal, one batch per repo, failure attribution, and verifying that members show as merged. ADR-0023 still governs ordinary consolidation
+  - **Key Decision**: The combined candidate needs a fresh Judge verdict on its exact head (operator ruling, 2026-12-29); activation on either landing route stays blocked until an operator accepts the check-to-merge window
+
 - [ADR-0024: Dedupe Read-Only Forge Pollers Across Hosts With One Captain-Published Snapshot per Repo](0024-cross-host-read-poller-dedupe.md)
   - **Status**: Superseded by the GitHub state mirror's worklist (`forge.mirror`, #12311; 2AMLogic/2am#4367 P5)
   - **Summary**: Design note for the cross-host slice of #10512: the `fleet.captain` host (or the loom-ui mirror) publishes one snapshot per repo of the `star_liveness`, `stage_dwell` and `work_finder` listings; other hosts read it when fresh and fall back to their own conditional reads otherwise

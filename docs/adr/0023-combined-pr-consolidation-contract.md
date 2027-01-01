@@ -4,6 +4,8 @@
 
 Accepted (design record for #9687, first-stage increment of the #9063 epic; candidate preparation #9688 and landing #9689 implement separate portions of this contract). Revised 2026-10-01 per the operator ruling on #9733: any push aborts the attempt, and the ordering pass alone releases reservations on landing.
 
+Unattended merge batches have their own contract, [ADR-0029](0029-unattended-merge-batch-contract.md). This record still governs ordinary consolidation.
+
 ## Context
 
 The #9063 operator decision sequenced the epic: automatic ordering first (#9686, landed as the merge-sequencing pass), then a reviewed contract for automatically prepared combined PRs, then the preparation and landing implementations. This ADR is that contract. It is deliberately written against the primitives that now exist on `main`/review rather than inventing parallel ones:
