@@ -331,6 +331,50 @@ if [[ -n "$selector" ]]; then
     assert_eq "alpha,beta" "$(paste -sd, "$AFF_STUB/attempts")" "the next dispatch advances to beta"
     assert_eq "0" "$second_status" "beta succeeds without waiting for the epoch to change"
     assert_eq "" "$(cat "$AFF_POOL/.bad_tokens" 2>/dev/null || true)" "capacity leaves both accounts healthy"
+
+    # Uniform `.token` file eligibility across symlink-to-regular (`alpha.token`
+    # pointing outside the pool/repo), regular (`beta.token`), writerless FIFO
+    # (`z.token`), and symlink-to-FIFO (`z_link.token`): neither FIFO blocks,
+    # and once `alpha` is drawn, `--pin-account alpha`, `tokens current-name`,
+    # and unnamed wrapper session-limit retry (`alpha -> beta`) all succeed.
+    rm -rf "$AFF_STUB/seats" "$AFF_POOL/gamma.token"
+    mkdir -p "$AFF_STUB/external-secrets"
+    printf 'tok-alpha\n' > "$AFF_STUB/external-secrets/alpha-cred"
+    rm -f "$AFF_POOL/alpha.token"
+    ln -s "$AFF_STUB/external-secrets/alpha-cred" "$AFF_POOL/alpha.token"
+    mkfifo "$AFF_POOL/z.token"
+    ln -s "$AFF_POOL/z.token" "$AFF_POOL/z_link.token"
+    printf 'alpha|available\nbeta|available\nz|available\nz_link|available\n' > "$AFF_POOL/.ranking"
+
+    drawn_json="$(LOOM_SHARED_TOKENS_DIR="$AFF_POOL" LOOM_CLAUDE_SEAT_ROOT="" \
+        LOOM_REPO_AFFINITY_SLUG=a/c LOOM_TOKEN_ACTIVE_WINDOW_SIZE=4 \
+        LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS=4000000000 \
+        "$selector" tokens select --workspace "$AFF_WS")"
+    assert_contains '"name":"alpha"' "$drawn_json" \
+        "fresh ranked draw selects symlinked regular alpha.token without hanging on FIFOs"
+    assert_contains '"mode":"ranked"' "$drawn_json" \
+        "fresh ranked draw reports ranked mode for symlinked regular alpha.token"
+
+    pin_status=0
+    pinned_json="$(LOOM_SHARED_TOKENS_DIR="$AFF_POOL" \
+        "$selector" tokens select --workspace "$AFF_WS" --pin-account alpha)" || pin_status=$?
+    assert_eq "0" "$pin_status" "--pin-account alpha succeeds for symlinked regular alpha.token"
+    assert_contains '"name":"alpha"' "$pinned_json" \
+        "--pin-account alpha resolves symlinked alpha.token"
+    assert_contains '"mode":"pinned"' "$pinned_json" \
+        "--pin-account alpha reports pinned mode for symlinked alpha.token"
+
+    current_name="$(LOOM_SHARED_TOKENS_DIR="$AFF_POOL" CLAUDE_CODE_OAUTH_TOKEN="tok-alpha" \
+        "$selector" tokens current-name --workspace "$AFF_WS")"
+    assert_eq "alpha" "$current_name" \
+        "tokens current-name resolves symlinked regular alpha.token without blocking on FIFOs"
+
+    run_wrapper beta 4 1 "" 1
+    assert_eq "0" "$wrapper_status" \
+        "unnamed wrapper retry succeeds across symlinked alpha.token -> regular beta.token"
+    assert_eq "alpha,beta" "$attempts" \
+        "unnamed wrapper retry identifies symlinked alpha.token and rotates to beta"
+    rm -f "$AFF_POOL/z_link.token" "$AFF_POOL/z.token"
 fi
 assert_not_contains "MARK_BAD" "$(cat "$AFF_ROLE_LOG")" \
     "a concurrent-session limit never calls tokens mark-bad"

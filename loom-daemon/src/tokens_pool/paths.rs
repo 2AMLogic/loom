@@ -217,20 +217,39 @@ pub fn shared_tokens_dir() -> Option<PathBuf> {
     }
 }
 
-/// `true` iff `entry` is a regular file whose name ends in `.token`.
+/// `true` iff `entry`'s name is `<non-empty>.token` and resolves to a regular
+/// file (following symlinks via `stat`, which never opens the file so a FIFO
+/// or symlink-to-FIFO returns `false` without blocking).
 ///
-/// The one predicate both halves of the pool-size contract share —
-/// [`has_token_files`] ("does this pool hold tokens?") and
-/// [`crate::tokens::token_pool_size_at_dir`] ("how many?") — so they cannot
-/// disagree: a directory named `*.token` is neither held nor counted, and the
-/// rotation bookkeeping siblings fail the suffix check.
+/// The one predicate every pool scan, draw, lookup, pin, and size check shares
+/// — [`has_token_files`], [`crate::tokens::token_pool_size_at_dir`],
+/// `select::list_token_files`, `allowlist::list_accounts_in_dir`, and
+/// `account_registry::claude_inventory` — so any selectable `.token` entry
+/// (including a symlink to a regular file outside Git) can also be identified,
+/// pinned, and resumed (#18122).
 #[must_use]
 pub(crate) fn is_token_file(entry: &std::fs::DirEntry) -> bool {
-    entry.file_type().is_ok_and(|t| t.is_file())
+    entry
+        .file_name()
+        .to_str()
+        .and_then(|name| name.strip_suffix(".token"))
+        .is_some_and(|stem| !stem.is_empty())
         && entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.ends_with(".token"))
+            .file_type()
+            .is_ok_and(|t| t.is_file() || (t.is_symlink() && entry.path().is_file()))
+}
+
+/// Path-based counterpart to [`is_token_file`] for named `<stem>.token`
+/// lookups (`.ranking` and `.allowlist` rows). Follows symlinks via
+/// `std::fs::metadata` without opening the target, rejecting directories,
+/// broken symlinks, FIFOs, and symlinks-to-FIFOs (#18122).
+#[must_use]
+pub(crate) fn is_token_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|name| name.strip_suffix(".token"))
+        .is_some_and(|stem| !stem.is_empty())
+        && path.is_file()
 }
 
 /// Return `true` iff `tokens_dir` exists and holds at least one `*.token` file.

@@ -210,17 +210,15 @@ pub fn apply_snapshot(
     outcome
 }
 
-/// One account's probe evidence, whichever probe is freshest: the local
-/// `.ranking` row (probe instant = file mtime) or the fleet sidecar's row
-/// (probe instant = the captain's `probed_at`). The sidecar is consulted
-/// only when it is **strictly newer** — a locally refreshed `.ranking`
-/// outranks a same-instant snapshot, so a host that probes its own pool
-/// keeps byte-for-byte today's behaviour (#13942's fail-open contract).
-///
-/// `None` when neither source has a row for the account.
+/// Combine a pre-resolved local `.ranking` row (`local`) with the fleet
+/// sidecar, preferring the sidecar only when its `probed_at` is strictly newer
+/// (#13942, #18122).
 #[must_use]
-pub(crate) fn evidence_row(tokens_dir: &Path, name: &str) -> Option<EvidenceRow> {
-    let local = ranking_row(tokens_dir, name);
+pub(crate) fn evidence_row_from_local(
+    tokens_dir: &Path,
+    name: &str,
+    local: Option<EvidenceRow>,
+) -> Option<EvidenceRow> {
     let fleet = read_sidecar(tokens_dir).and_then(|snapshot| {
         snapshot.account(name).map(|account| EvidenceRow {
             status: account.status.clone(),
@@ -239,6 +237,19 @@ pub(crate) fn evidence_row(tokens_dir: &Path, name: &str) -> Option<EvidenceRow>
             .or(Some(local)),
         (local, fleet) => local.or(fleet),
     }
+}
+
+/// One account's probe evidence, whichever probe is freshest: the local
+/// `.ranking` row (probe instant = file mtime) or the fleet sidecar's row
+/// (probe instant = the captain's `probed_at`). The sidecar is consulted
+/// only when it is **strictly newer** — a locally refreshed `.ranking`
+/// outranks a same-instant snapshot, so a host that probes its own pool
+/// keeps byte-for-byte today's behaviour (#13942's fail-open contract).
+///
+/// `None` when neither source has a row for the account.
+#[must_use]
+pub(crate) fn evidence_row(tokens_dir: &Path, name: &str) -> Option<EvidenceRow> {
+    evidence_row_from_local(tokens_dir, name, ranking_row(tokens_dir, name))
 }
 
 /// The local `.ranking` row for `name`, with the file's mtime as the probe

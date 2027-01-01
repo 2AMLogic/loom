@@ -86,6 +86,7 @@ pub fn list_accounts_in_dir(dir: &Path) -> Vec<String> {
     };
     let mut out: Vec<String> = entries
         .filter_map(Result::ok)
+        .filter(super::paths::is_token_file)
         .filter_map(|e| {
             let name = e.file_name();
             let name = name.to_str()?;

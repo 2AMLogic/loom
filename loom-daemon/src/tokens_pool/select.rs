@@ -37,13 +37,12 @@ use std::path::{Path, PathBuf};
 
 use super::account_registry::AccountProvider;
 use super::bad_tokens::{
-    blocking_entry, blocking_entry_in_dir, blocking_entry_in_dir_for_class,
-    exhaustion_cooldown_secs, is_bad_for_class, latest_block_was_session_limit,
+    blocking_entry_in_dir_with_snapshot, exhaustion_cooldown_secs, latest_block_was_session_limit,
     EXHAUSTION_COOLDOWN_ENV,
 };
 use super::bootstrap::{read_manifest_rows, ManifestRow};
 use super::claude_seat;
-use super::paths::{has_token_files, resolve_tokens_dir, shared_tokens_dir};
+use super::paths::{has_token_files, is_token_path, resolve_tokens_dir, shared_tokens_dir};
 use super::repo_affinity::{repo_affinity_hash, repo_affinity_slug};
 use super::rng::Rng;
 use super::rotation::next_rotation_index;
@@ -131,11 +130,16 @@ fn is_healthy_status(status: &str) -> bool {
 ///   #4643's empty-pool diagnostic on an all-dead pool, and makes
 ///   [`has_usable_account`] report that pool as worth failing over to. That is
 ///   the regression #5629's hard set exists to prevent.
-fn is_hard_excluded(tokens_dir: &Path, name: &str, status: &str) -> bool {
+fn is_hard_excluded(
+    tokens_dir: &Path,
+    name: &str,
+    status: &str,
+    ranking: &RankingSnapshot,
+) -> bool {
     match status {
         "exhausted" => true,
         "blocked" => {
-            blocking_entry_in_dir(tokens_dir, name).is_some()
+            blocking_entry_in_dir_with_snapshot(tokens_dir, name, None, ranking).is_some()
                 || !latest_block_was_session_limit(tokens_dir, name)
         }
         _ => false,
@@ -226,8 +230,10 @@ fn format_secs(secs: i64) -> String {
 /// "unreadable", all of which are re-derivable per token without disturbing
 /// the selection hot path.
 fn describe_exclusion(
-    workspace: &Path,
+    tokens_dir: &Path,
     token_file: &Path,
+    model_class: Option<&str>,
+    ranking: &RankingSnapshot,
     hard_excluded: &HashMap<String, String>,
     manifest: &HashMap<String, ManifestRow>,
 ) -> String {
@@ -256,7 +262,9 @@ fn describe_exclusion(
             "{name}: hard-excluded — index.json names provider {provider:?}, not claude (#5609)"
         );
     }
-    if let Some(entry) = blocking_entry(workspace, &name) {
+    if let Some(entry) =
+        blocking_entry_in_dir_with_snapshot(tokens_dir, &name, model_class, ranking)
+    {
         let class = entry.class.label();
         let permanence = entry.class.permanence();
         let clears = match entry.cooldown_remaining_secs {
@@ -315,15 +323,21 @@ fn retired_pool_notice(workspace: &Path) -> String {
 /// state as the repo-local pool that shadowed it. The exact count (rather
 /// than just yes/no) is what [`shadowed_shared_pool_hint`]'s "spawnable
 /// accounts" diagnostic reports (issue #7527).
-pub(crate) fn usable_account_count(dir: &Path) -> usize {
-    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+fn usable_account_count_with_snapshot(dir: &Path, ranking: &RankingSnapshot) -> usize {
+    let hard = ranking.hard_exclusions(dir);
     list_token_files(dir)
         .into_iter()
         .filter(|f| {
             let name = stem(f);
-            !hard.contains_key(&name) && blocking_entry_in_dir(dir, &name).is_none()
+            !hard.contains_key(&name)
+                && blocking_entry_in_dir_with_snapshot(dir, &name, None, ranking).is_none()
         })
         .count()
+}
+
+pub(crate) fn usable_account_count(dir: &Path) -> usize {
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
+    usable_account_count_with_snapshot(dir, &ranking)
 }
 
 /// [`usable_account_count`], scoped to one model class (#13873): `.ranking`
@@ -333,13 +347,15 @@ pub(crate) fn usable_account_count(dir: &Path) -> usize {
 /// applies to a real selection, so a preflight count can never disagree with
 /// what a spawn would discover.
 pub(crate) fn usable_account_count_for_class(dir: &Path, model_class: &str) -> usize {
-    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
+    let hard = ranking.hard_exclusions(dir);
     list_token_files(dir)
         .into_iter()
         .filter(|f| {
             let name = stem(f);
             !hard.contains_key(&name)
-                && blocking_entry_in_dir_for_class(dir, &name, Some(model_class)).is_none()
+                && blocking_entry_in_dir_with_snapshot(dir, &name, Some(model_class), &ranking)
+                    .is_none()
         })
         .count()
 }
@@ -358,7 +374,8 @@ pub(crate) fn usable_account_count_for_class(dir: &Path, model_class: &str) -> u
 /// accepted because the model-less preflights run once per tick, not per
 /// spawn.
 pub(crate) fn usable_account_count_any_class(dir: &Path) -> usize {
-    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
+    let hard = ranking.hard_exclusions(dir);
     list_token_files(dir)
         .into_iter()
         .filter(|f| {
@@ -366,7 +383,10 @@ pub(crate) fn usable_account_count_any_class(dir: &Path) -> usize {
             !hard.contains_key(&name)
                 && crate::script_helpers::model_tiers::TASK_TOOL_ALIASES
                     .iter()
-                    .any(|class| blocking_entry_in_dir_for_class(dir, &name, Some(class)).is_none())
+                    .any(|class| {
+                        blocking_entry_in_dir_with_snapshot(dir, &name, Some(class), &ranking)
+                            .is_none()
+                    })
         })
         .count()
 }
@@ -523,10 +543,11 @@ pub fn pool_clear_estimate(dir: &Path) -> chrono::DateTime<chrono::Utc> {
     let now = chrono::Utc::now();
     let cap = now + chrono::Duration::seconds(POOL_CLEAR_ESTIMATE_CAP_SECS);
     let mut best = cap;
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
 
     for file in list_token_files(dir) {
         let name = stem(&file);
-        if let Some(entry) = blocking_entry_in_dir(dir, &name) {
+        if let Some(entry) = blocking_entry_in_dir_with_snapshot(dir, &name, None, &ranking) {
             if let Some(remaining) = entry.cooldown_remaining_secs {
                 let candidate = now + chrono::Duration::seconds(remaining.max(0));
                 if candidate < best {
@@ -536,19 +557,15 @@ pub fn pool_clear_estimate(dir: &Path) -> chrono::DateTime<chrono::Utc> {
         }
     }
 
-    if let Ok(text) = std::fs::read_to_string(dir.join(".ranking")) {
-        for row in text.lines().filter_map(parse_ranking_line) {
-            if !is_hard_excluded(dir, &row.name, &row.status) {
-                continue;
-            }
-            if let Some(reset) = row.limit_reset.as_deref() {
-                if let Ok(naive) =
-                    chrono::NaiveDateTime::parse_from_str(reset, "%Y-%m-%dT%H:%M:%SZ")
-                {
-                    let candidate = naive.and_utc();
-                    if candidate < best {
-                        best = candidate;
-                    }
+    for row in &ranking.rows {
+        if !is_hard_excluded(dir, &row.name, &row.status, &ranking) {
+            continue;
+        }
+        if let Some(reset) = row.limit_reset.as_deref() {
+            if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(reset, "%Y-%m-%dT%H:%M:%SZ") {
+                let candidate = naive.and_utc();
+                if candidate < best {
+                    best = candidate;
                 }
             }
         }
@@ -592,7 +609,7 @@ pub fn pool_clear_estimate(dir: &Path) -> chrono::DateTime<chrono::Utc> {
 /// shared pool has 4 spawnable accounts" from "it has exactly 1", the
 /// difference between "readmit one account and you're fine" and "you're one
 /// bad probe away from the same trap on the shared pool too".
-fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
+fn shadowed_shared_pool_hint(tokens_dir: &Path, ranking: &RankingSnapshot) -> String {
     let Some(shared) = shared_tokens_dir() else {
         return String::new();
     };
@@ -609,7 +626,7 @@ fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
         );
     }
     let this_total = list_token_files(tokens_dir).len();
-    let this_usable = usable_account_count(tokens_dir);
+    let this_usable = usable_account_count_with_snapshot(tokens_dir, ranking);
     let shared_total = list_token_files(&shared).len();
     let shared_usable = usable_account_count(&shared);
     if shared_usable > 0 {
@@ -685,7 +702,7 @@ pub(crate) fn account_for_token(workspace: &Path, token: &str) -> Option<String>
     list_token_files(&dir).into_iter().find_map(|path| {
         let name = stem(&path);
         (!is_non_claude(&manifest, &name)
-            && path.is_file()
+            && is_token_path(&path)
             && read_token_file(&path).is_ok_and(|key| key == token))
         .then_some(name)
     })
@@ -829,16 +846,18 @@ std::thread_local! {
         std::cell::RefCell::new(None);
 }
 
-/// Consistent single-read snapshot of `.ranking` (content + `fstat` age,
-/// #18122).
+/// Consistent single-read snapshot of `.ranking` (parsed rows + `fstat` age
+/// and probe timestamp, #18122).
 ///
-/// Captured from one open file descriptor so an atomic `.ranking` replacement
-/// mid-selection can never mix old hard-exclusions with new ranked rows, or
-/// old freshness metadata with new contents.
+/// Captured from one open file descriptor and reused across ranked selection,
+/// hard/stale exclusions, and `.bad_tokens` cooldown evidence so an atomic
+/// `.ranking` replacement mid-selection can never mix cooldown release from a
+/// new file with status rows from an earlier read.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RankingSnapshot {
-    rows: Vec<(String, String, Option<f64>)>,
+    rows: Vec<RankingRow>,
     age_secs: Option<u64>,
+    probed_at: Option<i64>,
 }
 
 impl RankingSnapshot {
@@ -847,19 +866,25 @@ impl RankingSnapshot {
         let snapshot = (|| -> Option<Self> {
             let mut file = open_regular_file(ranking_file).ok()?;
             let meta = file.metadata().ok()?;
-            let age_secs = meta.modified().ok().map(|modified| {
+            let modified = meta.modified().ok();
+            let age_secs = modified.map(|m| {
                 std::time::SystemTime::now()
-                    .duration_since(modified)
+                    .duration_since(m)
                     .map_or(0, |d| d.as_secs())
             });
+            let probed_at = Some(
+                modified
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as i64),
+            );
             let mut text = String::new();
             file.read_to_string(&mut text).ok()?;
-            let rows = text
-                .lines()
-                .filter_map(parse_ranking_line)
-                .map(|row| (row.name, row.status, row.util_5h))
-                .collect();
-            Some(Self { rows, age_secs })
+            let rows = text.lines().filter_map(parse_ranking_line).collect();
+            Some(Self {
+                rows,
+                age_secs,
+                probed_at,
+            })
         })()
         .unwrap_or_default();
 
@@ -882,11 +907,22 @@ impl RankingSnapshot {
             .is_some_and(|age| age >= RANKING_FRESH_SECONDS)
     }
 
+    pub(crate) fn local_evidence_row(&self, name: &str) -> Option<super::fleet_probe::EvidenceRow> {
+        let probed_at = self.probed_at?;
+        let row = self.rows.iter().find(|r| r.name == name)?;
+        Some(super::fleet_probe::EvidenceRow {
+            status: row.status.clone(),
+            util_5h: row.util_5h,
+            limit_reset: row.limit_reset.clone(),
+            probed_at,
+        })
+    }
+
     pub(crate) fn hard_exclusions(&self, tokens_dir: &Path) -> HashMap<String, String> {
         self.rows
             .iter()
-            .filter(|(name, status, _)| is_hard_excluded(tokens_dir, name, status))
-            .map(|(name, status, _)| (name.clone(), status.clone()))
+            .filter(|row| is_hard_excluded(tokens_dir, &row.name, &row.status, self))
+            .map(|row| (row.name.clone(), row.status.clone()))
             .collect()
     }
 
@@ -896,15 +932,19 @@ impl RankingSnapshot {
         }
         self.rows
             .iter()
-            .filter(|(_, status, _)| !is_healthy_status(status))
-            .map(|(name, _, _)| name.clone())
+            .filter(|row| !is_healthy_status(&row.status))
+            .map(|row| row.name.clone())
             .collect()
     }
 }
 
 #[cfg(test)]
 fn read_ranking(ranking_file: &Path) -> Vec<(String, String, Option<f64>)> {
-    RankingSnapshot::read(ranking_file).rows
+    RankingSnapshot::read(ranking_file)
+        .rows
+        .into_iter()
+        .map(|row| (row.name, row.status, row.util_5h))
+        .collect()
 }
 
 fn read_allowlist_lines(allowlist_file: &Path) -> Vec<String> {
@@ -1176,9 +1216,10 @@ impl Draw<'_> {
         !self.tried.is_empty() || self.unreported_from.is_some()
     }
 
-    fn skips(self, name: &str) -> bool {
+    fn skips_in(self, tokens_dir: &Path, name: &str, ranking: &RankingSnapshot) -> bool {
         self.tried.iter().any(|tried| tried == name)
-            || is_bad_for_class(self.workspace, name, self.model_class)
+            || blocking_entry_in_dir_with_snapshot(tokens_dir, name, self.model_class, ranking)
+                .is_some()
     }
 }
 
@@ -1194,11 +1235,13 @@ fn collect_ranked_candidates(
     manifest: &HashMap<String, ManifestRow>,
 ) -> Vec<SelectedToken> {
     let mut out = Vec::new();
-    for (name, status, util) in &ranking.rows {
+    for row in &ranking.rows {
+        let name = &row.name;
+        let status = &row.status;
         if allowed_on_retry.is_some_and(|allowed| !allowed.contains(name)) {
             continue;
         }
-        if is_hard_excluded(tokens_dir, name, status) {
+        if is_hard_excluded(tokens_dir, name, status, ranking) {
             continue;
         }
         if healthy_only && !is_healthy_status(status) {
@@ -1214,17 +1257,17 @@ fn collect_ranked_candidates(
         // (unmeasured) utilization is never gated. The fallback pass drops the
         // gate so a fully-loaded pool still dispatches.
         if healthy_only {
-            if let Some(u) = *util {
+            if let Some(u) = row.util_5h {
                 if u >= load_gate {
                     continue;
                 }
             }
         }
         let token_file = tokens_dir.join(format!("{name}.token"));
-        if !token_file.is_file() {
+        if !is_token_path(&token_file) {
             continue;
         }
-        if draw.skips(name) {
+        if draw.skips_in(tokens_dir, name, ranking) {
             continue;
         }
         let Ok(key) = read_token_file(&token_file) else {
@@ -1299,13 +1342,6 @@ fn try_ranking(
     order.pick(tokens_dir, eligible, rng)
 }
 
-/// Hard exclusion set sourced from the `.ranking` file's status field,
-/// **regardless of the file's age** (issue #5629): `name -> status` for every
-/// row [`is_hard_excluded`] in `tokens_dir`.
-fn ranking_hard_exclusions(tokens_dir: &Path, ranking_file: &Path) -> HashMap<String, String> {
-    RankingSnapshot::read(ranking_file).hard_exclusions(tokens_dir)
-}
-
 fn select_from_unranked_files(
     tokens_dir: &Path,
     mut files: Vec<PathBuf>,
@@ -1336,6 +1372,7 @@ fn select_from_unranked_files(
 /// Token files `allowlist_names` offers this draw.
 fn allowlist_candidates_from_names(
     tokens_dir: &Path,
+    ranking: &RankingSnapshot,
     allowlist_names: &[String],
     draw: Draw<'_>,
     exclude: &HashSet<String>,
@@ -1344,7 +1381,7 @@ fn allowlist_candidates_from_names(
         .iter()
         .filter(|name| !exclude.contains(*name))
         .map(|name| tokens_dir.join(format!("{name}.token")))
-        .filter(|f| f.is_file() && !draw.skips(&stem(f)))
+        .filter(|f| is_token_path(f) && !draw.skips_in(tokens_dir, &stem(f), ranking))
         .collect()
 }
 
@@ -1355,6 +1392,7 @@ fn allowlist_candidates_from_names(
 /// dead/unusable yields to the pool.
 fn governing_allowlist(
     tokens_dir: &Path,
+    ranking: &RankingSnapshot,
     allowlist_names: &[String],
     draw: Draw<'_>,
     hard: &HashSet<String>,
@@ -1367,9 +1405,10 @@ fn governing_allowlist(
         unreported_from: None,
         ..draw
     };
-    let has_usable = allowlist_candidates_from_names(tokens_dir, allowlist_names, fresh_draw, hard)
-        .iter()
-        .any(|file| read_token_file(file).is_ok_and(|key| !key.is_empty()));
+    let has_usable =
+        allowlist_candidates_from_names(tokens_dir, ranking, allowlist_names, fresh_draw, hard)
+            .iter()
+            .any(|file| read_token_file(file).is_ok_and(|key| !key.is_empty()));
     has_usable.then(|| allowlist_names.iter().cloned().collect())
 }
 
@@ -1378,6 +1417,7 @@ fn governing_allowlist(
 #[allow(clippy::too_many_arguments)]
 fn try_unranked(
     tokens_dir: &Path,
+    ranking: &RankingSnapshot,
     allowlist_names: &[String],
     allowlist_governs: bool,
     draw: Draw<'_>,
@@ -1386,10 +1426,11 @@ fn try_unranked(
     manifest: &HashMap<String, ManifestRow>,
     order: &SelectionOrder,
 ) -> Option<SelectedToken> {
-    let allowed = allowlist_candidates_from_names(tokens_dir, allowlist_names, draw, exclude);
+    let allowed =
+        allowlist_candidates_from_names(tokens_dir, ranking, allowlist_names, draw, exclude);
     let mut selected = select_from_unranked_files(tokens_dir, allowed, "allowlist", rng, order);
     if selected.is_none() && !allowlist_governs {
-        selected = try_random(tokens_dir, draw, rng, exclude, order);
+        selected = try_random(tokens_dir, ranking, draw, rng, exclude, order);
     }
     selected.map(|mut token| {
         token.upstream_id = upstream_id_for(manifest, &token.name);
@@ -1400,6 +1441,7 @@ fn try_unranked(
 /// Strategy 3: pick from all tokens.
 fn try_random(
     tokens_dir: &Path,
+    ranking: &RankingSnapshot,
     draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
@@ -1409,7 +1451,7 @@ fn try_random(
         .into_iter()
         .filter(|p| {
             let name = stem(p);
-            !exclude.contains(&name) && !draw.skips(&name)
+            !exclude.contains(&name) && !draw.skips_in(tokens_dir, &name, ranking)
         })
         .collect();
     select_from_unranked_files(tokens_dir, candidates, "random", rng, order)
@@ -1676,7 +1718,7 @@ fn select_inner(
     let mut exclude = ranking.stale_exclusions();
     exclude.extend(hard.iter().cloned());
 
-    let governing = governing_allowlist(tokens_dir, &allowlist_names, draw, &hard);
+    let governing = governing_allowlist(tokens_dir, &ranking, &allowlist_names, draw, &hard);
     let order = SelectionOrder::resolve(draw, now_secs);
 
     let attempt = |pass_draw: Draw<'_>, rng: &mut Rng| -> Option<SelectedToken> {
@@ -1687,6 +1729,7 @@ fn select_inner(
         }
         if let Some(selected) = try_unranked(
             tokens_dir,
+            &ranking,
             &allowlist_names,
             governing.is_some(),
             pass_draw,
@@ -1705,6 +1748,7 @@ fn select_inner(
         if exclude.len() > hard.len() {
             if let Some(selected) = try_unranked(
                 tokens_dir,
+                &ranking,
                 &allowlist_names,
                 governing.is_some(),
                 pass_draw,
@@ -1753,7 +1797,17 @@ fn select_inner(
             {
                 format!("\n  - {name}: outside the operator allowlist (`tokens pin status`)")
             } else {
-                format!("\n  - {}", describe_exclusion(workspace, f, &hard_map, &manifest))
+                format!(
+                    "\n  - {}",
+                    describe_exclusion(
+                        tokens_dir,
+                        f,
+                        draw.model_class,
+                        &ranking,
+                        &hard_map,
+                        &manifest,
+                    )
+                )
             }
         })
         .collect();
@@ -1778,7 +1832,7 @@ fn select_inner(
         tokens_dir.display(),
         deciding_binary_identity(),
         exhaustion_cooldown_secs(),
-        shadowed_shared_pool_hint(tokens_dir),
+        shadowed_shared_pool_hint(tokens_dir, &ranking),
     )))
 }
 

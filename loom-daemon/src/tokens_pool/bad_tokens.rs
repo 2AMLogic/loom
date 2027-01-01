@@ -326,13 +326,41 @@ const SESSION_RESET_UTIL_THRESHOLD: f64 = 0.70;
 /// other status. It is therefore not unconditionally a 5h instant, so an
 /// `exhausted` row's instant is ignored here (it answers a different question)
 /// and the mtime-gated utilization branch decides instead.
+/// Where [`blocking_entry_in_dir_for_query`] obtains the local `.ranking` row
+/// when weighing cooldown evidence against `.fleet_probe.json` (#18122).
+#[derive(Clone, Copy)]
+enum LocalRankingSource<'a> {
+    /// Open `.ranking` on disk on demand (default for standalone callers).
+    LiveDisk,
+    /// Reuse an already-captured [`super::select::RankingSnapshot`] so a
+    /// concurrent `.ranking` refresh cannot mix cooldown evidence from a new
+    /// file with status/exclusion rows from an earlier read.
+    Snapshot(&'a super::select::RankingSnapshot),
+}
+
+fn resolve_evidence_row(
+    tokens_dir: &Path,
+    token_name: &str,
+    source: LocalRankingSource<'_>,
+) -> Option<super::fleet_probe::EvidenceRow> {
+    match source {
+        LocalRankingSource::LiveDisk => super::fleet_probe::evidence_row(tokens_dir, token_name),
+        LocalRankingSource::Snapshot(ranking) => super::fleet_probe::evidence_row_from_local(
+            tokens_dir,
+            token_name,
+            ranking.local_evidence_row(token_name),
+        ),
+    }
+}
+
 fn session_window_has_reset(
     tokens_dir: &Path,
     token_name: &str,
     marked_at: i64,
     now: i64,
+    source: LocalRankingSource<'_>,
 ) -> Option<bool> {
-    let row = super::fleet_probe::evidence_row(tokens_dir, token_name)?;
+    let row = resolve_evidence_row(tokens_dir, token_name, source)?;
 
     // Strongest signal: the recorded 5h reset instant for the window that was
     // gating this account (issue #4874) has already passed.
@@ -468,8 +496,9 @@ fn ambiguous_exhaustion_evidence(
     token_name: &str,
     marked_at: i64,
     now: i64,
+    source: LocalRankingSource<'_>,
 ) -> AmbiguousExhaustionEvidence {
-    let Some(row) = super::fleet_probe::evidence_row(tokens_dir, token_name) else {
+    let Some(row) = resolve_evidence_row(tokens_dir, token_name, source) else {
         return AmbiguousExhaustionEvidence::FixedCooldown;
     };
     if row.probed_at <= marked_at {
@@ -715,7 +744,29 @@ pub fn blocking_entry_in_dir_for_class(
         Some(class) => ClassQuery::Class(class),
         None => ClassQuery::AccountWide,
     };
-    blocking_entry_in_dir_for_query(tokens_dir, token_name, query)
+    blocking_entry_in_dir_for_query(tokens_dir, token_name, query, LocalRankingSource::LiveDisk)
+}
+
+/// [`blocking_entry_in_dir_for_class`] sourcing local `.ranking` cooldown
+/// evidence from an already-captured [`super::select::RankingSnapshot`] (while
+/// still consulting `.fleet_probe.json` when strictly newer, #18122).
+#[must_use]
+pub(crate) fn blocking_entry_in_dir_with_snapshot(
+    tokens_dir: &Path,
+    token_name: &str,
+    model_class: Option<&str>,
+    ranking: &super::select::RankingSnapshot,
+) -> Option<BlockingEntry> {
+    let query = match model_class.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(class) => ClassQuery::Class(class),
+        None => ClassQuery::AccountWide,
+    };
+    blocking_entry_in_dir_for_query(
+        tokens_dir,
+        token_name,
+        query,
+        LocalRankingSource::Snapshot(ranking),
+    )
 }
 
 /// How a `.bad_tokens` scan scopes class-marked entries (#13873): #8058's two
@@ -733,6 +784,7 @@ fn blocking_entry_in_dir_for_query(
     tokens_dir: &Path,
     token_name: &str,
     query: ClassQuery<'_>,
+    source: LocalRankingSource<'_>,
 ) -> Option<BlockingEntry> {
     let bad_file = bad_tokens_path(tokens_dir);
     let text = std::fs::read_to_string(&bad_file).ok()?;
@@ -789,7 +841,7 @@ fn blocking_entry_in_dir_for_query(
                     let effective_cooldown = cooldown.min(SESSION_WINDOW_SECS);
                     let mut blocked = age < effective_cooldown;
                     if blocked
-                        && session_window_has_reset(tokens_dir, token_name, marked_at, now)
+                        && session_window_has_reset(tokens_dir, token_name, marked_at, now, source)
                             == Some(true)
                     {
                         blocked = false;
@@ -818,7 +870,9 @@ fn blocking_entry_in_dir_for_query(
                     // until the probe-recorded 7d reset instant, so a
                     // still-exhausted account is not readmitted every 6h
                     // cycle to insta-crash and be re-marked.
-                    match ambiguous_exhaustion_evidence(tokens_dir, token_name, marked_at, now) {
+                    match ambiguous_exhaustion_evidence(
+                        tokens_dir, token_name, marked_at, now, source,
+                    ) {
                         AmbiguousExhaustionEvidence::Release => {}
                         AmbiguousExhaustionEvidence::HoldUntil { reset_at } => {
                             // Hold until the probe-recorded 7d reset instant.

@@ -2184,6 +2184,136 @@ fn atomic_ranking_replacement_never_mixes_old_exclusions_with_new_ranked_rows() 
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.join().unwrap();
+
+    // 3) Cooldown-evidence single-snapshot check: 4 shared accounts where
+    //    `beta`, `gamma`, and `delta` are `blocked` and `alpha` carries a
+    //    1-hour-old session-limit mark in `.bad_tokens`. Initial `.ranking`
+    //    (`alpha|rate_limited|0.95`) refuses alone; replacement `.ranking` on
+    //    first read close (`alpha|exhausted|0.10|<UTC+24h>`) also refuses
+    //    alone. `Draw::skips` / `bad_tokens` must reuse the single snapshot
+    //    rather than reopening `.ranking` on disk (where `0.10` would clear
+    //    the session mark while the earlier snapshot hid `exhausted`), and
+    //    `.ranking` must be opened at most once per draw.
+    for window in ["4", "0"] {
+        let (ws4, pool4, _env4) = rotation_fixture(&["alpha", "beta", "gamma", "delta"], window);
+        let ranking4 = pool4.path().join(".ranking");
+        let marked_at = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let reset_24h = (chrono::Utc::now() + chrono::Duration::hours(24))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        fs::write(
+            pool4.path().join(".bad_tokens"),
+            format!("{marked_at} alpha exhausted: hit your session limit\n"),
+        )
+        .unwrap();
+        let initial4 = "alpha|rate_limited|0.95\nbeta|blocked\ngamma|blocked\ndelta|blocked\n";
+        let replacement4 = format!(
+            "alpha|exhausted|0.10|{reset_24h}\nbeta|blocked\ngamma|blocked\ndelta|blocked\n"
+        );
+
+        for draw_idx in 0..15 {
+            crate::fs_util::write_atomic(
+                &ranking4,
+                initial4.as_bytes(),
+                crate::fs_util::AtomicOpts::default(),
+            )
+            .unwrap();
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads_for_hook = reads.clone();
+            let path_for_hook = ranking4.clone();
+            let body_for_hook = replacement4.clone();
+            AFTER_RANKING_READ_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    if reads_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        crate::fs_util::write_atomic(
+                            &path_for_hook,
+                            body_for_hook.as_bytes(),
+                            crate::fs_util::AtomicOpts::default(),
+                        )
+                        .unwrap();
+                    }
+                }));
+            });
+
+            let err = select_launch_seat(
+                ws4.path(),
+                LaunchSeatRequest {
+                    auto_unpin: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err(&format!(
+                "window={window} draw={draw_idx}: replacement .ranking must never clear alpha's \
+                 session mark against the old snapshot"
+            ));
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "window={window} draw={draw_idx}: .ranking must be read at most once per draw"
+            );
+            assert!(err.0.contains("alpha: bad-marked"), "window={window}: {err}");
+        }
+        AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+
+        // And a draw against the replacement `.ranking` itself also refuses
+        // cleanly with one read.
+        let err = select_launch_seat(
+            ws4.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.0
+                .contains("alpha: hard-excluded by .ranking status (exhausted)"),
+            "{err}"
+        );
+
+        // A strictly newer `.fleet_probe.json` sidecar still overrides the
+        // local `.ranking` snapshot's cooldown evidence without reopening
+        // `.ranking`.
+        crate::fs_util::write_atomic(
+            &ranking4,
+            initial4.as_bytes(),
+            crate::fs_util::AtomicOpts::default(),
+        )
+        .unwrap();
+        super::super::fleet_probe::write_sidecar(
+            pool4.path(),
+            &super::super::fleet_probe::TokenProbeSnapshot {
+                probed_at: chrono::Utc::now() + chrono::Duration::minutes(2),
+                accounts: vec![super::super::fleet_probe::TokenProbeAccount {
+                    name: "alpha".to_string(),
+                    status: "available".to_string(),
+                    util_5h: Some(0.05),
+                    limit_reset: None,
+                }],
+            },
+        )
+        .unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads_for_hook = reads.clone();
+        AFTER_RANKING_READ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                reads_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+        let sel = select_launch_seat(
+            ws4.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        )
+        .expect("strictly newer fleet sidecar must still release alpha's session mark");
+        assert_eq!(sel.name, "alpha");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
 }
 
 /// Review finding 3: a non-regular `.token` entry (such as a writerless or
@@ -2273,4 +2403,74 @@ fn non_regular_fifo_token_entry_never_hangs_or_opens() {
             .open(&fifo_path);
         pipe_watcher.join().unwrap();
     }
+
+    // Mixed directory eligibility: a symlinked `.token` pointing to a regular
+    // credential file outside Git (`alpha.token`) must follow the exact same
+    // eligibility rule across draws, `--pin-account`, `account_for_token`
+    // (`tokens current-name` + unnamed wrapper retries), and `tokens pin`,
+    // while both a direct FIFO (`z.token`) and a symlink-to-FIFO
+    // (`z_link.token`) plus a dangling symlink (`broken.token`) are rejected
+    // without blocking.
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_alpha = external_dir.path().join("external-alpha-secret");
+    fs::write(&external_alpha, "key-alpha\n").unwrap();
+    let external_fifo = external_dir.path().join("external-pipe");
+    let c_ext_fifo = CString::new(external_fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_ext_fifo.as_ptr(), 0o600) }, 0);
+
+    let (ws, pool, _env) = rotation_fixture(&["beta"], "4");
+    std::os::unix::fs::symlink(&external_alpha, pool.path().join("alpha.token")).unwrap();
+    let direct_fifo = pool.path().join("z.token");
+    let c_direct_fifo = CString::new(direct_fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_direct_fifo.as_ptr(), 0o600) }, 0);
+    std::os::unix::fs::symlink(&external_fifo, pool.path().join("z_link.token")).unwrap();
+    std::os::unix::fs::symlink(
+        external_dir.path().join("missing-target"),
+        pool.path().join("broken.token"),
+    )
+    .unwrap();
+    fs::write(
+        pool.path().join(".ranking"),
+        "alpha|available\nbeta|available\nz|available\nz_link|available\nbroken|available\n",
+    )
+    .unwrap();
+
+    // 1) Ranked draw selects symlinked `alpha.token` (a/c picks index 0 = alpha).
+    let drawn = select_launch_seat(ws.path(), LaunchSeatRequest::default()).unwrap();
+    assert_eq!(
+        (drawn.mode, drawn.name.as_str(), drawn.key.as_str()),
+        ("ranked", "alpha", "key-alpha")
+    );
+
+    // 2) `--pin-account alpha` (`select_pinned_token`) accepts symlinked `alpha.token`
+    //    and refuses both FIFO entries without blocking.
+    let pinned = select_pinned_token(ws.path(), "alpha", None).unwrap();
+    assert_eq!(
+        (pinned.mode, pinned.name.as_str(), pinned.key.as_str()),
+        ("pinned", "alpha", "key-alpha")
+    );
+    assert!(select_pinned_token(ws.path(), "z", None).is_err());
+    assert!(select_pinned_token(ws.path(), "z_link", None).is_err());
+    assert!(select_pinned_token(ws.path(), "broken", None).is_err());
+
+    // 3) `account_for_token` (`tokens current-name` + unnamed retry lookup)
+    //    identifies symlinked `alpha.token`, and rotating off `alpha` reaches `beta`.
+    assert_eq!(account_for_token(ws.path(), "key-alpha").as_deref(), Some("alpha"));
+    let mut history = RotationHistory::default();
+    history.record("alpha");
+    let rotated = select_launch_seat(
+        ws.path(),
+        LaunchSeatRequest {
+            rotate_from: RotateFrom::Tried(&history),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rotated.name, "beta");
+
+    // 4) `allowlist::list_accounts` lists exactly the regular + symlink-to-regular accounts.
+    assert_eq!(
+        super::super::allowlist::list_accounts(ws.path()),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
 }

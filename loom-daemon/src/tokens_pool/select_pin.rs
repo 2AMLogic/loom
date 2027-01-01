@@ -18,9 +18,9 @@
 //! the selector's private eligibility helpers instead of copying them.
 
 use super::{
-    is_bad_for_class, is_non_claude, list_token_files, ranking_hard_exclusions,
-    read_manifest_index, read_token_file, resolve_tokens_dir, stem, upstream_id_for,
-    EmptyTokenPoolError, SelectedToken,
+    blocking_entry_in_dir_with_snapshot, is_non_claude, list_token_files, read_manifest_index,
+    read_token_file, resolve_tokens_dir, stem, upstream_id_for, EmptyTokenPoolError,
+    RankingSnapshot, SelectedToken,
 };
 use std::path::Path;
 
@@ -56,11 +56,11 @@ pub fn select_pinned_token(
     if is_non_claude(&manifest, pin) {
         return Err(refuse("it is not a Claude account".to_string()));
     }
-    if is_bad_for_class(workspace, pin, model_class) {
+    let ranking = RankingSnapshot::read(&tokens_dir.join(".ranking"));
+    if blocking_entry_in_dir_with_snapshot(&tokens_dir, pin, model_class, &ranking).is_some() {
         return Err(refuse("it is marked bad".to_string()));
     }
-    let ranking_file = tokens_dir.join(".ranking");
-    if let Some(status) = ranking_hard_exclusions(&tokens_dir, &ranking_file).get(pin) {
+    if let Some(status) = ranking.hard_exclusions(&tokens_dir).get(pin) {
         return Err(refuse(format!("the ranking reports it {status}")));
     }
     let key = read_token_file(&file)
