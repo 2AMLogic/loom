@@ -2159,6 +2159,13 @@ pub enum TokensAction {
         all_pools: bool,
     },
 
+    /// Print the Claude account matching CLAUDE_CODE_OAUTH_TOKEN in the
+    /// effective pool. Reads the credential only from the environment.
+    CurrentName {
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        workspace: String,
+    },
+
     /// Append a bad-token entry to `.bad_tokens` for `name`. Native Rust CLI
     /// exposure of the existing `tokens_pool::bad_tokens::mark_bad` library
     /// function (issue #4228, epic #4081 Phase 2) — closes the last gap that

@@ -1129,6 +1129,16 @@ pub(crate) fn handle_tokens_command(action: TokensAction) -> Result<()> {
             Ok(())
         }
 
+        TokensAction::CurrentName { workspace } => {
+            let ws = resolve_tokens_workspace(&workspace)?;
+            let name = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                .ok()
+                .and_then(|token| crate::tokens_pool::select::account_for_token(&ws, &token))
+                .ok_or_else(|| anyhow!("no matching Claude account in the effective pool"))?;
+            println!("{name}");
+            Ok(())
+        }
+
         TokensAction::MarkBad {
             name,
             reason,

@@ -100,6 +100,8 @@ fn pooled_credential_alternates_accounts_and_names_only_the_account() {
     for _ in 0..4 {
         let log = d.path().join("worker.log");
         let out = worker(d.path(), "opencode")
+            // An inherited repository identity would replace the cursor.
+            .env("LOOM_REPO_AFFINITY_SLUG", "")
             .args(["--log", log.to_str().unwrap(), "-p", "hello"])
             .output()
             .unwrap();

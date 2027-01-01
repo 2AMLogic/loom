@@ -743,6 +743,10 @@ impl Env {
 
 /// A configured private account `alice` on a fake engine with nothing on it.
 fn setup() -> Env {
+    setup_for_repository("https://forge.example/a/b")
+}
+
+fn setup_for_repository(repository: &str) -> Env {
     let workspace = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     let env = ProfileRootEnv::set(root.path());
@@ -766,7 +770,7 @@ fn setup() -> Env {
         container: container_name("alice"),
         engine: ENGINE.into(),
         docker_desktop: false,
-        repository: "https://forge.example/a/b".into(),
+        repository: repository.into(),
         base: "main".into(),
         repositories: vec![],
         volume: "loom-codex-workspace-alice".into(),
@@ -5558,6 +5562,13 @@ fn seed_seat(env: &Env, name: &str, id: &str, trusted: bool) -> Seat {
     Seat { dir, profile }
 }
 
+/// Exercise Alice's stale seat or see her refusal before the diagnostic cap.
+/// Use a fixture origin that selects index zero in [alice, bob] without
+/// overriding the identity of unrelated workspaces in parallel tests.
+fn setup_alice_first() -> Env {
+    setup_for_repository("https://forge.example/a/c")
+}
+
 /// The `concurrent_judge_draws_share_one_idle_seat` fixture, with a Builder
 /// draw table and a second seat whose controls are (`trusted`) or are not
 /// (`!trusted`) hook-trusted.
@@ -6086,7 +6097,8 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     let bob = builder_draw_env(&env, true);
     // Bob is idle but his proof fails: a sealed registration on an image
     // without sealed support (#15397) — the modern shape of an idle seat
@@ -6528,7 +6540,8 @@ fn a_builder_walk_skips_a_stale_image_seat_and_admits_the_recorded_one() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     let bob = builder_draw_env(&env, true);
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
@@ -6631,7 +6644,8 @@ fn a_judge_draw_skips_a_stale_image_seat_and_reserves_the_recorded_one() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     judge_draw_env(&env);
     let bob = seed_seat(&env, "bob", OTHER_ID, true);
     seal_alice_on_a_stale_image(&env);
@@ -6821,7 +6835,8 @@ fn a_blocking_exec_is_named_by_the_admission_refusal_and_the_explain_view() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
     let bob = builder_draw_env(&env, true);

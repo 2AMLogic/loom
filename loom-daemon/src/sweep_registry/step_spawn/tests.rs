@@ -3074,9 +3074,9 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
                 let selected = select_launch_seat(
                     ws.path(),
                     LaunchSeatRequest {
-                        model: None,
                         pin_account: Some(pin),
                         auto_unpin: true,
+                        ..Default::default()
                     },
                 )
                 .unwrap_or_else(|error| panic!("{case}: {error}"));

@@ -100,6 +100,7 @@ pub mod profile_provisioning;
 pub(crate) mod profile_root_env;
 pub mod profile_sharing;
 pub mod ranking_weekly;
+pub mod repo_affinity;
 pub mod rng;
 pub mod rotation;
 pub mod round_summary;

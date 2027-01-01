@@ -37,7 +37,9 @@ fn declare_config_limits(workspace: &std::path::Path, block: serde_json::Value) 
 }
 
 #[test]
+#[serial_test::serial]
 fn consecutive_selections_alternate_between_two_accounts() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["alpha", "beta"]);
     seed_cursor(tmp.path(), "0");
     let mut rng = Rng::seeded(7);
@@ -399,7 +401,9 @@ fn an_unreadable_operator_pin_fails_closed() {
 /// The acceptance criterion: an account already at its cap is **skipped in
 /// favour of another eligible account**, not merely recorded.
 #[test]
+#[serial_test::serial]
 fn an_account_at_its_cap_is_skipped_in_favour_of_another_eligible_account() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["alpha", "beta"]);
     let root = super::super::paths::per_repo_api_keys_dir(tmp.path());
     limits::set_max_concurrent(&root, "zai", "alpha", Some(1)).unwrap();
@@ -467,7 +471,9 @@ fn a_fully_capped_pool_fails_closed_naming_the_cap() {
 
 /// A selection registers exactly one lease, against the account it chose.
 #[test]
+#[serial_test::serial]
 fn selection_registers_one_lease_for_the_chosen_account() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["alpha", "beta"]);
     let root = super::super::paths::per_repo_api_keys_dir(tmp.path());
     seed_cursor(tmp.path(), "0");
@@ -646,5 +652,75 @@ fn an_unusable_model_degrades_to_the_account_wide_question() {
             select_api_key_for(tmp.path(), "zai", Some("ZAI_API_KEY"), junk, None).is_err(),
             "{junk:?}"
         );
+    }
+}
+
+// ---- Lowest-inflight repo affinity in tier 3 (#18122) ----
+
+/// Sequential runs of a repository stick to the same idle (`0`-inflight) key,
+/// while a concurrent launch while that key is busy spills over to an idle key
+/// instead of stacking onto the in-flight one.
+#[test]
+#[serial_test::serial]
+fn repo_affinity_sticks_to_idle_key_and_spills_to_zero_inflight_when_busy() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let tmp = workspace_with(&["key-a", "key-b", "key-c", "key-d"]);
+    crate::tokens_pool::repo_affinity::init_with_origin(tmp.path(), "2AMLogic/klayout-tools");
+
+    // Sequential runs (each releasing its lease on completion) pick the exact
+    // same idle key every time.
+    let first = select_api_key(tmp.path(), "zai", None).unwrap();
+    let sticky_name = first.name.clone();
+    first.lease.unwrap().release();
+
+    for _ in 0..5 {
+        let next = select_api_key(tmp.path(), "zai", None).unwrap();
+        assert_eq!(next.name, sticky_name);
+        next.lease.unwrap().release();
+    }
+
+    // Hold a live lease on `sticky_name`: a concurrent launch of the same repo
+    // sees `sticky_name` at 1 in-flight vs 0 on the remaining three keys, so
+    // it deterministically picks an idle key.
+    let held = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_eq!(held.name, sticky_name);
+
+    let concurrent = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_ne!(concurrent.name, sticky_name);
+    concurrent.lease.unwrap().release();
+
+    // Once the first run finishes, the repo sticks back to `sticky_name`.
+    held.lease.unwrap().release();
+    let returned = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_eq!(returned.name, sticky_name);
+    returned.lease.unwrap().release();
+}
+
+/// When every eligible key already holds 1 live spawn (all tied at
+/// `min_inflight == 1`), repo affinity still selects deterministically among
+/// the tied minimum-inflight keys.
+#[test]
+#[serial_test::serial]
+fn repo_affinity_picks_deterministically_when_all_keys_tie_at_nonzero_inflight() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let tmp = workspace_with(&["key-a", "key-b", "key-c"]);
+    crate::tokens_pool::repo_affinity::init_with_origin(tmp.path(), "2AMLogic/kicad-tools");
+    let root = super::super::paths::per_repo_api_keys_dir(tmp.path());
+
+    let mut held = Vec::new();
+    for name in ["key-a", "key-b", "key-c"] {
+        held.push(inflight::register(&root, "zai", name).unwrap());
+    }
+
+    let first = select_api_key(tmp.path(), "zai", None).unwrap();
+    let chosen = first.name.clone();
+    first.lease.unwrap().release();
+
+    let second = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_eq!(second.name, chosen);
+    second.lease.unwrap().release();
+
+    for lease in held {
+        lease.release();
     }
 }
