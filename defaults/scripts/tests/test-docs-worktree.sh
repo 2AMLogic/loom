@@ -27,7 +27,7 @@
 #
 # Hermetic: builds a throwaway git repo under mktemp -d, no forge/network calls.
 
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -73,9 +73,15 @@ fi
 # always reports the resolved path. Without this, every expected-path
 # comparison below would compare a `/var/...` string against the script's
 # canonical `/private/var/...` output and spuriously fail.
-SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
+SANDBOX="$(mktemp -d)"
+SANDBOX="$(cd "$SANDBOX" && pwd -P)"
 cleanup() { rm -rf "$SANDBOX"; }
 trap cleanup EXIT
+export TMPDIR="$SANDBOX"
+
+# Seed and inspect receipts with the daemon built from this checkout.
+source "$SCRIPT_DIR/lib/require-daemon-bin.sh"
+loom_test_require_daemon_bin "$SCRIPTS_DIR" "guide work-plan-receipt reset"
 
 # ---------------------------------------------------------------------------
 # Sandbox repo: a bare "origin" plus a clone that stands in for the main
@@ -83,6 +89,7 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 SANDBOX_ORIGIN="$SANDBOX/origin.git"
 SANDBOX_REPO="$SANDBOX/repo"
+export LOOM_WORKTREE_ROOT="$SANDBOX_REPO/.loom/worktrees"
 git init --quiet --bare "$SANDBOX_ORIGIN"
 git clone --quiet "$SANDBOX_ORIGIN" "$SANDBOX_REPO" 2>/dev/null
 git -C "$SANDBOX_REPO" config user.email "test@loom.local"
@@ -96,7 +103,7 @@ git -C "$SANDBOX_REPO" branch -M main
 git -C "$SANDBOX_REPO" push --quiet -u origin main
 git -C "$SANDBOX_REPO" remote set-head origin main
 
-DOCS_WT_EXPECTED="$SANDBOX_REPO/.loom/worktrees/docs-guide"
+DOCS_WT_EXPECTED="$LOOM_WORKTREE_ROOT/repo/docs-guide"
 
 # --- Test 1: creation ------------------------------------------------------
 echo "Test 1: docs-worktree.sh creates the managed docs worktree"
@@ -143,6 +150,25 @@ fi
 # --- Test 2: idempotent reuse + scratch reset -------------------------------
 echo ""
 echo "Test 2: re-running reuses the slot and resets leftover scratch state"
+# Seed only a verified fixture path. A failed lookup or write must fail the
+# suite before an absent file can be counted as a successful reset.
+seed_receipt() {
+    local worktree="$1" git_dir="$SANDBOX_REPO/.git/worktrees/${1##*/}" resolved
+    resolved="$(git -C "$worktree" rev-parse --absolute-git-dir)"
+    if [[ "$resolved" != "$git_dir" ]]; then
+        fail "worktree did not resolve to its fixture-owned Git directory: $worktree"
+        exit 1
+    fi
+    "$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt record --docs-worktree "$worktree" --outcome current
+    FIXTURE_RECEIPT="$git_dir/info/.loom-work-plan-receipt"
+    if [[ ! -s "$FIXTURE_RECEIPT" ]]; then
+        fail "record did not create $FIXTURE_RECEIPT"
+        exit 1
+    fi
+}
+seed_receipt "$DOCS_WT_EXPECTED"
+printf '/.loom-work-plan-receipt\n' >> "$SANDBOX_REPO/.git/info/exclude"
+printf 'receipt=current\nrender_hash=\n' > "$DOCS_WT_EXPECTED/.loom-work-plan-receipt"
 printf 'leftover\n' > "$DOCS_WT_EXPECTED/stale-scratch-file"
 STDOUT_2="$(cd "$SANDBOX_REPO" && "$DOCS_WORKTREE_SH" "docs/guide-update-custom" 2>/dev/null)"
 if [[ "$STDOUT_2" == "$DOCS_WT_EXPECTED" ]]; then
@@ -157,6 +183,18 @@ else
     pass "leftover scratch state discarded on reuse"
 fi
 
+if [[ -e "$FIXTURE_RECEIPT" ]]; then
+    fail "previous tick's WORK_PLAN receipt survived reuse"
+else
+    pass "new tick starts without a WORK_PLAN receipt"
+fi
+
+if [[ -e "$DOCS_WT_EXPECTED/.loom-work-plan-receipt" ]]; then
+    fail "ignored legacy receipt survived reuse"
+else
+    pass "reuse clears an ignored legacy receipt in the Guide slot"
+fi
+
 BRANCH_2="$(git -C "$DOCS_WT_EXPECTED" branch --show-current 2>/dev/null)"
 if [[ "$BRANCH_2" == "docs/guide-update-custom" ]]; then
     pass "explicit branch-name argument honored"
@@ -168,6 +206,93 @@ if [[ -f "$DOCS_WT_EXPECTED/.loom-managed" ]]; then
     pass ".loom-managed sentinel survives the reset"
 else
     fail ".loom-managed sentinel lost on reuse"
+fi
+
+# v0.20.203 reset only unlinks the checkout-root receipt and accepts an
+# absent file. Exercise that contract independently of the CI build.
+legacy_daemon="$SANDBOX/legacy-daemon"
+cat > "$legacy_daemon" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$#" == 5 && "$1 $2 $3 $4" == "guide work-plan-receipt reset --docs-worktree" ]]; then
+    exec rm -f -- "$5/.loom-work-plan-receipt"
+fi
+exit 2
+STUB
+chmod +x "$legacy_daemon"
+
+printf 'consumer data\n' > "$SANDBOX/ignored-data"
+cp "$SANDBOX/ignored-data" "$DOCS_WT_EXPECTED/.loom-work-plan-receipt"
+(cd "$SANDBOX_REPO" && LOOM_DAEMON_SELF_BIN="$legacy_daemon" "$DOCS_WORKTREE_SH" "docs/guide-update-custom" >/dev/null)
+if cmp -s "$SANDBOX/ignored-data" "$DOCS_WT_EXPECTED/.loom-work-plan-receipt"; then
+    pass "reuse preserves unrelated ignored data with the legacy name"
+else
+    fail "reuse changed unrelated ignored data with the legacy name"
+fi
+mv "$DOCS_WT_EXPECTED/.loom-work-plan-receipt" "$SANDBOX/ignored-after-reuse"
+
+# Removing the marker hands the slot back to the user.
+seed_receipt "$DOCS_WT_EXPECTED"
+mv "$DOCS_WT_EXPECTED/.loom-managed" "$SANDBOX/saved-marker"
+if (cd "$SANDBOX_REPO" && LOOM_DAEMON_SELF_BIN="$legacy_daemon" "$DOCS_WORKTREE_SH" >/dev/null 2>&1); then
+    fail "older-daemon reuse accepted an unmarked slot"
+elif [[ -s "$FIXTURE_RECEIPT" && ! -e "$DOCS_WT_EXPECTED/.loom-managed" ]]; then
+    pass "older-daemon reuse preserves the receipt in an unmarked slot"
+else
+    fail "older-daemon reuse changed the unmarked slot"
+fi
+mv "$SANDBOX/saved-marker" "$DOCS_WT_EXPECTED/.loom-managed"
+
+# A stale forward pointer still passes the helper's worktree-list check.
+# Neither the CLI nor slot reuse may change the sibling's receipt.
+SIBLING="$SANDBOX/sibling"
+git -C "$SANDBOX_REPO" worktree add --quiet --detach "$SIBLING"
+seed_receipt "$SIBLING"
+cp "$FIXTURE_RECEIPT" "$SANDBOX/receipt-before"
+cp "$DOCS_WT_EXPECTED/.git" "$SANDBOX/docs-gitfile"
+# With the checkout-root path absent the older reset returns success. A
+# refusal must happen before the helper rewrites the marker or cleans scratch.
+cp "$DOCS_WT_EXPECTED/.loom-managed" "$SANDBOX/marker-before"
+printf 'keep\n' > "$DOCS_WT_EXPECTED/stale-scratch-file"
+cp "$SIBLING/.git" "$DOCS_WT_EXPECTED/.git"
+
+assert_sibling_preserved() {
+    local operation="$1" rc=0
+    shift
+    cp "$SANDBOX/receipt-before" "$FIXTURE_RECEIPT"
+    (cd "$SANDBOX_REPO" && "$@" >/dev/null 2>&1) || rc=$?
+    if ! cmp -s "$FIXTURE_RECEIPT" "$SANDBOX/receipt-before"; then
+        fail "$operation changed the sibling's receipt"
+    elif [[ ! -f "$DOCS_WT_EXPECTED/stale-scratch-file" ]] ||
+        ! cmp -s "$SANDBOX/marker-before" "$DOCS_WT_EXPECTED/.loom-managed"; then
+        fail "$operation changed the slot before verifying ownership"
+    elif [[ "$rc" == 0 ]]; then
+        fail "$operation accepted a sibling's Git directory"
+    else
+        pass "$operation refused and preserved the sibling's receipt byte-for-byte"
+    fi
+}
+receipt_cmd=("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt)
+assert_sibling_preserved record "${receipt_cmd[@]}" record --docs-worktree "$DOCS_WT_EXPECTED" --outcome write-failed
+assert_sibling_preserved reset "${receipt_cmd[@]}" reset --docs-worktree "$DOCS_WT_EXPECTED"
+assert_sibling_preserved "slot reuse" "$DOCS_WORKTREE_SH"
+assert_sibling_preserved "older-daemon slot reuse" env LOOM_DAEMON_SELF_BIN="$legacy_daemon" "$DOCS_WORKTREE_SH"
+mv "$SANDBOX/docs-gitfile" "$DOCS_WT_EXPECTED/.git"
+
+# A clean consumer checkout can track a directory with the legacy name.
+mkdir "$SANDBOX_REPO/.loom-work-plan-receipt"
+printf 'consumer data\n' > "$SANDBOX_REPO/.loom-work-plan-receipt/README"
+git -C "$SANDBOX_REPO" add -f .loom-work-plan-receipt/README
+git -C "$SANDBOX_REPO" commit --quiet -m "track receipt namesake"
+git -C "$SANDBOX_REPO" push --quiet origin main
+git -C "$DOCS_WT_EXPECTED" merge --quiet --ff-only origin/main
+seed_receipt "$DOCS_WT_EXPECTED"
+LEGACY_STDOUT="$(cd "$SANDBOX_REPO" && LOOM_DAEMON_SELF_BIN="$legacy_daemon" \
+    "$DOCS_WORKTREE_SH" "docs/guide-update-custom")"
+if [[ "$LEGACY_STDOUT" == "$DOCS_WT_EXPECTED" && ! -e "$FIXTURE_RECEIPT" ]] &&
+    cmp -s "$SANDBOX_REPO/.loom-work-plan-receipt/README" "$DOCS_WT_EXPECTED/.loom-work-plan-receipt/README"; then
+    pass "older-daemon reuse clears the private receipt and preserves the tracked namesake"
+else
+    fail "older-daemon reuse did not reset the slot and preserve the tracked namesake"
 fi
 
 # --- Test 3: THE REGRESSION — guard verdicts --------------------------------

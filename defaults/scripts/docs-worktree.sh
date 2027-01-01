@@ -147,8 +147,8 @@ fi
 WORKTREE_PATH="$WORKTREE_ROOT_DIR/docs-guide"
 
 # Write the sentinel that authorizes writes inside this worktree (and cleanup of
-# it). Written on every path, before any content mutation, so a tick that dies
-# midway still leaves a worktree the guards recognize.
+# it). A new slot gets its marker immediately. Reuse verifies the old marker
+# and refreshes it for the new run.
 write_sentinel() {
     cat > "$WORKTREE_PATH/.loom-managed" <<EOF
 # Loom-managed worktree marker
@@ -159,6 +159,46 @@ write_sentinel() {
 # to clean it up automatically -- and makes the worktree-isolation guards deny
 # writes inside it, which breaks the Document Maintenance phase.
 EOF
+}
+
+# This runs before the Guide can rely on the installed daemon's receipt
+# format. Older daemons reset a path in the checkout, even when that name is
+# tracked. Resolve the linked slot from Git in both directions before cleanup.
+reset_slot_receipt() {
+    local git_dir registrations registered_gitfile registered_worktree
+    local legacy_receipt="$WORKTREE_PATH/.loom-work-plan-receipt"
+    [[ -f "$WORKTREE_PATH/.loom-managed" && ! -L "$WORKTREE_PATH/.loom-managed" &&
+        -f "$WORKTREE_PATH/.git" && ! -L "$WORKTREE_PATH/.git" ]] || return 1
+    git_dir="$(git -C "$WORKTREE_PATH" rev-parse --resolve-git-dir .git)" || return 1
+    registrations="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path worktrees)" || return 1
+    [[ "${git_dir%/*}" == "$registrations" && ! -L "$git_dir" &&
+        -f "$git_dir/gitdir" && ! -L "$git_dir/gitdir" && ! -L "$git_dir/info" &&
+        ( ! -e "$git_dir/info" || -d "$git_dir/info" ) ]] || return 1
+    # Git may store the back-pointer relative to the administration directory.
+    # Read the whole small path, rejecting a NUL or an oversized record.
+    if LC_ALL=C IFS= read -r -d '' -n 65537 registered_gitfile < "$git_dir/gitdir"; then
+        return 1
+    fi
+    registered_gitfile="${registered_gitfile%$'\n'}"
+    registered_gitfile="${registered_gitfile%$'\r'}"
+    [[ "${registered_gitfile##*/}" == .git ]] || return 1
+    [[ "$registered_gitfile" == /* ]] || registered_gitfile="$git_dir/$registered_gitfile"
+    registered_worktree="$(cd -P -- "${registered_gitfile%/*}" && pwd -P)" || return 1
+    [[ "$registered_worktree" == "$WORKTREE_PATH" &&
+        "$(git -C "$WORKTREE_PATH" rev-parse --absolute-git-dir)" == "$git_dir" &&
+        "$(git -C "$WORKTREE_PATH" rev-parse --path-format=absolute --git-path index)" == "$git_dir/index" &&
+        "$(git -C "$WORKTREE_PATH" rev-parse --show-toplevel)" == "$WORKTREE_PATH" ]] || return 1
+
+    rm -f -- "$git_dir/info/.loom-work-plan-receipt" || return 1
+    # Ordinary clean preserves ignored files. Only make an exception for
+    # the older writer's two-line receipt; Git still protects tracked files.
+    if [[ -f "$legacy_receipt" && ! -L "$legacy_receipt" ]] &&
+        awk 'NR == 1 && /^receipt=./ { next }
+             NR == 2 && /^render_hash=/ { next }
+             { invalid = 1; exit }
+             END { exit (invalid || NR != 2) }' "$legacy_receipt"; then
+        git -C "$WORKTREE_PATH" clean -qfx -- .loom-work-plan-receipt || return 1
+    fi
 }
 
 mkdir -p "$WORKTREE_ROOT_DIR"
@@ -180,6 +220,12 @@ if [[ -d "$WORKTREE_PATH" ]]; then
     if WORKTREE_LISTING="$(git -C "$REPO_ROOT" worktree list --porcelain)" \
         && grep -qxF "worktree $WORKTREE_PATH" <<< "$WORKTREE_LISTING"; then
         print_info "Reusing docs worktree at $WORKTREE_PATH"
+        # Verify the slot owns its Git directory before changing anything.
+        # Step 5 may run without Step 3, so clear the previous receipt here.
+        if ! reset_slot_receipt; then
+            print_error "Could not verify ownership and reset the receipt for $WORKTREE_PATH"
+            exit 1
+        fi
         write_sentinel
         # Discard whatever a previous tick left behind: this slot is scratch
         # space owned solely by the Guide, never a user's working tree.

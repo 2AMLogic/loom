@@ -11,13 +11,15 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::cli::guide_docs_pr::{extract_plan_region, read_work_plan_receipt, render_pr_body};
 
-fn wt() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
-}
+// On the primary-checkout fixtures below, Git keeps worktree metadata in .git.
+const TEST_RECEIPT: &str = ".git/info/.loom-work-plan-receipt";
 
 fn git_worktree() -> tempfile::TempDir {
-    let dir = wt();
-    for args in [&["init", "-q"][..], &["config", "core.autocrlf", "false"]] {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "core.autocrlf", "false"],
+    ] {
         let status = Command::new("git")
             .current_dir(dir.path())
             .args(args)
@@ -64,7 +66,7 @@ fn inline_preamble_plan_spliced(body: &str) -> String {
 
 #[test]
 fn read_region_uses_worktree_line_boundaries() {
-    let dir = wt();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(PLAN_FILE);
     let body = format!("first line\nquoted {BODY_END}\n\nlast line");
     let plan = inline_preamble_plan_spliced(&body);
@@ -87,18 +89,92 @@ fn read_region_uses_worktree_line_boundaries() {
 
 #[test]
 fn record_read_round_trip() {
-    let dir = wt();
+    let dir = git_worktree();
     record_written_receipt(dir.path(), "6c47a827e98f").unwrap();
-    assert_eq!(read(dir.path(), RECEIPT_FILE), "receipt=written\nrender_hash=6c47a827e98f\n");
+    assert_eq!(
+        read(dir.path(), TEST_RECEIPT),
+        "receipt=written\nrender_hash=6c47a827e98f\nslot=none\n"
+    );
     assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some("written"));
     assert_eq!(read_field(dir.path(), "render_hash").unwrap().as_deref(), Some("6c47a827e98f"));
+}
+
+#[test]
+fn linked_worktree_receipt_is_private_and_leaves_git_status_clean() {
+    use crate::test_git_helpers::run as git;
+
+    let main = git_worktree();
+    git(main.path(), &["commit", "--allow-empty", "-m", "base"]);
+    let temp = tempfile::tempdir().unwrap();
+    let docs = temp.path().join("docs-guide");
+    git(main.path(), &["worktree", "add", "--detach", docs.to_str().unwrap()]);
+    record_receipt(&docs, "current", "cafe00112233").unwrap();
+    assert_eq!(git(&docs, &["status", "--porcelain=v1", "--untracked-files=all"]), "");
+    assert_eq!(read_field(&docs, "receipt").unwrap().as_deref(), Some("current"));
+    assert_eq!(read_field(&docs, "render_hash").unwrap().as_deref(), Some("cafe00112233"));
+    assert_eq!(read_field(main.path(), "receipt").unwrap(), None);
+    git(main.path(), &["worktree", "remove", docs.to_str().unwrap()]);
+}
+
+#[test]
+fn receipt_operations_refuse_an_info_directory_linked_to_another_checkout() {
+    let docs = git_worktree();
+    let other = git_worktree();
+    record_receipt(other.path(), "current", "cafe00112233").unwrap();
+    let original = fs::read(other.path().join(TEST_RECEIPT)).unwrap();
+    let info = docs.path().join(".git/info");
+    if info.exists() {
+        fs::rename(&info, docs.path().join("saved-info")).unwrap();
+    }
+    std::os::unix::fs::symlink(other.path().join(".git/info"), info).unwrap();
+
+    assert!(read_field(docs.path(), "receipt").is_err());
+    assert!(record_receipt(docs.path(), "write-failed", "").is_err());
+    assert_eq!(fs::read(other.path().join(TEST_RECEIPT)).unwrap(), original);
+    assert!(reset_receipt(docs.path()).is_err());
+    assert_eq!(fs::read(other.path().join(TEST_RECEIPT)).unwrap(), original);
+}
+
+/// An installed `docs-worktree.sh` that predates the receipt's move rewrites
+/// the slot marker, resets, cleans and takes the branch again, but leaves the
+/// receipt behind, whether or not the branch name changes (#14015).
+#[test]
+fn a_receipt_from_an_earlier_run_of_the_slot_is_not_read() {
+    use crate::test_git_helpers::run as git;
+    use std::time::{Duration, SystemTime};
+
+    for next in ["docs/guide-update-1", "docs/guide-update-2"] {
+        let dir = git_worktree();
+        let wt = dir.path();
+        git(wt, &["commit", "--allow-empty", "-m", "base"]);
+        // Distinct mtimes without depending on the filesystem's clock tick.
+        let run_helper = |branch: &str, seconds: u64| {
+            let marker = fs::File::create(wt.join(".loom-managed")).unwrap();
+            marker
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+            git(wt, &["reset", "--hard", "-q", "HEAD"]);
+            git(wt, &["clean", "-qfd", "-e", ".loom-managed"]);
+            git(wt, &["checkout", "-q", "-B", branch]);
+        };
+        run_helper("docs/guide-update-1", 1);
+        record_receipt(wt, "current", "abcdef012345").unwrap();
+        assert_eq!(read_field(wt, "receipt").unwrap().as_deref(), Some("current"));
+
+        run_helper(next, 2);
+
+        assert!(wt.join(TEST_RECEIPT).exists(), "fixture: the old reset leaves it");
+        assert_eq!(read_field(wt, "receipt").unwrap(), None, "{next}");
+        let body = render_pr_body(read_work_plan_receipt(wt).as_ref(), "2026-12-29T00:00:00Z");
+        assert!(body.contains("NOT RUN (render-hash none,"), "{body}");
+    }
 }
 
 #[test]
 fn record_allows_parens_spaces_and_comparators() {
     // The debounced classification carries spaces, parens and `<` — it must
     // survive the file byte-for-byte (issue #14204).
-    let dir = wt();
+    let dir = git_worktree();
     let outcome = "debounced (elapsed 300s < window 3600s)";
     record_receipt(dir.path(), outcome, "abc").unwrap();
     assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some(outcome));
@@ -106,26 +182,29 @@ fn record_allows_parens_spaces_and_comparators() {
 
 #[test]
 fn record_replaces_previous_content() {
-    let dir = wt();
+    let dir = git_worktree();
     record_receipt(dir.path(), "current", "aaa").unwrap();
     record_receipt(dir.path(), "write-failed", "").unwrap();
-    assert_eq!(read(dir.path(), RECEIPT_FILE), "receipt=write-failed\nrender_hash=\n");
+    assert_eq!(
+        read(dir.path(), TEST_RECEIPT),
+        "receipt=write-failed\nrender_hash=\nslot=none\n"
+    );
     assert_eq!(read_field(dir.path(), "render_hash").unwrap().as_deref(), Some(""));
 }
 
 #[test]
 fn reset_removes_and_is_idempotent() {
-    let dir = wt();
+    let dir = git_worktree();
     record_written_receipt(dir.path(), "h").unwrap();
     reset_receipt(dir.path()).unwrap();
-    assert!(!dir.path().join(RECEIPT_FILE).exists());
+    assert!(!dir.path().join(TEST_RECEIPT).exists());
     // A second reset (no file) is success, like `rm -f`.
     reset_receipt(dir.path()).unwrap();
 }
 
 #[test]
 fn read_missing_file_or_key_prints_none() {
-    let dir = wt();
+    let dir = git_worktree();
     assert!(read_field(dir.path(), "receipt").unwrap().is_none());
     record_written_receipt(dir.path(), "h").unwrap();
     assert!(read_field(dir.path(), "nosuchkey").unwrap().is_none());
@@ -133,8 +212,9 @@ fn read_missing_file_or_key_prints_none() {
 
 #[test]
 fn read_takes_the_first_match_only() {
-    let dir = wt();
-    fs::write(dir.path().join(RECEIPT_FILE), "receipt=first\nreceipt=second\n").unwrap();
+    let dir = git_worktree();
+    fs::create_dir_all(dir.path().join(".git/info")).unwrap();
+    fs::write(dir.path().join(TEST_RECEIPT), "receipt=first\nreceipt=second\n").unwrap();
     assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some("first"));
 }
 
@@ -155,7 +235,7 @@ fn splice_replaces_only_the_marker_region() {
 
 #[test]
 fn splice_refuses_when_either_marker_is_missing() {
-    let dir = wt();
+    let dir = git_worktree();
     for plan in [
         "no markers at all\n",
         "start only\n<!-- guide:plan-body:start -->\n",
@@ -175,7 +255,7 @@ fn splice_refuses_when_either_marker_is_missing() {
 
 #[test]
 fn splice_refuses_when_the_plan_is_absent() {
-    let dir = wt();
+    let dir = git_worktree();
     assert!(splice_file(dir.path(), "X").is_err());
     assert!(!dir.path().join(PLAN_FILE).exists());
 }
@@ -208,15 +288,7 @@ fn splice_leaves_no_scratch_behind() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        vec![
-            ".git".to_string(),
-            RECEIPT_FILE.to_string(),
-            "WORK_PLAN.md".to_string()
-        ],
-        "worktree holds only the plan and the receipt the verb owns"
-    );
+    assert_eq!(names, [".git", "WORK_PLAN.md"], "only the plan remains in the checkout");
 }
 
 #[test]
@@ -356,7 +428,7 @@ fn splice_treats_a_crlf_marker_line_as_a_standalone_marker() {
 
 #[test]
 fn splice_file_leaves_a_duplicate_marker_plan_untouched() {
-    let dir = wt();
+    let dir = git_worktree();
     for plan in [
         "a\n<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:start -->\nY\n<!-- guide:plan-body:end -->\nb\n"
             .to_string(),
@@ -463,8 +535,8 @@ fn splice_records_the_stamp_free_hash_of_the_body_it_wrote() {
     assert_ne!(stamp_free, stamped, "fixture: the stamp must change the hash");
     assert_eq!(derived, stamp_free);
     assert_eq!(
-        read(dir.path(), RECEIPT_FILE),
-        format!("receipt=written\nrender_hash={stamp_free}\n")
+        read(dir.path(), TEST_RECEIPT),
+        format!("receipt=written\nrender_hash={stamp_free}\nslot=none\n")
     );
 
     // What Step 5's PR-body formatter consumes.
@@ -496,8 +568,8 @@ fn splice_file_splices_the_reported_plan_and_receipts_its_stamp_free_hash() {
     let spliced = inline_preamble_plan_spliced(&format!("{STAMP}\n{REGION_BODY}"));
     assert_eq!(read(dir.path(), PLAN_FILE), spliced);
     assert_eq!(
-        read(dir.path(), RECEIPT_FILE),
-        format!("receipt=written\nrender_hash={stamp_free}\n")
+        read(dir.path(), TEST_RECEIPT),
+        format!("receipt=written\nrender_hash={stamp_free}\nslot=none\n")
     );
     assert_eq!(written_render_hash(&spliced).unwrap(), stamp_free);
     let region: Vec<String> = stamped_region(STAMP).lines().map(str::to_owned).collect();
@@ -523,7 +595,7 @@ fn a_refused_splice_leaves_no_written_receipt_behind() {
     fs::write(dir.path().join(PLAN_FILE), INLINE_PREAMBLE_PLAN).unwrap();
     splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
     assert!(
-        dir.path().join(RECEIPT_FILE).exists(),
+        dir.path().join(TEST_RECEIPT).exists(),
         "fixture: the earlier write left its receipt"
     );
 
@@ -542,7 +614,7 @@ fn a_refused_splice_leaves_no_written_receipt_behind() {
         fs::write(dir.path().join(PLAN_FILE), &plan).unwrap();
         assert!(splice_file(dir.path(), "X").is_err(), "refused for {plan:?}");
         assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
-        assert!(!dir.path().join(RECEIPT_FILE).exists(), "no receipt survives {plan:?}");
+        assert!(!dir.path().join(TEST_RECEIPT).exists(), "no receipt survives {plan:?}");
     }
 }
 
@@ -564,7 +636,7 @@ fn a_splice_must_leave_a_readable_working_plan_region() {
         assert_eq!(read_plan_region(dir.path()).unwrap(), "OLD");
         assert!(splice_file(dir.path(), &body).is_err(), "refused for {plan:?}, {body:?}");
         assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
-        assert!(!dir.path().join(RECEIPT_FILE).exists(), "no earlier receipt survives");
+        assert!(!dir.path().join(TEST_RECEIPT).exists(), "no earlier receipt survives");
     }
 }
 
@@ -586,7 +658,7 @@ fn a_splice_must_leave_a_readable_staged_plan_region() {
     let err = splice_file(dir.path(), "NEW").unwrap_err().to_string();
     assert!(err.contains("cannot derive"), "{err}");
     assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched after staging failure");
-    assert!(!dir.path().join(RECEIPT_FILE).exists(), "no earlier receipt survives");
+    assert!(!dir.path().join(TEST_RECEIPT).exists(), "no earlier receipt survives");
 }
 
 #[test]
@@ -599,7 +671,7 @@ fn a_splice_refuses_an_ignored_untracked_plan() {
     let err = splice_file(dir.path(), "NEW").unwrap_err().to_string();
     assert!(err.contains("ignored"), "{err}");
     assert_eq!(read(dir.path(), PLAN_FILE), MARKED_PLAN);
-    assert!(!dir.path().join(RECEIPT_FILE).exists());
+    assert!(!dir.path().join(TEST_RECEIPT).exists());
 }
 
 #[test]
@@ -618,7 +690,7 @@ fn a_splice_whose_hash_cannot_be_derived_writes_nothing_and_publishes_no_written
     let err = splice_file(dir.path(), "NEW").unwrap_err().to_string();
     assert!(err.contains("cannot derive"), "{err}");
     assert_eq!(read(dir.path(), PLAN_FILE), crlf, "file untouched");
-    assert!(!dir.path().join(RECEIPT_FILE).exists(), "the earlier receipt is gone too");
+    assert!(!dir.path().join(TEST_RECEIPT).exists(), "the earlier receipt is gone too");
 }
 
 #[test]
@@ -634,7 +706,7 @@ fn a_splice_that_cannot_write_the_plan_publishes_no_written_receipt() {
 
     assert!(result.is_err());
     assert_eq!(read(dir.path(), PLAN_FILE), MARKED_PLAN, "file untouched");
-    assert!(!dir.path().join(RECEIPT_FILE).exists());
+    assert!(!dir.path().join(TEST_RECEIPT).exists());
 }
 
 #[test]
@@ -643,12 +715,12 @@ fn record_refuses_a_caller_supplied_written_receipt() {
     // syntactically valid, so the outcome is refused outright rather than
     // the hash validated.
     let stamped = gate_hash(&format!("{STAMP}\n{REGION_BODY}"));
-    let fresh = wt();
+    let fresh = git_worktree();
     let err = record_receipt(fresh.path(), WRITTEN, &stamped)
         .unwrap_err()
         .to_string();
     assert!(err.contains("work-plan-splice"), "{err}");
-    assert!(!fresh.path().join(RECEIPT_FILE).exists(), "nothing was published");
+    assert!(!fresh.path().join(TEST_RECEIPT).exists(), "nothing was published");
 
     // A receipt the splice derived survives the refusal: an older role
     // prompt still calls `record` after a successful splice.

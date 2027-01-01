@@ -202,6 +202,95 @@ fn dirty_root_and_dirty_worktree_are_preserved() {
 }
 
 #[test]
+fn prepare_cleans_only_a_lone_untracked_guide_receipt_in_the_docs_worktree() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    let revision = f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+    std::fs::write(repo.join(".git/info/exclude"), "/.loom/worktrees/\n.loom-managed\n").unwrap();
+    let docs = repo.join(".loom/worktrees/repo/docs-guide");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "docs/guide-update-test",
+            docs.to_str().unwrap(),
+        ],
+    );
+    let name = ".loom-work-plan-receipt";
+    let receipt = docs.join(name);
+    let dirty = || {
+        let error = f.prepare().unwrap_err().to_string();
+        assert!(error.contains("seat_dirty"), "{error}");
+        error
+    };
+
+    std::fs::write(&receipt, "receipt=current\nrender_hash=abc\n").unwrap();
+    std::fs::write(docs.join("fixture"), "keep this edit").unwrap();
+    assert!(dirty().contains(" M fixture"));
+    assert_eq!(std::fs::read_to_string(docs.join("fixture")).unwrap(), "keep this edit");
+    assert!(receipt.exists());
+    git(&docs, &["restore", "fixture"]);
+
+    // Without the marker the slot belongs to the user.
+    assert!(dirty().contains("?? .loom-work-plan-receipt"));
+    assert!(receipt.is_file());
+    std::fs::write(docs.join(".loom-managed"), "").unwrap();
+
+    // A redirected checkout must not have either directory's file removed.
+    let elsewhere = f.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::copy(docs.join("fixture"), elsewhere.join("fixture")).unwrap();
+    std::fs::write(elsewhere.join(name), "keep this file").unwrap();
+    git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    let target = elsewhere.to_str().unwrap();
+    git(&docs, &["config", "--worktree", "core.worktree", target]);
+    assert!(f.prepare().is_err());
+    assert!(receipt.is_file());
+    assert!(elsewhere.join(name).is_file());
+    git(&docs, &["config", "--worktree", "--unset", "core.worktree"]);
+
+    // A stale gitfile naming a sibling's admin directory makes Git consult the
+    // sibling's index, where a tracked edit looks like a lone untracked receipt.
+    let other = f.root.join("other");
+    let path = other.to_str().unwrap();
+    git(&repo, &["worktree", "add", "--detach", path]);
+    let gitfile = std::fs::read(docs.join(".git")).unwrap();
+    std::fs::copy(other.join(".git"), docs.join(".git")).unwrap();
+    assert!(dirty().contains("?? .loom-work-plan-receipt"));
+    assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "receipt=current\nrender_hash=abc\n");
+    std::fs::write(docs.join(".git"), gitfile).unwrap();
+    git(&repo, &["worktree", "remove", "--force", path]);
+
+    assert_eq!(f.prepare().unwrap(), revision);
+    assert!(!receipt.exists());
+    assert_eq!(git(&docs, &["status", "--porcelain=v1", "--untracked-files=all"]), "");
+
+    std::fs::write(repo.join(name), "keep this file").unwrap();
+    assert!(dirty().contains("?? .loom-work-plan-receipt"));
+    assert!(repo.join(name).is_file());
+    std::fs::remove_file(repo.join(name)).unwrap();
+
+    // A registered namesake outside the Guide slot holds ordinary user files.
+    let sibling = linked_worktree(&f, "docs-guide");
+    std::fs::write(sibling.join(name), "keep this file").unwrap();
+    assert!(dirty().contains("?? .loom-work-plan-receipt"));
+    assert!(sibling.join(name).is_file());
+    git(&sibling, &["clean", "-f", "--", name]);
+
+    std::fs::write(&receipt, "tracked").unwrap();
+    configure(&docs);
+    git(&docs, &["add", "--", name]);
+    git(&docs, &["commit", "-m", "Track a file with the legacy name"]);
+    std::fs::write(&receipt, "keep this edit").unwrap();
+    assert!(dirty().contains(" M .loom-work-plan-receipt"));
+    assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "keep this edit");
+}
+
+#[test]
 fn lease_renew_residue_does_not_refuse_reuse_but_other_dirt_does() {
     let _fork = fork_guard();
     let f = RepoFixture::new();

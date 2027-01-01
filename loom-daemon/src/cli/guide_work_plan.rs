@@ -15,10 +15,13 @@
 //! path it already holds, and the verb owns the receipt file, the marker
 //! check, the scratch file and the atomic replace.
 //!
-//! Receipt contract (#14204/#14259): `<docs-worktree>/.loom-work-plan-receipt`
-//! holds `key=value` lines (`receipt=`, `render_hash=`), one per line, first
-//! match per key wins. The file is never staged (staging is by exact path)
-//! and the docs-worktree reset removes it.
+//! Receipt contract (#14204/#14259): `<worktree-git-dir>/info/.loom-work-plan-receipt`
+//! holds `key=value` lines (`receipt=`, `render_hash=`, `slot=`), one per
+//! line, first match per key wins. The file is local to this worktree, outside
+//! the checkout, and the docs-worktree reset removes it. The reader also
+//! ignores a receipt from an earlier run of `docs-worktree.sh` (`slot=`): an
+//! installed copy-mode helper that predates the removal can run against this
+//! daemon (#14015).
 //!
 //! Splice contract (#13923): replace ONLY the text between the
 //! `<!-- guide:plan-body:start -->` / `<!-- guide:plan-body:end -->` markers
@@ -46,6 +49,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -55,7 +59,7 @@ use sha2::{Digest, Sha256};
 
 use super::guide_docs_pr::{
     classify_plan_region_change, extract_plan_region, extract_plan_region_lines, strip_plan_stamp,
-    PlanRegion, PlanRegionChange,
+    PlanRegion, PlanRegionChange, SENTINEL,
 };
 use super::work_docs_archive::{atomic_write, read_regular};
 
@@ -73,7 +77,7 @@ pub(crate) enum GuideCommand {
     /// Guide's WORK_PLAN receipt file (#14204/#14259): `record` writes the
     /// outcome classification and render hash, `reset` clears a stale file,
     /// `read` prints one key's value (nothing when the file or key is
-    /// absent). Owns `<docs-worktree>/.loom-work-plan-receipt` so the role
+    /// absent). Lives in the worktree’s Git directory so the role
     /// prompt's Step 3 block performs no inline file write (#15219).
     /// `record` refuses `written`: only `work-plan-splice` records it, with
     /// a hash it derives from the plan body it wrote (#17358).
@@ -249,8 +253,32 @@ impl WorkPlanReceiptCommand {
     }
 }
 
-fn receipt_path(docs_worktree: &Path) -> PathBuf {
-    docs_worktree.join(RECEIPT_FILE)
+fn receipt_path(docs_worktree: &Path) -> Result<PathBuf> {
+    // Resolve this checkout's .git explicitly. A linked worktree has its own
+    // admin directory, while "git rev-parse --git-path info/..." is shared.
+    let output =
+        crate::git_utils::git_run(docs_worktree, &["rev-parse", "--resolve-git-dir", ".git"])?;
+    if !output.status.success() {
+        bail!("cannot resolve the Git directory for docs worktree {}", docs_worktree.display());
+    }
+    let dir = output
+        .stdout
+        .strip_suffix(b"\n")
+        .context("missing docs worktree Git directory")?;
+    let checkout = docs_worktree.canonicalize()?;
+    let gitdir = checkout.join(OsStr::from_bytes(dir));
+    let dot_git = checkout.join(".git");
+    // A primary checkout owns its .git directory directly. A linked checkout
+    // must also be the worktree named by the registration Git resolved.
+    if !(gitdir == dot_git && dot_git.symlink_metadata()?.is_dir()) {
+        crate::git_utils::reciprocal_gitdir(&checkout, |candidate| candidate == gitdir)
+            .with_context(|| format!("Git directory does not belong to {}", checkout.display()))?;
+    }
+    let info = gitdir.join("info");
+    if info.is_symlink() {
+        bail!("refusing redirected receipt directory {}", info.display());
+    }
+    Ok(info.join(RECEIPT_FILE))
 }
 
 /// Write the two-line receipt for an outcome the caller classified,
@@ -278,32 +306,53 @@ pub(crate) fn record_written_receipt(docs_worktree: &Path, render_hash: &str) ->
     write_receipt(docs_worktree, WRITTEN, render_hash)
 }
 
+/// Which run of `docs-worktree.sh` the slot belongs to: the mtime of the
+/// marker that helper rewrites on every run, or `none` without a marker. A
+/// receipt is bound to it, so one from an earlier run is not read even when an
+/// older helper left the file behind and reused the branch name (#14015).
+fn slot_stamp(docs_worktree: &Path) -> Result<String> {
+    let marker = docs_worktree.join(SENTINEL);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) => Ok(format!("{}.{:09}", meta.mtime(), meta.mtime_nsec())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("none".to_owned()),
+        Err(e) => Err(e).with_context(|| format!("inspect {}", marker.display())),
+    }
+}
+
 fn write_receipt(docs_worktree: &Path, outcome: &str, render_hash: &str) -> Result<()> {
-    let text = format!("receipt={outcome}\nrender_hash={render_hash}\n");
-    atomic_write(&receipt_path(docs_worktree), &text)
+    let slot = slot_stamp(docs_worktree)?;
+    let text = format!("receipt={outcome}\nrender_hash={render_hash}\nslot={slot}\n");
+    atomic_write(&receipt_path(docs_worktree)?, &text)
 }
 
 /// Remove the receipt file; a missing file is success (idempotent `rm -f`).
 pub(crate) fn reset_receipt(docs_worktree: &Path) -> Result<()> {
-    match fs::remove_file(receipt_path(docs_worktree)) {
+    let path = receipt_path(docs_worktree)?;
+    match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => {
-            Err(e).with_context(|| format!("remove {}", receipt_path(docs_worktree).display()))
-        }
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
     }
 }
 
 /// First `<field>=` value in the receipt file; `None` when file or key is
-/// absent. Line-based literal prefix match (the file is data, never code).
+/// absent, or the receipt is from an earlier run of the slot ([`slot_stamp`]).
+/// Line-based literal prefix match (the file is data, never code).
 pub(crate) fn read_field(docs_worktree: &Path, field: &str) -> Result<Option<String>> {
-    let Some(text) = read_regular(&receipt_path(docs_worktree))? else {
+    let Some(text) = read_regular(&receipt_path(docs_worktree)?)? else {
         return Ok(None);
     };
-    let prefix = format!("{field}=");
-    Ok(text
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned)))
+    let first = |key: &str| {
+        let prefix = format!("{key}=");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+    };
+    if let Some(slot) = first("slot") {
+        if slot != slot_stamp(docs_worktree)? {
+            return Ok(None);
+        }
+    }
+    Ok(first(field))
 }
 
 /// Read the region in the working file for Step 3's unchanged-body check.

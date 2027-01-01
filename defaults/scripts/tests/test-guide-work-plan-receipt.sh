@@ -219,6 +219,7 @@ CLOSING_ADJACENCY_RE='(close[sd]?|fix(es|ed)?|resolve[sd]?) #[0-9]'
 
 tick() { # tick <n>: a fresh fixture whose tick edited WORK_LOG.md; runs the verb
     guide_docs_pr_fixture "$SANDBOX/tick-$1"
+    GDP_RECEIPT="$(git -C "$GDP_WT" rev-parse --absolute-git-dir)/info/.loom-work-plan-receipt"
     printf '# Work Log\n\n### 2026-10-01\n\n- **PR #9**: recent\n- **PR #10**: newer\n' > "$GDP_WT/WORK_LOG.md"
 }
 
@@ -321,7 +322,8 @@ assert_contains "$(guide_docs_pr_body)" '- **WORK_PLAN check**: debounced (elaps
 # 3b-d. An empty `receipt=` value is no outcome: the file exists and the line
 # still says NOT RUN (the shell's `[ -n "$wp_file_val" ]`).
 tick d
-printf 'receipt=\nrender_hash=6c47a827e98f\n' > "$GDP_WT/.loom-work-plan-receipt"
+"$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt record --docs-worktree "$GDP_WT" \
+    --outcome "" --render-hash 6c47a827e98f
 guide_docs_pr_run
 assert_eq "$GDP_RC" "0" "3b-d: the tick exits 0"
 assert_contains "$(guide_docs_pr_body)" '- **WORK_PLAN check**: NOT RUN (render-hash none, ' \
@@ -337,7 +339,7 @@ if "$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt record --docs-worktree "$GDP_
 else
     pass "3b-e: work-plan-receipt record refuses outcome 'written'"
 fi
-if [[ -e "$GDP_WT/.loom-work-plan-receipt" ]]; then
+if [[ -e "$GDP_RECEIPT" ]]; then
     fail "3b-e: the refused call left a receipt file behind"
 else
     pass "3b-e: the refused call published no receipt"
@@ -351,7 +353,7 @@ tick f
 printf '# Work Plan\n\n<!-- guide:plan-body:start -->\nOLD\n<!-- guide:plan-body:end -->\n' > "$GDP_WT/WORK_PLAN.md"
 "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$GDP_WT" \
     <<<"$(printf '%s\n%s\n' "$GDP_STAMP" "$GDP_REGION")" >/dev/null
-if [[ -e "$GDP_WT/.loom-work-plan-receipt" ]]; then
+if [[ -e "$GDP_RECEIPT" ]]; then
     pass "3b-f: fixture — the first splice left a written receipt"
 else
     fail "3b-f: fixture — the first splice must leave a written receipt"
@@ -362,7 +364,7 @@ if "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$GDP_WT" <<<"
 else
     pass "3b-f: a plan without the marker pair refuses the splice"
 fi
-if [[ -e "$GDP_WT/.loom-work-plan-receipt" ]]; then
+if [[ -e "$GDP_RECEIPT" ]]; then
     fail "3b-f: a failed splice left a receipt file behind"
 else
     pass "3b-f: a failed splice leaves no receipt, stale or fresh, so it can never be read as 'written'"
@@ -416,7 +418,7 @@ if "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$GDP_WT" <<<"
 else
     pass "3b-g: a failed required filter refuses the splice"
 fi
-if cmp -s "$GDP_SANDBOX/plan-before" "$GDP_WT/WORK_PLAN.md" && [[ ! -e "$GDP_WT/.loom-work-plan-receipt" ]]; then
+if cmp -s "$GDP_SANDBOX/plan-before" "$GDP_WT/WORK_PLAN.md" && [[ ! -e "$GDP_RECEIPT" ]]; then
     pass "3b-g: filter failure preserves the working plan and clears the previous receipt"
 else
     fail "3b-g: filter failure must preserve the working plan and clear the previous receipt"
@@ -456,7 +458,7 @@ fi
 # composes its elapsed/window figures from the live arithmetic variables.
 DEBOUNCED_LINE="$(grep -m1 'record_work_plan_receipt "debounced' "$GUIDE_MD" | sed 's/^[[:space:]]*//')"
 SANDBOX_RUN="$SANDBOX/debounced"
-mkdir -p "$SANDBOX_RUN"
+git init -q "$SANDBOX_RUN"
 {
     printf 'DOCS_WT=%q\n' "$SANDBOX_RUN"
     printf '%s\n' "$RECORD_FN"
@@ -470,7 +472,7 @@ assert_eq "$RESULT" "debounced (elapsed 300s < window 3600s)" \
 
 # 5i. The writer, run as its OWN process, then the reader in a SECOND process.
 SANDBOX_RUN="$SANDBOX/cross-process"
-mkdir -p "$SANDBOX_RUN"
+git init -q "$SANDBOX_RUN"
 {
     printf 'DOCS_WT=%q\n' "$SANDBOX_RUN"
     printf '%s\n' "$RECORD_FN"
@@ -678,7 +680,7 @@ if cmp -s "$SANDBOX/plan-inline-duplicate" "$SPLICE_WT/WORK_PLAN.md"; then
 else
     fail "6d: the refused splice changed the duplicate-marker plan"
 fi
-if [[ -e "$SPLICE_WT/.loom-work-plan-receipt" ]]; then
+if [[ -e "$SPLICE_WT/.git/info/.loom-work-plan-receipt" ]]; then
     fail "6d: the refused splice left the earlier written receipt behind"
 else
     pass "6d: the refused splice leaves no written receipt behind"

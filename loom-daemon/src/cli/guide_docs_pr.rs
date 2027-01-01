@@ -85,7 +85,7 @@ const DOCS_PR_LABEL: &str = "loom:review-requested";
 const COMMIT_SUBJECT: &str = "docs: update WORK_LOG, WORK_PLAN, and README";
 const COMMIT_BODY: &str = "Automated document maintenance by Guide triage agent.";
 
-const SENTINEL: &str = ".loom-managed";
+pub(crate) const SENTINEL: &str = ".loom-managed";
 const POST_STAGE_HOOK: &str = ".loom/docs-post-stage.sh";
 const ARCHIVE_DIR: &str = "work_log";
 const WORK_PLAN_PATH: &str = "WORK_PLAN.md";
@@ -418,7 +418,7 @@ pub(crate) struct WorkPlanReceipt {
     pub(crate) render_hash: Option<String>,
 }
 
-/// Read the receipt from `<docs-worktree>/.loom-work-plan-receipt`. `None`
+/// Read the receipt from the docs worktree’s Git directory. `None`
 /// when there is no file, no `receipt=` line, or an empty one: the body then
 /// says `NOT RUN`, visible rather than silent. An unreadable receipt never
 /// fails the tick.

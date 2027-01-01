@@ -56,6 +56,37 @@ pub fn is_git_repo(working_dir: &Path) -> bool {
     git_run(working_dir, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success())
 }
 
+/// Resolve a linked checkout's registration in both directions. Only open the
+/// admin directory's back-pointer after the caller has accepted the directory.
+/// Git paths are bytes and can be relative to the file that names them.
+pub(crate) fn reciprocal_gitdir(checkout: &Path, known: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use crate::fs_util::read_small_regular_file;
+
+    fn git_path(bytes: &[u8]) -> &Path {
+        let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        Path::new(OsStr::from_bytes(line.strip_suffix(b"\r").unwrap_or(line)))
+    }
+
+    if checkout.canonicalize().ok().as_deref() != Some(checkout) {
+        return None;
+    }
+    let checkout_git = checkout.join(".git");
+    let forward = read_small_regular_file(&checkout_git, 65536)?;
+    let gitdir = checkout
+        .join(git_path(forward.strip_prefix(b"gitdir: ")?))
+        .canonicalize()
+        .ok()?;
+    if !known(&gitdir) {
+        return None;
+    }
+    let back = read_small_regular_file(&gitdir.join("gitdir"), 65536)?;
+    let registered_gitfile = gitdir.join(git_path(&back)).canonicalize().ok()?;
+    (registered_gitfile == checkout_git).then_some(gitdir)
+}
+
 /// The git dir and common dir behind `<root>/.git`: the directory itself, or
 /// for a linked worktree the `gitdir:` it points at and that dir's
 /// `commondir`. `None` when there is no readable `.git`.

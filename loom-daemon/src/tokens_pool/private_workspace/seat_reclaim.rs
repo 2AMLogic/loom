@@ -208,6 +208,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::docker_cli;
 use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, Result};
+use crate::git_utils::reciprocal_gitdir;
 use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::{MergedPr, PrAtHead};
 
@@ -1143,31 +1144,14 @@ fn unregistered_residue(path: &Path) -> bool {
     }
 }
 
-/// Resolve the checkout's reciprocal Git registration. Check that the
-/// registration belongs to a known clone before opening its back-pointer.
-/// Both gitfiles are bounded regular files, even for an invalid checkout.
+/// The clone among `clones` that owns the checkout's reciprocal registration.
 fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a VolumeClone> {
-    if checkout.canonicalize().ok().as_deref() != Some(checkout) {
-        return None;
-    }
-    let checkout_git = checkout.join(".git");
-    let text = read_small_regular(&checkout_git, 65536)?;
-    let gitdir = checkout
-        .join(
-            text.strip_prefix("gitdir: ")?
-                .trim_end_matches(['\r', '\n']),
-        )
-        .canonicalize()
-        .ok()?;
-    let owner = clones
-        .iter()
-        .find(|clone| gitdir.parent() == Some(clone.path.join(".git/worktrees").as_path()))?;
-    let back = read_small_regular(&gitdir.join("gitdir"), 65536)?;
-    let registered_gitfile = gitdir
-        .join(back.trim_end_matches(['\r', '\n']))
-        .canonicalize()
-        .ok()?;
-    (registered_gitfile == checkout_git).then_some(owner)
+    let owned_by = |clone: &VolumeClone, gitdir: &Path| {
+        gitdir.parent() == Some(clone.path.join(".git/worktrees").as_path())
+    };
+    let gitdir =
+        reciprocal_gitdir(checkout, |gitdir| clones.iter().any(|clone| owned_by(clone, gitdir)))?;
+    clones.iter().find(|clone| owned_by(clone, &gitdir))
 }
 
 /// Inventory the whole seat before removing any worktree. Git can remove a
@@ -1297,26 +1281,8 @@ fn misdirected_reason(checkout: &Path) -> Option<&'static str> {
     }
 }
 
-/// Follow the bounded control-record read in `export`: a symlink or FIFO
-/// must not turn a read into a read of another resource.
 fn read_small_regular(path: &Path, limit: u64) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > limit {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(crate::fs_util::read_small_regular_file(path, limit)?).ok()
 }
 
 /// Read only the local regular-file sentinel written by `pr-worktree.sh`.

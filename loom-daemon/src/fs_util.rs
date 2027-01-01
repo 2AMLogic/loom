@@ -11,6 +11,24 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
+/// Read a bounded regular file without following a symlink or blocking on a FIFO.
+pub(crate) fn read_small_regular_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
 /// Durability/permission options for [`write_atomic`].
 #[derive(Debug, Clone, Copy)]
 pub struct AtomicOpts {

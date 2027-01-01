@@ -4273,6 +4273,16 @@ fn has_git_head(dir: &Path, kind: Option<std::fs::FileType>) -> std::io::Result<
             .is_some_and(|name| name.trim_ascii_start().starts_with(b"refs/")))
 }
 
+/// The Guide's default slot and the namespaced slot used when private
+/// transport sets LOOM_WORKTREE_ROOT to the clone's .loom/worktrees.
+fn is_docs_slot(repo: &Path, path: &Path) -> bool {
+    let slots = repo.join(".loom/worktrees");
+    path == slots.join("docs-guide")
+        || repo
+            .file_name()
+            .is_some_and(|name| path == slots.join(name).join("docs-guide"))
+}
+
 fn clean_worktrees(root: &Path, repo: &Path, account: &str, container: &str) -> Result<()> {
     for entry in worktree_entries(repo)? {
         let Some(canonical) = present_worktree(&entry, repo, container)? else {
@@ -4282,7 +4292,34 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str, container: &str) -> 
             bail!("worktree points outside the private volume; refuse reuse");
         }
         let path = &entry.path;
-        let status = worktree_status(path)?;
+        let mut status = worktree_status(path)?;
+        // Older Guides left their run receipt in the checkout (#18059). Clean
+        // only that untracked file in the registered, Loom-managed Guide slot. Let Git
+        // check the index again at removal, then verify the resulting status.
+        if status == ["?? .loom-work-plan-receipt"]
+            && is_docs_slot(repo, &canonical)
+            // A gitfile naming a sibling's admin directory would have Git
+            // judge these files by the sibling's index.
+            && crate::git_utils::reciprocal_gitdir(&canonical, |gitdir| {
+                gitdir.parent() == Some(repo.join(".git/worktrees").as_path())
+            })
+            .is_some()
+            // `core.worktree` can point `git clean` at another directory
+            // than the one inspected here (#17693).
+            && resolves_to_itself(&canonical)?
+            // Without its marker the slot is the user's, not the Guide's.
+            && path
+                .join(".loom-managed")
+                .symlink_metadata()
+                .is_ok_and(|marker| marker.is_file())
+            && path
+                .join(".loom-work-plan-receipt")
+                .symlink_metadata()?
+                .is_file()
+        {
+            git(path, &["clean", "-f", "--", ".loom-work-plan-receipt"])?;
+            status = worktree_status(path)?;
+        }
         if status.is_empty() {
             continue;
         }
