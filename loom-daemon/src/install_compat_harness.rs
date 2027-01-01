@@ -409,7 +409,7 @@ fn direction_b(
             None
         }
     };
-    let (label, daemon, invoked) = if let Some((bin, v)) = old {
+    let (label, daemon, mut invoked) = if let Some((bin, v)) = old {
         let label = if v == req {
             format!("B (new installed files vs daemon {req})")
         } else {
@@ -427,12 +427,35 @@ fn direction_b(
         report.notes.push(stand_in_note(&label, req, &skipped));
         (label, opts.new_daemon.clone(), opts.invoked_files.clone())
     };
-    let gaps = probe.missing_subcommands(&opts.repo_root, &daemon, scripts)?;
+    let prompt_scan = (!prompts.is_empty())
+        .then(|| prompt_calls::scan(prompts, &opts.command_tree))
+        .transpose()?;
+    // Daemons 0.20.91..0.20.214 listed docs-guide-lock.sh and
+    // guide-docs-telemetry.sh in DAEMON_INVOKED_INSTALLED_FILES solely on
+    // behalf of the prompt-invoked `loom-daemon guide create-docs-pr` verb
+    // (#15851). Once Guide's living-docs prompts are retired (#18124) and no
+    // shipped prompt or script invokes `guide create-docs-pr`, an older daemon
+    // running against the new installed tree never reaches either script.
+    let prompts_call_create_docs_pr = prompt_scan
+        .as_ref()
+        .is_some_and(|calls| calls.paths.contains("guide create-docs-pr"));
+    let scripts_pairs = hard_pairs(&opts.repo_root, scripts)?;
+    let scripts_call_create_docs_pr = scripts_pairs
+        .iter()
+        .any(|(_, sub)| sub == "guide create-docs-pr");
+    if !prompts_call_create_docs_pr && !scripts_call_create_docs_pr {
+        invoked.retain(|f| {
+            !matches!(
+                f.as_str(),
+                ".loom/scripts/docs-guide-lock.sh" | ".loom/scripts/guide-docs-telemetry.sh"
+            )
+        });
+    }
+    let gaps = probe.gaps(&daemon, scripts_pairs);
     record_gaps(&label, &daemon, &gaps, new_tree, report);
     record_absent_files(&label, &invoked, new_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
-    if !prompts.is_empty() {
-        let calls = prompt_calls::scan(prompts, &opts.command_tree)?;
+    if let Some(calls) = prompt_scan {
         let gaps = probe.gaps(&daemon, calls.pairs.clone());
         record_gaps(&label, &daemon, &gaps, new_tree, report);
         report.notes.push(calls.summary(&label, &gaps));

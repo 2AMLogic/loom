@@ -11,7 +11,7 @@ Primary Queue step 4b decision point in `judge.md`. Moved out of `judge.md`
 no fast path: the Judge takes the full evaluation.
 
 Parent #6107's telemetry showed the dominant cost of a docs-only
-`WORK_LOG.md`/`WORK_PLAN.md`/`README.md` PR (e.g. Guide's `loom-daemon guide create-docs-pr`)
+`WORK_LOG.md`/`WORK_PLAN.md`/`README.md` PR
 is not CI compute — `.github/workflows/ci.yml`'s `dorny/paths-filter` already
 skips every build/test job for this diff shape — it is the Judge review +
 Champion merge **agent/token cycle**: a full code evaluation (Evaluation

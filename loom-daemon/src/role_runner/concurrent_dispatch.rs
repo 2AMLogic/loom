@@ -94,7 +94,7 @@ pub const GUIDE_QUEUE_LABELS: &[&str] =
 ///   Champion uses comment and label history to reconcile missing promotions
 ///   and stale evaluation claims (passes 0c and 0b). Fresh curated issues go
 ///   to targeted runs. Full passes also check rollout markers on closed issues
-///   and released PR holds. Guide inspects stack roots and maintains living documents.
+///   and released PR holds. Guide inspects stack roots and backlog holds.
 ///   Both get a full pass at startup and at the quiet ceiling. Guide's
 ///   optional event trigger also admits full passes on a backlog change.
 /// - `hermit`: deliberately ungated — `hermit.md` and `hermit-patterns.md`

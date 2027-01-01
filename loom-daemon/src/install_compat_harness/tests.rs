@@ -1369,3 +1369,80 @@ fn a_tree_that_ships_no_resync_probes_no_role_migration() {
     assert!(report.violations.is_empty(), "{:?}", report.violations);
     assert!(report.notes.iter().all(|n| !n.contains("custom role")), "{:?}", report.notes);
 }
+
+#[test]
+fn retired_guide_docs_pr_invoked_files_are_only_required_when_called() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    std::fs::create_dir_all(root.join("loom-daemon/src")).unwrap();
+    std::fs::create_dir_all(root.join("defaults/scripts")).unwrap();
+    std::fs::create_dir_all(root.join("defaults/.claude/commands/loom")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/check-daemon-subcommand-versions.sh"), DETECTOR).unwrap();
+    std::fs::write(root.join("defaults/scripts/spawn-worker.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        root.join("loom-daemon/src/install_compat.rs"),
+        "// compat:invoked-files:begin\n\
+         pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[\n\
+             \".loom/scripts/spawn-worker.sh\",\n\
+             \".loom/scripts/docs-guide-lock.sh\",\n\
+             \".loom/scripts/guide-docs-telemetry.sh\",\n\
+         ];\n\
+         // compat:invoked-files:end\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("VERSION"), "0.20.214\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "old release"]);
+    git(root, &["tag", "v0.20.189"]);
+
+    // New tree drops the two Guide docs-PR helper scripts and ships a prompt
+    // that does NOT call `guide create-docs-pr`.
+    std::fs::write(
+        root.join("defaults/.claude/commands/loom/guide.md"),
+        "# Guide\n\nBacklog health only.\n",
+    )
+    .unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let old_bin = fake_daemon(bin_dir.path(), "0.20.189");
+    let new_bin = fake_daemon(bin_dir.path(), "0.20.214");
+    let mut o = opts(root, "0.20.189", OldDaemon::Given(old_bin));
+    o.new_daemon = new_bin;
+    o.command_tree = tree(&["guide", "guide create-docs-pr"]);
+
+    let report = run(&o).unwrap();
+    assert!(
+        report.violations.is_empty(),
+        "uninvoked Guide docs-PR helpers must not force a false floor bump: {:?}",
+        report.violations
+    );
+
+    // If a prompt STILL calls `loom-daemon guide create-docs-pr`, direction B
+    // still requires both scripts that the older daemon's verb invokes.
+    std::fs::write(
+        root.join("defaults/.claude/commands/loom/guide.md"),
+        "# Guide\n\n```bash\nloom-daemon guide create-docs-pr --docs-worktree \"$DOCS_WT\"\n```\n",
+    )
+    .unwrap();
+    let report = run(&o).unwrap();
+    assert_eq!(report.violations.len(), 2, "{:?}", report.violations);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.contains(".loom/scripts/docs-guide-lock.sh")),
+        "{:?}",
+        report.violations
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.contains(".loom/scripts/guide-docs-telemetry.sh")),
+        "{:?}",
+        report.violations
+    );
+}

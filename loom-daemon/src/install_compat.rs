@@ -177,8 +177,6 @@ pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[
     ".loom/scripts/claude-wrapper.sh",
     ".loom/scripts/sweep-lease-publish.sh",
     ".loom/scripts/sweep-lease-renew.sh",
-    ".loom/scripts/docs-guide-lock.sh",
-    ".loom/scripts/guide-docs-telemetry.sh",
 ];
 // compat:invoked-files:end
 

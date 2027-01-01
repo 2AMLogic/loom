@@ -74,18 +74,6 @@ owner = "role-scripts"
 removal_issue = 9799
 
 [[bypass]]
-path = "defaults/scripts/docs-guide-lock.sh"
-calls = 1
-owner = "role-scripts"
-removal_issue = 9799
-
-[[bypass]]
-path = "defaults/scripts/guide-docs-telemetry.sh"
-calls = 1
-owner = "role-scripts"
-removal_issue = 9799
-
-[[bypass]]
 path = "defaults/scripts/judge-fallback-guard.sh"
 calls = 4
 owner = "role-scripts"

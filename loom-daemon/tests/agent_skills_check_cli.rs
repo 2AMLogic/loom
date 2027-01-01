@@ -317,33 +317,35 @@ fn regeneration_preserves_linked_skills_references_and_files() {
 }
 
 #[test]
-fn guide_work_log_and_plan_examples_parse_as_shipped() {
-    let refs = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../defaults/.agents/skills/loom-guide/references");
-    let bash = regex::Regex::new(r"(?ms)^```bash\n(.*?)^```$").unwrap();
-    let mut saw_update = false;
-    for entry in std::fs::read_dir(refs).unwrap() {
-        let file = entry.unwrap().path();
-        if !file
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("guide-documents")
-        {
-            continue;
-        }
-        let content = std::fs::read_to_string(&file).unwrap();
-        for block in bash.captures_iter(&content) {
-            let script = &block[1];
-            saw_update |= script.contains("update_work_log() {");
-            let out = Command::new("bash")
-                .args(["-n", "-c", script])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}: {}", file.display(), describe(&out));
-        }
+fn guide_skill_omits_retired_living_docs() {
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults");
+    let guide_dir = defaults.join(".agents/skills/loom-guide");
+    let skill_md = std::fs::read_to_string(guide_dir.join("SKILL.md")).unwrap();
+    assert!(
+        !skill_md.contains("guide-documents") && !skill_md.contains("Document Maintenance"),
+        "loom-guide/SKILL.md still mentions retired living-document maintenance"
+    );
+
+    let mut ref_names = Vec::new();
+    for entry in std::fs::read_dir(guide_dir.join("references")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with("guide-documents"),
+            "retired guide-documents reference still present: {name}"
+        );
+        ref_names.push(name);
     }
-    assert!(saw_update, "missing Guide work-log function");
+    assert!(
+        ref_names.iter().any(|n| n == "guide-unblocking.md"),
+        "expected active loom-guide references to remain present, got {ref_names:?}"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+        .args(["generate-agent-skills", "--check", "--defaults"])
+        .arg(&defaults)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

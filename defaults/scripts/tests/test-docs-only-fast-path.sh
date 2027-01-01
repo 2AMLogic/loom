@@ -54,7 +54,6 @@ JUDGE_MD="$PROMPT_DIR/judge-docs-only-fast-path.md"
 CHAMPION_MD="$PROMPT_DIR/champion-docs-only-fast-path.md"
 JUDGE_PROMPT_MD="$PROMPT_DIR/judge.md"
 CHAMPION_PROMPT_MD="$PROMPT_DIR/champion-pr-merge.md"
-GUIDE_MD="$PROMPT_DIR/guide-documents.md"
 
 # shellcheck source=lib/assert.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
@@ -377,55 +376,10 @@ assert_doc_lacks "$CHAMPION_MD" \
     'if grep -q "loom:docs-only-fast-path"' \
     "champion-pr-merge.md never short-circuits eligibility on a grep for the marker alone"
 
-echo
-echo "--- Doc pins: the docs-PR body's fast-path marker is informational only ---"
-# Since #15851 the docs PR body is a string literal in the Step 5 verb
-# (`PR_BODY_TEMPLATE`, loom-daemon/src/cli/guide_docs_pr.rs), not a heredoc
-# in the role prompt, so these pins read that source. An installed consumer
-# repo has no daemon source: there the rendered body is asserted through the
-# real binary by test-guide-work-plan-receipt.sh.
-DOCS_PR_RS="$SCRIPTS_DIR/../../loom-daemon/src/cli/guide_docs_pr.rs"
-if [[ ! -f "$DOCS_PR_RS" ]]; then
-    echo "  SKIP: no loom-daemon source in this layout; the body pins run in the Loom repo" >&2
-else
-    assert_doc_contains "$DOCS_PR_RS" \
-        "<!-- loom:docs-only-fast-path -->" \
-        "the verb's docs-PR body emits the informational fast-path marker"
-
-    assert_doc_contains "$DOCS_PR_RS" \
-        "Judge and Champion never trust it" \
-        "the body documents that the marker is informational, not authoritative"
-
-    # Regression guard for #14176: a closing keyword sitting directly before
-    # an issue reference in the docs-PR body (`drops closed #286`) makes
-    # GitHub parse it as a closing link, so merging a docs-only PR would
-    # close an unrelated issue. The body must carry the keyword-safety note,
-    # the post-create backstop must read closingIssuesReferences and close
-    # the PR when it is non-empty, and the body itself must stay free of
-    # closing-keyword adjacency — the note included, since it is posted
-    # verbatim (its examples use "<keyword> #N" placeholders instead).
-    echo
-    echo "--- Doc pins: docs-PR body keyword safety (#14176) ---"
-
-    assert_doc_contains "$DOCS_PR_RS" \
-        "Keyword safety (#14176)" \
-        "the verb's body template carries the closing-keyword-safety note"
-    assert_doc_contains "$DOCS_PR_RS" \
-        "closingIssuesReferences" \
-        "the verb's post-create backstop reads closingIssuesReferences"
-    if grep -Eq '(close[sd]?|fix(es|ed)?|resolve[sd]?) #[0-9]' "$DOCS_PR_RS"; then
-        fail "the Step 5 verb's source puts a closing keyword next to an issue reference (#14176)"
-    else
-        pass "the Step 5 verb's source is free of closing-keyword adjacency"
-    fi
-fi
-
-# guide.md and its generated SKILL.md mirror used to be compared byte for
-# byte over the docs-PR hunks, and each mirror's heredoc scanned on its own.
-retired "the docs-PR hunks' byte-identity between guide.md and SKILL.md, and the PRBODY heredoc adjacency scan on each mirror" \
-    "the body Judge and Champion see is the one the role ships, in every surface, and it carries no closing keyword next to a reference" \
-    "the body is no longer in either mirror: it is one string literal in the verb, and SKILL.md is generated from guide.md wholesale" \
-    "the adjacency scan above on the verb's source, the_body_never_puts_a_closing_keyword_before_a_reference on the rendered body (guide_docs_pr_tests.rs), and generate-agent-skills --check in CI for the mirror"
+retired "Guide's docs-PR body template and keyword-safety source pins" \
+    "Judge and Champion never trust a PR's fast-path marker or allow a docs-only PR to close issues" \
+    "Guide living-document PR generation is retired (#18124); `loom-daemon guide create-docs-pr` is a rollout-safe no-op" \
+    "Judge and Champion's diff-shape allowlist and closingIssuesReferences checks verified directly in this suite"
 
 echo
 echo "--- WORK_LOG record gate (#13760): new records verify against the base repository ---"
@@ -1025,13 +979,10 @@ fi
 assert_eq "$(worklog_fn_block "$JUDGE_MD")" "$(worklog_fn_block "$JUDGE_SKILL_MD")" \
     "judge-docs-only-fast-path.md and its SKILL.md ship a byte-identical worklog gate (#15048)"
 
-# The Guide-side gate is the counterpart — guide.md must ship it and wire it.
-assert_doc_contains "$GUIDE_MD" \
-    'verify_work_log_provenance() {' \
-    "guide.md defines verify_work_log_provenance()"
-assert_doc_contains "$GUIDE_MD" \
-    "#13760" \
-    "guide.md documents the #13760 provenance gate"
+retired "Guide's verify_work_log_provenance() prompt pin (#13760)" \
+    "a docs-only PR touching WORK_LOG.md cannot smuggle foreign-repo entries past fast-path review" \
+    "Guide living-document maintenance (`guide-documents.md`) is retired (#18124)" \
+    "Judge's independent docs_only_fast_path_worklog_check() verified directly above"
 
 echo
 echo "--- WORK_PLAN plan-body region gate (#15220): a changed region needs the machine receipt ---"
