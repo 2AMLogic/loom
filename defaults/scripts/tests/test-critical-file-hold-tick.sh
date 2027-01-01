@@ -470,6 +470,18 @@ check "no" "$(handoff "$A")" "mode unreadable: fails closed to direct, no handof
 reset "$A"; echo queue >"$T/qmode"; tick PASS
 check "no" "$(handoff "$A")" "PASS (no critical file): the tick emits no handoff"
 
+echo "--- #18107: the state \`merge-pr.sh --release-hold\` leaves on a queue repo ---"
+# The operator's audit record and the label gone (the script's own writes;
+# test-merge-pr-release-hold.sh asserts them). Step 3's enqueue of the released
+# SHA is test-champion-merge-queue-step-no-fallthrough.sh.
+reset "$A"; echo queue >"$T/qmode"; tick
+comment_as rjwalters "**Champion hold released by operator** @rjwalters released the human-merge hold on this PR and is merging it at approved head \`$A\`.
+
+<!-- champion:hold-released-by-operator head=$A -->"
+operator_release
+tick; check "COMMENT:released:same-head" "$WRITES" "the next pass records the release; no label put back"
+check "yes" "$(handoff "$A")" "and emits CF-RELEASED-HANDOFF for the released SHA"
+
 echo "--- #16798: recorded critical-file release — once the step is dispatched, the tick leaves a record ---"
 # What the PR carried on 2026-12-04, as the daemon's step_dispatch tests
 # replay it too: the hold notice at an older head, the operator's release

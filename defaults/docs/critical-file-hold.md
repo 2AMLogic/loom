@@ -186,6 +186,12 @@ not the operator's to finish. `merge-pr.sh` holds (exit 5) for lack of the
 hosts by design. Left alone, a released PR sat green and approved forever, and the only
 exit was disabling the ruleset by hand.
 
+The operator records the release with `merge-pr.sh <N> --release-hold` (#18107:
+audit comment for the head and target branch, label off, exit 5) or by removing `loom:blocked`
+by hand (#9016). A permission-widening change needs the first: the queue's
+protected-file gate admits it only on the audit record
+(see [kept-set-gate](kept-set-gate.md)).
+
 So when the tick finds `loom-daemon forge merge-queue mode` answering a literal
 `mode=queue`, a **released** PR is handed to the queue by Champion, exactly as an
 ordinary approved PR is: the tick prints `CF-RELEASED-HANDOFF pr=N head=<sha>`,

@@ -78,6 +78,7 @@ run_case() {
   printf '%s' "${4-}" > "$TMP/mode.out"
   cat > "$TMP/bin/loom-daemon" <<S
 #!/usr/bin/env bash
+printf '%s\\n' "\$*" >>"$TMP/daemon.argv"
 case "\$*" in
   "forge merge-queue step "*) cat "$TMP/step.out"; cat "$TMP/step.err" >&2; exit $3 ;;
   "forge merge-queue mode") cat "$TMP/mode.out"; exit ${5:-0} ;;
@@ -190,6 +191,14 @@ run_case "$UND" '' 3
 check "new head -> a fresh notice" \
   eval '[[ $(ncomments) -eq 2 ]] && grep -q "sha=cafef00d" "$TMP/comments"'
 unset FAKE_HEAD
+
+echo "--- #13321/#18107: a released critical-file PR is enqueued at the released head ---"
+reset_comments; rm -f "$TMP/daemon.argv"
+export FAKE_HEAD=feedface CF_HANDOFF=1 CF_HANDOFF_SHA=feedface
+run_case $'LOOM-MERGE-QUEUE-QUEUED pr=42 head=feedface\n' '' 7
+check "handoff -> merge-queue step for the released SHA, never a direct merge" \
+  eval 'hasnt DIRECT_MERGE_CALLED && grep -qx "forge merge-queue step 42 --approved-sha feedface" "$TMP/daemon.argv"'
+unset FAKE_HEAD CF_HANDOFF CF_HANDOFF_SHA
 
 echo "Results: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

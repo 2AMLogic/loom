@@ -31,7 +31,7 @@ failure — the safe degradation for a caller older than a new code.
 | `1` | no | Everything else: a real refusal or failure, including a merge the forge refused as unmergeable (conflict, not allowed), a red required context (#10688; `--allow-red-required <context>` overrides one named context), and — with `--release-hold` only — a newest successful required check that predates the base tip (#16144; `--allow-stale-checks` overrides). | Failure handling (Champion's "Merge Failed" comment). |
 | `3` | yes | A fresh read found that the PR head moved during the merge call (#5579) or the pinned strict-base update (#17231). | Re-queue; the verdict does not carry to the new head (#5686). |
 | `4` | yes | Retired (#12063): never emitted. Was the #8508 re-date push. | Re-queue if seen from an older script. |
-| `5` | yes | Held: a required context is missing or pending on this head (#10688, caught before the call so a bypass-capable token cannot walk past it; attended operator override: `--allow-missing-required <context>`, #17273), or the forge refused the merge call because a required status check is pending or red (#12063). On a strict base, a BEHIND head can trigger one SHA-pinned branch update before the hold (#17231). | Re-queue. |
+| `5` | yes | *(`--release-hold`, merge-queue repo)* the release was recorded and Champion hands the PR off ([below](#--release-hold-on-a-merge-queue-repository-18107)). Held: a required context is missing or pending on this head (#10688, caught before the call so a bypass-capable token cannot walk past it; attended operator override: `--allow-missing-required <context>`, #17273), or the forge refused the merge call because a required status check is pending or red (#12063). On a strict base, a BEHIND head can trigger one SHA-pinned branch update before the hold (#17231). | Re-queue. |
 | `7` | yes | `merge-pr.sh`: the PR carries `loom:pr` + `loom:sequenced` and no other blocker; stdout carries `LOOM-SEQUENCED-HOLD pr=<N> after=<M>` (#11330). Or *(Champion Step 3 only)* `forge merge-queue step` gave no `LOOM-MERGE-QUEUE-DIRECT` verdict (#10256, #10628). | Re-queue, like 6. The sequencing hold clears when `<M>` lands (`merge-pr sequence-eval`); a queue stall is surfaced by Step 3. |
 | `8` | no, re-evaluate | Only with `--expected-head <sha>` (#11859): the PR head is not the SHA the caller evaluated, on the first uncached read or the merge precondition read. stdout carries `LOOM-EXPECTED-HEAD-MISMATCH pr=<N> expected=<sha> actual=<sha\|unknown>`. Nothing was merged or written. | Not a failure comment. The caller's evaluation describes another tree: re-run the evaluation on the current head (a targeted Champion ends its step with `outcome=head-moved`). Never retry the same `--expected-head`. |
 | `10` | yes | *(Champion Step 3 only)* `loom-daemon champion-hold classify` did not answer `state=clear`: a Champion hold, another actor's `loom:blocked` park, a verdict contradiction, a PR whose base is a Loom stack branch (`feature/issue-N` or `feature/harness-ops-N`), open parent or not (#12761), or an unreadable state (#11932). `merge-pr.sh` never ran. | No "Merge Failed"; skip silently. A park is someone's decision, not a failure. |
@@ -47,6 +47,7 @@ Retryable outcomes never post a failure comment and never count as errors.
 - [Exit 4 — retired (#12063)](#exit-4--retired-12063)
 - [Exit 1 from `--release-hold` — the one stale-check refusal (#16144)](#exit-1-from---release-hold--the-one-stale-check-refusal-16144)
 - [Exit 5 — a required check is pending or red (#12063)](#exit-5--a-required-check-is-pending-or-red-12063)
+- [`--release-hold` on a merge-queue repository (#18107)](#--release-hold-on-a-merge-queue-repository-18107)
 - [Exit 7 — the merge-queue step withheld the direct merge (#10256, #10628)](#exit-7--the-merge-queue-step-withheld-the-direct-merge-10256-10628)
 - [Exit 7 from `merge-pr.sh` — a sequencing hold (#11330)](#exit-7-from-merge-prsh--a-sequencing-hold-11330)
 - [No exit code at all — the caller was killed (#9096)](#no-exit-code-at-all--the-caller-was-killed-9096)
@@ -260,6 +261,47 @@ Caller notes:
   current.
 - Repos that want up-to-date merging without anyone updating branches should
   use a merge queue; strict plus this recovery is the no-queue path.
+
+## `--release-hold` on a merge-queue repository (#18107)
+
+The release writes wait for the required-context gate (#14101), but on a
+merge-queue repository `loom/merge-authorization` is posted only by the queue
+handoff, whose protected-file gate asks for the release first. Champion also
+handles the handoff if authorization is already green. An attended release
+requires all of the following:
+
+- all selected config tiers are readable and `champion.mergeMode` resolves
+  to `queue`;
+- the base branch has a `merge_queue` rule, every required-check rule
+  is readable in full and the rules require `loom/merge-authorization`;
+- every required context is green, with an exception for an unreported
+  `loom/merge-authorization`. No `--allow-*-required` flag is in use.
+  For a check bound to a GitHub App, the release needs a green check run
+  from that App. This includes a reported `loom/merge-authorization`.
+  A successful commit status alone leaves the hold in place because the
+  status response cannot verify the publisher's App ID;
+- the final PR read confirms the accepted head, base branch and base commit
+  and the labels still permit an operator release. After any dependency or
+  release-history lookup, the PR comparison, labels and body must still match.
+  A human park newer than the hold keeps the label unless a later trusted
+  Champion acknowledgement confirms its removal. An open or unreadable
+  dependency or an active transient park also keeps the hold.
+
+| What happened | Written | Exit | Who acts next |
+|---|---|---|---|
+| Recorded | audit comment, then `loom:blocked` removed. No merge, enqueue or status | `5` | Champion hands the PR to the queue on its next pass. Do not re-run |
+| Queue repository, something above not proven | nothing; the hold stands and the reason is printed | `5` | The operator fixes it and re-runs |
+| A required context is red, or the forge cannot be read | nothing | `1` | The operator |
+| The audit comment did not post | nothing; the hold stands | `1` | The operator re-runs |
+| The head, base, body or hold labels changed during the audit POST (any mode) | the audit comment only; `loom:blocked` stays | `5` | The operator checks the PR and re-runs |
+| The label did not come off | the audit comment only: the release is incomplete | `1` | The operator removes `loom:blocked` |
+
+A dry run writes nothing. With an older daemon that lacks `merge-pr queue-release`,
+the wrapper asks `forge merge-queue mode` before passing the release to the
+ordinary #14101 gate. Only a successful direct-mode answer
+from an explicit `LOOM_MERGE_MODE` override permits that path. Older daemons
+can silently skip an unreadable config tier. For config or default answers
+the wrapper keeps the hold and exits 5 until the daemon is updated.
 
 ## Exit 7 — the merge-queue step withheld the direct merge (#10256, #10628)
 

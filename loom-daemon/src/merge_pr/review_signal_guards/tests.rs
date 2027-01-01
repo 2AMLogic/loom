@@ -159,6 +159,7 @@ fn releasable() -> Freshness {
     Freshness {
         required: vec!["ci".into()],
         runs: vec![CheckRun {
+            app_id: None,
             name: "ci".into(),
             status: "completed".into(),
             settled: true,

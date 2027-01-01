@@ -286,6 +286,7 @@ pub mod post_merge_bookkeeping;
 pub mod post_merge_cleanup;
 pub mod pr_state;
 pub mod pre_merge_guards;
+pub mod queue_release;
 pub mod reconcile;
 pub mod redate;
 pub mod refs;

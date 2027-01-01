@@ -43,8 +43,9 @@
 //! its merge, and which goes stale every time `main` releases first — then
 //! fails direction B as soon as a release at or above the floor publishes,
 //! instead of surviving to a review finding. Unfloored calls keep the single
-//! token, and the `optional` skip matches a path's first token, the level
-//! the marker grammar floors.
+//! token. A subcommand marked `optional` skips the family. A nested marker
+//! such as `# requires-daemon: merge-pr queue-release optional` skips only
+//! that verb, leaving every sibling under the hard floor.
 //!
 //! Direction B also covers the shipped Markdown prompts (#15644,
 //! `prompt_calls`): the role and command prompts under
@@ -758,9 +759,7 @@ pub fn subcommand_unrecognized(stderr: &str) -> bool {
 }
 
 /// Every `(file, subcommand)` the detector finds in `scripts`, minus the
-/// subcommands a file marks `optional`. A pair's subcommand may be a verb
-/// path (`session-exec claude-seat`, #14985); the marker grammar floors the
-/// SUBCOMMAND, so the skip matches the path's first token.
+/// subcommands or individual nested verbs a file marks `optional`.
 fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf, String)>> {
     if scripts.is_empty() {
         return Ok(BTreeSet::new());
@@ -786,7 +785,7 @@ fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf
                 .unwrap_or_default()
         });
         let root = sub.split_whitespace().next().unwrap_or_default();
-        if !root.is_empty() && !skip.contains(root) {
+        if !root.is_empty() && !skip.contains(root) && !skip.contains(&sub) {
             pairs.insert((file, sub));
         }
     }
@@ -827,12 +826,13 @@ pub fn hard_floors(text: &str) -> Vec<(String, Version)> {
         .collect()
 }
 
-/// Subcommands a script marks `# requires-daemon: <sub> optional`.
+/// Optional subcommands and exact verb paths under a hard-floored family.
 #[must_use]
 pub fn optional_subs(text: &str) -> BTreeSet<String> {
     marker_bodies(text)
         .filter_map(|w| match w.as_slice() {
             [sub, "optional", ..] => Some((*sub).to_string()),
+            [sub, verb, "optional", ..] => Some(format!("{sub} {verb}")),
             _ => None,
         })
         .collect()

@@ -151,6 +151,14 @@ fn from_check_runs(runs: &[&CheckRun]) -> Option<State> {
     })
 }
 
+pub(crate) fn app_check_state(context: &str, app: u64, runs: &[CheckRun]) -> State {
+    let named = runs
+        .iter()
+        .filter(|r| r.name == context && r.app_id == Some(app))
+        .collect::<Vec<_>>();
+    from_check_runs(&named).unwrap_or(State::Missing)
+}
+
 fn from_status(s: &Status) -> State {
     match s.state.as_str() {
         "success" => State::Green,
@@ -402,6 +410,7 @@ pub fn parse_check_runs(rows: &Value) -> Result<Vec<CheckRun>, String> {
                 }
             };
             Ok(CheckRun {
+                app_id: v.pointer("/app/id").and_then(serde_json::Value::as_u64),
                 name: s("name").ok_or("a check run has no string `name`")?.into(),
                 status: s("status").unwrap_or_default().into(),
                 settled: crate::merge_pr::check_runs_rollup::is_settled(v),

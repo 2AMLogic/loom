@@ -29,7 +29,9 @@
 //!    guards' (`review_signal_guards`, which hands the audit body back); the
 //!    audit comment and the `loom:blocked` removal happen only once the gate
 //!    above has passed, so a gate that holds (exit 5) leaves the hold in
-//!    place. A write that fails refuses the merge.
+//!    place. A write that fails refuses the merge. On a merge-queue repository
+//!    whose gate waits only for the unreported `loom/merge-authorization`,
+//!    step 3 writes the release itself and holds (#18107, [`queue_release`]).
 //! 5. **The parent re-pin** (#8010 item 3): when the merge-ordering guard
 //!    pinned `refs/loom/parent/<branch>`, re-point it at the SHA actually
 //!    being merged. Best-effort, local, and never under `--dry-run`.
@@ -81,6 +83,8 @@
 //! either duplicate the audit comment or merge past a half-applied hold
 //! release, and neither is something a guess may settle.
 
+use crate::forge_merge_queue::mode::MergeMode;
+use crate::merge_pr::queue_release;
 use std::io::{self, Write};
 
 use super::checks_failure::required::{self, Inputs as GateInputs, Verdict};
@@ -134,6 +138,8 @@ pub struct Inputs {
     pub expected_head_sha: String,
     /// The PR's `.base.ref`, or the shell's default-branch fallback.
     pub base_ref: String,
+    /// The base commit from the script's first PR read, for queue releases.
+    pub base_sha: String,
     /// `$FORGE_TYPE` (`github` or `gitea`); the gate is GitHub-only.
     pub forge_type: String,
     /// `--dry-run`: report would-be outcomes, write nothing.
@@ -297,6 +303,28 @@ pub trait Host {
     /// `forge_gh_remove_label_rl_safe <repo> <pr> loom:blocked`; `false` when it did not land.
     fn remove_label(&self, repo: &str, pr: &str, label: &str) -> bool;
 
+    /// `champion.mergeMode` for the caller's workspace (#18107).
+    fn merge_mode(&self) -> Result<MergeMode, String>;
+
+    /// The contexts the merge queue on `base_ref` requires (#18107); `Err`
+    /// when no queue is proven there.
+    fn queue_required_checks(
+        &self,
+        repo: &str,
+        base_ref: &str,
+    ) -> Result<queue_release::QueueChecks, String>;
+
+    /// Latest trusted acknowledgement that the shared label was removed.
+    fn blocked_release_at(
+        &self,
+        repo: &str,
+        number: u64,
+        comment_count: usize,
+    ) -> Option<chrono::DateTime<chrono::Utc>>;
+
+    /// An unreadable dependency still holds the shared blocked label.
+    fn blocker_open(&self, repo: &str, blocker: &crate::park_record::BlockerRef) -> bool;
+
     /// `git -C <root> update-ref <ref> <sha> 2>/dev/null || true`.
     fn repin(&self, ref_name: &str, sha: &str);
 
@@ -367,7 +395,9 @@ pub fn run(
     let pr = inputs.pr.as_str();
     let dry_run = inputs.dry_run;
 
-    let mut precondition = fresh_head_sha(&host.get_pr_nocache(&inputs.repo, pr));
+    // Also the "before" that the release writes compare against (#18107).
+    let pr_json = host.get_pr_nocache(&inputs.repo, pr);
+    let mut precondition = fresh_head_sha(&pr_json);
     if precondition.is_empty() {
         precondition = inputs.head_sha.clone();
     }
@@ -381,6 +411,38 @@ pub fn run(
     }
 
     if inputs.forge_type == "github" {
+        if let (false, Some(release)) = (dry_run, &inputs.hold_release) {
+            let at = queue_release::At {
+                repo: &inputs.repo,
+                pr,
+                base_ref: &inputs.base_ref,
+                base_sha: &inputs.base_sha,
+                release_head: &inputs.head_sha,
+                checked_head: &precondition,
+            };
+            match queue_release::decide_live(
+                host,
+                &at,
+                &inputs.allow_red_required,
+                &inputs.allow_missing_required,
+            ) {
+                queue_release::Decision::NotApplicable => {}
+                queue_release::Decision::Blocked(why) => return Ok(Outcome::Blocked(why)),
+                queue_release::Decision::Keep(why) => {
+                    emit(Record::StderrWarning(queue_release::kept_message(pr, &why)))?;
+                    return Ok(Outcome::Hold);
+                }
+                queue_release::Decision::Record => {
+                    if let Some(failed) =
+                        write_release(inputs, host, release, &precondition, &pr_json, &mut emit)?
+                    {
+                        return Ok(failed);
+                    }
+                    emit(Record::StderrWarning(queue_release::recorded_message(pr)))?;
+                    return Ok(Outcome::Hold);
+                }
+            }
+        }
         let (required, runs, statuses) = match host.required_checks(
             &inputs.repo,
             &inputs.base_ref,
@@ -397,7 +459,7 @@ is healthy."
                     Err(outcome) => return Ok(outcome),
                     Ok(record) => emit(record)?,
                 }
-                return finish(inputs, host, &precondition, emit);
+                return finish(inputs, host, &precondition, &pr_json, emit);
             }
         };
         for note in required::status_disagreements(pr, &precondition, &required, &runs) {
@@ -453,7 +515,42 @@ is healthy."
         }
     }
 
-    finish(inputs, host, &precondition, emit)
+    finish(inputs, host, &precondition, &pr_json, emit)
+}
+
+/// The deferred release writes: the audit comment, then the label. `before` is
+/// the PR as read ahead of both. `Some` is the refusal for a write that did not
+/// land, or the hold for a PR that changed during the audit POST.
+fn write_release(
+    inputs: &Inputs,
+    host: &dyn Host,
+    (operator, body): &(String, String),
+    checked_head: &str,
+    before: &str,
+    emit: &mut impl FnMut(Record) -> io::Result<()>,
+) -> io::Result<Option<Outcome>> {
+    let pr = inputs.pr.as_str();
+    emit(Record::HoldRelease)?;
+    if !host.post_hold_release_comment(&inputs.repo, pr, body) {
+        return Ok(Some(Outcome::Blocked(format!(
+            "--release-hold: could not post the audit comment on PR #{pr}; loom:blocked was NOT \
+removed."
+        ))));
+    }
+    if let Err(why) =
+        queue_release::unchanged_after_audit(host, &inputs.repo, pr, checked_head, before)
+    {
+        emit(Record::StderrWarning(queue_release::audit_only_message(pr, &why)))?;
+        return Ok(Some(Outcome::Hold));
+    }
+    if !host.remove_label(&inputs.repo, pr, BLOCKED_LABEL) {
+        return Ok(Some(Outcome::Blocked(format!(
+            "--release-hold: audit comment posted but could not remove loom:blocked from PR #{pr}; \
+remove it and re-run."
+        ))));
+    }
+    emit(Record::Success(format!("Released Champion hold on PR #{pr} as @{operator}")))?;
+    Ok(None)
 }
 
 /// Steps 4 and 5, then the `--dry-run` summary or the hand-back.
@@ -465,24 +562,15 @@ fn finish(
     inputs: &Inputs,
     host: &dyn Host,
     precondition: &str,
+    before: &str,
     mut emit: impl FnMut(Record) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     let pr = inputs.pr.as_str();
-    if let (false, Some((operator, body))) = (inputs.dry_run, inputs.hold_release.as_ref()) {
-        emit(Record::HoldRelease)?;
-        if !host.post_hold_release_comment(&inputs.repo, pr, body) {
-            return Ok(Outcome::Blocked(format!(
-                "--release-hold: could not post the audit comment on PR #{pr}; loom:blocked was \
-NOT removed."
-            )));
+    if let (false, Some(release)) = (inputs.dry_run, inputs.hold_release.as_ref()) {
+        if let Some(failed) = write_release(inputs, host, release, precondition, before, &mut emit)?
+        {
+            return Ok(failed);
         }
-        if !host.remove_label(&inputs.repo, pr, BLOCKED_LABEL) {
-            return Ok(Outcome::Blocked(format!(
-                "--release-hold: audit comment posted but could not remove loom:blocked from PR \
-#{pr}; remove it and re-run."
-            )));
-        }
-        emit(Record::Success(format!("Released Champion hold on PR #{pr} as @{operator}")))?;
     }
 
     if !inputs.dry_run && inputs.pin_written && precondition != inputs.head_sha {

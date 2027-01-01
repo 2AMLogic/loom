@@ -507,6 +507,24 @@ impl LifecycleForge for GhLifecycleForge {
 }
 
 impl GhLifecycleForge {
+    /// The checks required by the queue on the PR's own target branch, which
+    /// need not be the default branch (#18107).
+    pub(super) fn handoff_required(&self, gh: &str, pr: u32) -> Result<Vec<String>, String> {
+        let text = self.ok(
+            "merge_queue.pr_snapshot",
+            AccessIntent::Read,
+            &[s("api"), format!("repos/{}/pulls/{pr}", self.nwo())],
+        )?;
+        let base = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.pointer("/base/ref")?.as_str().map(s))
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| format!("PR #{pr}'s base branch could not be read"))?;
+        super::preflight::github_preflight(gh, &self.nwo(), Some(&base))
+            .map(|c| c.required_checks)
+            .map_err(|e| format!("[{}] {e}", e.code()))
+    }
+
     /// Ask the kept-set gate about `pr` at `head`, and act on the answer.
     fn kept_set<T>(
         &self,
@@ -767,12 +785,7 @@ fn land(ctx: &Ctx<'_>, forge: &GhLifecycleForge, gh: &str, pr: u32, proven: bool
     if let Some(why) = super::clear_gate::gate(forge, pr, &head, proven) {
         return Landed::Waiting(why);
     }
-    let nwo = forge.nwo();
-    let required = || {
-        super::preflight::github_preflight(gh, &nwo, None)
-            .map(|c| c.required_checks)
-            .map_err(|e| format!("[{}] {e}", e.code()))
-    };
+    let required = || forge.handoff_required(gh, pr);
     match handoff(ctx, pr, &head, &required) {
         Ok(_) => Landed::Queued,
         Err(HandoffFailure::KeptSet(KeptSetStop::Held(why))) => Landed::Waiting(why),

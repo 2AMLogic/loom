@@ -27,12 +27,15 @@
 //! `lib/forge-helpers.sh` (the slice 2-7 bridge, so the #9548 write-scope
 //! vet and the permission ladder stay in one place).
 
+use crate::merge_pr::queue_release::QueueChecks;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
+use crate::forge_merge_queue::mode::{resolve_merge_mode_from, MergeMode, MERGE_MODE_ENV};
+use crate::forge_merge_queue::preflight::github_preflight;
 use crate::merge_pr::checks_failure::required::{self, Inputs as GateInputs};
 use crate::merge_pr::merge_exec::{Host as MergeExecHost, SystemHost as MergeExecHostImpl};
 use crate::merge_pr::merge_precondition::{self, Host, Inputs, Record};
@@ -48,7 +51,12 @@ pub(crate) struct SystemHost {
 }
 
 impl SystemHost {
-    fn new(forge_helpers: PathBuf, forge_type: String, gh_cmd: String, repo_root: String) -> Self {
+    pub(crate) fn new(
+        forge_helpers: PathBuf,
+        forge_type: String,
+        gh_cmd: String,
+        repo_root: String,
+    ) -> Self {
         Self {
             exec: MergeExecHostImpl::new(
                 &forge_helpers,
@@ -120,6 +128,48 @@ impl Host for SystemHost {
         self.helper_status(script, &[repo, pr, label])
     }
 
+    fn merge_mode(&self) -> Result<MergeMode, String> {
+        // A malformed tier must not silently select the direct merge path.
+        let mode = std::env::var(MERGE_MODE_ENV).ok();
+        let config = crate::config_resolver::resolve_effective_config_checked(&self.repo_root)
+            .map_err(|e| format!("could not read merge mode configuration: {e}"))?;
+        resolve_merge_mode_from(mode.as_deref(), &config)
+            .map(|resolved| resolved.mode)
+            .map_err(|e| e.to_string())
+    }
+
+    fn queue_required_checks(&self, repo: &str, base_ref: &str) -> Result<QueueChecks, String> {
+        let capability =
+            github_preflight(&self.gh, repo, Some(base_ref)).map_err(|e| e.to_string())?;
+        let classic = crate::merge_pr::stale_checks::fetch::classic_required_sources(
+            &self.gh, repo, base_ref,
+        )?;
+        Ok(QueueChecks {
+            rules: capability.required_sources,
+            classic,
+        })
+    }
+
+    fn blocked_release_at(
+        &self,
+        repo: &str,
+        number: u64,
+        comment_count: usize,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let trusted = crate::cli::forge_verdict_cmd::read_trusted_comments(
+            repo,
+            number,
+            &self.repo_root,
+            Some(comment_count),
+            || None,
+        )?;
+        crate::champion_hold::blocked_release_at(&trusted)
+    }
+
+    fn blocker_open(&self, repo: &str, blocker: &crate::park_record::BlockerRef) -> bool {
+        crate::merge_pr::kept_set::forge::blocker_open(&self.repo_root, repo, blocker)
+    }
+
     fn repin(&self, ref_name: &str, sha: &str) {
         let _ = Command::new("git")
             .arg("-C")
@@ -164,6 +214,10 @@ pub(crate) struct MergePreconditionArgs {
     /// The branch the merge lands on (`$PR_JSON`'s `.base.ref`, or the default).
     #[arg(long, value_name = "REF", default_value = "main")]
     base_ref: String,
+
+    /// The base commit the script read before deciding a queue release.
+    #[arg(long, value_name = "SHA", default_value = "")]
+    base_sha: String,
 
     /// Detected forge type (`github` or `gitea`); the gate is GitHub-only.
     #[arg(long, value_name = "TYPE", default_value = "github")]
@@ -242,6 +296,7 @@ impl MergePreconditionArgs {
             head_sha: self.head_sha,
             expected_head_sha: self.expected_head_sha,
             base_ref: self.base_ref,
+            base_sha: self.base_sha,
             forge_type: self.forge_type.clone(),
             dry_run: self.dry_run,
             allow_red_required: self.allow_red_required,

@@ -620,6 +620,22 @@ fn an_optional_marker_still_skips_a_nested_call() {
 }
 
 #[test]
+fn an_optional_verb_leaves_the_rest_of_its_family_under_the_floor() {
+    let marker = "# requires-daemon: session-exec >= 0.19.890\n\
+                  # requires-daemon: session-exec claude-seat optional";
+    let report = nested_verb_report(marker, false);
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+
+    let repo = nested_verb_repo(marker);
+    let script = repo.path().join("defaults/scripts/seat.sh");
+    let mut text = std::fs::read_to_string(&script).unwrap();
+    text.push_str("\"$LOOM_DAEMON_BIN\" session-exec codex-seat --help\n");
+    std::fs::write(&script, text).unwrap();
+    let pairs = hard_pairs(repo.path(), std::slice::from_ref(&script)).unwrap();
+    assert_eq!(pairs, BTreeSet::from([(script, "session-exec codex-seat".into())]));
+}
+
+#[test]
 fn an_unfloored_nested_call_keeps_its_top_level_probe() {
     // No marker at all: the pair stays `session-exec`, so only the
     // subcommand's presence is asked of the old daemon (#14985 keeps the

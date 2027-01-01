@@ -281,16 +281,11 @@ pub fn run(cmd: &MergeQueueCmd, env: &Env, mode: MergeMode) -> Option<Report> {
                     "champion.mergeMode=queue, but Gitea has no merge queue",
                 ));
             }
-            let (l, nwo) = match live(env, repo.as_ref()) {
+            let (l, _) = match live(env, repo.as_ref()) {
                 Ok(x) => x,
                 Err(r) => return Some(r),
             };
-            let gh = env.gh.clone();
-            let required = move || {
-                super::preflight::github_preflight(&gh, &nwo, None)
-                    .map(|c| c.required_checks)
-                    .map_err(|e| format!("[{}] {e}", e.code()))
-            };
+            let required = || l.forge.handoff_required(&env.gh, *pr);
             let mut unrecorded = None;
             let c = ctx(env, mode, &l);
             let r = handoff_noting(&c, *pr, approved_sha, &required, &mut unrecorded);

@@ -83,6 +83,11 @@
 #                          --dry-run reports without writing. The release is
 #                          written only after the required-context gate passes:
 #                          exit 5 there leaves the hold in place (#14101).
+#                          In queue mode (#18107), eligible releases are recorded
+#                          for Champion's queue handoff (exit 5), including when
+#                          all required checks are green. Only an unreported
+#                          loom/merge-authorization may still be outstanding.
+#                          App-bound checks require a green run from that App.
 #                          Also refuses (exit 1, #16144) when the newest
 #                          successful REQUIRED check at the head completed
 #                          before the base branch's tip commit: a held PR's
@@ -983,8 +988,9 @@ _mp_daemon_roll_hint() { local sub="${1:-}" bin="${2:-}" verb="${3:-}" min="" ha
 # build-stampede guard (#8252). The refusal named neither the version nor the
 # roll command. That is what these markers and the hint below fix.
 #
-# requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), review-signal-guards — the capability probe again: a daemon lacking the verb, or a run that ends without its terminator, runs the same three retained functions, each through its own verb and its own floor, so the verb raises none (#8191 orchestrator slice), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
+# requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), review-signal-guards — the capability probe again: a daemon lacking the verb, or a run that ends without its terminator, runs the same three retained functions, each through its own verb and its own floor, so the verb raises none (#8191 orchestrator slice), queue-release — an older binary leaves the --release-hold exit-5 hold as it was (#18107), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
 # requires-daemon: merge-pr-refs >= 0.19.170   closing-reference analysis (#8191, landed in #8199)
+# requires-daemon: merge-pr queue-release optional   #18107: older daemons must prove direct mode to continue.
 # requires-daemon: forge optional   --merge-method validation (#8845); command -v probes first, and any non-0/1 exit (older daemon lacking the subcommand, or a Gitea decline) falls back to the unvalidated request with a warning
 # The `merge-pr >=` floor above covers the whole subcommand group, including
 # #8191's post-merge porcelain lookups (`merge-pr worktree-primary` /
@@ -1118,7 +1124,21 @@ if [[ "$_REVIEW_SIGNAL_GUARDS_RC" -ne 0 ]]; then
 fi
 unset _REVIEW_SIGNAL_GUARDS_RC _RSG_LABELS_BEFORE
 # #14101: the deferred forge writes of _release_champion_hold; a no-op unless it decided to release (never in --dry-run).
-_apply_champion_hold_release() { [[ "$_HOLD_RELEASE_PENDING" == "true" ]] || return 0; forge_gh_comment_rl_safe "$REPO_NWO" "$PR_NUMBER" "$_HOLD_RELEASE_COMMENT" 1 || error "--release-hold: could not post the audit comment on PR #$PR_NUMBER; loom:blocked was NOT removed."; forge_gh_remove_label_rl_safe "$REPO_NWO" "$PR_NUMBER" "loom:blocked" || error "--release-hold: audit comment posted but could not remove loom:blocked from PR #$PR_NUMBER; remove it and re-run."; success "Released Champion hold on PR #$PR_NUMBER as @$_HOLD_RELEASE_OP"; _HOLD_RELEASE_PENDING=false; }
+_apply_champion_hold_release() { [[ "$_HOLD_RELEASE_PENDING" == "true" ]] || return 0; forge_gh_comment_rl_safe "$REPO_NWO" "$PR_NUMBER" "$_HOLD_RELEASE_COMMENT" 1 || error "--release-hold: could not post the audit comment on PR #$PR_NUMBER; loom:blocked was NOT removed."; _recheck_hold_after_audit; forge_gh_remove_label_rl_safe "$REPO_NWO" "$PR_NUMBER" "loom:blocked" || error "--release-hold: audit comment posted but could not remove loom:blocked from PR #$PR_NUMBER; remove it and re-run."; success "Released Champion hold on PR #$PR_NUMBER as @$_HOLD_RELEASE_OP"; _HOLD_RELEASE_PENDING=false; }
+
+# #18107: a park can arrive during the audit POST; only an unchanged PR loses loom:blocked. A daemon without queue-release has no recheck (explicit direct mode only).
+_recheck_hold_after_audit() {
+  local bin="${LOOM_DAEMON_BIN:-loom-daemon}" out help rc=0 kept="--release-hold: posted only the audit comment on PR #$PR_NUMBER; loom:blocked was NOT removed"
+  help="$("$bin" merge-pr --help)" || error "$kept: the daemon's post-audit recheck could not be checked."
+  grep -Eq '^[[:blank:]]+queue-release([[:blank:]]|$)' <<<"$help" || return 0
+  out="$(printf '%s\n' "$PR_JSON" | "$bin" merge-pr queue-release --after-audit --repo "$REPO_NWO" --pr "$PR_NUMBER" --head-sha "$PR_HEAD_SHA" \
+    --checked-head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT")" || rc=$?
+  case "$rc:${out%%$'\n'*}" in
+    "0:LOOM-QUEUE-RELEASE-UNCHANGED") return 0 ;;
+    "3:LOOM-QUEUE-RELEASE-KEEP") warning "${out#*$'\n'}" >&2; exit 5 ;;
+    *) error "$kept: the post-audit recheck gave no answer (exit $rc)." ;;
+  esac
+}
 
 # The #8248 required-check freshness guard, its #8508 re-date remedy (exit 4),
 # the #10388 merge-tree re-verification and the #10444/#10567 CI-run
@@ -1138,7 +1158,42 @@ _check_tree_checks
 # FAIL-OPEN on a daemon predating the verb when --allow-missing-required is unused (warns; branch
 # protection stays the guard, no requires-daemon floor raise), and FAIL-CLOSED when --allow-missing-required
 # IS passed to an older daemon that rejects the flag (never skip the gate + audit comment).
-_check_required_checks() { [[ "$FORGE_TYPE" == "github" ]] || return 0; local msg rc=0 a f=() has_am=0 base_ref; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"; for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done; for a in ${ALLOW_MISSING_REQUIRED[@]+"${ALLOW_MISSING_REQUIRED[@]}"}; do f+=(--allow-missing-required "$a"); has_am=1; done; [[ "$DRY_RUN" != "true" ]] || f+=(--dry-run); msg="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr required-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" ${f[@]+"${f[@]}"})" || rc=$?; case "$rc:$msg" in "0:LOOM-REQUIRED-CHECKS-CLEAN") return 0 ;; "0:LOOM-REQUIRED-CHECKS-BYPASSED "*) warning "${msg#LOOM-REQUIRED-CHECKS-BYPASSED }"; return 0 ;; "3:LOOM-REQUIRED-CHECKS-HOLD "*) msg="Merge held: PR #$PR_NUMBER — ${msg#LOOM-REQUIRED-CHECKS-HOLD }"; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would HOLD merge of PR #$PR_NUMBER (exit 5): $msg"; return 0; }; warning "$msg" >&2; warning "Exiting 5: not merged this pass (#10688). Re-attempt on a later pass." >&2; [[ "${RELEASE_HOLD:-}" != "true" ]] || warning "--release-hold: the Champion hold on PR #$PR_NUMBER was NOT released (loom:blocked left in place, no audit comment). The hold stands, so nothing merges on its own: clear it with a 'clear the hold — <why>' comment or apply loom:auto-merge-ok, then re-run --release-hold once the required context reports." >&2; exit 5 ;; "1:Merge blocked:"*) ;; "2:LOOM-REQUIRED-CHECKS-UNREADABLE "*) msg="Merge blocked: PR #$PR_NUMBER's required-context conclusion gate (#10688) could not read the forge: ${msg#LOOM-REQUIRED-CHECKS-UNREADABLE }. An unreadable gate is not permission to merge; re-run once the forge API is healthy." ;; *) if [[ $has_am -eq 1 ]]; then msg="Merge blocked: PR #$PR_NUMBER passed --allow-missing-required, but '${LOOM_DAEMON_BIN:-loom-daemon} merge-pr required-checks' did not recognize it (exit $rc${msg:+: $msg}). Refusing rather than skipping the gate and audit comment (#17273); roll loom-daemon to a build carrying --allow-missing-required."; else warning "Required-context conclusion gate (#10688) did not run ('merge-pr required-checks' exited $rc${msg:+: $msg}); proceeding with branch protection as the only check. Roll loom-daemon to a build carrying 'merge-pr required-checks' to restore it."; return 0; fi ;; esac; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; }; error "$msg"; }
+# A legacy precondition can release and merge on green checks. Only let it
+# handle a pending release on an explicit env override. Older config readers
+# can silently skip a broken tier and report direct from a lower tier (#18107).
+_require_direct_release_mode() {
+  local mode
+  if mode="$(cd "$REPO_ROOT" && "$1" forge merge-queue mode 2>/dev/null)" &&
+     [[ "$mode " == "merge-queue: mode=direct source=env "* ]]; then
+    return 0
+  fi
+  warning "Merge held: --release-hold requires a daemon with merge-pr queue-release unless LOOM_MERGE_MODE explicitly selects direct mode. Update loom-daemon and retry. No audit comment or label change was made. Exiting 5." >&2
+  exit 5
+}
+# Queue mode records an eligible release for Champion.
+_queue_hold_release() {
+  local bin="${LOOM_DAEMON_BIN:-loom-daemon}" out help rc=0 a f=()
+  help="$("$bin" merge-pr --help)" || error "Could not check the daemon's queue-release capability."
+  if ! grep -Eq '^[[:blank:]]+queue-release([[:blank:]]|$)' <<<"$help"; then
+    _require_direct_release_mode "$bin"
+    return 0
+  fi
+  for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done
+  for a in ${ALLOW_MISSING_REQUIRED[@]+"${ALLOW_MISSING_REQUIRED[@]}"}; do f+=(--allow-missing-required "$a"); done
+  out="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr queue-release --repo "$REPO_NWO" --pr "$PR_NUMBER" --head-sha "$PR_HEAD_SHA" \
+    --checked-head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --base-ref "$1" --base-sha="$(jq -r '.base.sha // empty' <<<"$PR_JSON")" \
+    --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT" ${f[@]+"${f[@]}"})" || rc=$?
+  case "$rc:${out%%$'\n'*}" in
+    "1:LOOM-QUEUE-RELEASE-DIRECT") return 0 ;;
+    "0:LOOM-QUEUE-RELEASE-RECORD") _apply_champion_hold_release ;;
+    "3:LOOM-QUEUE-RELEASE-KEEP") ;;
+    "4:LOOM-QUEUE-RELEASE-BLOCKED") error "${out#*$'\n'}" ;;
+    *) error "Could not establish the queue release decision for PR #$PR_NUMBER (exit $rc)." ;;
+  esac
+  warning "${out#*$'\n'}" >&2
+  exit 5
+}
+_check_required_checks() { [[ "$FORGE_TYPE" == "github" ]] || return 0; local msg rc=0 a f=() has_am=0 base_ref; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"; [[ "${_HOLD_RELEASE_PENDING:-}" != "true" || "$DRY_RUN" == "true" ]] || _queue_hold_release "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}"; for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done; for a in ${ALLOW_MISSING_REQUIRED[@]+"${ALLOW_MISSING_REQUIRED[@]}"}; do f+=(--allow-missing-required "$a"); has_am=1; done; [[ "$DRY_RUN" != "true" ]] || f+=(--dry-run); msg="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr required-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" ${f[@]+"${f[@]}"})" || rc=$?; case "$rc:$msg" in "0:LOOM-REQUIRED-CHECKS-CLEAN") return 0 ;; "0:LOOM-REQUIRED-CHECKS-BYPASSED "*) warning "${msg#LOOM-REQUIRED-CHECKS-BYPASSED }"; return 0 ;; "3:LOOM-REQUIRED-CHECKS-HOLD "*) msg="Merge held: PR #$PR_NUMBER — ${msg#LOOM-REQUIRED-CHECKS-HOLD }"; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would HOLD merge of PR #$PR_NUMBER (exit 5): $msg"; return 0; }; warning "$msg" >&2; warning "Exiting 5: not merged this pass (#10688). Re-attempt on a later pass." >&2; [[ "${RELEASE_HOLD:-}" != "true" ]] || warning "--release-hold: the Champion hold on PR #$PR_NUMBER was NOT released (loom:blocked left in place, no audit comment). The hold stands, so nothing merges on its own: clear it with a 'clear the hold — <why>' comment or apply loom:auto-merge-ok, then re-run --release-hold once the required context reports." >&2; exit 5 ;; "1:Merge blocked:"*) ;; "2:LOOM-REQUIRED-CHECKS-UNREADABLE "*) msg="Merge blocked: PR #$PR_NUMBER's required-context conclusion gate (#10688) could not read the forge: ${msg#LOOM-REQUIRED-CHECKS-UNREADABLE }. An unreadable gate is not permission to merge; re-run once the forge API is healthy." ;; *) if [[ $has_am -eq 1 ]]; then msg="Merge blocked: PR #$PR_NUMBER passed --allow-missing-required, but '${LOOM_DAEMON_BIN:-loom-daemon} merge-pr required-checks' did not recognize it (exit $rc${msg:+: $msg}). Refusing rather than skipping the gate and audit comment (#17273); roll loom-daemon to a build carrying --allow-missing-required."; else warning "Required-context conclusion gate (#10688) did not run ('merge-pr required-checks' exited $rc${msg:+: $msg}); proceeding with branch protection as the only check. Roll loom-daemon to a build carrying 'merge-pr required-checks' to restore it."; return 0; fi ;; esac; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; }; error "$msg"; }
 
 # ---------------------------------------------------------------------------
 # Partial-increment closing-keyword conflict detection (#4569, extended by
@@ -1676,6 +1731,12 @@ _run_merge_precondition() {
     return 1
   fi
   if [[ "${_HOLD_RELEASE_PENDING:-}" == "true" ]]; then
+    # Only the queue-release-aware gate accepts the initial base commit.
+    if grep -Eq '^[[:blank:]]+queue-release([[:blank:]]|$)' <<<"$help"; then
+      base+=(--base-sha="$(jq -r '.base.sha // empty' <<<"$PR_JSON")")
+    elif [[ "$FORGE_TYPE" == "github" ]]; then
+      _require_direct_release_mode "$bin"
+    fi
     out="$(printf '%s' "$_HOLD_RELEASE_COMMENT" | "$bin" "${base[@]}" --release-hold-pending --release-operator="$_HOLD_RELEASE_OP")" || rc=$?
   else
     out="$("$bin" "${base[@]}")" || rc=$?

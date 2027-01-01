@@ -122,9 +122,10 @@ case "$which" in
     _retired_merge_precondition ;;
   live|fallback)
     # The live wrapper and the live top-level dispatch, as merge-pr.sh runs them.
+    sed -n '/^_require_direct_release_mode() {/,/^}/p' "$mp" > "$D/wrapper.sh"
     awk '/^_run_merge_precondition\(\) \{/ { on=1 }
          on { print }
-         on && /^}$/ { exit }' "$mp" > "$D/wrapper.sh"
+         on && /^}$/ { exit }' "$mp" >> "$D/wrapper.sh"
     if [[ "$which" == live ]]; then
       awk '/^_MP_WRITE_CLAIMED=false; _MP_RC=0$/ { on=1 }
            on && /^MERGE_PRECONDITION_SHA="\$PR_HEAD_SHA"$/ { exit }
@@ -136,7 +137,8 @@ case "$which" in
            on { print }
            on && /^unset _MP_RC _MP_WRITE_CLAIMED$/ { ok=1; exit }
            END { if (!ok) exit 99 }' "$mp" >> "$D/wrapper.sh"
-      awk '/^_check_expected_head\(\) \{/ || /^_check_required_checks\(\) \{/ || /^_apply_champion_hold_release\(\) \{/ { print }' "$mp" > "$D/retained.sh"
+      awk '/^(_check_expected_head|_check_required_checks|_apply_champion_hold_release)\(\) \{/ { print }' "$mp" > "$D/retained.sh"
+      sed -n '/^_queue_hold_release() {/,/^}/p' "$mp" >> "$D/retained.sh"
       # shellcheck source=/dev/null
       source "$D/retained.sh"
     fi
@@ -157,7 +159,7 @@ cat "$D/reply.txt"
 exit "${REPLY_RC:-0}"
 "#;
 
-const HELP_WITH_VERB: &str = "  merge-exec  x\n  merge-precondition  The gate\n  merge-route  y\n";
+const HELP_WITH_VERB: &str = "  merge-exec  x\n  merge-precondition  The gate\n  merge-route  y\n  queue-release  The queue gate\n";
 const HELP_WITHOUT_VERB: &str = "  merge-exec  x\n  merge-route  y\n";
 const DONE: &str = "LOOM-MERGE-PRECONDITION DONE";
 
@@ -806,12 +808,13 @@ fn observe(dir: &Path, out: &Output) -> Observed {
     }
 }
 
-/// A daemon whose `merge-pr --help` does not list the verb: what a host one
+/// A daemon whose `merge-pr --help` lists neither new verb: what a host one
 /// release behind runs. Everything else passes through to the real binary,
 /// which `REAL` names in the environment. Every call is logged.
 const OLD_DAEMON: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$D/dispatch.trace"
-if [[ "$1" == merge-pr && "$2" == --help ]]; then "$REAL" "$@" 2>/dev/null | grep -Ev '^[[:blank:]]*merge-precondition([[:blank:]]|$)'; exit 0; fi
+if [[ "$1" == merge-pr && "$2" == --help ]]; then "$REAL" "$@" 2>/dev/null | grep -Ev '^[[:blank:]]*(merge-precondition|queue-release)([[:blank:]]|$)'; exit 0; fi
+if [[ "$1" == merge-pr && "$2" == queue-release ]]; then exit 2; fi
 exec "$REAL" "$@"
 "#;
 
@@ -870,7 +873,9 @@ fn the_rust_gate_matches_the_frozen_shell_and_the_fallback() {
             let (daemon, env): (PathBuf, Vec<(&str, &str)>) = if which == "fallback" {
                 let old = side.join("bin/old-daemon");
                 write_exec(&old, OLD_DAEMON);
-                (old, vec![("REAL", real.as_str())])
+                // A daemon without queue-release can prove direct mode
+                // only from the explicit environment tier.
+                (old, vec![("REAL", real.as_str()), ("LOOM_MERGE_MODE", "direct")])
             } else {
                 (PathBuf::from(&real), Vec::new())
             };
@@ -927,6 +932,14 @@ fn the_rust_gate_matches_the_frozen_shell_and_the_fallback() {
         let mut calls = old.lines();
         assert_eq!(calls.next(), Some("merge-pr --help"), "{}/fallback: the probe\n{old}", sc.name);
         let gate_ran = sc.exit != 8 && !sc.gitea;
+        if gate_ran && sc.pending && !sc.dry_run {
+            assert_eq!(
+                calls.next(),
+                Some("merge-pr --help"),
+                "probe the optional queue-release verb"
+            );
+            assert_eq!(calls.next(), Some("forge merge-queue mode"), "prove direct mode");
+        }
         match (gate_ran, calls.next()) {
             (false, None) => {}
             (true, Some(call)) => assert!(

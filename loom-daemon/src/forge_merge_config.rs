@@ -89,15 +89,7 @@ struct Permissions {
 }
 
 /// One entry of `GET repos/<nwo>/rules/branches/<branch>`.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct BranchRule {
-    #[serde(rename = "type")]
-    pub(crate) kind: String,
-    #[serde(default)]
-    pub(crate) ruleset_id: Option<u64>,
-    #[serde(default)]
-    pub(crate) parameters: Option<serde_json::Value>,
-}
+pub(crate) use crate::merge_group_ci::eligibility::Rule as BranchRule;
 
 /// One entry of `GET repos/<nwo>/rulesets` — used only to put names on ids.
 #[derive(Debug, Deserialize)]

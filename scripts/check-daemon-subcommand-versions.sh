@@ -40,6 +40,7 @@
 #
 #   # requires-daemon: <subcommand> >= <version>    <free-text note>
 #   # requires-daemon: <subcommand> optional        <free-text note>
+#   # requires-daemon: <subcommand> <verb> optional <free-text note>
 #
 # `>= <version>` is a HARD requirement: the script cannot do its job without
 # that subcommand, and an older binary must be refused with an actionable
@@ -47,7 +48,8 @@
 # subcommand and degrades gracefully when it is absent (`merge-pr.sh`'s
 # `loom-daemon forge auto-merge` ladder is the canonical example — it falls back
 # to the shell path). Both are declarations; the point is that the author made
-# the choice explicitly and a reviewer can see it.
+# the choice explicitly and a reviewer can see it. An optional verb under a
+# hard floor exempts only that call from the adjacent-release probe.
 #
 # The marker is machine-readable so the refusal can quote it. `merge-pr.sh`
 # reads its own marker out of `${BASH_SOURCE[0]}` when it refuses, so the
@@ -337,6 +339,8 @@ declared_markers() {
           split(body, w, /[[:space:]]+/); print w[1] "\t" w[3]
         } else if (match(body, /^[a-z][a-z0-9-]*[[:space:]]+optional([[:space:]]|$)/)) {
           split(body, w, /[[:space:]]+/); print w[1] "\toptional"
+        } else if (match(body, /^[a-z][a-z0-9-]*[[:space:]]+[a-z][a-z0-9-]*[[:space:]]+optional([[:space:]]|$)/)) {
+          split(body, w, /[[:space:]]+/); print w[1] " " w[2] "\toptional"
         } else {
           split(body, w, /[[:space:]]+/)
           print (w[1] == "" ? "?" : w[1]) "\tMALFORMED"
@@ -617,6 +621,7 @@ while IFS= read -r file; do
             echo "    Expected one of:" >&2
             echo "      # requires-daemon: <subcommand> >= <major.minor.patch>   <note>" >&2
             echo "      # requires-daemon: <subcommand> optional                 <note>" >&2
+            echo "      # requires-daemon: <subcommand> <verb> optional          <note>" >&2
             VIOLATIONS=$((VIOLATIONS + 1))
             continue
         fi
@@ -662,6 +667,15 @@ while IFS= read -r file; do
         case $'\n'"$DECL_SEEN" in
             *$'\n'"$dsub"$'\n'*) continue ;;
         esac
+        # Check mode detects top-level calls. For an optional leaf, use the
+        # same full path as --list and still require its family's hard floor.
+        if [[ "$dsub" == *" "* ]]; then
+            parent="${dsub%% *}"
+            if [[ "$(decl_lookup "$DECL" "$parent" || true)" =~ ^[0-9] ]] &&
+                detect_file "$abs" "$parent" | cut -f1 | grep -Fx "$dsub" >/dev/null; then
+                continue
+            fi
+        fi
         echo "STALE MARKER  $file  requires-daemon: $dsub" >&2
         echo "    Nothing in this file invokes 'loom-daemon $dsub' any more. A stale floor is" >&2
         echo "    worse than none: it tells a reader the script needs a version it does not." >&2

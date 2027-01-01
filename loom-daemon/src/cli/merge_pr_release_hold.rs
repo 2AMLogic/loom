@@ -135,6 +135,7 @@ impl ReleaseHoldArgs {
         } = inputs;
         match evaluate(
             &self.pr,
+            &self.base_ref,
             &self.labels,
             &comments,
             &self.head_sha,

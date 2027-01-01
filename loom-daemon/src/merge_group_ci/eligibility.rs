@@ -198,28 +198,32 @@ pub struct Eligibility {
     pub audit: AuditReport,
 }
 
-/// Every `required_status_checks` entry of `rules` as `(context, source)`.
-fn required_sources(rules: &[Rule]) -> Vec<(String, Source)> {
-    rules
-        .iter()
-        .filter(|r| r.kind == "required_status_checks")
-        .filter_map(|r| r.parameters.as_ref())
-        .filter_map(|p| p.get("required_status_checks").and_then(Json::as_array))
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .get("context")
-                .and_then(Json::as_str)
-                .map(|context| (context.to_string(), Source::of(entry)))
-        })
-        .collect()
+/// Every required check and its publisher. A partial list cannot prove
+/// that all required checks passed, even alongside a complete second rule.
+pub(crate) fn required_sources(rules: &[Rule]) -> Option<Vec<(String, Source)>> {
+    let mut sources = Vec::new();
+    for rule in rules.iter().filter(|r| r.kind == "required_status_checks") {
+        let checks = rule
+            .parameters
+            .as_ref()?
+            .get("required_status_checks")?
+            .as_array()?;
+        if checks.is_empty() {
+            return None;
+        }
+        for entry in checks {
+            let context = entry.get("context")?.as_str()?;
+            if context.trim().is_empty() {
+                return None;
+            }
+            sources.push((context.to_string(), Source::of(entry)));
+        }
+    }
+    Some(sources)
 }
 
-fn required_contexts(rules: &[Rule]) -> Vec<String> {
-    let mut out: Vec<String> = required_sources(rules)
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
+fn required_contexts(sources: &[(String, Source)]) -> Vec<String> {
+    let mut out: Vec<String> = sources.iter().map(|(c, _)| c.clone()).collect();
     out.sort();
     out.dedup();
     out
@@ -350,18 +354,21 @@ pub fn evaluate(
                     format!("no active `merge_queue` rule on {branch} (adding one is a ruleset change that needs operator authorization)"),
                 );
             }
-            let req = required_contexts(rules);
+            let sources = required_sources(rules).unwrap_or_else(|| {
+                fail(
+                    Prereq::MergeQueueUnknown,
+                    format!("incomplete required_status_checks rule on {branch}"),
+                );
+                Vec::new()
+            });
+            let req = required_contexts(&sources);
             if req.iter().all(|c| c == REQUIRED_CHECK_CONTEXT) {
                 fail(
                     Prereq::NoRequiredChecks,
                     format!("no required CI checks on {branch}; a queue needs a test check on the combined tree"),
                 );
             }
-            (
-                mq.map(|r| r.parameters.clone().unwrap_or(Json::Null)),
-                req,
-                required_sources(rules),
-            )
+            (mq.map(|r| r.parameters.clone().unwrap_or(Json::Null)), req, sources)
         }
     };
 

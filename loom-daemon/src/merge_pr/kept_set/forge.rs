@@ -91,10 +91,18 @@ impl<'a> Forge<'a> {
 
     /// Whether `blocker` is still open. One that cannot be read counts as open.
     pub(crate) fn is_open(&self, blocker: &crate::park_record::BlockerRef) -> bool {
-        GhForge::new(self.root.to_path_buf(), Some(self.nwo.to_string()))
-            .state(blocker.repo.as_deref(), blocker.number)
-            .map_or(true, |s| s.eq_ignore_ascii_case("open"))
+        blocker_open(self.root, self.nwo, blocker)
     }
+}
+
+pub(crate) fn blocker_open(
+    root: &Path,
+    nwo: &str,
+    blocker: &crate::park_record::BlockerRef,
+) -> bool {
+    GhForge::new(root.to_path_buf(), Some(nwo.to_string()))
+        .state(blocker.repo.as_deref(), blocker.number)
+        .map_or(true, |s| !s.eq_ignore_ascii_case("closed"))
 }
 
 impl Source for Forge<'_> {

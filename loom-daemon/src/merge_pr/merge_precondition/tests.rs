@@ -4,6 +4,7 @@ use std::io;
 use serde_json::json;
 
 use super::*;
+use crate::forge_merge_queue::mode::MergeMode;
 use crate::merge_pr::checks_failure::required;
 
 const HEAD: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
@@ -108,6 +109,30 @@ impl Host for FakeHost {
         self.label_ok.get()
     }
 
+    fn merge_mode(&self) -> Result<MergeMode, String> {
+        Ok(MergeMode::Direct)
+    }
+
+    fn blocked_release_at(
+        &self,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        None
+    }
+
+    fn blocker_open(&self, _: &str, _: &crate::park_record::BlockerRef) -> bool {
+        true
+    }
+    fn queue_required_checks(
+        &self,
+        _repo: &str,
+        _base_ref: &str,
+    ) -> Result<queue_release::QueueChecks, String> {
+        panic!("a direct-mode repository is asked for no queue")
+    }
+
     fn repin(&self, ref_name: &str, sha: &str) {
         self.repins
             .borrow_mut()
@@ -126,6 +151,7 @@ fn base_inputs() -> Inputs {
         head_sha: HEAD.to_string(),
         expected_head_sha: String::new(),
         base_ref: "main".to_string(),
+        base_sha: String::new(),
         forge_type: "github".to_string(),
         dry_run: false,
         allow_red_required: Vec::new(),
@@ -197,7 +223,13 @@ fn named(detail: &str) -> Vec<(String, String)> {
 }
 
 fn pr_doc(sha: &str) -> String {
-    format!(r#"{{"head":{{"sha":"{sha}"}}}}"#)
+    json!({
+        "number": 42,
+        "head": {"sha": sha},
+        "base": {"ref": "main", "sha": HEAD},
+        "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+    })
+    .to_string()
 }
 
 #[test]
