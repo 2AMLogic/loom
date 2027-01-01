@@ -964,6 +964,59 @@ mod failure_facts {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(loom_config_env)]
+    fn closed_branch_pr_is_telemetry_only_when_linking_builder_sessions() {
+        use crate::env_test_support::EnvGuard;
+        use crate::step_dispatch::{session_ledger, step_end};
+        use crate::sweep_registry::{step_spawn::ended, test_support::install_fake_gh};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _env = EnvGuard::set("LOOM_REPO", "acme/widgets")
+            .and_set("LOOM_OPEN_PR_MEMO", Some("1".as_ref()))
+            .and_set(session_ledger::ENABLED_ENV, Some("1".as_ref()))
+            .and_set("CLAUDE_CONFIG_DIR", Some(root.as_os_str()));
+        let (mut reg, _) = fixture_registry(root);
+        traced(root);
+        reg.config.skip_label_flip = false;
+        reg.config.gh_bin = Some(install_fake_gh(root, &root.join("calls"), "412 closed", 0));
+        reg.seed_open_pr_memo(ITEM, 537, Utc::now());
+        let pid = dead_pid();
+        let id = insert_step(&mut reg, ITEM, StepRole::Builder, pid);
+        let journal = open_sweep_span(root, &id, pid);
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let projects = root.join("projects/test");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(projects.join(format!("{session_id}.jsonl")), "{}").unwrap();
+        session_ledger::note_session(
+            root,
+            &id,
+            session_ledger::NotedSession {
+                session_id,
+                resumed: false,
+            },
+        );
+        ended::note_post(
+            root,
+            &id,
+            Some(SweepRegistry::step_post_state(StepRole::Builder, &[], false, true, false)),
+        );
+        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)), None);
+        assert_eq!(closed(&journal).attributes["loom.pr_number"], "412");
+        step_end::settle(root, &Arc::new(Mutex::new(reg)));
+        assert!(matches!(
+            session_ledger::decide_for(root, 537, StepRole::Doctor),
+            session_ledger::Decision::Resume(_)
+        ));
+        assert!(!session_ledger::load(root)
+            .records
+            .iter()
+            .any(|r| r.item == 412));
+    }
+
     /// The forge read answers "open PR", "no PR", and — when it fails —
     /// nothing, which never reads as a closed or absent PR.
     #[test]

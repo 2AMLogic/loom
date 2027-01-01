@@ -20,6 +20,46 @@ pub(super) const NO_SEAT_SERVES_REPOSITORY: &str = "no seat serves this reposito
 pub(super) const WRONG_ACCOUNT: &str =
     "private dispatch account or profile does not match the named account";
 
+/// Match the adapter's home precedence. A session may supply a home only
+/// when it agrees with the operator's binding, including a named account.
+/// Refuse the resume before any lease or host-mode early return so the
+/// caller can retry fresh with the original binding intact.
+fn pinned_home(
+    root: &Path,
+    resume: Option<&Path>,
+    name: Option<&std::ffi::OsStr>,
+) -> Result<Option<PathBuf>> {
+    let home = adapter::home_override();
+    let Some(resume) = resume else {
+        return Ok(home);
+    };
+    // NO_EXPORT ignores the resume's LOOM_CODEX_HOME entirely.
+    if std::env::var_os("LOOM_SPAWN_NO_EXPORT").is_some_and(|v| !v.is_empty()) {
+        bail!("{WRONG_ACCOUNT}");
+    }
+    let explicit = match (home, name) {
+        (Some(path), _) => Some(path),
+        // With private seats, fresh dispatch prepares a registry account by
+        // name. On a shared host it leaves the pin for spawn-codex.sh, where
+        // the same text identifies a directory and may be a different seat.
+        (None, Some(name)) if uses_private(root)? => {
+            Some(account(root, name.to_str().context(WRONG_ACCOUNT)?)?.credential_reference)
+        }
+        (None, Some(name)) => {
+            let name = name.to_str().context(WRONG_ACCOUNT)?;
+            crate::tokens_pool::account_registry::validate_name(name)?;
+            Some(adapter::named_home(Path::new(name)).context(WRONG_ACCOUNT)?)
+        }
+        (None, None) => None,
+    };
+    if let Some(path) = explicit {
+        if !path.is_absolute() || path.canonicalize()? != resume.canonicalize()? {
+            bail!("{WRONG_ACCOUNT}");
+        }
+    }
+    Ok(Some(resume.to_owned()))
+}
+
 /// Champion is not started on a seat whose image answers
 /// `champion.standingAuthorizations` from the clone's committed config (#17695):
 /// a prompt older than that image's fix would merge under it. A stock seat is
@@ -396,6 +436,7 @@ impl Selection {
             SeatPolicy::Existing { role },
             need,
             false,
+            None,
         )
     }
 
@@ -413,6 +454,52 @@ impl Selection {
         host_only: Option<&str>,
         probe: bool,
     ) -> Result<Option<Self>> {
+        Self::prepare_idle_with_pin(
+            root, model, kind, issue, owner, role, need, host_only, probe, None,
+        )
+    }
+
+    /// [`Self::prepare_idle`] pinned to one recorded Codex profile (#18123).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_idle_pinned(
+        root: &Path,
+        model: Option<&str>,
+        kind: JobKind,
+        issue: Option<u64>,
+        owner: &str,
+        role: &str,
+        need: ForgeNeed,
+        host_only: Option<&str>,
+        probe: bool,
+        pinned_profile: &Path,
+    ) -> Result<Option<Self>> {
+        Self::prepare_idle_with_pin(
+            root,
+            model,
+            kind,
+            issue,
+            owner,
+            role,
+            need,
+            host_only,
+            probe,
+            Some(pinned_profile),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_idle_with_pin(
+        root: &Path,
+        model: Option<&str>,
+        kind: JobKind,
+        issue: Option<u64>,
+        owner: &str,
+        role: &str,
+        need: ForgeNeed,
+        host_only: Option<&str>,
+        probe: bool,
+        pinned_profile: Option<&Path>,
+    ) -> Result<Option<Self>> {
         let selection = Self::prepare_with(
             root,
             "codex",
@@ -423,6 +510,7 @@ impl Selection {
             SeatPolicy::Idle { role, host_only },
             need,
             probe,
+            pinned_profile,
         )?;
         // A launch without a selection can draw again in worker_spawn. Only
         // leave that choice open when the inventory has no private seats.
@@ -456,6 +544,22 @@ impl Selection {
         need: ForgeNeed,
         probe: bool,
     ) -> Result<Option<Self>> {
+        Self::prepare_contained_with_pin(root, model, kind, issue, owner, role, need, probe, None)
+    }
+
+    /// [`Self::prepare_contained`] with an optional recorded Codex profile.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_contained_with_pin(
+        root: &Path,
+        model: Option<&str>,
+        kind: JobKind,
+        issue: Option<u64>,
+        owner: &str,
+        role: &str,
+        need: ForgeNeed,
+        probe: bool,
+        pinned_profile: Option<&Path>,
+    ) -> Result<Option<Self>> {
         Self::prepare_with(
             root,
             "codex",
@@ -466,6 +570,7 @@ impl Selection {
             SeatPolicy::Contained { role },
             need,
             probe,
+            pinned_profile,
         )
     }
 
@@ -490,6 +595,7 @@ impl Selection {
             SeatPolicy::Named(config),
             need,
             false,
+            None,
         )
     }
 
@@ -504,11 +610,14 @@ impl Selection {
         policy: SeatPolicy<'_>,
         need: ForgeNeed,
         probe: bool,
+        pinned_profile: Option<&Path>,
     ) -> Result<Option<Self>> {
         export::check_runtime(root, issue, runtime)?;
         if runtime == "codex" {
             adapter::check_environment()?;
         }
+        let profile_name = std::env::var_os("LOOM_CODEX_PROFILE").filter(|v| !v.is_empty());
+        let pinned = pinned_home(root, pinned_profile, profile_name.as_deref())?;
         if runtime == "codex"
             && ["LOOM_CODEX_NO_EXEC", "LOOM_SPAWN_NO_EXPORT"]
                 .iter()
@@ -521,12 +630,9 @@ impl Selection {
             SeatPolicy::Idle { host_only, .. } => host_only,
             _ => None,
         };
-        let pinned = std::env::var_os("LOOM_CODEX_HOME")
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()));
         if runtime == "codex" {
             if let Some(profile) = &pinned {
-                let profile = PathBuf::from(profile).canonicalize()?;
+                let profile = profile.canonicalize()?;
                 if host_only.is_none() && !state_dir(&profile)?.join("workspace.json").exists() {
                     export::check_failover(root, issue, "legacy-explicit-profile")?;
                     return Ok(None);
@@ -607,18 +713,15 @@ impl Selection {
             Ok(selection)
         };
         if let Some(profile) = pinned {
-            let profile = PathBuf::from(profile).canonicalize()?;
+            let profile = profile.canonicalize()?;
             let account = account_inventory(root, AccountProvider::Codex)?
                 .into_iter()
                 .find(|a| a.credential_reference.canonicalize().ok().as_ref() == Some(&profile))
                 .context("explicit Codex profile is not an inventoried account")?;
             return prepare(account.id.name, profile).map(Some);
         }
-        if let Some(name) = std::env::var("LOOM_CODEX_PROFILE")
-            .ok()
-            .filter(|v| !v.is_empty())
-        {
-            let account = account(root, &name)?;
+        if let Some(name) = profile_name.as_deref().and_then(std::ffi::OsStr::to_str) {
+            let account = account(root, name)?;
             return prepare(account.id.name, account.credential_reference).map(Some);
         }
         let manifest = [
@@ -1043,6 +1146,11 @@ impl Selection {
                 "execution": admitted.execution,
             }),
         )
+    }
+
+    pub(super) fn matches_profile(&self, path: &Path) -> bool {
+        path.canonicalize()
+            .is_ok_and(|profile| profile == self.profile)
     }
 
     pub(super) fn lease(&self) -> Option<&lease::Lease> {

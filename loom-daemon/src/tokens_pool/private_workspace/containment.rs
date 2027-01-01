@@ -627,15 +627,16 @@ impl<'a> Preparer<'a> {
             .take()
             .map(|(selection, _, model)| (selection, model))
     }
-}
 
-impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
-    fn contain(
+    /// Both static admission and the preference walk share one lease,
+    /// including when the ledger requests a specific Codex profile.
+    pub(crate) fn contain_with_pin(
         &mut self,
         role: &str,
         explicit: Option<&str>,
         drawn_model: Option<&str>,
         rejection: RuntimeRejection,
+        pinned_profile: Option<&Path>,
     ) -> Result<ResolvedRuntime, RuntimeRejection> {
         if !rejection.containment_eligible() {
             return Err(rejection);
@@ -649,8 +650,14 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
         // already prepared instead of selecting a second account — but only
         // for the same model: account selection is model-aware, so a draw
         // naming a different model gets its own selection (#12748).
-        if let Some((_, Some(proof), held_model)) = &self.held {
+        if let Some((selection, Some(proof), held_model)) = &self.held {
             if *held_model == model {
+                // A first pass may have fallen back from an unavailable
+                // resume to a different seat. Keep that lease for the fresh
+                // fallback, but never attach the other profile's session.
+                if pinned_profile.is_some_and(|path| !selection.matches_profile(path)) {
+                    return Err(rejection.with_containment_failure(dispatch::WRONG_ACCOUNT));
+                }
                 if let Err(error) = require_workspace_repository(&self.root, proof) {
                     return Err(rejection.with_containment_failure(&error.to_string()));
                 }
@@ -658,7 +665,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             }
         }
         self.held = None;
-        let selection = dispatch::Selection::prepare_contained(
+        let selection = dispatch::Selection::prepare_contained_with_pin(
             &self.root,
             model.as_deref(),
             self.kind,
@@ -667,12 +674,85 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             role,
             dispatch::ForgeNeed::of_role(role),
             self.probe,
+            pinned_profile,
         );
-        self.note_seat_availability(&selection);
+        // Only a failed pool walk establishes seat availability. A failed
+        // session pin can still fall back to that walk.
+        if pinned_profile.is_none() {
+            self.note_seat_availability(&selection);
+        }
         let (admitted, selection, proof) =
             admit_selection(&self.root, role, explicit, rejection, selection)?;
         self.held = Some((selection, Some(proof), model));
         Ok(admitted)
+    }
+
+    /// Reserve specifically `pinned_profile` for a host-admitted Codex resume
+    /// (#18123). When `pinned_profile` is a shared host-mode profile and the
+    /// role is guarded (`Judge`, `Champion`), also checks that the profile's
+    /// managed hook is ready.
+    pub(crate) fn reserve_pinned_seat(
+        &mut self,
+        admitted: &ResolvedRuntime,
+        drawn_model: Option<&str>,
+        pinned_profile: &Path,
+    ) -> Result<(), RuntimeRejection> {
+        if admitted.runtime != "codex" || admitted.execution.is_some() {
+            return Ok(());
+        }
+        crate::runtime_preference::ContainmentPreparer::release(self);
+        let model = (self.model_for)("codex", drawn_model);
+        let selection = dispatch::Selection::prepare_idle_pinned(
+            &self.root,
+            model.as_deref(),
+            self.kind,
+            self.issue,
+            &self.owner,
+            &admitted.role,
+            dispatch::ForgeNeed::of_role(&admitted.role),
+            self.barred,
+            self.probe,
+            pinned_profile,
+        )
+        .map_err(|error| RuntimeRejection {
+            role: admitted.role.clone(),
+            runtime: admitted.runtime.clone(),
+            source: admitted.source.clone(),
+            unmet_capabilities: vec![],
+            reason: if error.is::<super::AccountBusy>() {
+                dispatch::NO_IDLE_SEAT.to_string()
+            } else {
+                error.to_string()
+            },
+            exhausted_summary_line: None,
+        })?;
+        if selection.is_none()
+            && crate::runtime_preference::codex_guard::guarded(&admitted.role)
+            && !crate::runtime_preference::codex_guard::ready(&self.root, pinned_profile)
+        {
+            return Err(RuntimeRejection {
+                role: admitted.role.clone(),
+                runtime: admitted.runtime.clone(),
+                source: admitted.source.clone(),
+                unmet_capabilities: vec![],
+                reason: "pinned Codex profile guard hook is not ready".to_string(),
+                exhausted_summary_line: None,
+            });
+        }
+        self.held = selection.map(|selection| (selection, None, model));
+        Ok(())
+    }
+}
+
+impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
+    fn contain(
+        &mut self,
+        role: &str,
+        explicit: Option<&str>,
+        drawn_model: Option<&str>,
+        rejection: RuntimeRejection,
+    ) -> Result<ResolvedRuntime, RuntimeRejection> {
+        self.contain_with_pin(role, explicit, drawn_model, rejection, None)
     }
 
     fn reserve_seat(
@@ -680,11 +760,33 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
         admitted: &ResolvedRuntime,
         drawn_model: Option<&str>,
     ) -> Result<(), RuntimeRejection> {
-        if admitted.runtime != "codex" || admitted.execution.is_some() {
+        if admitted.runtime != "codex" {
             return Ok(());
         }
-        self.release();
         let model = (self.model_for)("codex", drawn_model);
+        if let Some(execution) = &admitted.execution {
+            // Static preflight can present the first admission after a
+            // second pass. Never launch it without its own proven lease.
+            if let Some((selection, Some(proof), held_model)) = &self.held {
+                if *held_model == model
+                    && selection.lease().is_some()
+                    && selection.name == execution.account
+                    && proof.provenance(execution.satisfied.clone(), execution.native.clone())
+                        == *execution
+                {
+                    return Ok(());
+                }
+            }
+            return Err(RuntimeRejection {
+                role: admitted.role.clone(),
+                runtime: admitted.runtime.clone(),
+                source: admitted.source.clone(),
+                unmet_capabilities: vec![crate::runtime_admission::CONTAINMENT_SATISFIES.into()],
+                reason: UNPREPARED.into(),
+                exhausted_summary_line: None,
+            });
+        }
+        self.release();
         let selection = dispatch::Selection::prepare_idle(
             &self.root,
             model.as_deref(),

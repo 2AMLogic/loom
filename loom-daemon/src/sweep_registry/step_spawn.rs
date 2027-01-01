@@ -460,6 +460,11 @@ pub(crate) struct StepLaunch {
 }
 
 impl StepLaunch {
+    /// The saved session that survived runtime and seat admission.
+    pub(crate) fn resume(&self) -> Option<&super::resume_handle::RollResumeLaunch> {
+        self.command.resume.as_ref()
+    }
+
     /// The runtime the launch admitted (`LOOM_RUNTIME` of the child), if any.
     pub(crate) fn runtime(&self) -> Option<&str> {
         self.admission.admitted.as_ref().map(|a| a.runtime.as_str())
@@ -672,6 +677,83 @@ pub(crate) fn step_prompt(
     )
 }
 
+/// Match the sandbox a fresh daemon step would get from spawn-codex.sh.
+/// The daemon passes --dangerously-skip-permissions (workspace-write).
+/// A container boundary still needs the adapter's live posture check.
+fn codex_step_sandbox_matches(
+    record: &crate::step_dispatch::session_ledger::SessionRecord,
+) -> bool {
+    let setting = |key: &str, default: &str| {
+        std::env::var_os(key)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default.into())
+    };
+    let requested = setting("LOOM_CODEX_SANDBOX", "workspace-write");
+    let Some(mode @ ("read-only" | "workspace-write" | "danger-full-access")) = requested.to_str()
+    else {
+        return false;
+    };
+    let container = match setting("LOOM_CODEX_SESSION_EXEC", "auto").to_str() {
+        Some("0") => false,
+        Some("1") => true,
+        Some("auto") => record.session_store.as_deref().is_some_and(|home| {
+            crate::tokens_pool::session_lifecycle::is_session_managed(Path::new(home))
+        }),
+        _ => return false,
+    };
+    if container != record.container.is_some() {
+        return false;
+    }
+    let effective = if container {
+        match setting("LOOM_CODEX_CONTAINER_SANDBOX", "off").to_str() {
+            Some("off") => "danger-full-access",
+            Some("codex") => mode,
+            _ => return false,
+        }
+    } else {
+        mode
+    };
+    record.sandbox.as_deref() == Some(effective)
+}
+
+/// The adapter takes a resume prompt verbatim. When changing roles the
+/// previous session has never received the new role's instructions, and a
+/// minimal launch may have the role's slash command disabled.
+fn step_resume_prompt(
+    root: &Path,
+    record: &crate::step_dispatch::session_ledger::SessionRecord,
+    role: StepRole,
+) -> Option<String> {
+    use crate::expand_prompt_cli::{expand_adapter_role_prompt, resolve_effective_prompt_profile};
+    let reminder = crate::step_dispatch::session_ledger::resume_prompt(record, role);
+    if record.role == role {
+        return Some(reminder);
+    }
+    let invocation = role.prompt(record.item);
+    let requested = crate::worker_spawn::prompt::resolve_prompt_profile(
+        &crate::config_resolver::resolve_effective_config(root),
+        Some(role.role_name()),
+        std::env::var("LOOM_PROMPT_PROFILE").ok().as_deref(),
+    );
+    let profile = resolve_effective_prompt_profile(
+        &requested,
+        &record.runtime,
+        None,
+        Some(&invocation),
+        root,
+    );
+    let timeout = step_timeout(root, role).as_secs().to_string();
+    let instructions =
+        expand_adapter_role_prompt(root, &invocation, profile, None, Some(&timeout), None);
+    // An unresolved invocation is passed through by the adapter. The full
+    // prompt must also fit in a single environment variable and argument.
+    if instructions == invocation || instructions.contains('\0') {
+        return None;
+    }
+    let prompt = format!("{reminder}\n\n{instructions}");
+    (prompt.len() <= 100_000).then_some(prompt)
+}
+
 fn non_empty(value: String) -> Option<String> {
     let value = value.trim().to_string();
     (!value.is_empty()).then_some(value)
@@ -828,7 +910,7 @@ impl SweepRegistry {
         let sweep_id = sweep_id.to_string();
         self.apply_dispatch_stagger();
         let log_path = self.compute_step_log_path(item, role);
-        let resume = launch.command.resume.as_ref();
+        let resume = launch.resume();
         let mut request = request.clone();
         request.resumed = resume.is_some();
         let request = &request;
@@ -881,6 +963,14 @@ impl SweepRegistry {
         root: &Path,
         request: &StepSpawnRequest,
     ) -> Option<super::resume_handle::RollResumeLaunch> {
+        Self::step_session_resume_for(root, request, None)
+    }
+
+    fn step_session_resume_for(
+        root: &Path,
+        request: &StepSpawnRequest,
+        admitted_runtime: Option<&str>,
+    ) -> Option<super::resume_handle::RollResumeLaunch> {
         use crate::step_dispatch::session_ledger::{self as ledger, Decision};
         // The grant's head and scope enter the session through its fresh prompt.
         if request.cycle_grant.is_some() {
@@ -888,19 +978,43 @@ impl SweepRegistry {
         }
         let (item, role) = (request.item, request.role);
         match ledger::decide_for(root, item, role) {
-            Decision::Resume(record) => Some(super::resume_handle::RollResumeLaunch {
-                runtime: record.runtime.clone(),
-                session_id: record.session_id.clone(),
-                prompt: ledger::resume_prompt(&record, role),
-                resume_of: format!("step-ledger:{item}:{}", record.role),
-                resume_count: 1,
-                agent_started_at: None,
-                session_store: record.session_store.clone(),
-                account: record.account.clone(),
-                container: None,
-                sandbox: None,
-                lease_sweep_id: None,
-            }),
+            Decision::Resume(record) if admitted_runtime.is_none_or(|rt| record.runtime == rt) => {
+                if record.runtime == "codex" && !codex_step_sandbox_matches(&record) {
+                    log::info!(
+                        "sweep_registry: {role} step on #{item} runs fresh (sandbox_changed): {}",
+                        ledger::handoff(&record, role)
+                    );
+                    return None;
+                }
+                let Some(prompt) = step_resume_prompt(root, &record, role) else {
+                    log::info!(
+                        "sweep_registry: {role} step on #{item} runs fresh (role instructions unavailable): {}",
+                        ledger::handoff(&record, role)
+                    );
+                    return None;
+                };
+                Some(super::resume_handle::RollResumeLaunch {
+                    runtime: record.runtime.clone(),
+                    session_id: record.session_id.clone(),
+                    prompt,
+                    resume_of: format!("step-ledger:{item}:{}", record.role),
+                    resume_count: 1,
+                    agent_started_at: None,
+                    session_store: record.session_store.clone(),
+                    account: record.account.clone(),
+                    container: record.container.clone(),
+                    sandbox: record.sandbox.clone(),
+                    inherit_codex_sandbox: true,
+                    lease_sweep_id: None,
+                })
+            }
+            Decision::Resume(record) => {
+                log::info!(
+                    "sweep_registry: {role} step on #{item} runs fresh (runtime_changed): {}",
+                    ledger::handoff(&record, role)
+                );
+                None
+            }
             Decision::Fresh { reason, handoff } => {
                 if let Some(handoff) = handoff {
                     log::info!(
@@ -1626,6 +1740,7 @@ impl SweepRegistry {
         let (model, model_configured, model_fallback) =
             with_model_fallback(root, kind, role, model);
         let selection = if selection.is_none()
+            && preparer.command.resume.is_none()
             && admitted.runtime == "codex"
             && crate::runtime_preference::codex_guard::guarded(name)
             && crate::role_runner::runtime_preflight::codex_pool_is_the_wall(root, &admitted)
@@ -1702,6 +1817,10 @@ impl SweepRegistry {
             .as_ref()
             .and_then(|p| p.escalation.as_deref())
             .cloned();
+        preparer.command.resume = preparer
+            .command
+            .resume
+            .filter(|r| r.runtime == admitted.runtime);
         Ok(StepLaunch {
             command: preparer.command,
             admission: crate::runtime_preference::DispatchAdmission {

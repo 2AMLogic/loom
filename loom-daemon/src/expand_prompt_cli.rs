@@ -243,6 +243,10 @@ pub(crate) fn expand_adapter_role_prompt_with(
     let Ok(raw_body) = std::fs::read_to_string(path) else {
         return prompt.to_string();
     };
+    // An invocation wrapper alone cannot stand in for role instructions.
+    if raw_body.trim().is_empty() {
+        return prompt.to_string();
+    }
 
     let inv = if args.is_empty() {
         format!("This session was invoked as `/loom:{raw_role}`, with no argument.")

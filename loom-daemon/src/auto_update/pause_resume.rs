@@ -450,6 +450,7 @@ pub(crate) fn launch_of(item: &ManifestItem, manifest: &PauseManifest) -> Option
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         sandbox: handle.sandbox.clone(),
+        inherit_codex_sandbox: false,
         lease_sweep_id: handle.lease_sweep_id.clone(),
     })
 }

@@ -448,10 +448,12 @@ impl SweepRegistry {
         };
         if let Some(session) = &session {
             session.apply_env(&mut cmd);
-            // #11913: a step's session, for the ledger its end writes.
+            // #11913: a Claude step's session, for the ledger its end writes
+            // (a Codex step's session id is captured in `handle.json`).
             let id = session
                 .resume
                 .as_ref()
+                .filter(|r| r.runtime == "claude")
                 .map(|r| r.session_id.clone())
                 .or_else(|| session.claude_session_id.clone());
             if let (SweepKind::Step { .. }, Some(session_id)) = (kind, id) {

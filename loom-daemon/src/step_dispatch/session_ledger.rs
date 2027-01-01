@@ -11,7 +11,7 @@
 //!   `.loom/`; a session store is only reachable from the host that ran it, so
 //!   a fleet-wide ledger would add nothing. A host never learns of another
 //!   host's sessions.
-//! * **Written at the step end** ([`record_ended`], called from
+//! * **Written at the step end** ([`settle_step_session`], called from
 //!   `step_end::settle`) and **read at dispatch** ([`decide`], called from
 //!   `step_spawn::spawn_prepared_step`).
 //! * **A preference, never eligibility.** [`decide`] only ever answers
@@ -64,16 +64,13 @@ impl Default for Config {
 
 impl Config {
     /// The config for the workspace at `root`: env over
-    /// `autonomous.stepSessionResume` in `.loom/config.json` over the default
+    /// `autonomous.stepSessionResume` in the effective configuration
+    /// ([`crate::config_resolver::resolve_effective_config`]) over the default
     /// (off). Keys: `enabled`, `ttlSecs`, `contextCapBytes`.
     #[must_use]
     pub fn load(root: &Path) -> Self {
-        let json = std::fs::read_to_string(root.join(".loom").join("config.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-        let block = json
-            .as_ref()
-            .and_then(|j| j.pointer("/autonomous/stepSessionResume"));
+        let effective = crate::config_resolver::resolve_effective_config(root);
+        let block = effective.pointer("/autonomous/stepSessionResume");
         Self::from_parts(block, std::env::var(ENABLED_ENV).ok().as_deref())
     }
 
@@ -118,8 +115,14 @@ pub struct SessionRecord {
     /// The session store (Codex: the account's `CODEX_HOME`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_store: Option<String>,
+    /// The session container the step ran in, for a session-exec run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// The Codex sandbox mode of the original launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
     pub ended_at: DateTime<Utc>,
-    /// Bytes of the session transcript when the step ended.
+    /// Transcript bytes at step end, refreshed when resuming.
     pub context_size: u64,
 }
 
@@ -208,9 +211,8 @@ pub enum Decision {
     },
 }
 
-/// Decide how a step of `role` on `item` launches. `store_reachable` answers
-/// whether a record's session store can be read (`session_store_reachable`);
-/// it is only called for a record that passed every other check. Pure.
+/// Decide how a step of `role` on `item` launches. `live_size` returns the
+/// transcript length for a reachable session, after the cheap ledger checks.
 #[must_use]
 pub fn decide(
     ledger: &Ledger,
@@ -219,7 +221,7 @@ pub fn decide(
     now: DateTime<Utc>,
     local_host: &str,
     cfg: &Config,
-    store_reachable: &dyn Fn(&SessionRecord) -> bool,
+    live_size: &dyn Fn(&SessionRecord) -> Option<u64>,
 ) -> Decision {
     let fresh = |reason, held: Option<&SessionRecord>| Decision::Fresh {
         reason,
@@ -241,15 +243,18 @@ pub fn decide(
     if record.context_size > cfg.context_cap {
         return fresh(FreshReason::OverContextCap, Some(record));
     }
-    // A transcript written inside a persistent seat resumes only in that seat
-    // (#14371). The launch pins the record's account and store (#14981), so a
-    // seat-stored record resumes like any other; `store_reachable` is also
-    // where a pin that cannot be honoured (account gone, bad-marked,
-    // exhausted) resolves Fresh with a handoff, instead of a failed launch.
-    if !store_reachable(record) {
+    let Some(size) = live_size(record) else {
         return fresh(FreshReason::StoreUnreachable, Some(record));
+    };
+    // A Doctor on the PR can extend the Builder's transcript without
+    // rewriting its issue record. Check every alias against the live file.
+    if size > cfg.context_cap {
+        return fresh(FreshReason::OverContextCap, Some(record));
     }
-    Decision::Resume(record.clone())
+    Decision::Resume(SessionRecord {
+        context_size: size,
+        ..record.clone()
+    })
 }
 
 /// The newest record on `item` that `role` may resume: the first of
@@ -337,8 +342,8 @@ pub fn save(root: &Path, ledger: &Ledger) -> std::io::Result<()> {
 }
 
 /// The Claude session a spawned step runs, noted at spawn and taken at its
-/// end. Only Claude sessions are pinned by id at launch, so only they are
-/// ledgered; a Codex id appears after launch, in a handle file.
+/// end. A Codex id appears after launch in a handle file and is recorded
+/// directly from there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotedSession {
     pub session_id: String,
@@ -398,16 +403,17 @@ pub fn take_session(root: &Path, sweep_id: &str) -> Option<NotedSession> {
 /// Bytes of `session_id`'s Claude transcript under `config_dir`'s `projects`.
 #[must_use]
 pub fn claude_transcript_size(config_dir: &Path, session_id: &str) -> u64 {
-    let name = format!("{session_id}.jsonl");
-    std::fs::read_dir(config_dir.join("projects"))
-        .map(|dirs| {
-            dirs.filter_map(Result::ok)
-                .filter_map(|d| std::fs::metadata(d.path().join(&name)).ok())
-                .map(|m| m.len())
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
+    crate::roll_pause::resume::claude_transcript_size(config_dir, session_id).unwrap_or(0)
+}
+
+/// The live-captured handle file path for step `sweep_id` under `root`, when
+/// `sweep_id` is a valid pause-state item id.
+#[must_use]
+pub fn codex_handle_path(root: &Path, sweep_id: &str) -> Option<PathBuf> {
+    crate::roll_pause::valid_item_id(sweep_id).then(|| {
+        crate::roll_pause::item_dir(&crate::roll_pause::default_pause_root(root), sweep_id)
+            .join(crate::roll_pause::HANDLE_FILE)
+    })
 }
 
 /// Where a Claude session's transcript lives (#14371): the host config dir, or
@@ -469,14 +475,52 @@ pub fn locate_claude_session(
     LocatedSession::default()
 }
 
-/// Record the session of a step that ended (`step_end::settle`). A no-op when
-/// the feature is off or the role resumes nothing. Best effort: a failed
-/// write only costs a fresh step later.
+fn upsert_step_record(
+    root: &Path,
+    cfg: &Config,
+    record: SessionRecord,
+    linked_pr: Option<u32>,
+    ended_at: DateTime<Utc>,
+) {
+    let mut ledger = load(root);
+    ledger.prune(ended_at, cfg.ttl);
+    // A Builder step runs on issue `#I` while a later Doctor step runs on the
+    // PR `#P` that Builder opened or updated (#18123): record under both keys
+    // so `decide_for(root, P, StepRole::Doctor)` finds Builder's session.
+    if record.role == StepRole::Builder {
+        if let Some(pr) = linked_pr.filter(|&pr| pr > 0 && pr != record.item) {
+            let mut pr_record = record.clone();
+            pr_record.item = pr;
+            ledger.upsert(pr_record);
+        }
+    }
+    ledger.upsert(record);
+    if let Err(e) = save(root, &ledger) {
+        log::warn!("step_dispatch: session ledger not written: {e}");
+    }
+}
+
+/// Record the session of a Claude step that ended (`step_end::settle`). A
+/// no-op when the feature is off or the role resumes nothing. Best effort: a
+/// failed write only costs a fresh step later.
 pub fn record_ended(
     root: &Path,
     item: u32,
     role: StepRole,
     noted: &NotedSession,
+    ended_at: DateTime<Utc>,
+) {
+    record_ended_with_linked_pr(root, item, role, noted, None, ended_at);
+}
+
+/// [`record_ended`], also linking a Builder step's session to the PR `#P` it
+/// opened or updated (`linked_pr`).
+pub fn record_ended_with_linked_pr(
+    root: &Path,
+    item: u32,
+    role: StepRole,
+    noted: &NotedSession,
+    linked_pr: Option<u32>,
     ended_at: DateTime<Utc>,
 ) {
     let cfg = Config::load(root);
@@ -495,32 +539,160 @@ pub fn record_ended(
         crate::tokens_pool::claude_seat::seat_root().as_deref(),
         &session_id,
     );
-    let mut ledger = load(root);
-    ledger.prune(ended_at, cfg.ttl);
-    ledger.upsert(SessionRecord {
-        item,
-        role,
-        host: crate::host_identity::lease_host_identity(),
-        runtime: "claude".to_string(),
-        session_id,
-        account: located.account,
-        session_store: located.store.map(|p| p.display().to_string()),
+    upsert_step_record(
+        root,
+        &cfg,
+        SessionRecord {
+            item,
+            role,
+            host: crate::host_identity::lease_host_identity(),
+            runtime: "claude".to_string(),
+            session_id,
+            account: located.account,
+            session_store: located.store.map(|p| p.display().to_string()),
+            container: None,
+            sandbox: None,
+            ended_at,
+            context_size: located.size,
+        },
+        linked_pr,
         ended_at,
-        context_size: located.size,
-    });
-    if let Err(e) = save(root, &ledger) {
-        log::warn!("step_dispatch: session ledger not written: {e}");
+    );
+}
+
+/// Record the Codex session of a step that ended from its live-captured
+/// `roll_pause` handle (#18123). A no-op when the feature is off, the role
+/// resumes nothing, or the handle lacks a valid Codex session id and store.
+pub fn record_codex_ended(
+    root: &Path,
+    item: u32,
+    role: StepRole,
+    captured: &crate::roll_pause::resume::CapturedHandle,
+    linked_pr: Option<u32>,
+    ended_at: DateTime<Utc>,
+) {
+    let cfg = Config::load(root);
+    if !cfg.enabled || sources(role).is_empty() {
+        return;
+    }
+    if captured.runtime != "codex"
+        || !crate::roll_pause::resume::valid_session_id(&captured.session_id)
+    {
+        return;
+    }
+    let Some(store) = captured
+        .session_store
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let size = crate::roll_pause::resume::codex_rollout_size(
+        &Path::new(store).join("sessions"),
+        &captured.session_id,
+    )
+    .unwrap_or(0);
+    let non_empty = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    upsert_step_record(
+        root,
+        &cfg,
+        SessionRecord {
+            item,
+            role,
+            host: crate::host_identity::lease_host_identity(),
+            runtime: "codex".to_string(),
+            session_id: captured.session_id.clone(),
+            account: non_empty(&captured.account),
+            session_store: Some(store.to_string()),
+            container: non_empty(&captured.container),
+            sandbox: non_empty(&captured.sandbox),
+            ended_at,
+            context_size: size,
+        },
+        linked_pr,
+        ended_at,
+    );
+}
+
+/// Settle a finished step's session into the ledger (`step_end::settle`): a
+/// noted Claude session when one was pinned at spawn, else a live-captured
+/// Codex `handle.json` from the step's pause-state directory (#18123).
+pub fn settle_step_session(
+    root: &Path,
+    sweep_id: &str,
+    item: u32,
+    role: StepRole,
+    linked_pr: Option<u32>,
+    ended_at: DateTime<Utc>,
+) {
+    if let Some(noted) = take_session(root, sweep_id) {
+        record_ended_with_linked_pr(root, item, role, &noted, linked_pr, ended_at);
+        return;
+    }
+    let Some(handle_file) = codex_handle_path(root, sweep_id) else {
+        return;
+    };
+    if let Some(captured) = crate::roll_pause::resume::read_handle(&handle_file) {
+        record_codex_ended(root, item, role, &captured, linked_pr, ended_at);
     }
 }
 
-/// Whether the account `record` must resume in can be selected now (#14981):
-/// the same check `tokens select --pin-account` makes at launch, asked early so
-/// a pin that cannot be honoured runs Fresh with a handoff rather than failing
-/// the spawn. A record with no account (host-stored) has nothing to pin.
-fn pinned_account_usable(root: &Path, record: &SessionRecord) -> bool {
+/// Only host-stored Claude sessions have no account to pin (#14981).
+fn claude_account_usable(root: &Path, record: &SessionRecord) -> bool {
     record.account.as_deref().is_none_or(|account| {
         crate::tokens_pool::select::select_pinned_token(root, account, None).is_ok()
     })
+}
+
+/// A Codex store pins the child even when the capture had no account name.
+/// Resolve the canonical home to exactly one account before checking health.
+/// Multiple bindings are unsafe because the worker also looks up by home.
+fn codex_resume_account(root: &Path, record: &SessionRecord) -> Option<String> {
+    use crate::tokens_pool::{
+        account_registry::codex_inventory_observed,
+        health::inventory_health_snapshot,
+        session_lifecycle::{container_name, liveness},
+    };
+    let home = Path::new(record.session_store.as_deref()?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let home = home.canonicalize().ok()?;
+    let (inventory, complete) = codex_inventory_observed(root).ok()?;
+    let mut matches = inventory.iter().filter(|a| a.credential_reference == home);
+    let account = matches.next()?;
+    if !complete
+        || matches.next().is_some()
+        || !account.enabled
+        || record
+            .account
+            .as_ref()
+            .is_some_and(|name| name != &account.id.name)
+        || record
+            .container
+            .as_deref()
+            .is_some_and(|name| name != container_name(&account.id.name))
+    {
+        return None;
+    }
+    let liveness = liveness::published();
+    if liveness::is_session_down(account, liveness.as_ref())
+        || liveness::bare_sandbox_blocked(account)
+    {
+        return None;
+    }
+    let now = crate::script_helpers::now_epoch_secs();
+    inventory_health_snapshot(root, &inventory, now)
+        .ok()?
+        .get(&account.id)
+        .is_none_or(|entry| entry.is_eligible_at(now))
+        .then(|| account.id.name.clone())
 }
 
 /// [`decide`] for the workspace at `root`, against the real ledger, host and
@@ -534,7 +706,7 @@ pub fn decide_for(root: &Path, item: u32, role: StepRole) -> Decision {
             handoff: None,
         };
     }
-    decide(
+    let decision = decide(
         &load(root),
         item,
         role,
@@ -542,15 +714,29 @@ pub fn decide_for(root: &Path, item: u32, role: StepRole) -> Decision {
         &crate::host_identity::lease_host_identity(),
         &cfg,
         &|r| {
-            crate::roll_pause::resume::session_store_reachable(
+            crate::roll_pause::resume::session_transcript_size(
                 &r.runtime,
                 &r.session_id,
                 r.session_store.as_deref(),
             )
-            .is_ok()
-                && pinned_account_usable(root, r)
+            .ok()
         },
-    )
+    );
+    let Decision::Resume(mut record) = decision else {
+        return decision;
+    };
+    if record.runtime == "codex" {
+        if let Some(account) = codex_resume_account(root, &record) {
+            record.account = Some(account);
+            return Decision::Resume(record);
+        }
+    } else if claude_account_usable(root, &record) {
+        return Decision::Resume(record);
+    }
+    Decision::Fresh {
+        reason: FreshReason::StoreUnreachable,
+        handoff: Some(handoff(&record, role)),
+    }
 }
 
 #[cfg(test)]
