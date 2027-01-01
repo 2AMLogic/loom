@@ -315,7 +315,7 @@ fn rows(runs: &Value, status: &Value) -> Option<Vec<Row>> {
 }
 
 /// `gh`'s bucket table (`aggregateChecks`).
-fn bucket(state: &str) -> &'static str {
+pub(crate) fn bucket(state: &str) -> &'static str {
     match state {
         "SUCCESS" => "pass",
         "SKIPPED" | "NEUTRAL" => "skipping",

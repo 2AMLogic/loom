@@ -81,6 +81,10 @@ not the same thing as absence of CI and must not be treated as one.
 **Decision**: **Skip and defer** - do not merge, check again in next iteration. A
 `bucket == "pending"` check is the signal (`champion-pr-merge.md` → "`ci-green`: CI Status Check").
 
+A check that finished but that `gh` still buckets `pending` (GitHub left the run at
+`status: in_progress` with a conclusion and a `completed_at`, #18135) is not pending:
+`read_ci_checks` re-buckets it by its conclusion, so it passes or fails this pass.
+
 **Rationale**: Wait for CI to complete to ensure quality. Champion will naturally retry on next cycle (10 minutes).
 
 ---

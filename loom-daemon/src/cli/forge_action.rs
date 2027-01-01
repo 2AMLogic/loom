@@ -399,6 +399,27 @@ pub(crate) enum ForgeAction {
         max_interval: Option<u64>,
     },
 
+    /// `forge settle-checks <PR> [--repo OWNER/REPO]` (#18135) — re-bucket the `pending` rows
+    /// of a `gh pr checks <PR> --json bucket,name` read (on stdin) whose check run has in fact
+    /// finished: GitHub can leave a finished run at `status: in_progress` with a `conclusion`
+    /// and a `completed_at`, which `gh` buckets `pending` for as long as the head stands. Reads
+    /// the head's raw check runs and legacy statuses and applies the merge path's own settled
+    /// rule. Backs Champion's `read_ci_checks` (`ci-green`, `greenCi`).
+    ///
+    /// Exits 0 with the same rows on stdout, finished ones re-bucketed by their conclusion.
+    /// Any other outcome exits 1 with the reason on stderr and nothing on stdout; the caller
+    /// keeps the rows `gh` reported. See `crate::forge_settle_checks`.
+    #[command(name = "settle-checks")]
+    SettleChecks {
+        /// Pull request number.
+        #[arg(value_name = "PR")]
+        pr_number: u32,
+
+        /// `owner/repo` (default: `LOOM_REPO`, else the `origin` remote).
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+
     /// `forge rerun <RUN_ID> [--failed]` / `forge rerun --job <JOB_ID>`
     /// (#10633) — re-run a workflow run, its failed jobs, or one job in
     /// place, on the writer credential.
@@ -1692,6 +1713,12 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             min_interval,
             max_interval,
         }),
+        ForgeAction::SettleChecks { pr_number, repo } => {
+            crate::forge_settle_checks::cli_entrypoint(&crate::forge_settle_checks::Args {
+                pr: pr_number,
+                repo,
+            })
+        }
         ForgeAction::Rerun {
             run_id,
             failed,

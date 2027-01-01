@@ -263,6 +263,7 @@ pub(crate) mod forge_repo_facts;
 pub mod forge_rerun;
 pub mod forge_retry;
 pub mod forge_revert_safety;
+pub mod forge_settle_checks;
 pub mod forge_slug;
 pub mod forge_suspect_critical_diff;
 pub mod forge_tree_unchanged;

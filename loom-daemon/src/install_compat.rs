@@ -145,11 +145,17 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.20.217 first shipped `tokens current-name`. Without it,
 /// `claude-wrapper.sh` cannot mark a failed account before rotating when
 /// the launch omitted `LOOM_TOKEN_NAME` (#18132).
+/// The Champion prompt's `read_ci_checks` calls `forge settle-checks`
+/// (#18135). Daemon 0.20.218 lacks the verb, so the provisional floor is
+/// 0.20.219 (`VERSION` + 1, #14985). The call itself degrades on an older
+/// daemon (the rows stand as `gh` read them), but a prompt call has no
+/// `optional` marker, and a Champion without the verb holds an approved PR
+/// behind a finished check for as long as its head stands.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.217";
+pub const REQUIRES_DAEMON: &str = "0.20.219";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

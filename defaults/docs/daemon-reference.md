@@ -8138,6 +8138,45 @@ settles `GREEN` past it. An empty rollup with unreadable statuses ends
 `ERROR statuses-unreadable: …`, never `NONE`. The HTTP status is also on the
 `invoke github` span (`github.http.status`, #10343).
 
+### Champion's stale-pending settle: `forge settle-checks` (#18135)
+
+GitHub sometimes leaves a finished check run at `status: in_progress` with a
+string `conclusion` and a `completed_at` (#13758). `gh pr checks` reads the
+conclusion only of a `completed` run, so it buckets that row `pending` for as
+long as the head stands, and Champion's `ci-green` criterion and `greenCi`
+condition, which see only the bucket, deferred an approved PR on `ci_pending`
+indefinitely.
+
+`loom-daemon forge settle-checks <PR> [--repo O/R]` takes the rows
+`gh pr checks <PR> --json bucket,name` printed on stdin, reads the PR's head,
+that commit's check runs and its legacy statuses (the `forge wait-checks`
+reads: ETag'd, paginated, a short read refused; caller `forge_settle_checks`),
+and prints the same rows with each provably finished `pending` row re-bucketed.
+It is the merge path's own settled rule (`check_runs_rollup::is_settled`, which
+the required-check gate and the merge queue already use), applied to Champion's
+read. `read_ci_checks` in `champion-pr-merge.md` calls it only when a row is
+`pending`.
+
+The `pending` rows named `N` are re-bucketed only when no legacy status with
+context `N` is unfinished, every check run named `N` that the forge does not
+list as `completed` carries both a string `conclusion` and a non-null
+`completed_at`, and there are at least as many such runs as `pending` rows
+named `N`. They take the worst bucket among those runs, through `gh`'s own
+table: `success` is `pass`, `skipped`/`neutral` `skipping`,
+`failure`/`timed_out`/`action_required` `fail`, `cancelled` `cancel`; a
+conclusion `gh` has no terminal bucket for stays `pending`. Every other row is
+printed as read, so Champion's policy on each bucket is unchanged and a settled
+success hides no other check.
+
+| outcome | stdout | exit |
+|---|---|---|
+| rows read and evidence read | the rows, finished `pending` ones re-bucketed | 0 |
+| anything else (unreadable or truncated read, rows or payload outside the contract, Gitea) | nothing; the reason is on stderr | 1 |
+
+A caller keeps the rows `gh` reported on any non-zero exit (clap's `2` from a
+daemon without the verb included), so evidence that cannot be read never turns
+a pending check green.
+
 ### Agent CI re-run: `forge rerun` (#10633)
 
 `loom-daemon forge rerun <RUN_ID> [--failed] [--repo O/R]` or

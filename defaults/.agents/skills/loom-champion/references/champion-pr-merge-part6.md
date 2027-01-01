@@ -413,7 +413,7 @@ below is hold-aware: it preserves the hold marker, the park record and
 # checkless-repo case (e.g. quickstart repos) is not artificially delayed —
 # only an ambiguous read pays the one retry.
 read_ci_checks() {
-  local number="$1" attempt out err_file err rc
+  local number="$1" attempt out err_file err rc settled
   for attempt in 1 2; do
     err_file=$(mktemp)
     out=$(gh pr checks "$number" --json bucket,name 2>"$err_file")
@@ -428,6 +428,23 @@ read_ci_checks() {
     # string value into a raw newline and corrupting the JSON before jq ever
     # parses it (#5094).
     if [ -n "$out" ] && [ "$(printf '%s\n' "$out" | jq 'length')" != "0" ]; then
+      # #18135: a `pending` bucket is not proof that a check is unfinished.
+      # GitHub sometimes leaves a finished run at `status: in_progress` with
+      # a conclusion and a `completed_at`; `gh pr checks` buckets that row
+      # `pending` for as long as the head stands, and an approved PR was
+      # deferred on `ci_pending` indefinitely. `forge settle-checks` reads the
+      # head's raw check runs and legacy statuses and re-buckets exactly those
+      # rows by their conclusion (the merge path's own settled rule, #15371),
+      # so a finished failure is named as failing and every other row stays
+      # as read. It can only re-bucket a `pending` row: any failure (an
+      # unreadable read, a daemon without the verb) prints nothing, and the
+      # rows stand as `gh` reported them. Evidence that cannot be read never
+      # turns a pending check green.
+      if printf '%s\n' "$out" | jq -e 'any(.[]; .bucket == "pending")' >/dev/null 2>&1; then
+        settled=$(printf '%s\n' "$out" | "${LOOM_DAEMON_BIN:-loom-daemon}" forge settle-checks "$number" 2>/dev/null) \
+          && [ "$(printf '%s\n' "$settled" | jq 'length' 2>/dev/null)" = "$(printf '%s\n' "$out" | jq 'length')" ] \
+          && out="$settled"
+      fi
       CHECKS="$out"; NO_CHECKS="false"
       return 0
     fi
@@ -489,6 +506,7 @@ echo "PASS: All CI checks passing"
 - **No CI checks**: Passes (allows merge) — detected via the confirmed `rc!=0` + "no checks reported" stderr signature, not bare empty stdout (#6211)
 - **Ambiguous empty read** (ordinary empty stdout without the no-checks stderr signature — e.g. a transient forge failure): retried once, then fails closed as SKIP rather than being trusted as "no checks" (#6211)
 - **Pending checks**: Skips (waits for completion) — `bucket == "pending"`
+- **Finished check that `gh` still buckets `pending`** (#18135; `status: in_progress` with a conclusion and a `completed_at`): `read_ci_checks` re-buckets it by its conclusion through `loom-daemon forge settle-checks`, so it passes or fails like any finished check. A run missing either piece of evidence, and any read the verb cannot make, stays `pending`
 - **Failed checks**: Fails (blocks merge) — `bucket == "fail"` or `"cancel"`
 - **Skipped checks**: Passes — `bucket == "skipping"` is not a failure
 
