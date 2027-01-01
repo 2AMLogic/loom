@@ -1584,6 +1584,9 @@ fn extra_mount_sources_overlapping_home_credentials_are_refused() {
         (".aws/config", ".aws"),
         (".config/gh", ".config/gh"),
         (".config", ".config/gh"),
+        (".local/share/loom", ".local/share/loom/seat-secrets"),
+        (".local/share/loom/seat-secrets", ".local/share/loom/seat-secrets"),
+        (".local/share/loom/seat-secrets/claude.key", ".local/share/loom/seat-secrets"),
     ] {
         let source = home.join(source);
         let mount = ExtraMount {
@@ -1599,6 +1602,50 @@ fn extra_mount_sources_overlapping_home_credentials_are_refused() {
         );
         assert!(check_mount_denials(&[source], Some(home), &[]).is_ok());
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn extra_mounts_cannot_expose_the_seat_secrets_override_through_aliases() {
+    use crate::tokens_pool::session_mount_gate::{check_extra_mounts, check_private_extra_mounts};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("private");
+    let secrets = parent.join("keys");
+    let file = secrets.join("claude.key");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(&file, "fixture").unwrap();
+    let alias = tmp.path().join("alias");
+    let file_alias = tmp.path().join("file-alias");
+    std::os::unix::fs::symlink(&secrets, &alias).unwrap();
+    std::os::unix::fs::symlink(&file, &file_alias).unwrap();
+    let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &alias);
+    for host in [
+        parent,
+        secrets,
+        file,
+        file_alias,
+        alias.join("codex.key"),
+        alias,
+    ] {
+        let mounts = [ExtraMount {
+            host,
+            container: "/data".into(),
+        }];
+        for result in [
+            check_extra_mounts(&mounts, tmp.path(), &[], &[]),
+            check_private_extra_mounts(&mounts, tmp.path(), &[]),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("protected host path"), "{err}");
+        }
+    }
+    let safe = [ExtraMount {
+        host: tmp.path().join("private/keys-other"),
+        container: "/data".into(),
+    }];
+    check_private_extra_mounts(&safe, tmp.path(), &[]).unwrap();
 }
 
 #[cfg(unix)]
@@ -1620,6 +1667,19 @@ fn extra_mount_sources_resolve_aliases_without_a_home() {
             .unwrap_err()
             .to_string();
     assert!(err.contains(&format!("protected host path {}", shield.display())), "{err}");
+}
+
+#[test]
+fn extra_mount_paths_must_be_single_docker_fields() {
+    use crate::tokens_pool::session_mount_gate::check_extra_mount_denials;
+    for (host, container) in [("/data,other", "/data"), ("/data", "/data,other")] {
+        let mount = ExtraMount {
+            host: host.into(),
+            container: container.into(),
+        };
+        let error = check_extra_mount_denials(&[mount], None, &[], &[], &[], &[]).unwrap_err();
+        assert!(error.to_string().contains("Docker path"));
+    }
 }
 
 #[test]

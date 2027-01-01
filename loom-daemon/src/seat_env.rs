@@ -59,8 +59,7 @@ pub const DIR_ENV: &str = "LOOM_SEAT_SECRETS_DIR";
 
 /// Home-relative default of the secrets directory, beside the machine-level
 /// defaults file.
-#[cfg_attr(test, allow(dead_code))]
-const DEFAULT_DIR_REL: &str = ".local/share/loom/seat-secrets";
+pub(crate) const DEFAULT_DIR_REL: &str = ".local/share/loom/seat-secrets";
 
 /// Where a seat container sees its class's secret file. Fixed, so the
 /// variable a session reads is the same on every host and never a host path.
@@ -127,6 +126,22 @@ pub struct SecretBind {
 }
 
 impl SecretBind {
+    /// Docker reopens a bind source on every start. A saved path must still
+    /// be safe and resolve to itself, even if a parent has become a symlink
+    /// to another class's directory within the secrets root.
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        check_name(&self.variable, "secretFile.variable")?;
+        crate::tokens_pool::session_mount_gate::check_mount_path(&self.source)?;
+        let dir = secrets_dir().context("no seat secrets directory for the recorded bind")?;
+        let real = checked_source_for(&dir, dirs::home_dir().as_deref(), &self.source, seat_uid())?;
+        ensure!(
+            real == self.source,
+            "recorded seat secret file {} now resolves to a different path",
+            self.source.display()
+        );
+        Ok(())
+    }
+
     /// The `--mount` value of the read-only bind.
     #[must_use]
     pub fn mount_spec(&self) -> String {
@@ -144,9 +159,15 @@ impl SecretBind {
 /// credential variables. None may be passed through or used as the secret
 /// file's variable: a host setting must not redirect a session's own state,
 /// and a seat is not handed a cloud credential by name.
-const RESERVED_PREFIXES: [&str; 12] = [
+const RESERVED_PREFIXES: &[&str] = &[
     "LOOM_",
     "AWS_",
+    "AZURE_",
+    "GOOGLE_",
+    "GCP_",
+    "CLOUDSDK_",
+    "GEMINI_",
+    "ZAI_",
     "CODEX_",
     "CLAUDE_",
     "ANTHROPIC_",
@@ -158,17 +179,17 @@ const RESERVED_PREFIXES: [&str; 12] = [
     "CARGO_",
     "XDG_",
 ];
-const RESERVED_NAMES: [&str; 9] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TMPDIR",
-    "PWD",
-    "GITHUB_TOKEN",
-    "GITEA_TOKEN",
-    "FORGE_TOKEN",
+// Also cover credential names of providers without a reserved namespace.
+const CREDENTIAL_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_CLIENT_SECRET",
+    "_ACCESS_KEY",
+    "_PRIVATE_KEY",
+    "_TOKEN",
+    "_PASSWORD",
+    "_CREDENTIALS",
 ];
+const RESERVED_NAMES: &[&str] = &["PATH", "HOME", "USER", "SHELL", "TMPDIR", "PWD"];
 
 fn check_name(name: &str, what: &str) -> Result<()> {
     let mut chars = name.chars();
@@ -182,7 +203,11 @@ fn check_name(name: &str, what: &str) -> Result<()> {
         "{CONFIG_KEY}.{what} {name:?} is not an environment variable name ([A-Z_][A-Z0-9_]*)"
     );
     ensure!(
-        !RESERVED_NAMES.contains(&name) && !RESERVED_PREFIXES.iter().any(|p| name.starts_with(p)),
+        !RESERVED_NAMES.contains(&name)
+            && !RESERVED_PREFIXES.iter().any(|p| name.starts_with(p))
+            && !CREDENTIAL_SUFFIXES
+                .iter()
+                .any(|suffix| name.ends_with(suffix)),
         "{CONFIG_KEY}.{what} {name:?} is reserved: Loom, harness, engine and cloud credential \
          variables cannot be configured here"
     );
@@ -317,17 +342,38 @@ pub fn secrets_dir() -> Option<PathBuf> {
     }
 }
 
-/// Prove `source` is a file a seat may be pointed at, and return its
+fn host_uid() -> u32 {
+    // SAFETY: geteuid has no arguments or preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// Linux bind mounts preserve numeric ownership. Docker Desktop shares
+/// files through the host account instead.
+fn seat_uid() -> u32 {
+    if cfg!(target_os = "linux") {
+        1000
+    } else {
+        host_uid()
+    }
+}
+
+/// Prove `source` is a file a host-native seat may be pointed at, and return its
 /// canonical path. Never opens the file.
 ///
 /// Refused: a relative path or one with `..`; anything under `home`'s `.aws`,
 /// as written or once resolved; a path that is not a regular file (a symlink,
-/// a directory, a missing file); a path that resolves outside `dir`; and, on
-/// unix, a file any group or other user can access.
+/// a directory, a missing file); a path that resolves outside `dir` or in a
+/// checkout; a non-private directory or a file not private to its consumer.
 ///
 /// # Errors
 /// Any of the refusals above. The message names the path, never its content.
 pub fn checked_source(dir: &Path, home: Option<&Path>, source: &Path) -> Result<PathBuf> {
+    checked_source_for(dir, home, source, host_uid())
+}
+
+fn checked_source_for(dir: &Path, home: Option<&Path>, source: &Path, uid: u32) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
     let shown = source.display();
     ensure!(
         source.is_absolute()
@@ -352,16 +398,6 @@ pub fn checked_source(dir: &Path, home: Option<&Path>, source: &Path) -> Result<
         meta.file_type().is_file(),
         "seat secret file {shown} is not a regular file (a symlink or directory is refused)"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        ensure!(
-            mode & 0o077 == 0,
-            "seat secret file {shown} has mode {mode:04o}; it must be readable by its owner only \
-             (0600 or 0400)"
-        );
-    }
     let real_dir = dir
         .canonicalize()
         .with_context(|| format!("seat secrets directory {} cannot be resolved", dir.display()))?;
@@ -378,6 +414,29 @@ pub fn checked_source(dir: &Path, home: Option<&Path>, source: &Path) -> Result<
         "seat secret file {shown} resolves under ~/.aws; a cloud credential is never handed to a \
          seat"
     );
+    ensure!(
+        !crate::tokens_pool::paths::is_inside_git_worktree(&real),
+        "seat secret file {shown} is inside a git worktree"
+    );
+    for parent in real
+        .ancestors()
+        .skip(1)
+        .take_while(|p| p.starts_with(&real_dir))
+    {
+        let metadata = parent.symlink_metadata()?;
+        ensure!(
+            metadata.is_dir() && metadata.uid() == host_uid() && metadata.mode() & 0o7777 == 0o700,
+            "seat secrets directory {} must be owned by the launcher with mode 0700",
+            parent.display()
+        );
+    }
+    let mode = meta.mode() & 0o7777;
+    ensure!(
+        matches!(mode, 0o600 | 0o400),
+        "seat secret file {shown} has mode {mode:04o}; it must be readable by its owner only \
+         (0600 or 0400)"
+    );
+    ensure!(meta.uid() == uid, "seat secret file {shown} must be owned by uid {uid}");
     Ok(real)
 }
 
@@ -388,6 +447,7 @@ impl SeatEnvConfig {
         class: Option<SeatClass>,
         dir: Option<&Path>,
         home: Option<&Path>,
+        uid: u32,
     ) -> Result<Option<(&str, PathBuf)>> {
         let Some(secret) = &self.secret else {
             return Ok(None);
@@ -398,7 +458,7 @@ impl SeatEnvConfig {
         let dir = dir.with_context(|| {
             format!("{CONFIG_KEY}.secretFile is configured but there is no seat secrets directory")
         })?;
-        Ok(Some((&secret.variable, checked_source(dir, home, source)?)))
+        Ok(Some((&secret.variable, checked_source_for(dir, home, source, uid)?)))
     }
 
     /// What a **host-native** session of `class` is launched with: the
@@ -417,7 +477,9 @@ impl SeatEnvConfig {
         let Some(secret) = &self.secret else {
             return Ok(Vec::new());
         };
-        let path = self.class_source(class, dir, home)?.map(|(_, path)| path);
+        let path = self
+            .class_source(class, dir, home, host_uid())?
+            .map(|(_, path)| path);
         Ok(vec![(secret.variable.clone(), path)])
     }
 
@@ -432,12 +494,15 @@ impl SeatEnvConfig {
         dir: Option<&Path>,
         home: Option<&Path>,
     ) -> Result<Option<SecretBind>> {
-        Ok(self
-            .class_source(Some(class), dir, home)?
-            .map(|(variable, source)| SecretBind {
-                source,
-                variable: variable.to_owned(),
-            }))
+        let Some((variable, source)) = self.class_source(Some(class), dir, home, seat_uid())?
+        else {
+            return Ok(None);
+        };
+        crate::tokens_pool::session_mount_gate::check_mount_path(&source)?;
+        Ok(Some(SecretBind {
+            source,
+            variable: variable.to_owned(),
+        }))
     }
 
     /// The bare names a seat container's exec forwards from the launcher's
@@ -478,12 +543,40 @@ pub fn extend_exec_env_with(
 /// process's environment. A malformed block forwards nothing and says so
 /// once on stderr: the exec itself is not this setting's to refuse.
 pub fn extend_exec_env(env: &mut Vec<String>) {
-    match read_host() {
-        Ok(Some(config)) => extend_exec_env_with(&config, env, |name| {
-            std::env::var_os(name).is_some_and(|value| !value.is_empty())
-        }),
-        Ok(None) => {}
-        Err(error) => eprintln!("seat environment not forwarded: {error:#}"),
+    if let Some(config) = exec_config() {
+        extend_exec_env_with(&config, env, is_set);
+    }
+}
+
+fn is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+fn exec_config() -> Option<SeatEnvConfig> {
+    read_host().unwrap_or_else(|error| {
+        eprintln!("seat environment not forwarded: {error:#}");
+        None
+    })
+}
+
+/// A supervised job has its own selected clone and optional issue, independent
+/// of the invoking shell. Keep the values on the Docker child and pass only
+/// bare names in argv, just as on the adapter route.
+pub(crate) fn extend_job_env(
+    exec: &mut crate::session_exec::HostArgs,
+    scope: impl FnOnce() -> Option<(String, u64)>,
+) {
+    let Some(config) = exec_config() else { return };
+    let scope = scope();
+    extend_exec_env_with(&config, &mut exec.env, |name| match name {
+        REPO_ENV | ISSUE_ENV => scope.is_some(),
+        _ => is_set(name),
+    });
+    if let Some((repo, issue)) = scope {
+        exec.child_env.extend([
+            (REPO_ENV.into(), repo),
+            (ISSUE_ENV.into(), issue.to_string()),
+        ]);
     }
 }
 
@@ -503,22 +596,30 @@ pub fn issue_number(
     prompt: Option<&str>,
 ) -> Option<u32> {
     let number = |text: &str| text.trim().parse::<u32>().ok().filter(|n| *n > 0);
-    let prompted = || {
-        let rest = prompt?.trim_start().strip_prefix("/loom:")?;
-        let (_, arguments) = rest.split_once(char::is_whitespace)?;
-        let mut numbers = arguments
-            .split_whitespace()
-            .filter_map(|token| number(token.trim_start_matches('#')));
-        let first = numbers.next()?;
-        numbers.next().is_none().then_some(first)
-    };
-    prompted()
-        .or_else(|| {
-            step_id
-                .and_then(crate::step_role::StepRole::parse_sweep_id)
-                .map(|(_, item)| item)
-                .filter(|n| *n > 0)
-        })
+    if let Some(rest) = prompt.and_then(|p| p.trim_start().strip_prefix("/loom:")) {
+        let mut args = rest.split_whitespace();
+        let sweep = args.next() == Some("sweep");
+        let mut item = None;
+        while let Some(token) = args.next() {
+            if sweep && token == "--builders-per-wave" {
+                args.next();
+                continue;
+            }
+            if let Some(n) = number(token.trim_start_matches('#')) {
+                if item.is_some_and(|first| first != n) {
+                    return None; // Explicit set: never fall back to the parent.
+                }
+                item = Some(n);
+            }
+        }
+        if sweep || item.is_some() {
+            return item;
+        }
+    }
+    step_id
+        .and_then(crate::step_role::StepRole::parse_sweep_id)
+        .map(|(_, item)| item)
+        .filter(|n| *n > 0)
         .or_else(|| claim_owned.and_then(number))
         .or_else(|| inherited.and_then(number))
 }
@@ -539,14 +640,15 @@ fn prompt_arg(args: &[std::ffi::OsString]) -> Option<&str> {
 }
 
 /// Set [`REPO_ENV`] and [`ISSUE_ENV`] on a launch that works one item.
-/// An inherited repository is kept; otherwise it is `repo`. Nothing is set
-/// when the item or the repository is unknown.
+/// An inherited repository is kept; otherwise it is `repo`. Clear both
+/// variables if the launch has no single scope, including inherited values.
 pub fn apply_scope(
     command: &mut Command,
     repo: impl FnOnce() -> Option<String>,
     issue: Option<u32>,
     inherited_repo: Option<&str>,
 ) {
+    command.env_remove(REPO_ENV).env_remove(ISSUE_ENV);
     let Some(issue) = issue else {
         return;
     };

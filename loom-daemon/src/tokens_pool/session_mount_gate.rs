@@ -101,6 +101,18 @@ fn normalize_source(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Docker parses --mount as comma-separated fields. The engine must see
+/// exactly the paths checked here, even when a host path is an alias.
+pub(crate) fn check_mount_path(path: &Path) -> Result<()> {
+    if path
+        .to_str()
+        .is_none_or(|s| s.contains([',', '"', '\r', '\n']))
+    {
+        bail!("refusing an ambiguous Docker path: {}", path.display());
+    }
+    Ok(())
+}
+
 /// Refuse the configured extra read-only mounts (issue #14019) a session
 /// container must never receive, extending the one mount denylist
 /// ([`check_mount_denials`]) rather than adding a second:
@@ -130,10 +142,19 @@ pub fn check_extra_mount_denials(
     credential_dirs: &[PathBuf],
 ) -> Result<()> {
     let normalize = crate::workspace_registry::normalize_path;
+    for mount in mounts {
+        check_mount_path(&mount.host)?;
+        check_mount_path(&mount.container)?;
+    }
     let mut protected = account_sources.to_vec();
     if let Some(home) = home {
         protected.extend([".ssh", ".aws", ".config/gh"].map(|dir| home.join(dir)));
+        protected.push(home.join(crate::seat_env::DEFAULT_DIR_REL));
     }
+    // Protect the host override as well as the default. Both go through
+    // normalize_source so a symlink or an enclosing mount cannot expose
+    // the other seat classes' files at an unrelated container target.
+    protected.extend(crate::seat_env::secrets_dir());
     let sources = mounts
         .iter()
         .map(|mount| normalize_source(&mount.host))

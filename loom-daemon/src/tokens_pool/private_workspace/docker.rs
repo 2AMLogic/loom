@@ -803,6 +803,14 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
     create_replacing(config, image, None)
 }
 
+/// A stopped container's bind sources are reopened even on an in-place
+/// restart, including a rollback that addresses the original by ID.
+pub(super) fn start(config: &Config, id: &str) -> Result<()> {
+    config.check_seat_secret()?;
+    command(&["start", id])?;
+    Ok(())
+}
+
 /// The `NAME=value` environment a seat container is created with: where the
 /// session's caches and Loom state live inside the seat, each on the seat's
 /// own cache volume because the rootfs is read-only. Pure, so what a session
@@ -982,22 +990,9 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
             format!("{}={GH_GATEWAY}", crate::forge_gateway::DIR_ENV),
         ]);
     }
-    // The seat class's secret file, read-only at its fixed in-seat path, and
-    // the variable that names that path. Only the path enters the
-    // environment; the file is never opened here. Docker would create a
-    // missing bind source as a directory, so a source that is no longer a
-    // regular file refuses the creation.
+    // Recheck even a freshly planned bind at the engine boundary.
     if let Some(bind) = &config.seat_secret {
-        if !bind
-            .source
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_file())
-        {
-            bail!(
-                "seat secret file {} is not a regular file; refusing to bind it",
-                bind.source.display()
-            );
-        }
+        bind.revalidate()?;
         args.extend(seat_secret_args(bind));
     }
     if let Some(id) = retained {

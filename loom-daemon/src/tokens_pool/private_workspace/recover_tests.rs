@@ -610,6 +610,12 @@ fn session_container(config: &Config, id: &str, running: bool, image: &str) -> V
             "RW": false,
         }));
     }
+    if let Some(bind) = &config.seat_secret {
+        mounts.push(json!({
+            "Destination": crate::seat_env::IN_SEAT_PATH,
+            "Type": "bind", "Source": bind.source, "RW": false,
+        }));
+    }
     for extra in &config.extra_mounts {
         mounts.push(json!({
             "Destination": extra.container,
@@ -924,6 +930,66 @@ fn an_updated_host_reclaims_the_legacy_uv_venv_before_preparing_a_reused_seat() 
     assert!(selection.lease().is_some());
     assert!(std::fs::symlink_metadata(&legacy).unwrap().is_symlink());
     assert!(sentinel.exists());
+}
+
+#[test]
+#[serial]
+fn seat_secret_mode_change_refuses_restart_recovery_and_roll_before_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &dir);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = dir.join("codex.key");
+    std::fs::write(&source, "fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for running in [None, Some(false), Some(true)] {
+        let mut env = setup();
+        env.config.seat_secret = Some(crate::seat_env::SecretBind {
+            source: source.clone(),
+            variable: "EXAMPLE_KEY_FILE".into(),
+        });
+        save(&env.dir.join("workspace.json"), &env.config).unwrap();
+        env.seed_volume();
+        if let Some(running) = running {
+            env.seed_container_on(CONTAINER_ID, running, LEGACY_LATEST);
+        }
+        let error = if running == Some(true) {
+            env.with(|e| e.images.push(release()));
+            env.roll_to(&release()).unwrap_err()
+        } else {
+            if running == Some(false) {
+                let error = operator_start(&env, None).unwrap_err();
+                assert!(message(&error).contains("0644"), "{error:#}");
+            }
+            env.recover(Some(IMAGE)).unwrap_err()
+        };
+        assert!(message(&error).contains("0644"), "{error:#}");
+        assert!(env.mutations().is_empty(), "{:?}", env.mutations());
+    }
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn refused_seat_secret_refresh_never_stops_the_healthy_seat() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.images.push(release()));
+    let root = tempfile::tempdir().unwrap();
+    let defaults = root.path().join("defaults.json");
+    let block = json!({"accounts":{"session":{"seatEnv":{"secretFile":{
+        "variable":"EXAMPLE_KEY_FILE", "classes":{"codex":root.path().join("missing")}
+    }}}}});
+    std::fs::write(&defaults, block.to_string()).unwrap();
+    let _dir = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, root.path());
+    let _tier = crate::env_test_support::EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults);
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(message(&error).contains("missing"), "{error:#}");
+    assert!(env.mutations().is_empty(), "{:?}", env.mutations());
+    assert_eq!(env.engine().containers[&env.config.container]["State"]["Running"], true);
 }
 
 #[test]
@@ -2469,6 +2535,58 @@ fn two_clone_recovery_session() -> (Env, RepoId) {
     });
     save(&env.dir.join("workspace.json"), &config).unwrap();
     (env, second)
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn supervised_job_forwards_seat_env_for_the_selected_clone_and_issue_only() {
+    use crate::env_test_support::EnvGuard;
+    use crate::seat_env::{ISSUE_ENV, REPO_ENV};
+
+    const URL: &str = "EXAMPLE_SERVICE_URL";
+    let (env, second) = two_clone_recovery_session();
+    let defaults = env.workspace.path().join("defaults.json");
+    let tier = json!({"accounts":{"session":{"seatEnv":{
+        "passthrough":[URL],
+        "secretFile":{"variable":"EXAMPLE_KEY_FILE","classes":{}}
+    }}}});
+    std::fs::write(&defaults, tier.to_string()).unwrap();
+    let _tier = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults);
+    let _url = EnvGuard::set(URL, "https://service.invalid");
+    let _parent = EnvGuard::set(REPO_ENV, "other/repo")
+        .and_set(ISSUE_ENV, Some("7".as_ref()))
+        .and_set("EXAMPLE_KEY_FILE", Some("/host/other.key".as_ref()));
+    for issue in [Some(42), None] {
+        let args = JobArgs {
+            name: "alice".into(),
+            kind: JobKind::Role,
+            owner: "test".into(),
+            issue,
+            branch: None,
+            repository: Some(second.url.clone()),
+            command: vec!["true".into()],
+        };
+        let code = lifecycle::run_job_with(env.workspace.path(), args, |exec| {
+            let cmd = crate::session_exec::exec_command(&exec, "fixture");
+            let argv: Vec<_> = cmd.get_args().filter_map(|arg| arg.to_str()).collect();
+            let forwarded = |name| argv.windows(2).any(|pair| pair == ["--env", name]);
+            assert!(forwarded(URL));
+            assert!(!forwarded("EXAMPLE_KEY_FILE"));
+            assert!(!argv.iter().any(|arg| arg.contains("service.invalid")));
+            for (name, expected) in [(REPO_ENV, "a/c"), (ISSUE_ENV, "42")] {
+                assert_eq!(forwarded(name), issue.is_some());
+                let value = cmd
+                    .get_envs()
+                    .find(|(k, _)| *k == name)
+                    .and_then(|(_, v)| v?.to_str());
+                assert_eq!(value, issue.map(|_| expected));
+            }
+            Ok(0)
+        })
+        .unwrap();
+        assert_eq!(code, 0);
+    }
 }
 
 /// #17868: a session image older than the host. Its "owns nothing" answer

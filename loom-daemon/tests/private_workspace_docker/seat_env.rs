@@ -50,10 +50,13 @@ fn defaults(f: &Fixture, file: &str, codex: &Path, claude: &Path) -> std::path::
 #[test]
 #[ignore = "requires Docker; explicitly run by CI"]
 fn a_seat_gets_its_class_file_read_only_and_the_variable_naming_the_in_seat_path() {
+    use std::os::unix::fs::PermissionsExt;
+
     let f = Fixture::new();
     let (configured, plain, refused) = (&f.names[0], &f.names[1], &f.names[2]);
     let secrets = f.root.path().join("seat-secrets");
     std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (codex, claude) = (secrets.join("codex.key"), secrets.join("claude.key"));
     owner_only(&codex, "codex-class-fixture");
     owner_only(&claude, "claude-class-fixture");
@@ -104,6 +107,53 @@ fn a_seat_gets_its_class_file_read_only_and_the_variable_naming_the_in_seat_path
     );
     // No other class's file is anywhere in the seat.
     assert!(!mounts.to_string().contains("claude.key"), "{mounts}");
+
+    // Drive the supervised job through Loom, selecting an additional clone
+    // rather than relying on the primary repository or the launcher scope.
+    let other = super::publish(&f, "other", "second");
+    let run = |args: &[&str]| {
+        checked(
+            f.command(args)
+                .env("LOOM_CONFIG_DEFAULTS_FILE", &tier)
+                .env("LOOM_SEAT_SECRETS_DIR", &secrets)
+                .env("LOOM_REPO", "parent/repo")
+                .env("LOOM_ISSUE", "7")
+                .env("EXAMPLE_SERVICE_URL", "https://service.invalid")
+                .output()
+                .unwrap(),
+        )
+    };
+    run(&[
+        "session",
+        "start",
+        configured,
+        "--private-clone",
+        &other,
+        "--image",
+        &f.image,
+        "--json",
+    ]);
+    let job = run(&[
+        "session",
+        "job",
+        configured,
+        "--kind",
+        "role",
+        "--owner",
+        "docker-proof",
+        "--repository",
+        &other,
+        "--issue",
+        "42",
+        "--",
+        "sh",
+        "-c",
+        "echo \"$EXAMPLE_SERVICE_URL $LOOM_REPO $LOOM_ISSUE $EXAMPLE_SERVICE_KEY_FILE\"",
+    ]);
+    assert!(
+        job.contains(&format!("https://service.invalid other/second 42 {IN_SEAT_PATH}")),
+        "{job}"
+    );
 
     // A seat started with no such configuration has neither the variable nor
     // the mount.

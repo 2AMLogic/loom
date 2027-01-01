@@ -11861,30 +11861,44 @@ file-permission boundary between host-native sessions. A Codex seat container
 has only its own file mounted. The seat runs as uid 1000, so on Linux the file
 must be owned by that uid, as the seat's profile directory already is.
 
-**`LOOM_REPO` and `LOOM_ISSUE`.** While the block is present (an empty `{}` is
-enough), a session that works one issue or pull request also gets
+**`LOOM_REPO` and `LOOM_ISSUE`** apply while the block is present, even when
+it is empty (`{}`). A session that works one issue or pull request gets
 `LOOM_REPO` (`owner/name` of the checkout's `origin`, or an inherited
-`LOOM_REPO`) and `LOOM_ISSUE` (the issue or pull request number). The number
-comes from, in order: the launch's own role prompt when it names exactly one
-number (`/loom:builder 42`, `/loom:champion --pr 7`), the daemon's step id,
-the sweep's claim marker, then an inherited `LOOM_ISSUE`. The prompt comes
-first so that a worker launched by another session (a sweep on an issue
-running a Judge on its pull request) names its own item. A launch that names
-no single item, such as a pull request set, gets neither variable.
+`LOOM_REPO`) and `LOOM_ISSUE` (the issue or pull request number). A single
+target in the role prompt (`/loom:builder 42`, `/loom:champion --pr 7`) takes
+precedence so a Judge launched by a sweep names its own pull request. If the
+prompt is missing, Loom checks the daemon's step ID, the sweep's claim marker
+and finally an inherited `LOOM_ISSUE`. An explicit set such as
+`/loom:sweep --prs 1 2` clears both variables, even if a parent supplied them.
 
-**Refusals.** A secret file is accepted only when all of these hold:
+A supervised `accounts session job` forwards the same passthrough names and
+takes its scope from the selected clone and `--issue`. It receives both scope
+variables only when Loom can identify both the repository and the issue.
 
-* the path is absolute and has no `..`;
-* it is a regular file, not a symlink or a directory, and it exists;
-* it resolves inside the seat secrets directory,
-  `~/.local/share/loom/seat-secrets` (`LOOM_SEAT_SECRETS_DIR` overrides it);
-* it is not under `~/.aws`, as written or once symlinks are resolved;
-* no group or other user can access it (mode `0600` or `0400`).
+**Secret file requirements**
+
+* Use an absolute path without `..` to an existing regular file. Loom refuses
+  symlinks at the file itself.
+* The file must resolve inside `~/.local/share/loom/seat-secrets` (or the
+  `LOOM_SEAT_SECRETS_DIR` override) and outside all Git checkouts and worktrees.
+  The launcher must own that directory and any subdirectories leading to the
+  file, each with mode `0700`.
+* Paths under `~/.aws` are refused both as written and after resolution.
+* Use mode `0600` or `0400`. The file owner must be the user consuming it,
+  the launcher for host sessions or UID 1000 for a Linux private-clone seat.
+
+The shared `extraMounts` check protects both the default and overridden
+secrets directories. A mount cannot expose either directory, an ancestor
+or any file below it, even through a symlink or at another destination.
+Each extra mount path and secret bind source must fit in a single Docker
+field without commas, double quotes or line breaks.
 
 `passthrough` names and `secretFile.variable` must match `[A-Z_][A-Z0-9_]*`
 and cannot be a name Loom, a harness, Git, `gh`, Cargo or the container engine
-owns, nor a cloud or model-provider credential variable (`AWS_*`,
-`ANTHROPIC_*`, `OPENAI_*`, `GH_*`, `LOOM_*`, `PATH`, `HOME` and the like).
+owns, nor a cloud or model-provider credential variable (`AWS_*`, `AZURE_*`,
+`GOOGLE_*`, `GCP_*`, `CLOUDSDK_*`, `ANTHROPIC_*`, `OPENAI_*`, `GEMINI_*` and
+`ZAI_*`). Loom also reserves names ending in `_API_KEY`, `_CLIENT_SECRET`,
+`_ACCESS_KEY`, `_PRIVATE_KEY`, `_TOKEN`, `_PASSWORD` or `_CREDENTIALS`.
 `passthrough` cannot list `secretFile.variable`. An unknown key or class name
 is an error.
 
@@ -11894,14 +11908,19 @@ with a message that names the path. Other classes still launch. Loom never
 opens a secret file: only its path enters an environment, and no message or
 log line contains its content.
 
-**When a change takes effect.** A host-native session reads the block at each
-launch. A private-clone seat records the file it was created with in
-`workspace.json` (`seat_secret`) and keeps it until the container is recreated:
-after `accounts session stop` and a new `start`, or at the next image roll. A
-roll that finds the new file refused keeps the old bind and logs a warning.
+**When a change takes effect**
+
+A host-native session reads the block at each launch. A private-clone seat
+records its file in `workspace.json` (`seat_secret`) and keeps it until the
+container is recreated
+after `accounts session stop` and a new `start`, or at the next image roll.
+Loom checks the recorded file again before restarting or recovering a seat.
+It must still meet the requirements above and resolve to the recorded path.
+An image roll checks both the original bind needed for rollback and the new
+configuration before stopping the running seat. A refusal leaves it running.
 An operator `start` over a running container logs a warning when the
 configured file differs from the bound one. Docker binds the file itself, so
-replace a key by writing the existing file in place; a file swapped in by
+replace a key by writing the existing file in place. A file swapped in by
 rename is not seen by a running container.
 
 ### Codex session-container reconciler (#10453)

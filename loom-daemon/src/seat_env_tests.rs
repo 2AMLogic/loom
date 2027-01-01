@@ -20,6 +20,7 @@ impl Host {
         let base = root.path().canonicalize().unwrap();
         let (dir, home) = (base.join("seat-secrets"), base.join("home"));
         std::fs::create_dir_all(&dir).unwrap();
+        set_mode(&dir, 0o700);
         std::fs::create_dir_all(home.join(".aws")).unwrap();
         let host = Self {
             _root: root,
@@ -170,6 +171,14 @@ fn loom_harness_engine_and_cloud_credential_names_are_reserved() {
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
+        "ZAI_API_KEY",
+        "GEMINI_API_KEY",
+        "AZURE_CLIENT_SECRET",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+        "OTHER_MODEL_API_KEY",
+        "OTHER_CLOUD_CLIENT_SECRET",
+        "OTHER_PROVIDER_TOKEN",
         "DOCKER_HOST",
         "GH_TOKEN",
         "GITHUB_TOKEN",
@@ -251,11 +260,51 @@ fn a_symlink_a_directory_a_missing_file_and_a_shared_file_are_refused() {
     assert!(refused(host.check(&directory)).contains("not a regular file"));
     assert!(refused(host.check(&host.dir.join("absent.key"))).contains("cannot be read"));
 
-    for mode in [0o640, 0o604, 0o644, 0o660] {
+    for mode in [
+        0o000, 0o200, 0o500, 0o700, 0o640, 0o604, 0o644, 0o660, 0o4600,
+    ] {
         let file = host.file(SeatClass::Claude);
         set_mode(&file, mode);
         let error = refused(host.check(&file));
         assert!(error.contains("readable by its owner only"), "{mode:o}: {error}");
+    }
+}
+
+#[test]
+fn seat_secrets_require_a_private_directory_and_the_consumers_uid() {
+    let host = Host::new();
+    let file = host.file(SeatClass::Codex);
+    let other = host_uid().wrapping_add(1);
+    let error = refused(checked_source_for(&host.dir, None, &file, other));
+    assert!(error.contains(&format!("owned by uid {other}")), "{error}");
+    set_mode(&host.dir, 0o755);
+    assert!(refused(host.check(&file)).contains("0700"));
+    set_mode(&host.dir, 0o700);
+    let nested = host.dir.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("codex.key");
+    host.write(&file, 0o600);
+    set_mode(&nested, 0o750);
+    assert!(refused(host.check(&file)).contains("0700"));
+    set_mode(&nested, 0o700);
+    assert_eq!(host.check(&file).unwrap(), file);
+}
+
+#[test]
+fn a_resolved_secret_inside_a_clone_or_linked_worktree_is_refused() {
+    for linked in [false, true] {
+        let host = Host::new();
+        let git = host.dir.parent().unwrap().join(".git");
+        if linked {
+            std::fs::write(git, "gitdir: /fixture/worktrees/seat").unwrap();
+        } else {
+            std::fs::create_dir(git).unwrap();
+        }
+        let alias = tempfile::tempdir().unwrap();
+        let root = alias.path().join("alias");
+        std::os::unix::fs::symlink(&host.dir, &root).unwrap();
+        let error = refused(checked_source(&root, None, &root.join("codex.key")));
+        assert!(error.contains("inside a git worktree"), "{error}");
     }
 }
 
@@ -356,10 +405,13 @@ fn passthrough_names_are_left_to_inheritance_on_the_host() {
 fn a_seat_container_binds_its_class_file_read_only_at_the_fixed_path() {
     let host = Host::new();
     let config = host.config();
-    let bind = config
-        .container_bind(SeatClass::Codex, Some(&host.dir), Some(&host.home))
-        .unwrap()
-        .unwrap();
+    let result = config.container_bind(SeatClass::Codex, Some(&host.dir), Some(&host.home));
+    // A Linux CI runner may own the fixture as a different uid from the seat.
+    if cfg!(target_os = "linux") && host_uid() != 1000 {
+        assert!(refused(result).contains("owned by uid 1000"));
+        return;
+    }
+    let bind = result.unwrap().unwrap();
     assert_eq!(bind.source, host.file(SeatClass::Codex));
     assert_eq!(bind.variable, KEY_FILE);
     assert_eq!(
@@ -448,8 +500,11 @@ fn the_item_comes_from_the_launchs_own_facts_before_an_inherited_one() {
     // A sweep on issue 42 launches a Judge on pull request 318: the Judge's
     // variable names the pull request, not the item it inherited.
     assert_eq!(issue_number(Some("42"), None, Some("42"), Some("/loom:judge 318")), Some(318));
-    // A prompt naming several items, or a garbled fact, falls through.
-    assert_eq!(issue_number(Some("7"), None, None, Some("/loom:sweep --prs 1 2")), Some(7));
+    assert_eq!(issue_number(Some("7"), step, Some("9"), Some("/loom:sweep --prs 1 2")), None);
+    assert_eq!(
+        issue_number(None, None, None, Some("/loom:sweep --builders-per-wave 2 #42")),
+        Some(42)
+    );
     assert_eq!(issue_number(Some("abc"), Some("daemon-3"), Some("x"), prompt), Some(42));
     assert_eq!(issue_number(Some("abc"), Some("daemon-3"), Some("x"), None), None);
 }
@@ -466,6 +521,40 @@ fn a_launch_that_names_no_single_item_has_none() {
         assert_eq!(issue_number(None, None, None, Some(prompt)), None, "{prompt}");
     }
     assert_eq!(issue_number(None, None, None, None), None);
+}
+
+#[test]
+fn explicit_sets_clear_parent_scope_before_host_and_container_launches() {
+    let facts = LaunchFacts {
+        inherited_repo: Some("parent/repo"),
+        inherited_issue: Some("7"),
+        step_id: Some("step-judge-8-1700000000"),
+        claim_owned: Some("9"),
+        ..LaunchFacts::default()
+    };
+    for prompt in [
+        "/loom:sweep --prs 1 2",
+        "/loom:sweep #1 #2",
+        "/loom:sweep all",
+    ] {
+        for native in [true, false] {
+            let mut command = Command::new("agent");
+            command.env(REPO_ENV, "parent/repo").env(ISSUE_ENV, "7");
+            plan_launch(
+                &SeatEnvConfig::default(),
+                &mut command,
+                "codex",
+                &args(&["-p", prompt]),
+                native,
+                &facts,
+                || panic!("no repository lookup for a set"),
+            )
+            .unwrap();
+            for key in [REPO_ENV, ISSUE_ENV] {
+                assert_eq!(child(&command, key), Some(None), "{prompt}: {key}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -513,7 +602,7 @@ fn every_seat_class_working_an_item_gets_the_repository_and_the_item() {
 }
 
 #[test]
-fn an_inherited_repository_is_kept_and_an_unknown_one_sets_nothing() {
+fn an_inherited_repository_is_kept_and_an_unknown_one_clears_both_names() {
     let mut command = Command::new("agent");
     apply_scope(&mut command, || Some("origin/name".into()), Some(4), Some("fixture/other"));
     assert_eq!(child(&command, REPO_ENV), Some(Some("fixture/other".into())));
@@ -522,17 +611,18 @@ fn an_inherited_repository_is_kept_and_an_unknown_one_sets_nothing() {
     for repo in [None, Some("basename-only"), Some("a/b/c"), Some("/name")] {
         let mut command = Command::new("agent");
         apply_scope(&mut command, || repo.map(str::to_owned), Some(4), None);
-        assert_eq!(child(&command, REPO_ENV), None, "{repo:?}");
-        assert_eq!(child(&command, ISSUE_ENV), None, "{repo:?}");
+        assert_eq!(child(&command, REPO_ENV), Some(None), "{repo:?}");
+        assert_eq!(child(&command, ISSUE_ENV), Some(None), "{repo:?}");
     }
     // No item: the repository lookup is not even made.
     let mut command = Command::new("agent");
     apply_scope(&mut command, || panic!("no lookup without an item"), None, None);
-    assert_eq!(command.get_envs().count(), 0);
+    assert_eq!(child(&command, REPO_ENV), Some(None));
+    assert_eq!(child(&command, ISSUE_ENV), Some(None));
 }
 
 #[test]
-fn a_launch_with_nothing_configured_to_give_changes_no_variable() {
+fn an_empty_block_with_no_item_only_removes_scope() {
     let host = Host::new();
     let mut command = Command::new("agent");
     plan_launch(
@@ -545,7 +635,9 @@ fn a_launch_with_nothing_configured_to_give_changes_no_variable() {
         || Some("owner/name".into()),
     )
     .unwrap();
-    assert_eq!(command.get_envs().count(), 0);
+    assert_eq!(child(&command, REPO_ENV), Some(None));
+    assert_eq!(child(&command, ISSUE_ENV), Some(None));
+    assert_eq!(command.get_envs().count(), 2);
 }
 
 #[test]

@@ -263,6 +263,15 @@ pub enum ImageChoice {
 }
 
 impl Config {
+    /// Persisted state describes the bind, but cannot vouch for what a
+    /// host path points at when the engine opens it again.
+    fn check_seat_secret(&self) -> Result<()> {
+        if let Some(bind) = &self.seat_secret {
+            bind.revalidate()?;
+        }
+        Ok(())
+    }
+
     /// Whether the seat follows the configured `accounts.session.image`: the
     /// unattended roll moves it onto the pin in place of its recorded one.
     pub(crate) fn follows_pin(&self) -> bool {
@@ -318,6 +327,8 @@ pub(super) fn mirror_alternate(repository: &str) -> Option<String> {
 pub(super) struct RepoId {
     /// Credential-free clone URL, without a trailing `.git`.
     pub url: String,
+    /// The final two path components, even on a forge hosted under a prefix.
+    pub owner_name: String,
     /// Lowercase `host[:port]/owner/name`.
     pub key: String,
     /// `owner-name-<8 hex of sha256(key)>`: one path component, the same
@@ -357,6 +368,7 @@ pub(super) fn identify(value: &str) -> Result<RepoId> {
     let digest = hex::encode(Sha256::digest(key.as_bytes()));
     Ok(RepoId {
         url: format!("https://{authority}/{path}/{name_segment}"),
+        owner_name: format!("{owner}/{name_segment}"),
         slug: format!(
             "{}-{}-{}",
             owner.to_ascii_lowercase(),

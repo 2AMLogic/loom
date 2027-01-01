@@ -3,7 +3,10 @@
 //! expects of it, and that a seat with none is created exactly as before.
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::env_test_support::EnvGuard;
 use crate::seat_env::{SecretBind, IN_SEAT_PATH};
+use serial_test::serial;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 const VARIABLE: &str = "EXAMPLE_SERVICE_KEY_FILE";
@@ -35,6 +38,23 @@ fn bind(source: &Path) -> SecretBind {
         source: source.to_path_buf(),
         variable: VARIABLE.into(),
     }
+}
+
+fn secret_fixture() -> (tempfile::TempDir, EnvGuard, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = EnvGuard::set(crate::seat_env::DIR_ENV, &root);
+    let file = root.join("codex.key");
+    std::fs::write(&file, "fixture-secret-content").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, guard, file)
+}
+
+// On Linux a runner other than uid 1000 can exercise the denial, but its
+// private file cannot back a successful Docker bind.
+fn fixture_owned_by_seat() -> bool {
+    !cfg!(target_os = "linux") || unsafe { libc::geteuid() } == 1000
 }
 
 /// The `docker run -d …` argv [`docker::create`] issues for `config`, against
@@ -95,11 +115,18 @@ fn secret_mount(source: &str, rw: bool) -> serde_json::Value {
 }
 
 #[test]
+#[serial]
 fn a_seat_is_created_with_its_file_bound_read_only_and_the_variable_naming_the_in_seat_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("codex.key");
-    std::fs::write(&file, "fixture-secret-content").unwrap();
-    let args = create_args(&config(Some(bind(&file)))).unwrap();
+    let (_dir, _guard, file) = secret_fixture();
+    let result = create_args(&config(Some(bind(&file))));
+    if !fixture_owned_by_seat() {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("owned by uid 1000"));
+        return;
+    }
+    let args = result.unwrap();
     let mount = format!("type=bind,src={},dst={IN_SEAT_PATH},readonly", file.display());
     let at = args.iter().position(|arg| *arg == mount).unwrap();
     assert_eq!(args[at - 1], "--mount");
@@ -117,15 +144,17 @@ fn a_seat_is_created_with_its_file_bound_read_only_and_the_variable_naming_the_i
 }
 
 #[test]
+#[serial]
 fn a_seat_with_no_secret_file_is_created_exactly_as_before() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("codex.key");
-    std::fs::write(&file, "x").unwrap();
+    let (_dir, _guard, file) = secret_fixture();
     let plain = create_args(&config(None)).unwrap();
     assert!(plain
         .iter()
         .all(|arg| !arg.contains(IN_SEAT_PATH) && !arg.contains(VARIABLE)));
     // The configured seat differs by exactly the four arguments of the bind.
+    if !fixture_owned_by_seat() {
+        return;
+    }
     let mut configured = create_args(&config(Some(bind(&file)))).unwrap();
     let at = configured
         .iter()
@@ -137,20 +166,45 @@ fn a_seat_with_no_secret_file_is_created_exactly_as_before() {
 }
 
 #[test]
+#[serial]
 fn a_source_that_is_no_longer_a_regular_file_refuses_the_creation() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, _guard, _file) = secret_fixture();
     // Missing: Docker would create the bind source as a directory.
     let error = create_args(&config(Some(bind(&dir.path().join("absent.key"))))).unwrap_err();
-    assert!(error.to_string().contains("not a regular file"), "{error}");
+    assert!(error.to_string().contains("cannot be read"), "{error}");
     // A directory, and (on unix) a link to another class's file.
     assert!(create_args(&config(Some(bind(dir.path())))).is_err());
     #[cfg(unix)]
     {
         let other = dir.path().join("claude.key");
         std::fs::write(&other, "x").unwrap();
-        let link = dir.path().join("codex.key");
+        let link = dir.path().join("link.key");
         std::os::unix::fs::symlink(&other, &link).unwrap();
         assert!(create_args(&config(Some(bind(&link)))).is_err());
+    }
+}
+
+#[test]
+#[serial]
+fn a_recorded_bind_rejects_a_mode_change_or_redirected_parent_before_docker_run() {
+    let (_dir, _guard, file) = secret_fixture();
+    let original = file.with_file_name("original");
+    let other = file.with_file_name("other");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = original.join("key");
+    std::fs::rename(&file, &source).unwrap();
+    let recorded = config(Some(bind(&source)));
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = create_args(&recorded).unwrap_err();
+    assert!(error.to_string().contains("0644"), "{error}");
+
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::rename(&original, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &original).unwrap();
+    let error = create_args(&recorded).unwrap_err();
+    if fixture_owned_by_seat() {
+        assert!(error.to_string().contains("different path"), "{error}");
     }
 }
 

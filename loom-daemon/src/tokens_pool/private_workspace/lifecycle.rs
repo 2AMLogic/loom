@@ -723,6 +723,7 @@ fn start_batch(
         {
             config.gh_gateway = None;
         }
+        config.check_seat_secret()?;
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -779,8 +780,14 @@ fn start_batch(
         } else {
             Vec::new()
         };
-    } else if image.is_none() {
-        warn_if_config_drifted(workspace, &config);
+    } else {
+        if !reports_running(state.as_ref()) {
+            config.check_seat_secret()?;
+            check_extra_mounts(workspace, &config)?;
+        }
+        if image.is_none() {
+            warn_if_config_drifted(workspace, &config);
+        }
     }
     // An existing container already serves the recorded repositories, so the
     // added registrations are persisted only after preparation and the control
@@ -823,7 +830,7 @@ fn start_batch(
             docker::create(&config, image)?;
         }
         Some(state) if state["State"]["Running"] != true => {
-            docker::command(&["start", &config.container])?;
+            docker::start(&config, &config.container)?;
         }
         Some(_) => {}
     }
@@ -1087,8 +1094,9 @@ pub fn recover(
     match &state {
         Some(state) if state["State"]["Running"] == true => {}
         Some(_) => {
+            check_extra_mounts(workspace, &config)?;
             held()?;
-            docker::command(&["start", &config.container])?;
+            docker::start(&config, &config.container)?;
         }
         None => {
             // `create` would silently make an empty volume; recovery must not.
@@ -1115,6 +1123,7 @@ pub fn recover(
             if config.session_image.is_some() {
                 docker::verify_image(image)?;
             }
+            config.check_seat_secret()?;
             check_extra_mounts(workspace, &config)?;
             held()?;
             if config
@@ -1473,16 +1482,10 @@ fn roll_under_lease(
     held()?;
     let mut target_config = config.clone();
     target_config.gh_gateway = resolve_gh_gateway(workspace);
-    // A roll is a recreation, so it takes the host's current seat secret
-    // file. One that is refused now never stops the roll: the seat keeps the
-    // bind it had, and the refusal is logged.
-    match resolve_seat_secret() {
-        Ok(bind) => target_config.seat_secret = bind,
-        Err(error) => log::warn!(
-            "private session {}: seat secret file not updated on this roll: {error:#}",
-            config.account
-        ),
-    }
+    // The original must be safe to restart on rollback. Never substitute
+    // a stale recorded bind for a refused replacement.
+    config.check_seat_secret()?;
+    target_config.seat_secret = resolve_seat_secret()?;
     if onto_pin {
         // From here the seat runs the pin: a later recovery recreates it
         // from the same image.
@@ -2110,6 +2113,14 @@ pub fn stop(workspace: &Path, name: &str, force: bool) -> Result<Status> {
 /// CLI-process entry point: session-exec installs cancellation handlers.
 /// Daemon integration must launch this command as a child, not call it in-process.
 pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
+    run_job_with(workspace, args, crate::session_exec::run_host)
+}
+
+pub(super) fn run_job_with(
+    workspace: &Path,
+    args: JobArgs,
+    run: impl FnOnce(crate::session_exec::HostArgs) -> Result<i32>,
+) -> Result<i32> {
     if args.owner.is_empty() || args.owner.chars().any(char::is_control) {
         bail!("job owner must be a nonempty, printable identity");
     }
@@ -2188,7 +2199,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         child_env.push((name.to_owned(), slug));
     }
     docker::recheck_control(&config, id, &job.control)?;
-    let exec = crate::session_exec::HostArgs {
+    let mut exec = crate::session_exec::HostArgs {
         owner_pid: None,
         container: config.container.clone(),
         workdir: target.path.clone(),
@@ -2198,6 +2209,10 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         codex_stdout_id: None,
         command: args.command,
     };
+    crate::seat_env::extend_job_env(&mut exec, || {
+        let issue = job.issue.filter(|n| *n > 0)?;
+        Some((identify(&target.repository).ok()?.owner_name, issue))
+    });
     // The job's token is renewed while it runs, and not after (#17933).
     let code = super::job_token::supervise(
         exec,
@@ -2206,7 +2221,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         &target.repository,
         &lease.dir,
         &job,
-        crate::session_exec::run_host,
+        run,
     )?;
     let after =
         docker::inspect(&config.container)?.context("session disappeared before lease release")?;

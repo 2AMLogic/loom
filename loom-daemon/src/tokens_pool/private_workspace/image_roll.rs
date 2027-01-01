@@ -279,6 +279,7 @@ pub(super) fn recover_interrupted(
 }
 
 fn restore(config: &Config, id: &str, image_id: &str) -> Result<RollChecks> {
+    config.check_seat_secret()?;
     // Never touch a name's new occupant unless it was created to replace this
     // exact original. A failed docker run can leave a named, stopped container.
     let original = docker::inspect_id(id)?.context("original container unavailable")?;
@@ -300,7 +301,7 @@ fn restore(config: &Config, id: &str, image_id: &str) -> Result<RollChecks> {
         // A stock tag (especially :latest) may no longer name the original
         // image. Restore its profile controls using the immutable image ID.
         docker::provision_controls(config, image_id)?;
-        docker::command(&["start", id])?;
+        docker::start(config, id)?;
     }
     let restored = docker::inspect(&config.container)?.context("restored container disappeared")?;
     ensure!(restored["Id"] == id, "restored container identity changed");
