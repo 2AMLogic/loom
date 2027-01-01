@@ -136,7 +136,7 @@ case "$which" in
            on { print }
            on && /^unset _MP_RC _MP_WRITE_CLAIMED$/ { ok=1; exit }
            END { if (!ok) exit 99 }' "$mp" >> "$D/wrapper.sh"
-      awk '/^_check_expected_head\(\) \{/ || /^_check_required_checks\(\) \{/ || /^_apply_champion_hold_release\(\) \{/ { print }' "$mp" > "$D/retained.sh"
+      awk '/^_check_expected_head\(\) \{/ || /^_check_required_checks\(\) \{/ || /^_check_verdict_label_contradiction\(\) \{/ || /^_apply_champion_hold_release\(\) \{/ { print }' "$mp" > "$D/retained.sh"
       # shellcheck source=/dev/null
       source "$D/retained.sh"
     fi
@@ -1337,4 +1337,33 @@ fn the_wrapper_dispatches_the_pending_release_with_its_body_on_stdin() {
     assert_eq!(code, 0, "{}", observed.everything());
     let dispatch = fs::read_to_string(dir.path().join("dispatch.trace")).unwrap();
     assert!(!dispatch.contains("release-hold-pending"), "{dispatch}");
+}
+
+/// #17954: the label guards ran on the labels the script read first, and a
+/// reservation written since moves no SHA. Only the last PR read shows it, on
+/// the daemon's gate and on the retained shell steps alike.
+#[test]
+fn a_reservation_that_arrives_mid_run_stops_the_merge() {
+    const RESERVED_PR_DOC: &str = r#"{"head":{"sha":"__FRESH__","ref":"feature/issue-42"},"labels":[{"name":"loom:pr"},{"name":"loom:sequenced"}]}"#;
+    let (first, fresh) = corpus_shas();
+    let mut sc = Scenario::base("reserved-mid-run");
+    sc.pr_doc = Some(RESERVED_PR_DOC);
+    for which in ["live", "fallback"] {
+        let dir = tmp("reserved");
+        stage(dir.path(), &sc, &first, &fresh);
+        let daemon = if which == "fallback" {
+            let old = dir.path().join("bin/old-daemon");
+            write_exec(&old, OLD_DAEMON);
+            old
+        } else {
+            real_daemon()
+        };
+        let real = real_daemon();
+        let out = run_driver(dir.path(), which, &daemon, &[("REAL", real.to_str().unwrap())]);
+        let seen = observe(dir.path(), &out);
+        assert_eq!(seen.rc, 7, "{which}: {}", seen.everything());
+        assert!(!seen.trace.contains("RETURNED"), "{which}: the run went on to merge");
+        assert!(seen.everything().contains("LOOM-SEQUENCED-HOLD pr=42"), "{which}");
+        assert_eq!(seen.writes, "", "{which}: a forge write was sent");
+    }
 }

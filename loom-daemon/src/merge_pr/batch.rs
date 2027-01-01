@@ -31,6 +31,7 @@ pub mod eligibility;
 pub mod gh_forge;
 mod git;
 pub mod ledger;
+pub mod live_criteria;
 pub mod publish;
 pub mod remote;
 pub mod verify;

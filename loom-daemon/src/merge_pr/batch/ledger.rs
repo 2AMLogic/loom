@@ -15,16 +15,22 @@ use crate::merge_pr::labels;
 use crate::merge_pr::sequence::{self, html_comment_spans, SequenceMarker};
 
 /// Marker that opens a record in the candidate PR's body.
-pub const RECORD_PREFIX: &str = "loom:merge-batch";
+pub const RECORD_PREFIX: &str = "<!-- loom:merge-batch";
 /// One member line of a record, in construction order.
-pub const MEMBER_PREFIX: &str = "loom:merge-batch-member";
+pub const MEMBER_PREFIX: &str = "<!-- loom:merge-batch-member";
 /// The note that closes an unlanded candidate.
-pub const ABORT_PREFIX: &str = "loom:merge-batch-abort";
+pub const ABORT_PREFIX: &str = "<!-- loom:merge-batch-abort";
 /// Written by reconciliation (#17955) once a merged batch is fully reconciled.
 /// Until a trusted one is on the merged candidate, the slot stays taken.
-pub const RECONCILED_PREFIX: &str = "loom:merge-batch-reconciled";
+pub const RECONCILED_PREFIX: &str = "<!-- loom:merge-batch-reconciled";
 /// The one notice that batching paused after repeated aborts.
-pub const PAUSED_PREFIX: &str = "loom:merge-batch-paused";
+pub const PAUSED_PREFIX: &str = "<!-- loom:merge-batch-paused";
+
+/// A Champion pass found one PR passing every merge criterion at a head.
+pub const OFFER_PREFIX: &str = "<!-- loom:merge-batch-offer";
+
+/// The abort cause of a candidate its Judge review rejected.
+pub const REJECTED_CAUSE: &str = "candidate-rejected";
 
 /// The label that asks for the candidate's own Judge review (§1).
 pub const REVIEW_REQUESTED: &str = "loom:review-requested";
@@ -41,7 +47,7 @@ pub fn candidate_title(record: &BatchRecord) -> String {
 #[must_use]
 pub fn candidate_body(record: &BatchRecord, default_branch: &str) -> String {
     let mut out = format!(
-        "<!-- {RECORD_PREFIX} id={} base={} head={} members={} -->\n",
+        "{RECORD_PREFIX} id={} base={} head={} members={} -->\n",
         record.id,
         record.base,
         record.candidate_head,
@@ -49,7 +55,7 @@ pub fn candidate_body(record: &BatchRecord, default_branch: &str) -> String {
     );
     for m in &record.members {
         out.push_str(&format!(
-            "<!-- {MEMBER_PREFIX} n={} head={} merge={} tree={} -->\n",
+            "{MEMBER_PREFIX} n={} head={} merge={} tree={} -->\n",
             m.number, m.head, m.merge_commit, m.tree
         ));
     }
@@ -88,10 +94,13 @@ pub fn candidate_body(record: &BatchRecord, default_branch: &str) -> String {
     out
 }
 
-/// The fields of one single-line marker, or `None` when `span` is not `prefix`
-/// followed by `key=value` fields only.
+/// The fields of one single-line marker, or `None` when `span` (the text
+/// inside an HTML comment) is not the marker `prefix` opens, followed by
+/// `key=value` fields only.
 fn fields<'a>(span: &'a str, prefix: &str) -> Option<Vec<(&'a str, &'a str)>> {
-    let rest = span.trim().strip_prefix(prefix)?;
+    let rest = span
+        .trim()
+        .strip_prefix(prefix.trim_start_matches("<!-- "))?;
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
@@ -268,7 +277,7 @@ pub fn live_membership(member_labels: &[String], trusted: &[String]) -> Option<M
 #[must_use]
 pub fn abort_comment(id: &str, cause: &str, detail: &str) -> String {
     format!(
-        "<!-- {ABORT_PREFIX} id={id} cause={cause} -->\n\
+        "{ABORT_PREFIX} id={id} cause={cause} -->\n\
          **Merge batch `{id}` aborted** ({cause}): {detail}\n\n\
          This candidate is withdrawn and is never repaired in place. Its members keep their \
          own approvals and labels; only this batch's reservations are released. A later batch \
@@ -278,10 +287,49 @@ pub fn abort_comment(id: &str, cause: &str, detail: &str) -> String {
     )
 }
 
+/// The durable form of `--passed <PR>@<head>`. A dispatched Champion step judges
+/// one PR, so several of them together are what fills a batch.
+#[must_use]
+pub fn offer_comment(head: &str) -> String {
+    format!(
+        "{OFFER_PREFIX} head={head} -->\n\
+         **Eligible for a merge batch** at `{head}`: a Champion pass found every merge criterion \
+         passing at this head. This holds nothing and authorizes no merge. The PR still merges \
+         on its own as usual, and every criterion that can be read is read again before a batch \
+         takes it (ADR-0029).\n\n\
+         ---\n\
+         *Automated by loom-daemon merge-pr batch-publish (#17954)*"
+    )
+}
+
+/// Whether a trusted comment offers this exact head.
+#[must_use]
+pub fn offered_at(trusted: &[String], head: &str) -> bool {
+    trusted
+        .iter()
+        .flat_map(|b| b.lines())
+        .flat_map(html_comment_spans)
+        .filter_map(|span| fields(span, OFFER_PREFIX))
+        .any(|f| oid(&f, "head").as_deref() == Some(head))
+}
+
 /// Whether a trusted comment already records an abort of batch `id`.
 #[must_use]
 pub fn abort_recorded(trusted: &[String], id: &str) -> bool {
     has_marker(trusted, ABORT_PREFIX, id)
+}
+
+/// Whether a trusted comment records that batch `id` ended because its
+/// candidate's review requested changes (§8): that set is not batched again
+/// until its heads change.
+#[must_use]
+pub fn rejection_recorded(trusted: &[String], id: &str) -> bool {
+    trusted
+        .iter()
+        .flat_map(|b| b.lines())
+        .flat_map(html_comment_spans)
+        .filter_map(|span| fields(span, ABORT_PREFIX))
+        .any(|f| field(&f, "id") == Some(id) && field(&f, "cause") == Some(REJECTED_CAUSE))
 }
 
 /// Whether a trusted comment says batch `id` is fully reconciled.
@@ -304,7 +352,7 @@ fn has_marker(trusted: &[String], prefix: &str, id: &str) -> bool {
 #[must_use]
 pub fn paused_comment(aborts: usize, until: &str) -> String {
     format!(
-        "<!-- {PAUSED_PREFIX} until={until} -->\n\
+        "{PAUSED_PREFIX} until={until} -->\n\
          **Merge batching is paused until {until}**: the last {aborts} batch candidates were \
          aborted in a row (`champion.mergeBatch.maxConsecutiveAborts`). Ordinary per-PR merging \
          continues, and no PR is held by the pause.\n\n\

@@ -22,6 +22,34 @@ const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
 // --- config ---------------------------------------------------------------
 
 #[test]
+fn a_candidate_or_a_reserved_pr_is_refused_before_anything_is_sent() {
+    let sha = "a".repeat(40);
+    let status = |branch: &str, label: &str| {
+        st(PrState::Open, &sha, None).map(|mut s| {
+            s.head_ref = Some(branch.into());
+            s.labels = Some(vec!["loom:pr".into(), label.into()]);
+            s
+        })
+    };
+    for status in [
+        status("loom/batch/main", "loom:important"),
+        status("feature/issue-7", "loom:sequenced"),
+    ] {
+        let api = FakeApi::with(vec![status]);
+        assert_eq!(enqueue(&api, 7, &sha).unwrap_err().code(), "RESERVED");
+        assert_eq!(api.calls(), ["status 7"]);
+    }
+    // Unread is not permission either.
+    let unread = st(PrState::Open, &sha, None).map(|mut s| {
+        s.labels = None;
+        s
+    });
+    let api = FakeApi::with(vec![unread]);
+    assert!(enqueue(&api, 7, &sha).is_err());
+    assert_eq!(api.calls(), ["status 7"]);
+}
+
+#[test]
 fn mode_defaults_to_direct() {
     let r = resolve_merge_mode_from(None, &json!({})).unwrap();
     assert_eq!(r.mode, MergeMode::Direct);
@@ -124,6 +152,8 @@ fn st(state: PrState, head: &str, queued_at: Option<&str>) -> Result<PrQueueStat
         node_id: "PR_node".into(),
         state,
         head_oid: head.into(),
+        head_ref: Some("feature/issue-7".into()),
+        labels: Some(vec!["loom:pr".into()]),
         entry: queued_at.map(|h| QueueEntry {
             state: "QUEUED".into(),
             position: Some(2),

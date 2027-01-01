@@ -511,8 +511,19 @@ With the key unset, `loom-daemon merge-pr batch-publish` reads nothing and
 prints `LOOM-MERGE-BATCH DISABLED`. With it set, each call is one step: it
 publishes a candidate from the PRs the Champion pass offers with
 `--passed <PR>@<head>`, or looks after the one in flight, and prints one
-`LOOM-MERGE-BATCH ...` line. Turning batching off aborts an attempt in flight
-and releases its members. The verb never merges: landing is #17955.
+`LOOM-MERGE-BATCH ...` line. A dispatched Champion step judges one PR, so when
+there are too few the offer is recorded on the PR, bound to its head, and later
+steps use it. The verb never merges: landing is #17955.
+
+The daemon runs the same step once per claim-reconciliation pass in every
+repository that sets the key, and in any repository whose open PRs show a
+candidate or a `loom:sequenced` PR. Expiry, rejection and disablement are
+therefore cleaned up with no Champion work to trigger them, including after the
+key is removed. An attempt that was never given a PR is finished by another
+step after 5 minutes, within the bounds in force then, or deleted after 30.
+
+The checkout's `origin` must fetch from and push to the repository the step is
+about, or the step is refused.
 
 Publication is refused, with the reason on the line, unless the default
 branch is on GitHub, its rules were read, they allow merge commits, and they

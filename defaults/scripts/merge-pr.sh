@@ -550,6 +550,8 @@ PR_LABELS=$(echo "$PR_JSON" | jq -r '.labels[]?.name // empty' 2>/dev/null || tr
 # is not a safe ref operand. The reason names the offending ref, so the refusal
 # is greppable in the run log.
 check_branch_name "$PR_BRANCH" "head branch of PR #$PR_NUMBER" || error "Merge blocked: PR #$PR_NUMBER's head branch is not a safe git ref operand (see the check_branch_name refusal above, #9106). Refusing before any git command runs on '$PR_BRANCH'. Rename the branch on the PR and re-run."
+# #17954: a merge-batch candidate never merges as an ordinary PR (ADR-0029). Both daemon guard verbs refuse it too; this holds when neither gives a result.
+[[ "$PR_BRANCH" != loom/batch/?* ]] || error "Merge blocked: PR #$PR_NUMBER is a merge-batch candidate (head branch '$PR_BRANCH'). It lands only through the batch landing gate (ADR-0029). There is no override flag."
 
 # Terminal-state gate: `loom-daemon merge-pr pr-state` (#8191 slice) — merged wins over
 # closed. No verdict (missing/older daemon) falls back to the retired PR_MERGED/PR_STATE predicate, like revalidate-head.
@@ -1675,7 +1677,8 @@ _post_merge_follow_up() {
 # claims, written and flushed BEFORE the write they name is sent. The run ends
 # in `LOOM-MERGE-PRECONDITION DONE` (exit 0, the merge goes on),
 # `... DRY-RUN` (exit 0), `... BLOCK` and the refusal, which error prints
-# (exit 1), `... HOLD` (exit 5) or `... HEAD-MISMATCH` (exit 8).
+# (exit 1), `... HOLD` (exit 5), `... SEQUENCED-HOLD` (exit 7, a reservation
+# written since the label guards ran) or `... HEAD-MISMATCH` (exit 8).
 #
 # Fallback: a daemon whose `merge-pr --help` does not list the verb takes the
 # retained steps, silently. A run that ends without a terminator is said out
@@ -1716,6 +1719,7 @@ _run_merge_precondition() {
       "LOOM-MERGE-PRECONDITION DRY-RUN") verdict="DRY-RUN" ;;
       "LOOM-MERGE-PRECONDITION BLOCK") verdict="BLOCK" ;;
       "LOOM-MERGE-PRECONDITION HOLD") verdict="HOLD" ;;
+      "LOOM-MERGE-PRECONDITION SEQUENCED-HOLD") verdict="SEQUENCED-HOLD" ;;
       "LOOM-MERGE-PRECONDITION HEAD-MISMATCH") verdict="HEAD-MISMATCH" ;;
       BYPASS-COMMENT) _MP_WRITE_CLAIMED=true ;;
       HOLD-RELEASE) _MP_WRITE_CLAIMED=true; _HOLD_RELEASE_PENDING=false ;;
@@ -1745,12 +1749,13 @@ _run_merge_precondition() {
     esac
   done <<<"$out"
   case "$rc:$verdict" in
-    0:DONE|0:DRY-RUN|5:HOLD|8:HEAD-MISMATCH) [[ "$payload_started" == "false" ]] || return 2 ;;
+    0:DONE|0:DRY-RUN|5:HOLD|7:SEQUENCED-HOLD|8:HEAD-MISMATCH) [[ "$payload_started" == "false" ]] || return 2 ;;
     1:BLOCK) [[ "$payload_started" == "true" ]] || return 2 ;;
     *) return 2 ;;
   esac
   [[ "$verdict" != "BLOCK" ]] || error "$payload"
   [[ "$verdict" != "HOLD" ]] || exit 5
+  [[ "$verdict" != "SEQUENCED-HOLD" ]] || exit 7
   [[ "$verdict" != "HEAD-MISMATCH" ]] || exit 8
   [[ "$verdict" != "DRY-RUN" ]] || exit 0
   return 0
@@ -1770,6 +1775,9 @@ _MPS_JSON="$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER" "$GH" 2>/dev/null || 
 _MPS_FRESH_SHA="$(echo "$_MPS_JSON" | jq -r '.head.sha // empty' 2>/dev/null || echo '')"
 # #11859: under --expected-head the fresh read must equal the caller's SHA, and the caller's SHA is what the forge merge call is gated on.
 [[ -n "$_MPS_FRESH_SHA" ]] && MERGE_PRECONDITION_SHA="$_MPS_FRESH_SHA"; _check_expected_head "$MERGE_PRECONDITION_SHA"; MERGE_PRECONDITION_SHA="${EXPECTED_HEAD_SHA:-$MERGE_PRECONDITION_SHA}"
+# #17954: a hold or reservation written since the label guards ran is only in this read.
+PR_LABELS="$(echo "$_MPS_JSON" | jq -r '.labels[]?.name // empty' 2>/dev/null || true)"; [[ "$_HOLD_RELEASE_PENDING" != "true" ]] || PR_LABELS="$(grep -vx 'loom:blocked' <<<"$PR_LABELS" || true)"
+[[ -z "$PR_LABELS" ]] || _check_verdict_label_contradiction
 unset _MPS_JSON _MPS_FRESH_SHA; _check_required_checks
 _apply_champion_hold_release  # #14101: release writes only once the required-context gate passed
 

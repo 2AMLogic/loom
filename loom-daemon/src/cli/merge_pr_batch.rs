@@ -16,8 +16,9 @@ use anyhow::Result;
 
 use crate::fleet_sync::FloorKnowledge;
 use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
+use crate::forge_pull_listing::RestPull;
 use crate::merge_pr::batch::config::{self, RouteFacts, Settings};
-use crate::merge_pr::batch::gh_forge::{read_rules, GhForge};
+use crate::merge_pr::batch::gh_forge::{self, GhForge};
 use crate::merge_pr::batch::publish::{self, Pass, Report};
 use crate::merge_pr::batch::Identity;
 
@@ -67,79 +68,146 @@ fn git_config(root: &Path, key: &str) -> Option<String> {
 impl BatchPublishArgs {
     pub(crate) fn run(self) -> Result<()> {
         let root = std::env::current_dir()?;
-        println!("{}", self.step(&root).line());
+        let report = match parse_passed(&self.passed) {
+            Ok(passed) => {
+                let gh = PathBuf::from(crate::gh_invocation::gh_bin());
+                step(&root, &gh, self.repo, &passed, false)
+            }
+            Err(e) => match config::resolve(&root) {
+                Ok(s) if !s.enabled && !s.configured => Report::Disabled,
+                _ => Report::Refused(e),
+            },
+        };
+        println!("{}", report.line());
         Ok(())
     }
+}
 
-    fn step(&self, root: &Path) -> Report {
-        let settings = config::resolve(root);
-        // Off and never configured: today's behaviour, with no forge read.
-        if matches!(&settings, Ok(s) if !s.enabled && !s.configured) {
-            return Report::Disabled;
-        }
-        let passed = match parse_passed(&self.passed) {
-            Ok(passed) => passed,
-            Err(e) => return Report::Refused(e),
-        };
-        let gh = PathBuf::from(crate::gh_invocation::gh_bin());
-        let gh_text = gh.to_string_lossy().to_string();
-        let Some(nwo) = self
-            .repo
-            .clone()
-            .or_else(|| crate::forge_cmd::repo_nwo_in(&gh_text, Some(root)))
-        else {
-            return Report::Waiting("the repository could not be resolved (pass --repo)".into());
-        };
-        let default_branch = match crate::merge_pr::consolidate::default_branch(&gh, root) {
-            Ok(branch) if !branch.is_empty() => branch,
-            Ok(_) => return Report::Waiting("the default branch name is empty".into()),
-            Err(e) => return Report::Waiting(format!("the default branch is unreadable: {e:#}")),
-        };
-        let mode = resolve_merge_mode(root)
-            .map(|resolved| resolved.mode)
-            .map_err(|e| e.to_string());
-        let queue_mode = matches!(mode, Ok(MergeMode::Queue));
-        let route = if settings.as_ref().is_ok_and(|s: &Settings| s.enabled) {
-            let floor = match crate::fleet_sync::offline_floor::offline_floor(root).knowledge {
-                FloorKnowledge::Set(floor) => Some(floor),
-                FloorKnowledge::NoStore | FloorKnowledge::Unknown(_) => None,
-            };
-            config::route(&RouteFacts {
-                forge: crate::forge_cmd::detect_forge(Some(root)).as_str(),
-                mode,
-                rules: read_rules(&gh, root, &nwo, &default_branch),
-                floor: floor.as_deref(),
-                own_version: env!("CARGO_PKG_VERSION"),
-                first_batch_aware: crate::install_compat::REQUIRES_DAEMON,
-            })
-        } else {
-            Err("batching is off".to_string())
-        };
-        let forge = GhForge::new(&gh, "git", root, &nwo, &default_branch, queue_mode);
-        let identity = Identity {
-            name: git_config(root, "user.name").unwrap_or_else(|| "loom-daemon".to_string()),
-            email: git_config(root, "user.email")
-                .unwrap_or_else(|| "loom-daemon@users.noreply.github.com".to_string()),
-        };
-        publish::run(
-            &forge,
-            &Pass {
-                git_bin: "git",
-                root,
-                default_branch: &default_branch,
-                identity,
-                settings,
-                route,
-                passed: &passed,
-                now: chrono::Utc::now(),
-            },
-        )
+/// Whether the open PRs show a batch somebody has to look after: a candidate,
+/// or a reservation that may be one's.
+fn slot_in_use(open: &[RestPull]) -> bool {
+    open.iter().any(|pr| {
+        pr.head_ref
+            .as_deref()
+            .is_some_and(crate::merge_pr::batch::is_candidate_branch)
+            || pr
+                .labels
+                .iter()
+                .any(|l| l == crate::merge_pr::labels::SEQUENCED)
+    })
+}
+
+/// The daemon's own caller, once per reconciliation pass and repository. No
+/// Champion step is dispatched for a candidate or a reserved member, so
+/// without this an expired, rejected or disabled batch would hold its members
+/// until unrelated work arrived. It publishes too, from what earlier Champion
+/// passes offered ([`publish::Forge::offers`]).
+///
+/// A repository that never configured batching costs nothing beyond the `open`
+/// listing the pass already has. One whose key was removed while a batch was
+/// in flight is still cleaned up, because the listing shows it.
+pub(crate) fn maintain(gh: &Path, root: &Path, open: Option<&[RestPull]>) {
+    let in_use = open.is_some_and(slot_in_use);
+    let configured = config::resolve(root).map_or(true, |s| s.configured);
+    if !in_use && !configured {
+        return;
     }
+    let report = step(root, gh, None, &[], in_use);
+    match report {
+        Report::Disabled => {}
+        report => log::info!("merge batch: {}: {}", root.display(), report.line()),
+    }
+}
+
+/// One lifecycle step for the checkout at `root`. `in_use`: the slot is known
+/// to be taken, so it is read even where nothing configures batching.
+fn step(
+    root: &Path,
+    gh: &Path,
+    repo: Option<String>,
+    passed: &[(u32, String)],
+    in_use: bool,
+) -> Report {
+    let settings = config::resolve(root).map(|s| Settings {
+        configured: s.configured || in_use,
+        ..s
+    });
+    // Off and never configured: today's behaviour, with no forge read.
+    if matches!(&settings, Ok(s) if !s.enabled && !s.configured) {
+        return Report::Disabled;
+    }
+    let gh_text = gh.to_string_lossy().to_string();
+    let Some(nwo) = repo.or_else(|| crate::forge_cmd::repo_nwo_in(&gh_text, Some(root))) else {
+        return Report::Waiting("the repository could not be resolved (pass --repo)".into());
+    };
+    let mode = resolve_merge_mode(root)
+        .map(|resolved| resolved.mode)
+        .map_err(|e| e.to_string());
+    let queue_mode = matches!(mode, Ok(MergeMode::Queue));
+    let default_branch = match gh_forge::default_branch(gh, root, &nwo) {
+        Ok(branch) => branch,
+        Err(e) => return Report::Waiting(format!("the default branch is unreadable: {e}")),
+    };
+    let forge = GhForge::new(gh, "git", root, &nwo, &default_branch, queue_mode);
+    // Before the remote is read: another repository's ref is not this slot.
+    if let Err(e) = forge.verify_target() {
+        return Report::Refused(e);
+    }
+    let route = if settings.as_ref().is_ok_and(|s: &Settings| s.enabled) {
+        let floor = match crate::fleet_sync::offline_floor::offline_floor(root).knowledge {
+            FloorKnowledge::Set(floor) => Some(floor),
+            FloorKnowledge::NoStore | FloorKnowledge::Unknown(_) => None,
+        };
+        config::route(&RouteFacts {
+            forge: crate::forge_cmd::detect_forge(Some(root)).as_str(),
+            mode,
+            rules: gh_forge::read_rules(gh, root, &nwo, &default_branch),
+            floor: floor.as_deref(),
+            own_version: env!("CARGO_PKG_VERSION"),
+            first_batch_aware: crate::install_compat::REQUIRES_DAEMON,
+        })
+    } else {
+        Err("batching is off".to_string())
+    };
+    let identity = Identity {
+        name: git_config(root, "user.name").unwrap_or_else(|| "loom-daemon".to_string()),
+        email: git_config(root, "user.email")
+            .unwrap_or_else(|| "loom-daemon@users.noreply.github.com".to_string()),
+    };
+    publish::run(
+        &forge,
+        &Pass {
+            git_bin: "git",
+            root,
+            default_branch: &default_branch,
+            identity,
+            settings,
+            route,
+            passed,
+            now: chrono::Utc::now(),
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_passed;
+    use super::{parse_passed, slot_in_use};
+
+    #[test]
+    fn an_open_candidate_or_a_reservation_keeps_the_slot_looked_after() {
+        let listing = |head: &str, label: &str| {
+            let row = serde_json::json!([{
+                "number": 7, "state": "open", "draft": false,
+                "head": {"ref": head, "sha": "a".repeat(40)}, "base": {"ref": "main"},
+                "labels": [{"name": label}],
+            }]);
+            crate::forge_pull_listing::parse_rest_pulls(&row.to_string()).unwrap()
+        };
+        assert!(slot_in_use(&listing("loom/batch/main", "loom:review-requested")));
+        assert!(slot_in_use(&listing("feature/issue-7", "loom:sequenced")));
+        assert!(!slot_in_use(&listing("feature/issue-7", "loom:pr")));
+        assert!(!slot_in_use(&[]));
+    }
 
     #[test]
     fn passed_entries_need_a_number_and_a_full_head() {

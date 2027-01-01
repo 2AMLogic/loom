@@ -237,6 +237,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/ci_gate_recovery_tests.rs", "test fixture"),
         ("claim_reconciliation/auto_merge_disarm.rs", "test fixture"),
         ("claim_reconciliation/trusted_comments_tests.rs", "test"),
+        // #17954: in-memory forge; the production reader (`gh_forge.rs`) marks
+        // each comment trusted or not through `TrustPolicy::trusts_json`.
+        ("merge_pr/batch/publish_tests.rs", "test fixture"),
         // #16144: in-memory fixtures for the release-hold staleness guard; no forge read.
         ("merge_pr/hold_release/tests.rs", "test fixture"),
         // FakeHost supplies in-memory hold and approval markers. The live

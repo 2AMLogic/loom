@@ -461,25 +461,6 @@ pub fn batch_conflict_comment_body(number: u32, head_sha: &str, base_sha: &str) 
     )
 }
 
-/// Put an approved PR on this pass's repair route from merge-batch
-/// preparation's own conflict evidence: the same comment-then-relabel
-/// transition as a flag raised from `mergeable=CONFLICTING`. The caller has
-/// already re-read that the PR still stands approved at `head_sha`.
-///
-/// # Errors
-///
-/// The comment or the relabel was not written.
-pub(crate) fn flag_batch_conflict(
-    gh_bin: &Path,
-    root: &Path,
-    number: u32,
-    head_sha: &str,
-    base_sha: &str,
-) -> Result<()> {
-    let body = batch_conflict_comment_body(number, head_sha, base_sha);
-    flag_with(gh_bin, root, number, &body, &[APPROVED])
-}
-
 fn flag_with(gh_bin: &Path, root: &Path, number: u32, body: &str, removed: &[&str]) -> Result<()> {
     let n = number.to_string();
     // Each write is its own retry (#9247): one refresh, one re-run, each.

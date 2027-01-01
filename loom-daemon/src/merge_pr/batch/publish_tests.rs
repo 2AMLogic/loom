@@ -44,6 +44,10 @@ struct Pr {
     file: String,
     queued: bool,
     unreadable: bool,
+    /// What the live criteria evaluators answer, all of them alike.
+    live: Option<bool>,
+    /// Another Champion step holds the PR's merge claim.
+    claimed: bool,
 }
 
 impl Pr {
@@ -174,13 +178,13 @@ impl Forge for Worker {
         self.remote().head(BRANCH)
     }
 
-    fn create_candidate_ref(&self, sha: &str) -> Result<bool, String> {
+    fn create_candidate_ref(&self, sha: &str) -> Result<Claim, String> {
         self.enter("create_ref")?;
         if let Some(gate) = &self.gate {
             gate.wait();
         }
         let created = self.remote().create(BRANCH, sha);
-        if created == Ok(true) {
+        if created == Ok(Claim::Created) {
             self.world
                 .lock()
                 .unwrap()
@@ -260,6 +264,8 @@ impl Forge for Worker {
                 file: String::new(),
                 queued: false,
                 unreadable: false,
+                live: Some(true),
+                claimed: false,
             },
         );
         world.writes.push(format!("open #{number} {title}"));
@@ -291,6 +297,7 @@ impl Forge for Worker {
             files: None,
             checks: None,
             criteria: None,
+            merge_claimed: None,
         };
         if self.enter(&format!("facts:{pr}")).is_err() {
             return unread;
@@ -304,6 +311,7 @@ impl Forge for Worker {
         };
         PrFacts {
             number: pr,
+            merge_claimed: Some(state.claimed),
             pull: Some(PullFacts {
                 open: state.open,
                 draft: false,
@@ -335,7 +343,7 @@ impl Forge for Worker {
                 }],
             }),
             checks: Some(CheckFacts {
-                head,
+                head: head.clone(),
                 required: vec!["ci".to_string()],
                 runs: Vec::new(),
                 statuses: vec![Status {
@@ -344,8 +352,17 @@ impl Forge for Worker {
                     created_at: None,
                 }],
             }),
-            // The Champion criteria are not the forge's to answer.
-            criteria: None,
+            // The two judgements are never the forge's to answer.
+            criteria: Some(Criteria {
+                head,
+                mergeable: state.live,
+                recency: state.live,
+                protected_files: state.live,
+                ratification: state.live,
+                release_hold: state.live,
+                merge_risk: None,
+                critical_files: None,
+            }),
         }
     }
 
@@ -413,6 +430,19 @@ impl Forge for Worker {
         );
         self.comment(pr, &body)?;
         self.edit_labels(pr, &["loom:changes-requested", "loom:merge-conflict"], &[APPROVED])
+    }
+
+    fn offers(&self) -> Result<Vec<(u32, String)>, String> {
+        self.enter("offers")?;
+        let world = self.world.lock().unwrap();
+        Ok(world
+            .prs
+            .iter()
+            .filter(|(_, pr)| pr.open && pr.has(APPROVED) && !pr.has(SEQUENCED))
+            .filter_map(|(n, pr)| Some((*n, self.head_of(pr)?, pr)))
+            .filter(|(_, head, pr)| ledger::offered_at(&pr.trusted(), head))
+            .map(|(n, head, _)| (n, head))
+            .collect())
     }
 }
 
@@ -558,6 +588,8 @@ impl Fixture {
                     file: file.to_string(),
                     queued: false,
                     unreadable: false,
+                    live: Some(true),
+                    claimed: false,
                 },
             );
         });
@@ -964,7 +996,17 @@ fn an_attempt_interrupted_after_the_push_is_finished_by_another_worker() {
     assert!(fx.candidate_prs().is_empty());
 
     // One whose own pass judged the same heads finishes the very same attempt.
-    let second = Step::new(&passed).by("Worker C").run(&fx.worker("c"));
+    let worker = fx.worker("c");
+    let recovery = || {
+        Step::new(&passed)
+            .by("Worker C")
+            .after(Duration::minutes(RECOVER_AFTER_MINUTES + 1))
+    };
+    // Not while its publisher may still be about to open the PR.
+    let early = Step::new(&passed).by("Worker C").run(&worker);
+    assert!(matches!(early, Report::Waiting(_)), "{early:?}");
+    assert!(fx.candidate_prs().is_empty());
+    let second = recovery().run(&worker);
     let Report::Published {
         candidate,
         recovered: true,
@@ -993,12 +1035,12 @@ fn a_lost_answer_after_opening_the_pr_adopts_that_pr() {
 fn a_partial_reservation_is_completed_by_the_next_step() {
     let fx = Fixture::new();
     let passed = fx.three();
-    // The publisher reserves #1 and is cut off before #2's label.
-    fx.fail("labels:2", 1);
+    // The publisher reserves #1 and is cut off before #2's marker.
+    fx.fail("comment:2", 1);
     let first = Step::new(&passed).run(&fx.worker("a"));
     assert!(matches!(&first, Report::Waiting(why) if why.contains("#2")), "{first:?}");
     assert!(fx.membership(1).is_some() && fx.membership(2).is_none());
-    assert!(fx.membership(3).is_none());
+    assert!(!fx.has(2, SEQUENCED) && fx.membership(3).is_none());
 
     // Another host, with no pass of its own, reads the record and continues.
     let candidate = fx.candidate_prs()[0].0;
@@ -1015,50 +1057,83 @@ fn a_partial_reservation_is_completed_by_the_next_step() {
 }
 
 #[test]
-fn a_half_written_reservation_is_taken_back_or_finished_never_left_ambiguous() {
-    // The marker is refused after the label went on: the label comes off
-    // again, and the next step reserves from a clean member.
-    let fx = Fixture::new();
-    let passed = fx.three();
-    fx.fail("comment:1", 1);
-    let first = Step::new(&passed).run(&fx.worker("a"));
-    assert!(matches!(&first, Report::Waiting(why) if why.contains("#1")), "{first:?}");
-    assert!(!fx.has(1, SEQUENCED) && fx.membership(1).is_none());
-    let second = Step::new(&[]).run(&fx.worker("b"));
-    assert!(matches!(second, Report::InFlight { reserved: 3, .. }), "{second:?}");
-    assert!(passed.iter().all(|(n, _)| fx.membership(*n).is_some()));
+fn a_lost_reservation_answer_is_settled_in_the_same_step() {
+    for point in ["comment:1", "labels:2"] {
+        let fx = Fixture::new();
+        let passed = fx.three();
+        fx.lose(point, 1);
+        let report = Step::new(&passed).run(&fx.worker("a"));
+        assert!(matches!(report, Report::Published { .. }), "{point}: {report:?}");
+        assert!(passed.iter().all(|(n, _)| fx.membership(*n).is_some()), "{point}");
+    }
+}
 
-    // Only the marker's answer is lost: the reservation is read back and
-    // stands, and publication carries on in the same step.
+#[test]
+fn a_marker_whose_label_never_landed_holds_nothing_and_is_withdrawn() {
     let fx = Fixture::new();
     let passed = fx.three();
-    fx.lose("comment:1", 1);
-    let report = Step::new(&passed).run(&fx.worker("a"));
-    assert!(matches!(report, Report::Published { .. }), "{report:?}");
-    assert!(passed.iter().all(|(n, _)| fx.membership(*n).is_some()));
-
-    // The label's answer is lost: it is taken back rather than left bare.
-    let fx = Fixture::new();
-    let passed = fx.three();
-    fx.lose("labels:2", 1);
+    fx.fail("labels:1", 0);
     assert!(matches!(Step::new(&passed).run(&fx.worker("a")), Report::Waiting(_)));
-    assert!(!fx.has(2, SEQUENCED) && fx.membership(2).is_none());
-    let next = Step::new(&[]).run(&fx.worker("b"));
-    assert!(matches!(next, Report::InFlight { reserved: 2, .. }), "{next:?}");
+    assert!(!fx.has(1, SEQUENCED) && fx.membership(1).is_none());
+    fx.heal();
+    aborted(&Step::new(&[]).run(&fx.worker("b")), "reservation-lost");
+    nothing_in_flight(&fx, &[1, 2, 3]);
+}
+
+/// Another owner's hold lands between the read and the reservation, and the
+/// reservation then fails. The hold is not this batch's to take off.
+#[test]
+fn a_failed_reservation_leaves_another_plans_hold_in_place() {
+    let other = |head: &str| {
+        crate::merge_pr::sequence::marker_text(&sequence::SequenceMarker {
+            after: 42,
+            pred_head: "b".repeat(40),
+            follower_head: head.to_string(),
+            plan: "after-42".to_string(),
+            source: None,
+        })
+    };
+    for fails in [true, false] {
+        let fx = Fixture::new();
+        let passed = fx.three();
+        let marker = other(&passed[0].1);
+        fx.hook("comment:1", 1, move |w| {
+            let pr = w.prs.get_mut(&1).unwrap();
+            pr.labels.push(SEQUENCED.to_string());
+            pr.comments.push((marker, true));
+        });
+        if fails {
+            fx.fail("comment:1", 1);
+            let report = Step::new(&passed).run(&fx.worker("a"));
+            assert!(matches!(&report, Report::Waiting(why) if why.contains("#1")), "{report:?}");
+            let live = sequence::parse_live(&fx.trusted(1)).expect("the other plan");
+            assert_eq!(live.plan, "after-42");
+        } else {
+            // A human's bare label instead: no marker says whose it is.
+            fx.world(|w| w.hooks.clear());
+            fx.hook("comment:1", 1, |w| {
+                w.prs
+                    .get_mut(&1)
+                    .unwrap()
+                    .labels
+                    .push(SEQUENCED.to_string());
+            });
+            fx.fail("comment:1", 1);
+            assert!(matches!(Step::new(&passed).run(&fx.worker("a")), Report::Waiting(_)));
+        }
+        assert!(fx.has(1, SEQUENCED), "another owner's hold was removed");
+    }
 }
 
 #[test]
 fn a_label_nobody_can_account_for_ends_the_attempt_and_is_left_in_place() {
-    // The step dies between the label and its marker, and the label cannot be
-    // taken back either. Nothing proves the label is this batch's, so it is
-    // treated as the hold it looks like: the attempt ends, says so, and
-    // releases only what it can prove.
+    // Publication stops before #1's marker, and then somebody holds #1 with a
+    // bare label. The batch writes its marker first, so this is not its own.
     let fx = Fixture::new();
     let passed = fx.three();
     fx.fail("comment:1", 1);
-    fx.fail("labels:1", 2);
     assert!(matches!(Step::new(&passed).run(&fx.worker("a")), Report::Waiting(_)));
-    assert!(fx.has(1, SEQUENCED) && fx.membership(1).is_none());
+    fx.add_label(1, SEQUENCED);
     let candidate = fx.candidate_prs()[0].0;
 
     aborted(&Step::new(&[]).run(&fx.worker("b")), "member-changed");
@@ -1067,6 +1142,199 @@ fn a_label_nobody_can_account_for_ends_the_attempt_and_is_left_in_place() {
     nothing_in_flight(&fx, &[2, 3]);
     let said = fx.trusted(candidate).join("\n");
     assert!(said.contains("#1 carries `loom:sequenced` with no marker"), "{said}");
+}
+
+// --- Findings of the #18130 review ----------------------------------------
+
+#[test]
+fn a_member_another_merge_step_has_claimed_is_never_reserved() {
+    // Claimed before selection: left out.
+    let fx = Fixture::new();
+    let mut passed = fx.three();
+    passed.push((4, fx.pr(4, "f4.txt", "four\n")));
+    fx.world(|w| w.prs.get_mut(&2).unwrap().claimed = true);
+    let Report::Published { members, .. } = Step::new(&passed).run(&fx.worker("a")) else {
+        panic!("not published");
+    };
+    assert_eq!(members, vec![1, 3, 4]);
+
+    // Claimed while the reservation is being written: the attempt ends.
+    let fx = Fixture::new();
+    let passed = fx.three();
+    fx.hook("labels:2", 1, |w| w.prs.get_mut(&2).unwrap().claimed = true);
+    aborted(&Step::new(&passed).run(&fx.worker("a")), "member-changed");
+    nothing_in_flight(&fx, &[1, 2, 3]);
+
+    // Claimed later, when the merge gate already refuses it: the batch stands.
+    let fx = Fixture::new();
+    let worker = fx.worker("a");
+    published(&fx, &worker);
+    fx.world(|w| w.prs.get_mut(&2).unwrap().claimed = true);
+    let report = Step::new(&[]).run(&worker);
+    assert!(matches!(report, Report::InFlight { .. }), "{report:?}");
+}
+
+#[test]
+fn an_unanswered_criterion_reserves_nothing_and_a_vouching_pass_does_not_fill_it() {
+    let fx = Fixture::new();
+    let passed = fx.three();
+    fx.world(|w| w.prs.get_mut(&2).unwrap().live = None);
+    let report = Step::new(&passed).run(&fx.worker("a"));
+    assert!(
+        matches!(&report, Report::NoBatch { accepted, .. } if accepted == &[1, 3]),
+        "{report:?}"
+    );
+    assert_eq!(fx.candidate_ref(), None);
+
+    // On resume: published as far as the PR, then an answer goes missing.
+    let fx = Fixture::new();
+    let passed = fx.three();
+    fx.fail("comment:1", 1);
+    assert!(matches!(Step::new(&passed).run(&fx.worker("a")), Report::Waiting(_)));
+    fx.world(|w| w.prs.get_mut(&2).unwrap().live = None);
+    let resumed = Step::new(&[]).run(&fx.worker("b"));
+    assert!(matches!(resumed, Report::Waiting(_)), "{resumed:?}");
+    assert!((1..=3).all(|n| !fx.has(n, SEQUENCED)));
+}
+
+#[test]
+fn an_identical_second_push_does_not_own_the_slot() {
+    let fx = Fixture::new();
+    let (a, b) = (fx.worker("a"), fx.worker("b"));
+    let sha = fx.main();
+    assert_eq!(a.remote().create(BRANCH, &sha), Ok(Claim::Created));
+    assert_eq!(b.remote().create(BRANCH, &sha), Ok(Claim::Held));
+}
+
+#[test]
+fn a_candidate_published_between_the_two_reads_is_not_aborted() {
+    let fx = Fixture::new();
+    let (_, candidate) = published(&fx, &fx.worker("a"));
+    // B read no branch, and A's push and PR landed before B listed the
+    // candidates: put the branch back only once B has read it as absent.
+    let head = fx.candidate_ref().unwrap();
+    git(&fx.origin, &["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
+    fx.world(|w| {
+        w.prs.get_mut(&candidate).unwrap().frozen_head = Some(head.clone());
+        w.calls.clear();
+    });
+    let origin = fx.origin.clone();
+    let restored = head.clone();
+    fx.hook("candidates", 1, move |_| {
+        git(&origin, &["update-ref", &format!("refs/heads/{BRANCH}"), &restored]);
+    });
+    let report = Step::new(&[]).run(&fx.worker("b"));
+    assert!(matches!(report, Report::Waiting(_)), "{report:?}");
+    assert_eq!(fx.candidate_prs(), vec![(candidate, true, false)]);
+    assert_eq!(fx.candidate_ref(), Some(head));
+}
+
+#[test]
+fn recovery_applies_the_bounds_in_force_now() {
+    let fx = Fixture::new();
+    let passed = fx.three();
+    fx.fail("open_candidate", 1);
+    assert!(matches!(Step::new(&passed).run(&fx.worker("a")), Report::Waiting(_)));
+    let mut lowered = on(3);
+    lowered.bounds.max_diff_lines = 1;
+    let report = Step::new(&passed)
+        .settings(Ok(lowered))
+        .after(Duration::minutes(RECOVER_AFTER_MINUTES + 1))
+        .run(&fx.worker("b"));
+    assert!(matches!(report, Report::Waiting(_)), "{report:?}");
+    assert!(fx.candidate_prs().is_empty());
+}
+
+#[test]
+fn a_rejected_set_is_not_batched_again_until_its_heads_change() {
+    let fx = Fixture::new();
+    let worker = fx.worker("a");
+    let (mut passed, candidate) = published(&fx, &worker);
+    fx.add_label(candidate, "loom:changes-requested");
+    aborted(&Step::new(&[]).run(&worker), "candidate-rejected");
+    // The label can be tidied away; the abort note is the durable record.
+    fx.world(|w| w.prs.get_mut(&candidate).unwrap().labels.clear());
+    let again = Step::new(&passed).run(&worker);
+    assert!(matches!(again, Report::NoBatch { .. }), "{again:?}");
+    assert!(passed
+        .iter()
+        .all(|(n, _)| fx.has(*n, APPROVED) && !fx.has(*n, SEQUENCED)));
+
+    // New heads, newly approved, are a new question.
+    for (n, head) in &mut passed {
+        *head = fx.push(&format!("pr-{n}"), &format!("f{n}.txt"), "reworked\n");
+        let verdict = approval(head);
+        fx.world(|w| w.prs.get_mut(n).unwrap().comments.push((verdict, true)));
+    }
+    let fresh = Step::new(&passed).run(&worker);
+    assert!(matches!(fresh, Report::Published { .. }), "{fresh:?}");
+}
+
+#[test]
+fn single_pr_passes_and_the_daemons_own_step_fill_a_batch_together() {
+    let fx = Fixture::new();
+    let passed = fx.three();
+    // Three dispatched Champion steps, one PR each, on different hosts.
+    for (i, pin) in passed.iter().enumerate().take(2) {
+        let report = Step::new(std::slice::from_ref(pin)).run(&fx.worker(&format!("h{i}")));
+        assert!(matches!(report, Report::NoBatch { .. }), "{report:?}");
+    }
+    let last = Step::new(&passed[2..]).run(&fx.worker("h2"));
+    assert!(matches!(last, Report::Published { .. }), "{last:?}");
+
+    // An offer is for one head: a pushed PR needs a new judgement.
+    let fx = Fixture::new();
+    let passed = fx.three();
+    for pin in &passed {
+        let note = ledger::offer_comment(&pin.1);
+        fx.world(|w| w.prs.get_mut(&pin.0).unwrap().comments.push((note, true)));
+    }
+    let head = fx.push("pr-3", "f3.txt", "pushed\n");
+    fx.world(|w| {
+        w.prs
+            .get_mut(&3)
+            .unwrap()
+            .comments
+            .push((approval(&head), true))
+    });
+    let daemon = Step::new(&[]).run(&fx.worker("d"));
+    assert!(matches!(daemon, Report::NoBatch { .. }), "{daemon:?}");
+}
+
+#[test]
+fn a_remote_that_is_another_repository_is_refused() {
+    use crate::merge_pr::batch::remote::check_target;
+    let fx = Fixture::new();
+    let worker = fx.worker("a");
+    git(
+        &worker.root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/a.git",
+        ],
+    );
+    let same = worker.remote().urls().unwrap();
+    assert_eq!(check_target(&same, "Acme/A"), Ok(()));
+    assert!(check_target(&same, "acme/b")
+        .unwrap_err()
+        .contains("acme/a"));
+    // Fetch from one repository, push to another.
+    git(
+        &worker.root,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@github.com:acme/b.git",
+        ],
+    );
+    let split = worker.remote().urls().unwrap();
+    assert!(check_target(&split, "acme/a").is_err());
+    assert!(check_target(&split, "acme/b").is_err());
+    assert!(check_target(&[], "acme/a").is_err());
 }
 
 #[test]
@@ -1178,7 +1446,7 @@ fn a_merged_candidate_keeps_the_slot_until_it_is_reconciled() {
     let waiting = Report::AwaitingReconciliation { candidate };
     assert_eq!(Step::new(&more).run(&worker), waiting);
     // Only a trusted note for this batch frees the slot.
-    let note = format!("<!-- {} id={} -->", ledger::RECONCILED_PREFIX, record.id);
+    let note = format!("{} id={} -->", ledger::RECONCILED_PREFIX, record.id);
     fx.world(|w| {
         w.prs
             .get_mut(&candidate)
@@ -1187,7 +1455,7 @@ fn a_merged_candidate_keeps_the_slot_until_it_is_reconciled() {
             .push((note.clone(), false))
     });
     assert_eq!(Step::new(&more).run(&worker), waiting);
-    let other = format!("<!-- {} id=batch-00000000 -->", ledger::RECONCILED_PREFIX);
+    let other = format!("{} id=batch-00000000 -->", ledger::RECONCILED_PREFIX);
     fx.world(|w| {
         w.prs
             .get_mut(&candidate)

@@ -65,6 +65,10 @@ pub struct PrQueueStatus {
     pub node_id: String,
     pub state: PrState,
     pub head_oid: String,
+    /// The head branch's name; `None` when the forge gave none.
+    pub head_ref: Option<String>,
+    /// The PR's labels; `None` when the forge gave none to read.
+    pub labels: Option<Vec<String>>,
     pub entry: Option<QueueEntry>,
 }
 
@@ -145,6 +149,12 @@ pub enum QueueError {
         approved: String,
         queued: String,
     },
+    /// A merge-batch candidate, or a PR carrying `loom:sequenced` (#17954):
+    /// neither is enqueued as an ordinary PR, and nothing was sent.
+    Reserved {
+        pr: u32,
+        why: &'static str,
+    },
     /// The credential may not perform this operation.
     Denied {
         detail: String,
@@ -176,6 +186,7 @@ impl QueueError {
             QueueError::PrNotOpen { .. } => "PR_NOT_OPEN",
             QueueError::HeadMismatch { .. } => "HEAD_MISMATCH",
             QueueError::QueuedAtOtherHead { .. } => "QUEUED_AT_OTHER_HEAD",
+            QueueError::Reserved { .. } => "RESERVED",
             QueueError::Denied { .. } => "DENIED",
             QueueError::RateLimited { .. } => "RATE_LIMITED",
             QueueError::QueueUnavailable { .. } => "QUEUE_UNAVAILABLE",
@@ -207,6 +218,9 @@ impl fmt::Display for QueueError {
                 "approved head {value:?} is not a full 40-character commit SHA; pass the exact \
                  head the Judge approved."
             ),
+            QueueError::Reserved { pr, why } => {
+                write!(f, "PR #{pr} {why}. Nothing was sent.")
+            }
             QueueError::NotFound { pr } => write!(f, "PR #{pr} was not found in this repository."),
             QueueError::PrNotOpen { pr, state } => {
                 write!(f, "PR #{pr} is {}; only an open PR can be queued.", state.as_str())
@@ -288,6 +302,34 @@ pub fn status(api: &dyn QueueApi, pr: u32) -> Result<PrQueueStatus, QueueError> 
     api.status(pr)
 }
 
+/// The same two refusals the handoff's authorization makes
+/// ([`super::authz`]), for every path that can send an enqueue request. An
+/// unread branch or label set is not permission.
+fn refuse_reserved(pr: u32, st: &PrQueueStatus) -> Result<(), QueueError> {
+    let (Some(head_ref), Some(labels)) = (&st.head_ref, &st.labels) else {
+        return Err(QueueError::Forge {
+            detail: format!("PR #{pr}'s head branch or labels could not be read"),
+        });
+    };
+    if crate::merge_pr::batch::is_candidate_branch(head_ref) {
+        return Err(QueueError::Reserved {
+            pr,
+            why: "is a merge-batch candidate, which only the batch landing gate may enqueue",
+        });
+    }
+    if labels
+        .iter()
+        .any(|l| l.trim() == crate::merge_pr::labels::SEQUENCED)
+    {
+        return Err(QueueError::Reserved {
+            pr,
+            why: "carries `loom:sequenced`: it is reserved by a merge batch or ordered behind \
+                  another PR",
+        });
+    }
+    Ok(())
+}
+
 /// Enqueue `pr` pinned to `approved_sha`. See the module docs for the
 /// contract.
 ///
@@ -333,6 +375,7 @@ pub fn enqueue(
             actual: Some(st.head_oid),
         });
     }
+    refuse_reserved(pr, &st)?;
     match api.enqueue(pr, &st.node_id, &approved)? {
         EnqueueAck::Enqueued { position } => Ok(EnqueueOutcome::Enqueued { position }),
         EnqueueAck::AlreadyQueued => {

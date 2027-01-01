@@ -767,6 +767,24 @@ pub(super) fn owns_judge_lease(comments: &[serde_json::Value]) -> bool {
     )
 }
 
+/// Does a Champion session other than this one hold a live merge claim in an
+/// already trusted thread? Merge batches ask before and after they reserve a
+/// member (#17954). A process with no session of its own owns no claim, so any
+/// live one is another's.
+pub(crate) fn champion_claimed_elsewhere(comments: &[serde_json::Value]) -> bool {
+    let sweep = resolve_sweep(None, session_watch_pid(None, None), |k| std::env::var(k).ok());
+    let me = (sweep != UNKNOWN_SWEEP)
+        .then(|| Identity::new(Role::Champion, published_host(), sweep, None).ok())
+        .flatten();
+    let rows: Vec<_> = comments
+        .iter()
+        .filter_map(RoleLeaseRow::from_comment)
+        .collect();
+    live_leases(&rows, Role::Champion, Utc::now(), lease_ttl())
+        .iter()
+        .any(|lease| me.as_ref() != Some(&lease.holder))
+}
+
 /// The dispatcher requires positive lease evidence before it reserves or
 /// cancels a grant. The interactive fence's no-evidence fallback is unsafe here.
 pub(crate) fn doctor_dispatch_owns(gh: &Gh, policy: &TrustPolicy, pr: u32, sweep: &str) -> bool {

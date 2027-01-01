@@ -113,6 +113,8 @@ impl QueueApi for FakeForge {
                 PrState::Open
             },
             head_oid: self.head.borrow().clone(),
+            head_ref: Some("feature/issue-7".into()),
+            labels: Some(vec!["loom:pr".into()]),
             entry: self.queued.borrow().clone().map(|h| QueueEntry {
                 state: "AWAITING_CHECKS".into(),
                 position: Some(1),

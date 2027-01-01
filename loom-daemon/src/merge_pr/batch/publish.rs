@@ -40,10 +40,11 @@ use super::config::{Route, Settings};
 use super::eligibility::{self, Criteria, PrFacts};
 use super::git::Isolated;
 use super::ledger;
+use super::remote::Claim;
 use super::verify::{self, Live, Refusal};
 use super::{
-    batch_id, prepare, BatchRecord, Identity, Member, Outcome, Request, SkipReason, Skipped,
-    MAX_MEMBERS_CEILING,
+    batch_id, prepare, BatchRecord, Bounds, Identity, Member, Outcome, Request, SkipReason,
+    Skipped, MAX_MEMBERS_CEILING,
 };
 use crate::claim_reconciliation::VERDICT_HOLD_LABELS;
 use crate::merge_pr::labels;
@@ -51,6 +52,11 @@ use crate::merge_pr::sequence;
 
 /// A candidate ref that still has no PR after this long is deleted (§8).
 pub const ORPHAN_MINUTES: i64 = 30;
+
+/// A candidate ref with no PR is left to whoever pushed it for this long
+/// before another step may finish the attempt: a live publisher opens its PR
+/// seconds after the push.
+pub const RECOVER_AFTER_MINUTES: i64 = 5;
 
 /// The first line of every construction merge commit, before the PR number.
 const MERGE_SUBJECT_PREFIX: &str = "Merge PR #";
@@ -117,13 +123,13 @@ pub trait Forge {
     ///
     /// The remote could not be read.
     fn candidate_ref(&self) -> Result<Option<String>, String>;
-    /// Create the candidate branch at `sha` only if it does not exist.
-    /// `Ok(false)`: another attempt holds it.
+    /// Create the candidate branch at `sha` only if it does not exist. Only
+    /// [`Claim::Created`] makes this step the owner of the slot.
     ///
     /// # Errors
     ///
     /// The branch was not created and is not held by anyone.
-    fn create_candidate_ref(&self, sha: &str) -> Result<bool, String>;
+    fn create_candidate_ref(&self, sha: &str) -> Result<Claim, String>;
     /// Delete the candidate branch only while it is at `observed`.
     /// `Ok(false)`: it moved, and was left alone.
     ///
@@ -180,6 +186,13 @@ pub trait Forge {
     ///
     /// The transition was not written.
     fn route_base_conflict(&self, pr: u32, head: &str, base: &str) -> Result<(), String>;
+    /// Open, approved, unreserved PRs that a trusted comment offers at their
+    /// current head ([`ledger::offered_at`]), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The open PRs or one of their threads could not be read.
+    fn offers(&self) -> Result<Vec<(u32, String)>, String>;
 }
 
 /// One Champion merge pass, as the lifecycle sees it.
@@ -332,7 +345,7 @@ impl Cause {
             Cause::Disabled => "disabled",
             Cause::Age => "age",
             Cause::CandidateMoved(_) => "candidate-moved",
-            Cause::CandidateRejected => "candidate-rejected",
+            Cause::CandidateRejected => ledger::REJECTED_CAUSE,
             Cause::Closed => "closed",
             Cause::BaseMoved(_) => "base-moved",
             Cause::Member(_) => "member-changed",
@@ -368,8 +381,11 @@ enum Slot {
         candidate: Candidate,
         ref_head: String,
     },
-    /// The ref has no PR at all.
-    Orphan(String),
+    /// The ref has no PR at all. Carries the candidate history.
+    Orphan {
+        head: String,
+        history: Vec<Candidate>,
+    },
 }
 
 fn read_slot(forge: &dyn Forge) -> Result<Slot, String> {
@@ -379,6 +395,15 @@ fn read_slot(forge: &dyn Forge) -> Result<Slot, String> {
     let candidates = forge
         .candidates()
         .map_err(|e| format!("the candidate PRs could not be read: {e}"))?;
+    // The ref and the listing are two reads, and another host may publish or
+    // clean up between them. Combined, they would describe a state that never
+    // existed (an open candidate with no branch), so the ref is read again.
+    let again = forge
+        .candidate_ref()
+        .map_err(|e| format!("the candidate branch could not be read again: {e}"))?;
+    if again != ref_head {
+        return Err("the candidate branch changed while it was being read".to_string());
+    }
     let is_open = |c: &&Candidate| c.state == CandidateState::Open;
     let open = candidates
         .iter()
@@ -413,14 +438,17 @@ fn read_slot(forge: &dyn Forge) -> Result<Slot, String> {
     Ok(match ref_head {
         None => Slot::Free(candidates),
         Some(head) => match candidates
-            .into_iter()
+            .iter()
             .find(|c| c.ours() && c.state == CandidateState::Closed && c.head == head)
         {
             Some(candidate) => Slot::Unfinished {
-                candidate,
+                candidate: candidate.clone(),
                 ref_head: head,
             },
-            None => Slot::Orphan(head),
+            None => Slot::Orphan {
+                head,
+                history: candidates,
+            },
         },
     })
 }
@@ -453,13 +481,15 @@ pub fn run(forge: &dyn Forge, pass: &Pass<'_>) -> Report {
             let record = ledger::parse_record(&candidate.body);
             abort(forge, &candidate, record.as_ref(), Some(&ref_head), &Cause::Closed)
         }
-        Ok(Slot::Orphan(head)) => orphan(forge, pass, &settings, &head),
+        Ok(Slot::Orphan { head, history }) => orphan(forge, pass, &settings, &head, &history),
     }
 }
 
-/// Fill the criteria only a Champion pass can judge, for a PR that a pass (or
-/// the trusted record it wrote) vouches for at `head`. What the forge answered
-/// fresh for that head is kept.
+/// Fill the two criteria that are a Champion pass's judgement (merge-risk and
+/// critical-file), for a PR that a pass (or the trusted record it wrote)
+/// vouches for at `head`. Every other criterion has an evaluator of its own
+/// and is re-read each time: one that gave no answer stays unknown here, and
+/// unknown is not permission (§6).
 fn vouched(mut facts: PrFacts, head: &str) -> PrFacts {
     let mut c = facts
         .criteria
@@ -469,15 +499,7 @@ fn vouched(mut facts: PrFacts, head: &str) -> PrFacts {
             head: head.to_string(),
             ..Criteria::default()
         });
-    for slot in [
-        &mut c.mergeable,
-        &mut c.recency,
-        &mut c.merge_risk,
-        &mut c.critical_files,
-        &mut c.protected_files,
-        &mut c.ratification,
-        &mut c.release_hold,
-    ] {
+    for slot in [&mut c.merge_risk, &mut c.critical_files] {
         slot.get_or_insert(true);
     }
     facts.criteria = Some(c);
@@ -507,6 +529,97 @@ fn trusted_bodies(facts: &PrFacts) -> Option<Vec<String>> {
             .map(|c| c.body.clone())
             .collect()
     })
+}
+
+/// The PRs this step may batch: the ones its own pass judged, and the ones
+/// earlier passes offered at the head they still have.
+fn all_offered(forge: &dyn Forge, pass: &Pass<'_>) -> Result<Vec<(u32, String)>, String> {
+    let mut all = pass.passed.to_vec();
+    for (number, head) in forge
+        .offers()
+        .map_err(|e| format!("the offered PRs could not be read: {e}"))?
+    {
+        if !all.iter().any(|(n, _)| *n == number) {
+            all.push((number, head));
+        }
+    }
+    Ok(all)
+}
+
+/// Keep this pass's judgement for a later step, once per head. Best effort: a
+/// lost offer is made again the next time a pass judges the PR.
+fn record_offers(forge: &dyn Forge, passed: &[(u32, String)]) {
+    for (number, head) in passed {
+        let recorded = forge.trusted_comments(*number).and_then(|trusted| {
+            if ledger::offered_at(&trusted, head) {
+                Ok(())
+            } else {
+                forge.comment(*number, &ledger::offer_comment(head))
+            }
+        });
+        if let Err(e) = recorded {
+            log::warn!("merge batch: the offer on #{number} was not recorded: {e}");
+        }
+    }
+}
+
+/// The offered pins a Judge already rejected as part of a candidate (§8). They
+/// stay ordinary PRs; only batching them again at the same head is refused.
+/// The evidence is the closed candidate itself, so it outlives every host.
+fn rejected_pins(
+    forge: &dyn Forge,
+    history: &[Candidate],
+    offered: &[(u32, String)],
+) -> Result<Vec<(u32, String)>, String> {
+    let mut rejected = Vec::new();
+    for candidate in history
+        .iter()
+        .filter(|c| c.ours() && c.state == CandidateState::Closed)
+    {
+        let Some(record) = ledger::parse_record(&candidate.body) else {
+            continue;
+        };
+        let pins: Vec<(u32, String)> = record
+            .members
+            .iter()
+            .map(|m| (m.number, m.head.clone()))
+            .filter(|pin| offered.contains(pin) && !rejected.contains(pin))
+            .collect();
+        if pins.is_empty() {
+            continue;
+        }
+        let said = candidate.has("loom:changes-requested")
+            || ledger::rejection_recorded(
+                &forge.trusted_comments(candidate.number).map_err(|e| {
+                    format!(
+                        "closed candidate #{}'s comments could not be read: {e}",
+                        candidate.number
+                    )
+                })?,
+                &record.id,
+            );
+        if said {
+            rejected.extend(pins);
+        }
+    }
+    Ok(rejected)
+}
+
+/// The configured size bounds, applied to an attempt another step built. They
+/// may have been lowered since.
+fn check_bounds(repo: &Isolated, bounds: &Bounds, record: &BatchRecord) -> Result<(), String> {
+    let members = record.members.len();
+    if !(bounds.min_members..=bounds.max_members).contains(&members) {
+        return Err(format!("it has {members} members, outside the configured bounds"));
+    }
+    let lines = repo.changed_lines(&record.base, &record.candidate_head)?;
+    if lines > bounds.max_diff_lines {
+        return Err(format!(
+            "its diff is {lines} lines, over the configured {}",
+            bounds.max_diff_lines
+        ));
+    }
+    Ok(())
 }
 
 /// The pause after `maxConsecutiveAborts` aborted candidates in a row, said
@@ -564,7 +677,16 @@ fn publish(
         Ok(Some(until)) => return Report::Paused { until },
         Err(e) => return Report::Waiting(e),
     }
-    if pass.passed.len() < settings.bounds.min_members {
+    let mut passed = match all_offered(forge, pass) {
+        Ok(passed) => passed,
+        Err(e) => return Report::Waiting(e),
+    };
+    match rejected_pins(forge, history, &passed) {
+        Ok(rejected) => passed.retain(|pin| !rejected.contains(pin)),
+        Err(e) => return Report::Waiting(e),
+    }
+    if passed.len() < settings.bounds.min_members {
+        record_offers(forge, pass.passed);
         return Report::NoBatch {
             accepted: Vec::new(),
             conflicts: Vec::new(),
@@ -574,13 +696,13 @@ fn publish(
         Ok(tip) => tip,
         Err(e) => return Report::Waiting(format!("the default branch could not be read: {e}")),
     };
-    let numbers: Vec<u32> = pass.passed.iter().map(|(n, _)| *n).collect();
+    let numbers: Vec<u32> = passed.iter().map(|(n, _)| *n).collect();
     // A failed fetch is not decided here: preparation reports each object it
     // cannot read as unavailable, which is never a conflict.
     if let Err(e) = forge.fetch(&numbers) {
         log::warn!("merge batch: fetch before preparation failed: {e}");
     }
-    let facts = offered(forge, pass.passed);
+    let facts = offered(forge, &passed);
     let request = Request {
         base: &tip,
         default_branch: pass.default_branch,
@@ -596,15 +718,29 @@ fn publish(
     let record = match preparation.outcome {
         Outcome::Prepared(record) => record,
         Outcome::BelowMinimum { accepted } => {
+            let kept: Vec<(u32, String)> = pass
+                .passed
+                .iter()
+                .filter(|(n, _)| accepted.contains(n))
+                .cloned()
+                .collect();
+            record_offers(forge, &kept);
             return Report::NoBatch {
                 accepted,
                 conflicts,
-            }
+            };
         }
     };
     match forge.create_candidate_ref(&record.candidate_head) {
-        Ok(true) => {}
-        Ok(false) => return Report::Taken,
+        Ok(Claim::Created) => {}
+        Ok(Claim::Held) => return Report::Taken,
+        Ok(Claim::Unconfirmed) => {
+            return Report::Waiting(
+                "the candidate branch is at this attempt's commit, but the push that created it \
+                 is not confirmed; a later step recovers it"
+                    .to_string(),
+            )
+        }
         Err(e) => {
             return Report::Waiting(format!("the candidate branch could not be created: {e}"))
         }
@@ -756,7 +892,7 @@ fn maintain(
     }
 
     let numbers: Vec<u32> = record.members.iter().map(|m| m.number).collect();
-    let mut reserved = 0;
+    let mut reserved: Vec<u32> = Vec::new();
     // Round one verifies and reserves. If it reserved anything, round two
     // re-reads every member: a push or a claim that landed between the read
     // and the reservation must end the attempt (ADR-0023 §3, same here).
@@ -790,6 +926,31 @@ fn maintain(
                 continue;
             };
             let expected = ledger::reservation(candidate.number, &record, member);
+            // An individual merge claims the PR first and reads its labels
+            // last, and this writes the reservation first and reads the claim
+            // last. So whichever came second sees the other: the merge gate
+            // refuses a reserved member, and a claim seen here, before or
+            // right after the write, ends the attempt. A claim taken later on
+            // a standing member is the merge gate's to refuse.
+            let unprotected = reserved.contains(&member.number)
+                || !pull.labels.iter().any(|l| l.trim() == labels::SEQUENCED);
+            if unprotected {
+                match facts.merge_claimed {
+                    Some(false) => {}
+                    Some(true) => {
+                        return end(Cause::Member(format!(
+                            "another merge step holds #{}'s claim",
+                            member.number
+                        )))
+                    }
+                    None => {
+                        unknown.get_or_insert(format!(
+                            "#{}'s merge claim could not be read",
+                            member.number
+                        ));
+                    }
+                }
+            }
             match ledger::reservation_state(&pull.labels, &trusted, &expected) {
                 ledger::Reservation::Live => {}
                 ledger::Reservation::Missing => {
@@ -809,9 +970,9 @@ fn maintain(
                 // so it is left in place, and said, rather than removed.
                 let why = match bare {
                     Some(n) => format!(
-                        "{why}. #{n} carries `{}` with no marker saying whose hold it is: if \
-                         nobody placed it, a reservation of this batch was interrupted there, \
-                         and the label can be removed by hand",
+                        "{why}. #{n} carries `{}` with no marker saying whose hold it is. This \
+                         batch writes its marker before the label, so the label is not its own \
+                         and was left in place",
                         labels::SEQUENCED
                     ),
                     None => why,
@@ -845,24 +1006,25 @@ fn maintain(
                     candidate.number, member.number
                 ));
             }
-            reserved += 1;
+            reserved.push(member.number);
         }
     }
     Report::InFlight {
         candidate: candidate.number,
         id: record.id.clone(),
-        reserved,
+        reserved: reserved.len(),
     }
 }
 
-/// Reserve one member: the label, which is the hold, then the marker that
-/// says whose hold it is. The caller has just read the member without the
-/// label.
+/// Reserve one member: the marker that says whose hold it is, then the label,
+/// which is the hold. The caller has just read the member without the label.
 ///
-/// A label left without its marker would read as somebody else's hold and end
-/// the attempt, so a write that fails takes the label back. The marker's
-/// answer can be lost after the comment was posted; only a read showing the
-/// marker absent takes the label back.
+/// In this order nothing ever has to be taken back. A label is added only
+/// while the live plan on the thread is this batch's, so a label with no
+/// marker, or under another plan's marker, was put there by somebody else and
+/// is never removed here. A marker whose label did not follow holds nothing:
+/// the next step reads it as a lost reservation and ends the attempt, which
+/// writes its tombstone.
 fn reserve(
     forge: &dyn Forge,
     candidate: u32,
@@ -870,31 +1032,23 @@ fn reserve(
     member: &Member,
 ) -> Result<(), String> {
     let marker = ledger::reservation(candidate, record, member);
-    let take_back = || {
-        if let Err(e) = forge.edit_labels(member.number, &[], &[labels::SEQUENCED]) {
-            log::warn!(
-                "merge batch: #{} may carry `{}` with no marker ({e})",
-                member.number,
-                labels::SEQUENCED
-            );
+    let posted = forge.comment(member.number, &ledger::reservation_comment(&marker));
+    // The marker's answer can be lost after it was posted, and another plan
+    // may have been written since the caller read the thread.
+    let trusted = forge.trusted_comments(member.number)?;
+    match (sequence::parse_live(&trusted), posted) {
+        (Some(live), _) if live == marker => {}
+        (Some(live), _) => {
+            return Err(format!("the plan `{}` was written there first", live.plan));
         }
-    };
-    if let Err(e) = forge.edit_labels(member.number, &[labels::SEQUENCED], &[]) {
-        take_back();
-        return Err(e);
+        // Posted, and not listed yet.
+        (None, Ok(())) => {}
+        (None, Err(e)) => return Err(e),
     }
-    let Err(e) = forge.comment(member.number, &ledger::reservation_comment(&marker)) else {
-        return Ok(());
-    };
-    match forge.trusted_comments(member.number) {
-        Ok(trusted) if sequence::parse_live(&trusted).as_ref() == Some(&marker) => Ok(()),
-        Ok(_) => {
-            take_back();
-            Err(e)
-        }
-        // Whether the marker exists is unknown; the next step reads it.
-        Err(_) => Err(e),
-    }
+    let add = || forge.edit_labels(member.number, &[labels::SEQUENCED], &[]);
+    // Adding a label that is already there changes nothing, so one lost or
+    // failed answer is asked again.
+    add().or_else(|_| add())
 }
 
 /// Withdraw an attempt, in §8's order: close the candidate, release only this
@@ -1022,8 +1176,18 @@ fn record_from_chain(repo: &Isolated, head: &str) -> Option<BatchRecord> {
 /// A candidate branch with no PR: an attempt that stopped between the push and
 /// the PR. This pass finishes it if it can verify the very same attempt;
 /// otherwise the branch waits, and is deleted once it is 30 minutes old.
-fn orphan(forge: &dyn Forge, pass: &Pass<'_>, settings: &Settings, head: &str) -> Report {
-    let numbers: Vec<u32> = pass.passed.iter().map(|(n, _)| *n).collect();
+fn orphan(
+    forge: &dyn Forge,
+    pass: &Pass<'_>,
+    settings: &Settings,
+    head: &str,
+    history: &[Candidate],
+) -> Report {
+    let passed = match all_offered(forge, pass) {
+        Ok(passed) => passed,
+        Err(e) => return Report::Waiting(e),
+    };
+    let numbers: Vec<u32> = passed.iter().map(|(n, _)| *n).collect();
     if let Err(e) = forge.fetch(&numbers) {
         log::warn!("merge batch: fetch before orphan recovery failed: {e}");
     }
@@ -1039,9 +1203,35 @@ fn orphan(forge: &dyn Forge, pass: &Pass<'_>, settings: &Settings, head: &str) -
             ))
         }
     };
+    let Some(age) = commit.committed_at.map(|at| pass.now.timestamp() - at) else {
+        return Report::Waiting("the candidate branch has no PR and no readable age".to_string());
+    };
+    // Its publisher may be about to open the PR: two steps must not finish the
+    // same attempt at once.
+    if age < RECOVER_AFTER_MINUTES * 60 {
+        return Report::Waiting(format!(
+            "the candidate branch has no PR yet; another step may finish it once it is \
+             {RECOVER_AFTER_MINUTES} minutes old"
+        ));
+    }
+    let rejected = match rejected_pins(forge, history, &passed) {
+        Ok(rejected) => rejected,
+        Err(e) => return Report::Waiting(e),
+    };
     if settings.enabled && pass.route.is_ok() {
-        if let Some(record) = record_from_chain(&repo, head) {
-            let facts = offered(forge, pass.passed);
+        let adoptable = record_from_chain(&repo, head).filter(|record| {
+            let again = record
+                .members
+                .iter()
+                .any(|m| rejected.contains(&(m.number, m.head.clone())));
+            let bounds = check_bounds(&repo, &settings.bounds, record);
+            if let Err(why) = &bounds {
+                log::info!("merge batch: the unpublished attempt is not adopted: {why}");
+            }
+            !again && bounds.is_ok()
+        });
+        if let Some(record) = adoptable {
+            let facts = offered(forge, &passed);
             let verified = live_base(forge, pass, &record).and_then(|base| {
                 let live = Live {
                     base: &base,
@@ -1055,9 +1245,6 @@ fn orphan(forge: &dyn Forge, pass: &Pass<'_>, settings: &Settings, head: &str) -
             }
         }
     }
-    let Some(age) = commit.committed_at.map(|at| pass.now.timestamp() - at) else {
-        return Report::Waiting("the candidate branch has no PR and no readable age".to_string());
-    };
     if age < ORPHAN_MINUTES * 60 {
         return Report::Waiting(format!(
             "the candidate branch has no PR yet; it is deleted once it is {ORPHAN_MINUTES} \
@@ -1066,7 +1253,7 @@ fn orphan(forge: &dyn Forge, pass: &Pass<'_>, settings: &Settings, head: &str) -
     }
     // Confirm with a second read that it is still the same PR-less branch.
     match read_slot(forge) {
-        Ok(Slot::Orphan(again)) if again == head => {}
+        Ok(Slot::Orphan { head: again, .. }) if again == head => {}
         Ok(_) => return Report::Waiting("the candidate branch changed during cleanup".to_string()),
         Err(e) => return Report::Waiting(e),
     }

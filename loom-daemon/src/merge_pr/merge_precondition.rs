@@ -17,6 +17,11 @@
 //!    equal the caller's SHA, and the caller's SHA is what the forge merge
 //!    call is then gated on. A moved head is exit 8: nothing was merged or
 //!    written.
+//!    The same document answers two more questions (#17954): a merge-batch
+//!    candidate is refused, and so is a PR that now carries a label the
+//!    verdict-contradiction guard refuses. That guard ran on the labels the
+//!    script first read; a reservation or hold written since is only in this
+//!    read, and it moves no SHA. `loom:sequenced` alone is exit 7, as there.
 //! 3. **The required-context conclusion gate** (#10688,
 //!    `_check_required_checks`): no required context red, missing or pending
 //!    on the plain path, where branch protection is the only other guard.
@@ -46,6 +51,7 @@
 //! | `--dry-run` | any prior records, the summary records and `LOOM-MERGE-PRECONDITION DRY-RUN` | `0` |
 //! | a gate refused | any prior records, then `LOOM-MERGE-PRECONDITION BLOCK` and the refusal verbatim | `1` |
 //! | a required context is missing or pending | the hold's records, then `LOOM-MERGE-PRECONDITION HOLD` | `5` |
+//! | the PR was reserved since the label guards ran | the hold's records, then `LOOM-MERGE-PRECONDITION SEQUENCED-HOLD` | `7` |
 //! | the head moved under `--expected-head` | the mismatch's two records, then `LOOM-MERGE-PRECONDITION HEAD-MISMATCH` | `8` |
 //!
 //! | record | meaning for the wrapper |
@@ -96,6 +102,9 @@ pub const BLOCK: &str = "LOOM-MERGE-PRECONDITION BLOCK";
 
 /// Terminator of a run held by an unconcluded required context (`exit 5`).
 pub const HOLD: &str = "LOOM-MERGE-PRECONDITION HOLD";
+
+/// Terminator of a run held by a `loom:sequenced` written mid-run (`exit 7`).
+pub const SEQUENCED_HOLD: &str = "LOOM-MERGE-PRECONDITION SEQUENCED-HOLD";
 
 /// Terminator of a run refused by the `--expected-head` pin (`exit 8`).
 pub const HEAD_MISMATCH: &str = "LOOM-MERGE-PRECONDITION HEAD-MISMATCH";
@@ -236,6 +245,8 @@ pub enum Outcome {
     Blocked(String),
     /// A required context is missing or pending; the shell exits 5.
     Hold,
+    /// `loom:sequenced` arrived after the label guards ran; the shell exits 7.
+    SequencedHold,
     /// The head moved under `--expected-head`; the shell exits 8.
     HeadMismatch,
     /// `--dry-run`: the summary was printed; the shell exits 0.
@@ -250,6 +261,7 @@ impl Outcome {
             Self::Proceed | Self::DryRun => 0,
             Self::Blocked(_) => EXIT_BLOCKED,
             Self::Hold => EXIT_HOLD,
+            Self::SequencedHold => super::review_signal_guards::EXIT_SEQUENCED_HOLD,
             Self::HeadMismatch => EXIT_HEAD_MISMATCH,
         }
     }
@@ -261,6 +273,7 @@ impl Outcome {
             Self::DryRun => writeln!(out, "{DRY_RUN}"),
             Self::Blocked(message) => writeln!(out, "{BLOCK}\n{message}"),
             Self::Hold => writeln!(out, "{HOLD}"),
+            Self::SequencedHold => writeln!(out, "{SEQUENCED_HOLD}"),
             Self::HeadMismatch => writeln!(out, "{HEAD_MISMATCH}"),
         }
     }
@@ -322,6 +335,71 @@ pub fn fresh_head_sha(pr_json: &str) -> String {
     }
 }
 
+/// The label names of a PR document, one per line; empty when it has none or
+/// did not parse (the guards that ran on the first read then stand alone).
+#[must_use]
+pub fn live_labels(pr_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(pr_json)
+        .ok()
+        .and_then(|v| {
+            Some(
+                v.get("labels")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|l| l.get("name")?.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Refuse what the fresh PR document shows and the earlier guards could not
+/// have seen. `Ok(Some(..))` ends the run.
+fn live_holds(
+    inputs: &Inputs,
+    pr_json: &str,
+    head_sha: &str,
+    emit: &mut impl FnMut(Record) -> io::Result<()>,
+) -> io::Result<Option<Outcome>> {
+    use super::labels;
+    let pr = inputs.pr.as_str();
+    let branch = serde_json::from_str::<serde_json::Value>(pr_json)
+        .ok()
+        .and_then(|v| v.pointer("/head/ref")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| inputs.branch.clone());
+    if super::batch::is_candidate_branch(&branch) {
+        let message = super::pre_merge_guards::batch_candidate_message(pr, &branch);
+        return match refusal_record(pr, message, inputs.dry_run) {
+            Err(outcome) => Ok(Some(outcome)),
+            Ok(record) => emit(record).map(|()| None),
+        };
+    }
+    let mut live = live_labels(pr_json);
+    if inputs.hold_release.is_some() {
+        // Step 4 removes this one once the gate has passed.
+        live = live
+            .lines()
+            .filter(|l| l.trim() != BLOCKED_LABEL)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let Some(blocker) = labels::contradiction(&live) else {
+        return Ok(None);
+    };
+    let refusal = labels::message(pr, blocker, &live, head_sha);
+    if !labels::sequenced_hold_only(&live) || inputs.dry_run {
+        return match refusal_record(pr, refusal, inputs.dry_run) {
+            Err(outcome) => Ok(Some(outcome)),
+            Ok(record) => emit(record).map(|()| None),
+        };
+    }
+    emit(Record::Plain(labels::sequenced_hold_line(pr, None)))?;
+    emit(Record::StderrWarning(refusal))?;
+    emit(Record::StderrWarning(super::review_signal_guards::EXITING_7.to_string()))?;
+    Ok(Some(Outcome::SequencedHold))
+}
+
 /// `_check_expected_head`'s two lines, or `None` when the pin is satisfied.
 #[must_use]
 pub fn head_mismatch(pr: &str, expected: &str, actual: &str) -> Option<(String, String)> {
@@ -367,7 +445,8 @@ pub fn run(
     let pr = inputs.pr.as_str();
     let dry_run = inputs.dry_run;
 
-    let mut precondition = fresh_head_sha(&host.get_pr_nocache(&inputs.repo, pr));
+    let pr_json = host.get_pr_nocache(&inputs.repo, pr);
+    let mut precondition = fresh_head_sha(&pr_json);
     if precondition.is_empty() {
         precondition = inputs.head_sha.clone();
     }
@@ -378,6 +457,9 @@ pub fn run(
             return Ok(Outcome::HeadMismatch);
         }
         precondition = inputs.expected_head_sha.clone();
+    }
+    if let Some(outcome) = live_holds(inputs, &pr_json, &precondition, &mut emit)? {
+        return Ok(outcome);
     }
 
     if inputs.forge_type == "github" {

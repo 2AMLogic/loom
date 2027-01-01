@@ -660,3 +660,34 @@ impl Inputs {
         this
     }
 }
+
+// --- #17954: what only the fresh read shows -------------------------------
+
+fn labelled_doc(branch: &str, labels: &[&str]) -> String {
+    let labels: Vec<_> = labels.iter().map(|l| json!({"name": l})).collect();
+    json!({"head": {"sha": HEAD, "ref": branch}, "labels": labels}).to_string()
+}
+
+#[test]
+fn a_reservation_written_after_the_label_guards_holds_the_merge() {
+    let host = FakeHost::new(&labelled_doc("feature/issue-42", &["loom:pr", "loom:sequenced"]));
+    let run = drive(&base_inputs(), &host);
+    assert_eq!(run.outcome, Outcome::SequencedHold);
+    assert_eq!(run.outcome.exit_code(), 7);
+    assert!(texts(&run.records, "PLAIN")[0].starts_with("LOOM-SEQUENCED-HOLD pr=42 "));
+    assert!(!tags(&run.records).contains(&"PRECONDITION"));
+}
+
+#[test]
+fn a_hold_or_a_candidate_seen_only_by_the_fresh_read_is_refused() {
+    for (branch, labels) in [
+        ("feature/issue-42", vec!["loom:pr", "loom:changes-requested"]),
+        ("loom/batch/main", vec!["loom:pr"]),
+    ] {
+        let host = FakeHost::new(&labelled_doc(branch, &labels));
+        let run = drive(&base_inputs(), &host);
+        assert!(matches!(run.outcome, Outcome::Blocked(_)), "{branch}: {:?}", run.outcome);
+    }
+    let host = FakeHost::new(&labelled_doc("feature/issue-42", &["loom:pr"]));
+    assert_eq!(drive(&base_inputs(), &host).outcome, Outcome::Proceed);
+}

@@ -162,6 +162,8 @@ impl QueueApi for FakeQueue {
                 PrState::Open
             },
             head_oid: entry.as_ref().map_or_else(String::new, |m| m.head.clone()),
+            head_ref: Some("feature/issue-7".into()),
+            labels: Some(vec!["loom:pr".into()]),
             entry: entry.map(|m| QueueEntry {
                 state: "AWAITING_CHECKS".into(),
                 position: None,

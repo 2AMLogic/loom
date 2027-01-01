@@ -61,6 +61,28 @@ fn facts(number: u32, head: &str) -> PrFacts {
             ratification: Some(true),
             release_hold: Some(true),
         }),
+        merge_claimed: Some(false),
+    }
+}
+
+#[test]
+fn the_handoffs_own_context_is_only_required_once_it_says_no() {
+    use super::eligibility::before_handoff;
+    let context = "loom/merge-authorization";
+    let required = vec!["ci".to_string(), context.to_string()];
+    let reported = |state: &str| {
+        vec![Status {
+            context: context.to_string(),
+            state: state.to_string(),
+            created_at: None,
+        }]
+    };
+    // No individual handoff yet: the context says nothing about the PR.
+    assert_eq!(before_handoff(required.clone(), &[], &[]), ["ci"]);
+    assert_eq!(before_handoff(required.clone(), &[], &reported("pending")), ["ci"]);
+    // Refused or revoked, or already granted: it stays as it is.
+    for state in ["failure", "error", "success"] {
+        assert_eq!(before_handoff(required.clone(), &[], &reported(state)), required, "{state}");
     }
 }
 

@@ -17,12 +17,12 @@ use serde_json::Value;
 
 use super::config::Rules;
 use super::eligibility::{
-    ChangedFile, CheckFacts, Comment, Criteria, FileFacts, PrFacts, PullFacts,
+    before_handoff, ChangedFile, CheckFacts, Comment, Criteria, FileFacts, PrFacts, PullFacts,
 };
 use super::publish::{Candidate, CandidateState, Forge};
-use super::remote::Remote;
-use super::{candidate_branch, ledger};
-use crate::cmd_out::CmdOutcome;
+use super::remote::{check_target, Claim, Remote};
+use super::{candidate_branch, ledger, live_criteria, MAX_MEMBERS_CEILING};
+use crate::cmd_out::{run_command, CmdOutcome};
 use crate::comment_trust::{parse_listing, TrustPolicy};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::merge_group_ci::eligibility::{self as queue_rules, Prereq};
@@ -45,6 +45,7 @@ pub struct GhForge {
     queue_mode: bool,
     policy: TrustPolicy,
     writable: OnceCell<Result<(), String>>,
+    target: OnceCell<Result<(), String>>,
 }
 
 fn labels_of(v: &Value) -> Vec<String> {
@@ -81,6 +82,7 @@ impl GhForge {
             queue_mode,
             policy: TrustPolicy::for_root(root),
             writable: OnceCell::new(),
+            target: OnceCell::new(),
         }
     }
 
@@ -96,8 +98,26 @@ impl GhForge {
         }
     }
 
+    /// The checkout's remote, for fetch and for push, is the repository every
+    /// `gh` read here is about. Asked before anything is read from the remote
+    /// and again by every write.
+    ///
+    /// # Errors
+    ///
+    /// It is another repository, or cannot be told.
+    pub fn verify_target(&self) -> Result<(), String> {
+        self.target
+            .get_or_init(|| {
+                self.remote()
+                    .urls()
+                    .and_then(|urls| check_target(&urls, &self.nwo))
+            })
+            .clone()
+    }
+
     /// Every write, by `gh` or by push, asks this first.
     fn gate(&self) -> Result<(), String> {
+        self.verify_target()?;
         self.writable
             .get_or_init(|| {
                 let what = "merge-pr batch-publish";
@@ -219,10 +239,79 @@ impl GhForge {
         })
     }
 
-    fn comments(&self, pr: u32) -> Option<Vec<Comment>> {
+    /// The PR's comment objects, whoever wrote them.
+    fn thread(&self, pr: u32) -> Option<Vec<Value>> {
         let path = format!("repos/{}/issues/{pr}/comments?per_page=100", self.nwo);
-        let all = self.listing("merge_batch.comments", &path).ok()?;
-        all.iter()
+        self.listing("merge_batch.comments", &path).ok()
+    }
+
+    /// Whether another Champion step holds the PR's live merge claim. The
+    /// claim is a comment, so it comes from the thread already read.
+    fn merge_claimed(&self, thread: &[Value]) -> bool {
+        let trusted: Vec<Value> = thread
+            .iter()
+            .filter(|c| self.policy.trusts_json(c))
+            .cloned()
+            .collect();
+        crate::cli::pr_lease::champion_claimed_elsewhere(&trusted)
+    }
+
+    /// One `champion-hold` verb's line, from this same binary. `None`: it
+    /// failed, and a failed evaluation is no answer.
+    fn champion_hold(&self, verb: &str, pr: u32) -> Option<String> {
+        let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
+        cmd.current_dir(&self.root)
+            .args([
+                "champion-hold",
+                verb,
+                "--pr",
+                &pr.to_string(),
+                "--repo",
+                &self.nwo,
+            ])
+            .stdin(std::process::Stdio::null());
+        match run_command(cmd, TIMEOUT) {
+            CmdOutcome::Ran(out) if out.status.success() => {
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the protected-file gate would admit the PR at `head` (#17672).
+    fn protected_files(&self, pr: u32, head: &str) -> Option<bool> {
+        use crate::merge_pr::kept_set::{self, Decision};
+        let gh = self.gh.to_string_lossy();
+        let source = kept_set::forge::Forge::new(&gh, &self.root, &self.nwo, pr);
+        match kept_set::evaluate(&source, head).decision {
+            Decision::Admit(_) => Some(true),
+            Decision::Hold(_) => Some(false),
+            Decision::Unreadable(_) | Decision::HeadMoved(_) => None,
+        }
+    }
+
+    /// Every criterion something other than a Champion's judgement answers.
+    fn criteria(&self, pr: u32, head: &str, raw: Option<&Value>) -> Criteria {
+        let answer = |verb: &str| self.champion_hold(verb, pr);
+        Criteria {
+            head: head.to_string(),
+            // `null` is GitHub still computing it, which is not an answer.
+            mergeable: raw
+                .and_then(|v| v.get("mergeable"))
+                .and_then(Value::as_bool),
+            recency: answer("recency").and_then(|l| live_criteria::recency(&l, pr)),
+            ratification: answer("ratification")
+                .and_then(|l| live_criteria::ratification(&l, pr, head)),
+            release_hold: answer("classify").and_then(|l| live_criteria::unheld(&l, pr)),
+            protected_files: self.protected_files(pr, head),
+            merge_risk: None,
+            critical_files: None,
+        }
+    }
+
+    fn comments(&self, thread: &[Value]) -> Option<Vec<Comment>> {
+        thread
+            .iter()
             .map(|c| {
                 Some(Comment {
                     body: c.get("body")?.as_str().unwrap_or_default().to_string(),
@@ -258,6 +347,11 @@ impl GhForge {
         let gh = self.gh.to_string_lossy();
         let (required, runs, statuses) =
             required::live_inputs_with(&gh, &self.nwo, &self.default_branch, head).ok()?;
+        let required = if self.queue_mode {
+            before_handoff(required, &runs, &statuses)
+        } else {
+            required
+        };
         Some(CheckFacts {
             head: head.to_string(),
             required,
@@ -278,7 +372,7 @@ impl Forge for GhForge {
         self.remote().head(&self.branch())
     }
 
-    fn create_candidate_ref(&self, sha: &str) -> Result<bool, String> {
+    fn create_candidate_ref(&self, sha: &str) -> Result<Claim, String> {
         self.gate()?;
         self.remote().create(&self.branch(), sha)
     }
@@ -290,15 +384,14 @@ impl Forge for GhForge {
 
     fn candidates(&self) -> Result<Vec<Candidate>, String> {
         let owner = self.nwo.split('/').next().unwrap_or_default();
-        // Newest first. Thirty covers the abort-pause window many times over.
+        // Newest first, and all of them: a rejected set stays out of batches
+        // until its heads change, however many attempts ago that was.
         let path = format!(
-            "repos/{}/pulls?state=all&head={owner}:{}&sort=created&direction=desc&per_page=30",
+            "repos/{}/pulls?state=all&head={owner}:{}&sort=created&direction=desc&per_page=100",
             self.nwo,
             self.branch()
         );
-        let out = self.read("merge_batch.candidates", &path)?;
-        parse_listing(&out)
-            .ok_or("the candidate listing is unreadable")?
+        self.listing("merge_batch.candidates", &path)?
             .iter()
             .map(|v| self.candidate(v))
             .collect()
@@ -365,19 +458,15 @@ impl Forge for GhForge {
             .and_then(|v| v.get("changed_files"))
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok());
-        // `mergeable` is the one Champion criterion the forge answers by
-        // itself; `null` is GitHub still computing it, which is not an answer.
-        let criteria = head.as_ref().map(|head| Criteria {
-            head: head.clone(),
-            mergeable: raw
-                .as_ref()
-                .and_then(|v| v.get("mergeable"))
-                .and_then(Value::as_bool),
-            ..Criteria::default()
-        });
+        let criteria = head
+            .as_ref()
+            .map(|head| self.criteria(pr, head, raw.as_ref()));
+        // Read last, so a claim taken while the rest was being read is seen.
+        let thread = self.thread(pr);
         PrFacts {
             number: pr,
-            comments: self.comments(pr),
+            comments: thread.as_deref().and_then(|t| self.comments(t)),
+            merge_claimed: thread.as_deref().map(|t| self.merge_claimed(t)),
             files: head.as_ref().and_then(|h| self.files(pr, h, changed_files)),
             checks: head.as_ref().and_then(|h| self.checks(h)),
             criteria,
@@ -397,7 +486,8 @@ impl Forge for GhForge {
 
     fn trusted_comments(&self, pr: u32) -> Result<Vec<String>, String> {
         Ok(self
-            .comments(pr)
+            .thread(pr)
+            .and_then(|thread| self.comments(&thread))
             .ok_or_else(|| format!("#{pr}'s comments could not be read"))?
             .into_iter()
             .filter(|c| c.trusted)
@@ -429,12 +519,83 @@ impl Forge for GhForge {
     }
 
     fn route_base_conflict(&self, pr: u32, head: &str, base: &str) -> Result<(), String> {
-        self.gate()?;
-        crate::claim_reconciliation::review_conflict::flag_batch_conflict(
-            &self.gh, &self.root, pr, head, base,
-        )
-        .map_err(|e| e.to_string())
+        // The existing approved-PR repair transition (#8922): its comment, then
+        // its relabel. Written here so that both name the verified repository
+        // rather than whichever one the checkout resolves to.
+        let body = crate::claim_reconciliation::review_conflict::batch_conflict_comment_body(
+            pr, head, base,
+        );
+        self.comment(pr, &body)?;
+        self.edit_labels(pr, &["loom:changes-requested", "loom:merge-conflict"], &["loom:pr"])
     }
+
+    fn offers(&self) -> Result<Vec<(u32, String)>, String> {
+        let path = format!(
+            "repos/{}/pulls?state=open&base={}&sort=created&direction=asc&per_page=100",
+            self.nwo,
+            crate::forge_cmd::url_encode(&self.default_branch)
+        );
+        let mut offers = Vec::new();
+        for v in self.listing("merge_batch.open_pulls", &path)? {
+            let labels = labels_of(&v);
+            let number = v
+                .get("number")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let head = v.pointer("/head/sha").and_then(Value::as_str);
+            let (Some(number), Some(head)) = (number, head) else {
+                return Err("an open PR has no number or head".to_string());
+            };
+            let approved = labels.iter().any(|l| l == "loom:pr");
+            let reserved = labels
+                .iter()
+                .any(|l| l == crate::merge_pr::labels::SEQUENCED);
+            if !approved || reserved {
+                continue;
+            }
+            if ledger::offered_at(&self.trusted_comments(number)?, head) {
+                offers.push((number, head.to_string()));
+            }
+            if offers.len() >= MAX_MEMBERS_CEILING {
+                break;
+            }
+        }
+        Ok(offers)
+    }
+}
+
+fn repository(gh: &Path, root: &Path, nwo: &str) -> Result<Vec<u8>, String> {
+    let target = GhTarget::repo(nwo).unwrap_or(GhTarget::None);
+    let outcome =
+        GhInvocation::new(Operation::new("merge_batch.repo"), AccessIntent::Read, target, TIMEOUT)
+            .program(gh)
+            .args(["api", &format!("repos/{nwo}")])
+            .current_dir(root)
+            .run();
+    match outcome {
+        CmdOutcome::Ran(out) if out.status.success() => Ok(out.stdout),
+        CmdOutcome::Ran(out) => Err(format!(
+            "the repository settings could not be read: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        CmdOutcome::Unavailable(u) => {
+            Err(format!("the repository settings could not be read: {u}"))
+        }
+    }
+}
+
+/// The default branch of `nwo` itself, not of whichever repository the
+/// checkout at `root` resolves to.
+///
+/// # Errors
+///
+/// It could not be read.
+pub fn default_branch(gh: &Path, root: &Path, nwo: &str) -> Result<String, String> {
+    serde_json::from_slice::<Value>(&repository(gh, root, nwo)?)
+        .ok()
+        .and_then(|v| v.get("default_branch")?.as_str().map(str::to_string))
+        .filter(|branch| !branch.is_empty())
+        .ok_or_else(|| "the repository names no default branch".to_string())
 }
 
 /// Read what the §3 route matrix needs about the default branch: its
@@ -480,26 +641,9 @@ pub fn read_rules(
                 )
             })
     });
-    let target = GhTarget::repo(nwo).unwrap_or(GhTarget::None);
-    let outcome =
-        GhInvocation::new(Operation::new("merge_batch.repo"), AccessIntent::Read, target, TIMEOUT)
-            .program(gh)
-            .args(["api", &format!("repos/{nwo}")])
-            .current_dir(root)
-            .run();
-    let flags: crate::forge_merge_method::RepoMergeFlags = match outcome {
-        CmdOutcome::Ran(out) if out.status.success() => serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("the repository settings are unreadable: {e}"))?,
-        CmdOutcome::Ran(out) => {
-            return Err(format!(
-                "the repository settings could not be read: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
-        CmdOutcome::Unavailable(u) => {
-            return Err(format!("the repository settings could not be read: {u}"))
-        }
-    };
+    let flags: crate::forge_merge_method::RepoMergeFlags =
+        serde_json::from_slice(&repository(gh, root, nwo)?)
+            .map_err(|e| format!("the repository settings are unreadable: {e}"))?;
     let merge_commits_allowed = flags
         .allow_merge_commit
         .ok_or("whether the repository allows merge commits is not visible to this credential")?;
