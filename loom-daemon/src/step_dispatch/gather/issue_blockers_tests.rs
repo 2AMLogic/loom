@@ -284,10 +284,8 @@ fn early_review_cannot_override_other_exclusions_or_a_failure() {
 #[test]
 #[serial_test::serial(loom_config_env)]
 fn remote_blockers_follow_the_fleet_roster_and_never_fall_back_to_local_numbers() {
-    use crate::discovery::{mirror::Fetched, Chain, Discovery, Mode, Tier};
     use crate::env_test_support::EnvGuard;
     use crate::fleet_store::{self, test_support};
-    use crate::forge_mirror::client::Conditional;
     use crate::sweep_registry::test_support::{forge_probing_registry, write_config};
     use serde_json::json;
     use std::fs;
@@ -343,25 +341,7 @@ esac
             "items":[issue(5, "ACME/other#7"), issue(6, "acme/private#7"), issue(8, "else/other#7"),
                      issue(9, "#7, acme/other#7")]
         }}});
-        let snapshot = Discovery::default().begin_mirror_tick_with(
-            Chain::fleet(Mode::Worklist, Tier::Gateway),
-            at(1),
-            |_| Fetched {
-                outcome: Ok(Conditional::Modified { etag: None, body }),
-                latency: Duration::ZERO,
-            },
-        );
-        gather(
-            root,
-            &registry,
-            &snapshot,
-            |_| false,
-            &Default::default(),
-            &mut StageEntryProvider::load(None, 0),
-            at(1),
-        )
-        .unwrap()
-        .unwrap()
+        gather_worklist(root, &registry, body, at(1))
     };
     let before = gather_tick(OPEN);
     let (mut captain, local) = waiting(&before);

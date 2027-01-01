@@ -7,6 +7,27 @@ use crate::work_finder::step_item::{Step, Verdict};
 #[path = "gather/issue_blockers_tests.rs"]
 mod issue_blockers;
 
+/// Gather a fixture worklist through the production classifier and gates.
+fn gather_worklist(
+    root: &Path,
+    registry: &Arc<Mutex<SweepRegistry>>,
+    body: serde_json::Value,
+    now: DateTime<Utc>,
+) -> Gathered {
+    let snapshot = crate::discovery::mirror::fixture_tick(body, now);
+    gather(
+        root,
+        registry,
+        &snapshot,
+        |_| false,
+        &Default::default(),
+        &mut StageEntryProvider::load(None, 0),
+        now,
+    )
+    .unwrap()
+    .unwrap()
+}
+
 fn final_review_page(json: &[u8]) -> Option<crate::comment_trust::records::reviews::ReviewPage> {
     Some(crate::comment_trust::records::reviews::ReviewPage {
         records: serde_json::from_slice(json).ok()?,

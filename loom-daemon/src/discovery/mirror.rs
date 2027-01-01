@@ -28,6 +28,20 @@ pub struct Fetched {
     pub latency: Duration,
 }
 
+/// Seed a discovery tick from a fixture without requiring callers to know
+/// the mirror client's response format.
+#[cfg(test)]
+pub(crate) fn fixture_tick(body: serde_json::Value, now: DateTime<Utc>) -> super::TickSnapshot {
+    super::Discovery::default().begin_mirror_tick_with(
+        super::Chain::fleet(super::Mode::Worklist, super::Tier::Gateway),
+        now,
+        |_| Fetched {
+            outcome: Ok(Conditional::Modified { etag: None, body }),
+            latency: Duration::ZERO,
+        },
+    )
+}
+
 struct Cached {
     etag: Option<String>,
     worklist: Arc<Worklist>,
