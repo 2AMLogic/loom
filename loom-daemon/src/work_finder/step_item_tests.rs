@@ -1220,11 +1220,27 @@ fn confirmed_held_conflicts_go_to_doctor_before_champion_or_a_second_judge() {
                 ..pr.clone()
             });
         }
+        // A release Champion has yet to record counts by this hold's own rule.
+        // A phrase that leaves the hold in force leaves the repair due.
+        let releases: &[&str] = match kind {
+            HoldKind::MergeRisk => &["clear the hold", "lift this hold: fine", "ok to merge"],
+            HoldKind::Ratification => &["clear the hold", "lift this hold: fine"],
+            HoldKind::CriticalFile => &[],
+        };
+        for phrase in ["clear the hold", "lift this hold: fine", "ok to merge"] {
+            let spoken = PullInput {
+                markers: markers(vec![approval.clone(), held.clone(), record(3, phrase)]),
+                ..pr.clone()
+            };
+            if releases.contains(&phrase) {
+                refused(&spoken);
+                assert_eq!(run(&spoken).step(), Some(Step::ChampionHoldReevaluate), "{kind:?}");
+            } else {
+                assert_eq!(run(&spoken).step(), Some(Step::Doctor), "{kind:?} {phrase}");
+            }
+        }
         let thrash = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=o/r#7 sha={HEAD} reviewer=ee date=2026-12-06T00:00:00Z -->");
-        for end in ends
-            .into_iter()
-            .chain(["clear the hold", DOCTOR_CYCLE_CAP_MARKER, &thrash])
-        {
+        for end in ends.into_iter().chain([DOCTOR_CYCLE_CAP_MARKER, &thrash]) {
             let updated = markers(vec![approval.clone(), held.clone(), record(3, end)]);
             if end == thrash || end == DOCTOR_CYCLE_CAP_MARKER {
                 assert!(updated.doctor_cycle_capped);

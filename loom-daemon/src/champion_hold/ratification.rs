@@ -732,6 +732,17 @@ impl Comment {
 /// "ok to merge" do not release a ratification, only an explicit hold clear.
 #[must_use]
 pub fn is_release_instruction(body: &str) -> bool {
+    leading_clause(body).is_some_and(|lead| {
+        Regex::new(r"(?i)^(clear|clearing|cleared|lift|lifting|lifted|override|overriding)\s+(this\s+|the\s+)?hold\b")
+            .expect("static")
+            .is_match(&lead)
+    })
+}
+
+/// The leading clause a release instruction must open: the first sentence of
+/// the first line, minus an `@mention` / `please` courtesy prefix. `None` when
+/// that clause is a question.
+pub(super) fn leading_clause(body: &str) -> Option<String> {
     let first = body.trim_start().lines().next().unwrap_or("");
     let lead = Regex::new(r"^[^.?!]*[.?!]?")
         .expect("static")
@@ -744,12 +755,7 @@ pub fn is_release_instruction(body: &str) -> bool {
         .expect("static")
         .replace(&lead, "")
         .into_owned();
-    if lead.trim_end().ends_with('?') {
-        return false;
-    }
-    Regex::new(r"(?i)^(clear|clearing|cleared|lift|lifting|lifted|override|overriding)\s+(this\s+|the\s+)?hold\b")
-        .expect("static")
-        .is_match(&lead)
+    (!lead.trim_end().ends_with('?')).then_some(lead)
 }
 
 /// The head SHA a marker comment records (`champion:hold-state head=<sha>`).

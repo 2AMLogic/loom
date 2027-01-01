@@ -1212,7 +1212,7 @@ fn held_conflict_reads_rotate_and_require_a_current_listing_head() {
             markers: PullMarkers {
                 champion_hold: true,
                 approved_hold: Some(crate::doctor_handback::held_review::ApprovedHold {
-                    kind: crate::champion_hold::HoldKind::MergeRisk,
+                    kinds: vec![crate::champion_hold::HoldKind::MergeRisk],
                     head: head.clone(),
                 }),
                 orphan_stack_replaced: Some(false),
@@ -1276,17 +1276,17 @@ cat "$file"
     };
     let approval =
         |id, head| comment(id, format!("<!-- loom:verdict-sha sha={head} verdict=approved -->"));
-    let notice = |id, head| {
+    let hold = |id, kind: &str, head| {
         comment(
             id,
-            format!(
-                "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head={head} -->"
-            ),
+            format!("<!-- champion:{kind}-hold -->\n<!-- champion:hold-state head={head} -->"),
         )
     };
+    let notice = |id, head| hold(id, "critical-file", head);
+    let parks = std::cell::RefCell::new(String::new());
     let list = |head: &str, label: &str, comments: &[Value]| {
         let listing = json!([{
-            "number":7, "state":"open", "pull_request":{}, "body":"",
+            "number":7, "state":"open", "pull_request":{}, "body":*parks.borrow(),
             "head":{"ref":"fix","sha":head}, "base":{"ref":"main"},
             "labels":[{"name":label},{"name":"loom:blocked"}], "comments":comments.len()
         }]);
@@ -1352,6 +1352,29 @@ cat "$file"
     list(B, "loom:pr", &comments);
     assert_eq!(draw(json!({"mergeable":true,"head":{"sha":B}})), Step::ChampionHoldReevaluate);
     assert_eq!(draw(conflict(B)), Step::Doctor);
+    // Two more holds at the same head, each with its own park record.
+    use crate::champion_hold::HoldKind;
+    *parks.borrow_mut() = [
+        HoldKind::CriticalFile,
+        HoldKind::MergeRisk,
+        HoldKind::Ratification,
+    ]
+    .map(|kind| crate::park_record::render_park(&[], Some("champion"), None, Some(kind.reason())))
+    .join("\n");
+    comments.extend([hold(6, "merge-risk", B), hold(7, "ratification", B)]);
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    // `ok to merge` does not release a ratification. An explicit hold clear
+    // does, so Champion records it before anyone moves the head.
+    comments.push(comment(8, "ok to merge".into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    let probes = || fs::read_to_string(root.join("probes")).unwrap();
+    let before = probes();
+    comments.push(comment(9, "lift this hold: fine".into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+    assert_eq!(probes(), before, "a released hold spends no mergeability read");
 }
 
 #[test]

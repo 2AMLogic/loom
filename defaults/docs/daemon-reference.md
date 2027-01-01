@@ -4886,6 +4886,14 @@ A second approval of the same head does not end the hold's coverage, even when
 Champion's recheck posts no new notice. A later conflict after re-approval needs
 a hold notice covering that new head.
 
+Several Champion holds can stand together, each with its own park record. Every
+record needs a standing trusted notice at the approved head, and any other park
+stops the repair. The strictest hold decides whether a release is waiting for
+Champion to record it (ratification, then critical-file, then merge-risk). Its
+own rule applies: a person's explicit hold clear for ratification, the "Sticky
+holds" phrases for merge-risk, and no comment for a critical-file hold, which
+ends when `loom:blocked` is removed.
+
 #### Orphaned stacked children (parent closed unmerged, #12760)
 
 `merge-pr.sh` reconciles stacked children when a parent **merges**. A parent

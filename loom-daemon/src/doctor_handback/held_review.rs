@@ -2,7 +2,7 @@
 //! makes the exact operation retryable while the hold remains in force.
 
 use super::{same_sha, Snapshot, CHANGES, CLAIM, QUEUE};
-use crate::champion_hold::{self, repairable_hold_head, standing_hold, HoldKind};
+use crate::champion_hold::{self, repairable_hold_head, standing_hold, standing_notice, HoldKind};
 use crate::claim_reconciliation::{extract_latest_verdict_sha, VerdictKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,7 +71,7 @@ fn classify(
         return None;
     }
     let (held, index, hold) = approved_notice(&bodies, comments)?;
-    if same_sha(&held.head, expected) || !full_sha(expected) || !park_allows(park_body, held.kind) {
+    if same_sha(&held.head, expected) || !full_sha(expected) || !held.park_allows(park_body) {
         return None;
     }
     let intent = Intent {
@@ -86,54 +86,65 @@ fn classify(
     Some((intent, recorded))
 }
 
-/// Only this hold's own reason-only records can accompany a held repair.
-/// The dispatcher checks the same rule before sending Doctor (#18136).
-pub(crate) fn park_allows(park_body: &str, kind: HoldKind) -> bool {
-    crate::park_record::parse(park_body).iter().all(|park| {
-        park.blocker.is_none()
-            && park.by.as_deref() == Some(champion_hold::HOLD_BY)
-            && park.reason.as_deref() == Some(kind.reason())
-    })
-}
-
-/// A standing Champion hold and the approved head it covers (#18136).
+/// The standing Champion holds whose notices cover an approved head (#18136).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedHold {
-    pub kind: HoldKind,
+    /// Strictest first. The first one binds the PR and anchors the repair.
+    pub kinds: Vec<HoldKind>,
     pub head: String,
 }
 
+impl ApprovedHold {
+    /// Only these holds' own reason-only records can accompany a held repair.
+    /// Each hold appends its own record, so two holds leave two. A record
+    /// whose hold has no standing notice at the approved head still refuses,
+    /// as does anyone else's park. Dispatch and hand-back share this rule.
+    pub(crate) fn park_allows(&self, park_body: &str) -> bool {
+        crate::park_record::parse(park_body).iter().all(|park| {
+            park.blocker.is_none()
+                && park.by.as_deref() == Some(champion_hold::HOLD_BY)
+                && self
+                    .kinds
+                    .iter()
+                    .any(|kind| park.reason.as_deref() == Some(kind.reason()))
+        })
+    }
+}
+
 /// Locate the standing notice (thread position and forge id) that can anchor
-/// a repair. Dispatch and hand-back both decide from this: the hold must still
-/// cover the latest approved head ([`repairable_hold_head`]), including after
-/// a second approval of it or a previous repair and re-approval.
+/// a repair. Dispatch and hand-back both decide from this: the strictest
+/// standing hold must still cover the latest approved head
+/// ([`repairable_hold_head`]), including after a second approval of it or a
+/// previous repair and re-approval. A release of that hold which Champion has
+/// yet to record goes to Champion first. A release of a lesser hold beside it
+/// changes nothing: the PR is still held.
 pub(crate) fn approved_notice(
     bodies: &[String],
     comments: &[Value],
 ) -> Option<(ApprovedHold, usize, u64)> {
-    let kind = standing_hold(bodies)?;
-    let from = repairable_hold_head(bodies)?;
-    if bodies.len() != comments.len() || !full_sha(&from) {
+    let binding = standing_hold(bodies)?;
+    let head = repairable_hold_head(bodies)?;
+    if bodies.len() != comments.len() || !full_sha(&head) {
         return None;
     }
     let approved = extract_latest_verdict_sha(bodies, VerdictKind::Approved)?;
-    if !same_sha(&from, &approved) {
+    if !same_sha(&head, &approved) {
         return None;
     }
-    let hold_marker = match kind {
-        HoldKind::CriticalFile => champion_hold::CRITICAL_FILE_HOLD_MARKER,
-        HoldKind::MergeRisk => champion_hold::MERGE_RISK_HOLD_MARKER,
-        HoldKind::Ratification => champion_hold::ratification::HOLD_MARKER,
-    };
-    let index = bodies
-        .iter()
-        .rposition(|body| body.starts_with(hold_marker))?;
-    let head = crate::merge_pr::hold_state::recorded_head(&bodies[index])?;
-    if !same_sha(&head, &from) {
+    let kinds: Vec<_> = HoldKind::STRICTEST_FIRST
+        .into_iter()
+        .filter(|kind| {
+            standing_notice(bodies, *kind)
+                .and_then(|at| crate::merge_pr::hold_state::recorded_head(&bodies[at]))
+                .is_some_and(|recorded| same_sha(&recorded, &head))
+        })
+        .collect();
+    let index = standing_notice(bodies, binding)?;
+    if !kinds.contains(&binding) || champion_hold::release_pending(comments, binding, index) {
         return None;
     }
     let id = comments[index].get("id")?.as_u64()?;
-    Some((ApprovedHold { kind, head: from }, index, id))
+    Some((ApprovedHold { kinds, head }, index, id))
 }
 
 fn full_sha(value: &str) -> bool {

@@ -84,6 +84,39 @@ impl HoldKind {
             HoldKind::Ratification => ratification::HOLD_REASON,
         }
     }
+
+    /// Every kind, strictest first: the order [`standing_hold`] reads them in.
+    pub(crate) const STRICTEST_FIRST: [HoldKind; 3] = [
+        HoldKind::Ratification,
+        HoldKind::CriticalFile,
+        HoldKind::MergeRisk,
+    ];
+
+    /// The first line of this hold's notice. It ends `hold -->`, so it is never
+    /// a prefix of the `hold-cleared -->` marker that ends the episode.
+    fn notice_marker(self) -> &'static str {
+        match self {
+            HoldKind::MergeRisk => MERGE_RISK_HOLD_MARKER,
+            HoldKind::CriticalFile => CRITICAL_FILE_HOLD_MARKER,
+            HoldKind::Ratification => ratification::HOLD_MARKER,
+        }
+    }
+
+    /// Whether a trusted comment records the end of this hold's episode.
+    fn ended_by(self, body: &str) -> bool {
+        match self {
+            // Embedded in the pre-merge comment, so matched anywhere in it.
+            HoldKind::MergeRisk => body.contains(MERGE_RISK_CLEARED_MARKER),
+            HoldKind::CriticalFile => {
+                body.starts_with(CRITICAL_FILE_CLEARED_MARKER)
+                    || body.starts_with(CRITICAL_FILE_RELEASED_MARKER)
+            }
+            HoldKind::Ratification => {
+                body.starts_with(ratification::CLEARED_MARKER)
+                    || body.starts_with(ratification::RELEASED_MARKER)
+            }
+        }
+    }
 }
 
 /// The Champion hold standing on a PR, from its **trusted** comment bodies,
@@ -107,29 +140,72 @@ impl HoldKind {
 /// both: nothing but its own release ends it.
 #[must_use]
 pub fn standing_hold<S: AsRef<str>>(comments: &[S]) -> Option<HoldKind> {
-    let last = |pred: &dyn Fn(&str) -> bool| comments.iter().rposition(|c| pred(c.as_ref()));
-    let rt_hold = last(&|c| c.starts_with(ratification::HOLD_MARKER));
-    let rt_end = last(&|c| {
-        c.starts_with(ratification::CLEARED_MARKER) || c.starts_with(ratification::RELEASED_MARKER)
+    HoldKind::STRICTEST_FIRST
+        .into_iter()
+        .find(|kind| standing_notice(comments, *kind).is_some())
+}
+
+/// Where the notice of a standing `kind` hold sits in the trusted `comments`:
+/// the newest one, unless that episode has ended ([`standing_hold`]'s rule for
+/// one kind). Holds of different kinds can stand together.
+pub(crate) fn standing_notice<S: AsRef<str>>(comments: &[S], kind: HoldKind) -> Option<usize> {
+    let notice = comments
+        .iter()
+        .rposition(|c| c.as_ref().starts_with(kind.notice_marker()))?;
+    (!comments[notice..].iter().any(|c| kind.ended_by(c.as_ref()))).then_some(notice)
+}
+
+/// Whether the trusted comments already release the standing `kind` hold by
+/// that hold's own rule, before Champion has recorded it (#18136). `notice` is
+/// its position in `trusted` ([`standing_notice`]).
+///
+/// The rules differ, so one list of phrases cannot serve every kind:
+/// - Ratification: a person's explicit hold clear ([`ratification::release_due`]).
+///   `ok to merge` leaves it in force.
+/// - Critical-file: never a comment. The release is the absence of
+///   `loom:blocked` (#9016), which the caller reads off the labels.
+/// - Merge-risk: a "Sticky holds" release instruction ([`is_merge_risk_release`]).
+pub(crate) fn release_pending(
+    trusted: &[serde_json::Value],
+    kind: HoldKind,
+    notice: usize,
+) -> bool {
+    match kind {
+        HoldKind::Ratification => {
+            let comments: Vec<_> = trusted
+                .iter()
+                .filter_map(ratification::Comment::from_record)
+                .collect();
+            ratification::release_due(&comments)
+        }
+        HoldKind::CriticalFile => false,
+        HoldKind::MergeRisk => trusted[notice + 1..]
+            .iter()
+            .filter_map(|c| c["body"].as_str())
+            .any(is_merge_risk_release),
+    }
+}
+
+/// Whether a comment after a merge-risk notice releases that hold:
+/// `champion-pr-merge.md`'s `RELEASE_DEFS` ("Sticky holds", path b), or the
+/// marker that closes an operator release condition (#12594, path f). The
+/// phrase opens the leading clause, which is not a question. Champion's own
+/// comments never release its hold.
+fn is_merge_risk_release(body: &str) -> bool {
+    static INSTRUCTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:clear|clearing|cleared|lift|lifting|lifted|override|overriding)",
+            r"(?:\s+(?:this\s+|the\s+)?hold\b|\s*[:,.\x{2014}-]|\s*$)",
+            r"|^merge\s+(?:it\s+)?anyway\b|^ok\s+to\s+merge\b|^proceed\s+with\s+(?:the\s+)?merge\b",
+        ))
+        .expect("static")
     });
-    if rt_hold.is_some_and(|h| rt_end.is_none_or(|e| h > e)) {
-        return Some(HoldKind::Ratification);
+    if body.contains("champion:") || body.contains("Automated by Champion role") {
+        return false;
     }
-    let cf_hold = last(&|c| c.starts_with(CRITICAL_FILE_HOLD_MARKER));
-    let cf_end = last(&|c| {
-        c.starts_with(CRITICAL_FILE_CLEARED_MARKER) || c.starts_with(CRITICAL_FILE_RELEASED_MARKER)
-    });
-    // `starts_with(CRITICAL_FILE_HOLD_MARKER)` cannot match the `-cleared`
-    // marker: the hold marker ends `hold -->`, the cleared one `hold-cleared -->`.
-    if cf_hold.is_some_and(|h| cf_end.is_none_or(|e| h > e)) {
-        return Some(HoldKind::CriticalFile);
-    }
-    let mr_hold = last(&|c| c.starts_with(MERGE_RISK_HOLD_MARKER));
-    let mr_end = last(&|c| c.contains(MERGE_RISK_CLEARED_MARKER));
-    if mr_hold.is_some_and(|h| mr_end.is_none_or(|e| h > e)) {
-        return Some(HoldKind::MergeRisk);
-    }
-    None
+    body.trim_start()
+        .starts_with("<!-- loom:release-condition-met -->")
+        || ratification::leading_clause(body).is_some_and(|lead| INSTRUCTION.is_match(&lead))
 }
 
 /// Whether `labels` + `comments` are a Champion hold: `loom:pr` beside the
@@ -212,23 +288,20 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     Some((head, auth))
 }
 
-/// The head a hold still covers for a conflict repair (#18136). A Judge
-/// verdict makes [`unreleased_hold_head`] `None` so Champion reads the hold
-/// again, and a recheck that leaves the hold in place need not write a new
-/// record. An approval of the recorded head therefore keeps the coverage
-/// here. A trusted operator release ends it, and so does any other verdict
-/// until an approval of the recorded head supersedes it.
+/// The head the newest hold record still covers for a conflict repair
+/// (#18136). A Judge verdict makes [`unreleased_hold_head`] `None` so Champion
+/// reads the hold again, and a recheck that leaves the hold in place need not
+/// write a new record. An approval of the recorded head therefore keeps the
+/// coverage here. Any other verdict ends it until an approval of the recorded
+/// head supersedes that verdict. Releases are each hold's own rule
+/// ([`release_pending`]).
 pub(crate) fn repairable_hold_head<C: AsRef<str>>(trusted: &[C]) -> Option<String> {
     use crate::claim_reconciliation::{verdict_marker_regex, VerdictKind, VERDICT_MARKER_PREFIX};
     let at = trusted
         .iter()
         .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())?;
     let head = crate::merge_pr::hold_state::recorded_head(trusted[at].as_ref())?;
-    let later = &trusted[at + 1..];
-    if later.iter().any(|c| is_operator_release(c.as_ref())) {
-        return None;
-    }
-    let newest = later
+    let newest = trusted[at + 1..]
         .iter()
         .rev()
         .map(AsRef::as_ref)
@@ -330,8 +403,8 @@ fn edited_since(records: &[serde_json::Value], hold_at: DateTime<Utc>) -> bool {
 /// The newest machine-written hold record's creation time and whether a
 /// trusted person or reviewer spoke after it, in a new comment or in an edit
 /// to an older one ([`edited_since`]). One reverse scan keeps both
-/// observations tied to the same record. Doctor's handback uses its own
-/// release rule in [`repairable_hold_head`].
+/// observations tied to the same record. Doctor's handback uses each hold's
+/// own release rule in [`release_pending`].
 pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc>>, bool) {
     let mut newer_input = false;
     let mut newer_key = false;
@@ -934,23 +1007,17 @@ impl HoldReleases {
 
 /// [`HoldReleases`] off a PR's trusted comment records, oldest first.
 pub(crate) fn hold_releases(trusted: &[serde_json::Value]) -> HoldReleases {
-    let newest = |ended: &dyn Fn(&str) -> bool| {
+    let newest = |kind: HoldKind| {
         trusted
             .iter()
             .rev()
-            .find(|c| c["body"].as_str().is_some_and(|b| ended(b)))
+            .find(|c| c["body"].as_str().is_some_and(|b| kind.ended_by(b)))
             .and_then(|c| crate::comment_trust::records::created_at(c))
     };
     HoldReleases {
-        merge_risk: newest(&|b| b.contains(MERGE_RISK_CLEARED_MARKER)),
-        critical_file: newest(&|b| {
-            b.starts_with(CRITICAL_FILE_CLEARED_MARKER)
-                || b.starts_with(CRITICAL_FILE_RELEASED_MARKER)
-        }),
-        ratification: newest(&|b| {
-            b.starts_with(ratification::CLEARED_MARKER)
-                || b.starts_with(ratification::RELEASED_MARKER)
-        }),
+        merge_risk: newest(HoldKind::MergeRisk),
+        critical_file: newest(HoldKind::CriticalFile),
+        ratification: newest(HoldKind::Ratification),
     }
 }
 
@@ -1645,6 +1712,37 @@ mod tests {
         // The Doctor handback's rule is unchanged.
         assert_eq!(unreleased_hold_head(&[hold.as_str(), "please look"]), Some("abc1234".into()));
         assert_eq!(repairable_hold_head(&[hold.as_str(), "please look"]), Some("abc1234".into()));
+    }
+
+    /// #18136: merge-risk's release phrases, as `champion-pr-merge.md` lists
+    /// them ("Sticky holds"), and the near misses it says do not release.
+    #[test]
+    fn a_merge_risk_release_opens_with_the_instruction() {
+        for release in [
+            "clear the hold \u{2014} verified",
+            "lift this hold: fine",
+            "@champion please, override hold",
+            "  Cleared: fine",
+            "override: reviewed on staging",
+            "merge anyway, it is urgent",
+            "ok to merge \u{2014} checked",
+            "Proceed with the merge.",
+            "<!-- loom:release-condition-met -->\nhealthy on every host",
+        ] {
+            assert!(is_merge_risk_release(release), "{release}");
+        }
+        for chatter in [
+            "do not merge anyway",
+            "Do not clear the hold yet",
+            "is it ok to merge?",
+            "ok to merge?",
+            "looks fine, clear the hold",
+            "clearance is pending",
+            "<!-- champion:note -->\nclear the hold",
+            "clear the hold\n\n*Automated by Champion role*",
+        ] {
+            assert!(!is_merge_risk_release(chatter), "{chatter}");
+        }
     }
 
     /// #16722: the draw compares trusted reviews with the newest record

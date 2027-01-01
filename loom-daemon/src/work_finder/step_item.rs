@@ -368,7 +368,7 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
-    /// The trusted hold, with the approved head it covers, that Doctor's held
+    /// The trusted holds, with the approved head they cover, that Doctor's held
     /// hand-back accepts (#18136). Another approval of that head clears
     /// `hold_head` for Champion's recheck and leaves this in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1821,7 +1821,7 @@ impl PullInput {
             || is_claimed(&self.labels, true, None)
             || has(&self.labels, SEQUENCED)
             || has(&self.labels, REVIEW_REQUESTED)
-            || !held_review::park_allows(self.body.as_deref().unwrap_or_default(), held.kind)
+            || !held.park_allows(self.body.as_deref().unwrap_or_default())
         {
             return None;
         }

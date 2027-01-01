@@ -5,6 +5,28 @@ const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+/// A Champion hold notice as the forge lists it, recording `head`.
+fn notice(id: u64, kind: HoldKind, head: &str) -> Value {
+    let marker = match kind {
+        HoldKind::CriticalFile => champion_hold::CRITICAL_FILE_HOLD_MARKER,
+        HoldKind::MergeRisk => champion_hold::MERGE_RISK_HOLD_MARKER,
+        HoldKind::Ratification => champion_hold::ratification::HOLD_MARKER,
+    };
+    comment(id, "fleet[bot]", &format!("{marker}\n<!-- champion:hold-state head={head} -->"))
+}
+
+fn comment(id: u64, login: &str, body: &str) -> Value {
+    json!({"id":id,"user":{"login":login},"body":body})
+}
+
+/// The reason-only park record a `kind` hold appends to the PR body.
+fn park(kind: HoldKind) -> String {
+    format!(
+        "<!-- loom:park Blocked by: (unstated) by=champion reason=\"{}\" -->",
+        kind.reason()
+    )
+}
+
 struct Fixture {
     labels: Vec<String>,
     head: String,
@@ -23,22 +45,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(kind: HoldKind) -> Self {
-        let marker = match kind {
-            HoldKind::CriticalFile => champion_hold::CRITICAL_FILE_HOLD_MARKER,
-            HoldKind::MergeRisk => champion_hold::MERGE_RISK_HOLD_MARKER,
-            HoldKind::Ratification => champion_hold::ratification::HOLD_MARKER,
-        };
         Self {
             labels: [APPROVED, BLOCKED, CLAIM].map(String::from).to_vec(),
             head: B.into(),
             trusted: vec![
                 json!({"id":1,"body":format!("<!-- loom:verdict-sha sha={A} verdict=approved -->")}),
-                json!({"id":2,"body":format!("{marker}\n<!-- champion:hold-state head={A} -->")}),
+                notice(2, kind, A),
             ],
-            park: format!(
-                "<!-- loom:park Blocked by: (unstated) by=champion reason=\"{}\" -->",
-                kind.reason()
-            ),
+            park: park(kind),
             owner: true,
             changed: true,
             idle: true,
@@ -145,13 +159,12 @@ fn verified_held_repairs_take_the_existing_judge_queue_with_the_hold_intact() {
 
 /// #18136: Champion can recheck a hold after a second approval of the same
 /// head and leave no new record. The repair of that head still goes to Judge.
-/// A rejection or release after the notice still refuses it.
+/// A rejection after the notice still refuses it.
 #[test]
 fn a_second_approval_of_the_held_head_keeps_the_repair_routable() {
     let verdict = |id: u64, head: &str, verdict: &str| json!({"id":id,"body":format!("<!-- loom:verdict-sha sha={head} verdict={verdict} -->")});
     let approved = || verdict(10, A, "approved");
     let rejected = || verdict(11, A, "changes-requested");
-    let release = || json!({"id":12,"body":"clear the hold"});
     for kind in [
         HoldKind::Ratification,
         HoldKind::MergeRisk,
@@ -162,7 +175,6 @@ fn a_second_approval_of_the_held_head_keeps_the_repair_routable() {
             (vec![rejected(), approved()], true),
             (vec![approved(), rejected()], false),
             (vec![approved(), verdict(13, C, "approved")], false),
-            (vec![release(), approved()], false),
         ] {
             let mut forge = Fixture::new(kind);
             forge.trusted.extend(later.clone());
@@ -177,6 +189,112 @@ fn a_second_approval_of_the_held_head_keeps_the_repair_routable() {
                 assert!(forge.writes.is_empty());
             }
         }
+    }
+}
+
+/// #18136: a release Champion has yet to record refuses the repair only when
+/// it releases the hold under that hold's own rule. Ratification takes an
+/// explicit hold clear from a person, merge-risk its wider phrase list, and a
+/// critical-file hold no comment at all (#9016: its release is the label).
+#[test]
+fn each_hold_kind_applies_its_own_release_rule_to_the_hand_back() {
+    use HoldKind::{CriticalFile, MergeRisk, Ratification};
+    for (author, body, releases) in [
+        ("maintainer", "lift this hold: fine", &[Ratification, MergeRisk][..]),
+        ("maintainer", "clear the hold", &[Ratification, MergeRisk]),
+        ("maintainer", "ok to merge", &[MergeRisk]),
+        ("fleet[bot]", "clear the hold", &[MergeRisk]),
+        ("maintainer", "do not clear the hold yet", &[]),
+    ] {
+        for kind in [Ratification, MergeRisk, CriticalFile] {
+            for approved_again in [false, true] {
+                let mut forge = Fixture::new(kind);
+                forge.trusted.push(comment(10, author, body));
+                if approved_again {
+                    forge.trusted.push(comment(
+                        11,
+                        "fleet[bot]",
+                        &format!("<!-- loom:verdict-sha sha={A} verdict=approved -->"),
+                    ));
+                }
+                let outcome = route(&mut forge, Mode::Doctor, B);
+                if releases.contains(&kind) {
+                    assert_eq!(outcome, Outcome::Ineligible, "{kind:?} {author}: {body}");
+                    assert!(forge.writes.is_empty());
+                    assert_eq!(forge.labels, [APPROVED, BLOCKED, CLAIM]);
+                } else {
+                    assert_eq!(outcome, Outcome::Requeued, "{kind:?} {author}: {body}");
+                    assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+                }
+            }
+        }
+    }
+}
+
+/// #18136: each Champion hold appends its own park record, so a PR under two
+/// holds carries two. Both are accepted while trusted notices at the approved
+/// head back them. Any other park still fences the repair.
+#[test]
+fn coexisting_champion_holds_route_one_repair_and_all_stay_in_force() {
+    use HoldKind::{CriticalFile, MergeRisk, Ratification};
+    let held_by = |first: HoldKind, second: HoldKind| {
+        let mut forge = Fixture::new(first);
+        forge.trusted.push(notice(3, second, A));
+        forge.park = format!("{}\n{}", park(first), park(second));
+        forge
+    };
+    for (first, second) in [
+        (MergeRisk, Ratification),
+        (Ratification, MergeRisk),
+        (CriticalFile, Ratification),
+        (MergeRisk, CriticalFile),
+    ] {
+        let mut forge = held_by(first, second);
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Requeued, "{first:?} {second:?}");
+        assert_eq!(
+            forge.writes,
+            [
+                "intent",
+                "+loom:review-requested",
+                "-loom:pr",
+                "-loom:treating"
+            ]
+        );
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+        let trusted = crate::comment_trust::records::bodies(&forge.trusted);
+        for kind in [first, second] {
+            assert!(standing_notice(&trusted, kind).is_some(), "{kind:?}");
+        }
+    }
+    // Ratification binds: `ok to merge` releases only the merge-risk hold
+    // beside it, and a hold clear goes to Champion first.
+    for (body, outcome) in [
+        ("ok to merge", Outcome::Requeued),
+        ("lift this hold: fine", Outcome::Ineligible),
+    ] {
+        let mut forge = held_by(MergeRisk, Ratification);
+        forge.trusted.push(comment(4, "maintainer", body));
+        assert_eq!(route(&mut forge, Mode::Doctor, B), outcome, "{body}");
+    }
+    let human = "<!-- loom:park Blocked by: (unstated) by=human reason=\"wait\" -->";
+    let blocker = "<!-- loom:park Blocked by: #7 by=champion reason=\"dependency\" -->";
+    for extra in [human, blocker, &park(CriticalFile)] {
+        let mut forge = held_by(MergeRisk, Ratification);
+        forge.park = format!("{}\n{extra}", forge.park);
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible, "{extra}");
+        assert!(forge.writes.is_empty());
+    }
+    // The second record needs its own standing notice at the approved head.
+    for second in [
+        notice(3, MergeRisk, C),
+        comment(3, "fleet[bot]", champion_hold::MERGE_RISK_CLEARED_MARKER),
+    ] {
+        let mut forge = Fixture::new(MergeRisk);
+        forge.trusted[1] = second;
+        forge.trusted.push(notice(4, Ratification, A));
+        forge.park = format!("{}\n{}", park(MergeRisk), park(Ratification));
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible);
+        assert!(forge.writes.is_empty());
     }
 }
 

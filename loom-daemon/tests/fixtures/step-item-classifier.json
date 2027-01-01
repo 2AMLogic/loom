@@ -1049,7 +1049,9 @@
             "markers": {
               "champion_hold": true,
               "approved_hold": {
-                "kind": "critical_file",
+                "kinds": [
+                  "critical_file"
+                ],
                 "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
               },
               "hold_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
