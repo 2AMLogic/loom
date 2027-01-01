@@ -627,6 +627,99 @@ impl<'a> Preparer<'a> {
             .take()
             .map(|(selection, _, model)| (selection, model))
     }
+
+    /// Try containment admission specifically on `pinned_profile` for a step
+    /// resuming a Codex session (#18123). Does not mark `seat_unavailable` on
+    /// failure, because the caller falls back to a fresh pool walk when the
+    /// pinned seat is busy or unusable.
+    pub(crate) fn contain_pinned(
+        &mut self,
+        role: &str,
+        explicit: Option<&str>,
+        drawn_model: Option<&str>,
+        rejection: RuntimeRejection,
+        pinned_profile: &Path,
+    ) -> Result<ResolvedRuntime, RuntimeRejection> {
+        if !rejection.containment_eligible() {
+            return Err(rejection);
+        }
+        if let Some(why) = self.barred {
+            return Err(rejection.with_containment_failure(why));
+        }
+        let model = (self.model_for)("codex", drawn_model);
+        self.held = None;
+        let selection = dispatch::Selection::prepare_contained_pinned(
+            &self.root,
+            model.as_deref(),
+            self.kind,
+            self.issue,
+            &self.owner,
+            role,
+            dispatch::ForgeNeed::of_role(role),
+            self.probe,
+            pinned_profile,
+        );
+        let (admitted, selection, proof) =
+            admit_selection(&self.root, role, explicit, rejection, selection)?;
+        self.held = Some((selection, Some(proof), model));
+        Ok(admitted)
+    }
+
+    /// Reserve specifically `pinned_profile` for a host-admitted Codex resume
+    /// (#18123). When `pinned_profile` is a shared host-mode profile and the
+    /// role is guarded (`Judge`, `Champion`), also checks that the profile's
+    /// managed hook is ready.
+    pub(crate) fn reserve_pinned_seat(
+        &mut self,
+        admitted: &ResolvedRuntime,
+        drawn_model: Option<&str>,
+        pinned_profile: &Path,
+    ) -> Result<(), RuntimeRejection> {
+        if admitted.runtime != "codex" || admitted.execution.is_some() {
+            return Ok(());
+        }
+        crate::runtime_preference::ContainmentPreparer::release(self);
+        let model = (self.model_for)("codex", drawn_model);
+        let selection = dispatch::Selection::prepare_idle_pinned(
+            &self.root,
+            model.as_deref(),
+            self.kind,
+            self.issue,
+            &self.owner,
+            &admitted.role,
+            dispatch::ForgeNeed::of_role(&admitted.role),
+            self.barred,
+            self.probe,
+            pinned_profile,
+        )
+        .map_err(|error| RuntimeRejection {
+            role: admitted.role.clone(),
+            runtime: admitted.runtime.clone(),
+            source: admitted.source.clone(),
+            unmet_capabilities: vec![],
+            reason: if error.is::<super::AccountBusy>() {
+                dispatch::NO_IDLE_SEAT.to_string()
+            } else {
+                error.to_string()
+            },
+            exhausted_summary_line: None,
+        })?;
+        if selection.is_none()
+            && crate::runtime_preference::codex_guard::guarded(&admitted.role)
+            && !crate::runtime_preference::codex_guard::ready(&self.root, pinned_profile)
+        {
+            return Err(RuntimeRejection {
+                role: admitted.role.clone(),
+                runtime: admitted.runtime.clone(),
+                source: admitted.source.clone(),
+                unmet_capabilities: vec![],
+                reason: "pinned Codex profile guard hook is not ready".to_string(),
+                exhausted_summary_line: None,
+            });
+        }
+        self.held = selection.map(|selection| (selection, None, model));
+        Ok(())
+    }
 }
 
 impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
@@ -683,7 +776,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
         if admitted.runtime != "codex" || admitted.execution.is_some() {
             return Ok(());
         }
-        self.release();
+        crate::runtime_preference::ContainmentPreparer::release(self);
         let model = (self.model_for)("codex", drawn_model);
         let selection = dispatch::Selection::prepare_idle(
             &self.root,

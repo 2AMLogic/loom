@@ -456,10 +456,43 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         if glm_escalation::counts(step.role, run.runtime(), &run.outcome) {
             run.inputs = Some(glm_escalation::inputs_at(&gh_bin, &root, &slug, step.item));
         }
-        // #11913: the step's session, for a later step on the same item.
-        if let Some(noted) = session_ledger::take_session(&root, &step.sweep_id) {
-            session_ledger::record_ended(&root, step.item, step.role, &noted, chrono::Utc::now());
-        }
+        // #11913 / #18123: the step's session (Claude noted or Codex captured
+        // handle), linked to a Builder step's opened PR as well as its issue.
+        let linked_pr = (step.role == StepRole::Builder)
+            .then(|| {
+                step.attempt
+                    .pr_number
+                    .or_else(|| step.attempt.pr_recovery.and_then(PrRecovery::opened_pr))
+                    .or_else(|| {
+                        registry
+                            .lock()
+                            .ok()
+                            .and_then(|reg| reg.fresh_open_pr_memo(step.item, chrono::Utc::now()))
+                            .map(|m| m.pr)
+                    })
+                    .or_else(|| {
+                        (run.outcome.class == outcome_ledger::OutcomeClass::Verdict
+                            && session_ledger::Config::load(&root).enabled)
+                            .then(|| {
+                                let twin = registry.lock().ok().map(|reg| reg.forge_twin())?;
+                                match twin.probe_open_linked_pr(step.item) {
+                                    crate::sweep_registry::OpenPrProbe::Open(pr) => Some(pr),
+                                    _ => None,
+                                }
+                            })
+                            .flatten()
+                    })
+            })
+            .flatten()
+            .filter(|&pr| pr > 0 && pr != step.item);
+        session_ledger::settle_step_session(
+            &root,
+            &step.sweep_id,
+            step.item,
+            step.role,
+            linked_pr,
+            chrono::Utc::now(),
+        );
         log::info!(
             "work_finder: {} step on #{} ({}) classified {} {}",
             step.role,
@@ -1400,6 +1433,7 @@ mod tests {
                 memory_ceiling: None,
                 runtime: None,
                 pr_recovery: None,
+                pr_number: None,
                 hold_observation: None,
                 rate_limit: None,
             },
@@ -1664,5 +1698,115 @@ mod tests {
             (run.outcome.class.as_str(), run.outcome.reason.as_str()),
             ("failed", outcome_ledger::PROBE_FAILED)
         );
+    }
+
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn settle_records_codex_builder_session_under_both_issue_and_opened_pr() {
+        use crate::env_test_support::EnvGuard;
+        use crate::roll_pause::resume::CapturedHandle;
+        use crate::sweep_registry::SweepRegistryConfig;
+
+        const CODEX_SID: &str = "019b0000-0000-7000-8000-000000000099";
+
+        let dir = tempfile::tempdir().unwrap();
+        let defaults_file = dir.path().join("defaults.json");
+        std::fs::write(&defaults_file, "{}").unwrap();
+        let seat_dir = dir.path().join("codex-seat");
+        let rollout_dir = seat_dir.join("sessions/2026/12/31");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        std::fs::write(
+            rollout_dir.join(format!("rollout-2026-12-31T12-00-00-{CODEX_SID}.jsonl")),
+            b"1234567890",
+        )
+        .unwrap();
+
+        let mut cfg = SweepRegistryConfig::new(dir.path().to_path_buf());
+        cfg.skip_label_flip = false;
+        let reg = SweepRegistry::new(cfg);
+        std::fs::create_dir_all(dir.path().join(".loom-local")).unwrap();
+        std::fs::write(
+            dir.path().join(".loom-local/fleet-repo.json"),
+            r#"{"autonomous":{"stepSessionResume":{"enabled":true}}}"#,
+        )
+        .unwrap();
+
+        let _env = EnvGuard::set("LOOM_REPO", "acme/widgets")
+            .and_set("LOOM_CONFIG_DEFAULTS_FILE", Some(defaults_file.as_os_str()))
+            .and_set(session_ledger::ENABLED_ENV, None);
+
+        let sweep_id = "step-builder-55-1";
+        let log_path = dir.path().join("step-builder-55.log");
+        std::fs::write(
+            &log_path,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={sweep_id} item=55 step=builder ====\n\
+                 LOOM_STEP_OUTCOME role=builder target=55 class=verdict reason=pr_opened\n"
+            ),
+        )
+        .unwrap();
+        let handle_path = session_ledger::codex_handle_path(dir.path(), sweep_id).unwrap();
+        std::fs::create_dir_all(handle_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &handle_path,
+            serde_json::to_vec(&CapturedHandle {
+                runtime: "codex".into(),
+                session_id: CODEX_SID.into(),
+                session_store: Some(seat_dir.display().to_string()),
+                account: Some("seat01".into()),
+                container: Some("loom-codex-session-seat01".into()),
+                sandbox: Some("workspace-write".into()),
+                cwd: None,
+                captured_at: "2026-12-31T12:00:10Z".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        ended::note_post(
+            dir.path(),
+            sweep_id,
+            Some(SweepRegistry::step_post_state(
+                StepRole::Builder,
+                &labels(&["loom:building"]),
+                false,
+                true,
+                false,
+            )),
+        );
+        ended::push(
+            dir.path(),
+            EndedStep {
+                sweep_id: sweep_id.into(),
+                item: 55,
+                role: StepRole::Builder,
+                log_path,
+                ran_for: std::time::Duration::from_secs(120),
+                timed_out: false,
+                provider_refusal: None,
+                launch_rejection: None,
+                sandbox_unavailable: false,
+                attempt: ended::AttemptEvidence {
+                    runtime: Some("codex".into()),
+                    pr_number: Some(88),
+                    ..ended::AttemptEvidence::default()
+                },
+            },
+        );
+
+        let registry = Arc::new(Mutex::new(reg));
+        settle(dir.path(), &registry);
+
+        let ledger = session_ledger::load(dir.path());
+        assert_eq!(ledger.records.len(), 2);
+        for item in [55_u32, 88_u32] {
+            let rec = ledger.records.iter().find(|r| r.item == item).unwrap();
+            assert_eq!(rec.role, StepRole::Builder);
+            assert_eq!(rec.runtime, "codex");
+            assert_eq!(rec.session_id, CODEX_SID);
+            assert_eq!(rec.container.as_deref(), Some("loom-codex-session-seat01"));
+            assert_eq!(rec.sandbox.as_deref(), Some("workspace-write"));
+            assert_eq!(rec.context_size, 10);
+        }
     }
 }

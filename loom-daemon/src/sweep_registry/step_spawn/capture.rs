@@ -1133,6 +1133,31 @@ impl SweepRegistry {
             crate::pr_lease_reap::clear_deferred(&self.config.workspace_root, sweep_id);
         }
         let hold_observation = self.step_hold_observations.remove(sweep_id);
+        let outcome = tick_outcome(role, end, line.as_ref());
+        let failed = matches!(outcome, RoleTickOutcome::Failure(_));
+        // #13169: a Builder step that reported a PR names it on its close.
+        // #13521: so does a clean-exit Builder step that wrote no line, to
+        // tell "PR opened, no line" from "no PR, no line". An unreadable PR
+        // stays unknown, so that case keeps the `no-outcome-line` class.
+        // #16734: a failed Builder step reads it too — whether a PR is open
+        // is one of the artifact facts its close carries.
+        // #17036: a PR the claim release opened is known without a read.
+        let pr_read = (role == StepRole::Builder
+            && (failed
+                || match line.as_ref() {
+                    Some(l) => l.class == StepOutcomeClass::Verdict,
+                    None => matches!(end, StepEnd::Exited(Some(0))),
+                }))
+        .then(|| self.builder_pr_state(item))
+        .flatten();
+        let pr_number = recovery
+            .and_then(PrRecovery::opened_pr)
+            .or_else(|| pr_read.and_then(PrRead::number));
+        let linked_pr_number = pr_number.or_else(|| {
+            (role == StepRole::Builder)
+                .then(|| self.fresh_open_pr_memo(item, Utc::now()).map(|m| m.pr))
+                .flatten()
+        });
         if !self.config.skip_label_flip {
             super::ended::push(
                 &self.config.workspace_root,
@@ -1167,6 +1192,7 @@ impl SweepRegistry {
                             .map(|i| i.runtime.clone())
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
                         pr_recovery: recovery,
+                        pr_number: linked_pr_number,
                         hold_observation,
                         // #16601: the rate limit's cooldown on the key, for
                         // the relaunch the ledger arms.
@@ -1175,26 +1201,6 @@ impl SweepRegistry {
                 },
             );
         }
-        let outcome = tick_outcome(role, end, line.as_ref());
-        let failed = matches!(outcome, RoleTickOutcome::Failure(_));
-        // #13169: a Builder step that reported a PR names it on its close.
-        // #13521: so does a clean-exit Builder step that wrote no line, to
-        // tell "PR opened, no line" from "no PR, no line". An unreadable PR
-        // stays unknown, so that case keeps the `no-outcome-line` class.
-        // #16734: a failed Builder step reads it too — whether a PR is open
-        // is one of the artifact facts its close carries.
-        // #17036: a PR the claim release opened is known without a read.
-        let pr_read = (role == StepRole::Builder
-            && (failed
-                || match line.as_ref() {
-                    Some(l) => l.class == StepOutcomeClass::Verdict,
-                    None => matches!(end, StepEnd::Exited(Some(0))),
-                }))
-        .then(|| self.builder_pr_state(item))
-        .flatten();
-        let pr_number = recovery
-            .and_then(PrRecovery::opened_pr)
-            .or_else(|| pr_read.and_then(PrRead::number));
         let mut failure = step_failure(role, end, line.as_ref(), provider_refusal);
         if pr_number.is_some() {
             failure = failure.map(no_outcome_line_with_pr);

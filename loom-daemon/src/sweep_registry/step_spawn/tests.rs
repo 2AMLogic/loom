@@ -2830,6 +2830,8 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
                 session_id: id,
                 account: None,
                 session_store: None,
+                container: None,
+                sandbox: None,
                 ended_at: Utc::now(),
                 context_size: 2,
             };
@@ -3165,6 +3167,8 @@ fn a_granted_doctor_checks_the_fresh_command_even_with_a_resumable_session() {
                 session_id: session_id.clone(),
                 account: None,
                 session_store: None,
+                container: None,
+                sandbox: None,
                 ended_at: Utc::now(),
                 context_size: 2,
             }],
@@ -5667,4 +5671,124 @@ fn a_fallback_relaunchs_given_up_runtimes_join_the_launch_exclusions() {
         launch_exclusions(&request, Some(&pinned)),
         std::borrow::Cow::Borrowed(_)
     ));
+}
+
+#[test]
+#[serial]
+#[serial_test::serial(loom_config_env)]
+fn codex_step_session_resume_threads_container_and_sandbox_and_rejects_runtime_mismatch() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+    use crate::tokens_pool::profile_root_env::ProfileRootEnv;
+
+    const CODEX_SID: &str = "019b0000-0000-7000-8000-000000000077";
+
+    let dir = tempdir().unwrap();
+    let profiles_tmp = tempdir().unwrap();
+    let defaults_file = profiles_tmp.path().join("defaults.json");
+    std::fs::write(&defaults_file, "{}").unwrap();
+    let profiles = profiles_tmp.path().join("codex-profiles");
+    let seat_dir = profiles.join("seat01");
+    let rollout_dir = seat_dir.join("sessions/2026/12/31");
+    std::fs::create_dir_all(&rollout_dir).unwrap();
+    std::fs::write(seat_dir.join("auth.json"), "{}").unwrap();
+    std::fs::write(
+        rollout_dir.join(format!("rollout-2026-12-31T10-00-00-{CODEX_SID}.jsonl")),
+        b"{\"type\":\"session_meta\"}\n",
+    )
+    .unwrap();
+
+    let (mut reg, _) = fixture_registry(dir.path());
+    std::fs::create_dir_all(dir.path().join(".loom-local")).unwrap();
+    std::fs::write(
+        dir.path().join(".loom-local/fleet-repo.json"),
+        r#"{"autonomous":{"stepSessionResume":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".loom/accounts.json"),
+        r#"{"version":1,"accounts":[{"provider":"codex","name":"seat01","credential_kind":"codex_home","credential_reference":"seat01","enabled":true}]}"#,
+    )
+    .unwrap();
+
+    let _profile_root = ProfileRootEnv::set(&profiles);
+    let _env = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults_file)
+        .and_set(session_ledger::ENABLED_ENV, None);
+
+    session_ledger::save(
+        dir.path(),
+        &Ledger {
+            records: vec![SessionRecord {
+                item: 9_250,
+                role: StepRole::Builder,
+                host: crate::host_identity::lease_host_identity(),
+                runtime: "codex".into(),
+                session_id: CODEX_SID.into(),
+                account: Some("seat01".into()),
+                session_store: Some(seat_dir.display().to_string()),
+                container: Some("loom-codex-session-seat01".into()),
+                sandbox: Some("workspace-write".into()),
+                ended_at: Utc::now(),
+                context_size: 24,
+            }],
+        },
+    )
+    .unwrap();
+
+    let request = StepSpawnRequest::new(9_250, StepRole::Doctor);
+    // Mismatched admitted runtime never attempts a cross-runtime resume.
+    assert!(SweepRegistry::step_session_resume_for(dir.path(), &request, Some("claude")).is_none());
+    let resume =
+        SweepRegistry::step_session_resume_for(dir.path(), &request, Some("codex")).unwrap();
+    assert_eq!(resume.runtime, "codex");
+    assert_eq!(resume.session_id, CODEX_SID);
+    assert_eq!(resume.account.as_deref(), Some("seat01"));
+    assert_eq!(resume.session_store.as_deref(), Some(seat_dir.to_str().unwrap()));
+    assert_eq!(resume.container.as_deref(), Some("loom-codex-session-seat01"));
+    assert_eq!(resume.sandbox.as_deref(), Some("workspace-write"));
+
+    // Verify DispatchSession::resumed applies all Codex resume env vars to the child command.
+    let mut cmd = Command::new("true");
+    crate::sweep_registry::resume_handle::DispatchSession::resumed(
+        "step-doctor-9250-1",
+        dir.path(),
+        &resume,
+    )
+    .unwrap()
+    .apply_env(&mut cmd);
+    let env_val = |key: &str| {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+    };
+    assert_eq!(env_val("LOOM_RESUME_SESSION_ID").as_deref(), Some(CODEX_SID));
+    assert_eq!(env_val("LOOM_CODEX_HOME").as_deref(), Some(seat_dir.to_str().unwrap()));
+    assert_eq!(env_val("LOOM_ACCOUNT_NAME").as_deref(), Some("seat01"));
+    assert_eq!(env_val("LOOM_CODEX_SESSION_EXEC").as_deref(), Some("1"));
+    assert_eq!(env_val("LOOM_CODEX_SANDBOX").as_deref(), Some("workspace-write"));
+
+    // Spawning the resumed Codex step does not mis-record it in the Claude `noted` map.
+    let launch = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
+    assert_eq!(
+        launch
+            .command
+            .resume
+            .as_ref()
+            .and_then(|r| r.container.as_deref()),
+        Some("loom-codex-session-seat01")
+    );
+    let sweep_id = generate_sweep_id(&request.kind());
+    reg.acquire_pr_lock(request.item, &sweep_id).unwrap();
+    let mut prepared = reg
+        .spawn_prepared_step(&request, &sweep_id, launch, false, None)
+        .unwrap();
+    assert!(
+        session_ledger::peek_session(dir.path(), &sweep_id).is_none(),
+        "a Codex resume must not be noted as a Claude session"
+    );
+    let (token_name, runtime, death) = prepared.poll();
+    reg.finish_step_spawn(prepared, token_name, runtime, death)
+        .unwrap();
+    cancel_all(&mut reg);
 }

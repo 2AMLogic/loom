@@ -396,6 +396,7 @@ impl Selection {
             SeatPolicy::Existing { role },
             need,
             false,
+            None,
         )
     }
 
@@ -413,6 +414,52 @@ impl Selection {
         host_only: Option<&str>,
         probe: bool,
     ) -> Result<Option<Self>> {
+        Self::prepare_idle_with_pin(
+            root, model, kind, issue, owner, role, need, host_only, probe, None,
+        )
+    }
+
+    /// [`Self::prepare_idle`] pinned to one recorded Codex profile (#18123).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_idle_pinned(
+        root: &Path,
+        model: Option<&str>,
+        kind: JobKind,
+        issue: Option<u64>,
+        owner: &str,
+        role: &str,
+        need: ForgeNeed,
+        host_only: Option<&str>,
+        probe: bool,
+        pinned_profile: &Path,
+    ) -> Result<Option<Self>> {
+        Self::prepare_idle_with_pin(
+            root,
+            model,
+            kind,
+            issue,
+            owner,
+            role,
+            need,
+            host_only,
+            probe,
+            Some(pinned_profile),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_idle_with_pin(
+        root: &Path,
+        model: Option<&str>,
+        kind: JobKind,
+        issue: Option<u64>,
+        owner: &str,
+        role: &str,
+        need: ForgeNeed,
+        host_only: Option<&str>,
+        probe: bool,
+        pinned_profile: Option<&Path>,
+    ) -> Result<Option<Self>> {
         let selection = Self::prepare_with(
             root,
             "codex",
@@ -423,6 +470,7 @@ impl Selection {
             SeatPolicy::Idle { role, host_only },
             need,
             probe,
+            pinned_profile,
         )?;
         // A launch without a selection can draw again in worker_spawn. Only
         // leave that choice open when the inventory has no private seats.
@@ -466,6 +514,34 @@ impl Selection {
             SeatPolicy::Contained { role },
             need,
             probe,
+            None,
+        )
+    }
+
+    /// [`Self::prepare_contained`] pinned to one recorded Codex profile (#18123).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_contained_pinned(
+        root: &Path,
+        model: Option<&str>,
+        kind: JobKind,
+        issue: Option<u64>,
+        owner: &str,
+        role: &str,
+        need: ForgeNeed,
+        probe: bool,
+        pinned_profile: &Path,
+    ) -> Result<Option<Self>> {
+        Self::prepare_with(
+            root,
+            "codex",
+            model,
+            kind,
+            issue,
+            owner,
+            SeatPolicy::Contained { role },
+            need,
+            probe,
+            Some(pinned_profile),
         )
     }
 
@@ -490,6 +566,7 @@ impl Selection {
             SeatPolicy::Named(config),
             need,
             false,
+            None,
         )
     }
 
@@ -504,6 +581,7 @@ impl Selection {
         policy: SeatPolicy<'_>,
         need: ForgeNeed,
         probe: bool,
+        pinned_profile: Option<&Path>,
     ) -> Result<Option<Self>> {
         export::check_runtime(root, issue, runtime)?;
         if runtime == "codex" {
@@ -521,8 +599,9 @@ impl Selection {
             SeatPolicy::Idle { host_only, .. } => host_only,
             _ => None,
         };
-        let pinned = std::env::var_os("LOOM_CODEX_HOME")
-            .filter(|v| !v.is_empty())
+        let pinned = pinned_profile
+            .map(|p| p.as_os_str().to_os_string())
+            .or_else(|| std::env::var_os("LOOM_CODEX_HOME").filter(|v| !v.is_empty()))
             .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()));
         if runtime == "codex" {
             if let Some(profile) = &pinned {

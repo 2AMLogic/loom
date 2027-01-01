@@ -89,10 +89,12 @@ fn a_free_item_is_granted_with_the_assignment_ttl() {
 
 #[test]
 fn the_policy_follows_the_resolved_lease_ttl() {
+    assert_eq!(Policy::default().soft_affinity, Duration::from_secs(90));
     let p = Policy::for_lease_ttl_minutes(30.0, Duration::from_secs(10));
     assert_eq!(p.assignment_ttl, Duration::from_secs(35 * 60));
     assert_eq!(p.hold_ttl, Duration::from_secs(30 * 60));
     assert_eq!(p.grace, Duration::from_secs(10));
+    assert_eq!(p.soft_affinity, Duration::from_secs(90));
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert_eq!(Policy::for_lease_ttl_minutes(bad, DEFAULT_GRACE), Policy::default(), "{bad}");
     }
@@ -647,6 +649,8 @@ fn consecutive_no_progress_releases_escalate_and_a_progressing_one_resets() {
     let id = granted_id(&t.claim(at(now), A, "acme/w", 9, "champion_merge"));
     assert!(t.release_outcome(at(now), A, &id, "verdict"));
     assert!(t.cooldown(at(now), "acme/w", 9, "champion_merge").is_none());
+    now += DEFAULT_SOFT_AFFINITY.as_secs();
+    t.heartbeat(at(now), B, &hb(B, vec![], 8));
     let id = granted_id(&t.claim(at(now), B, "acme/w", 9, "champion_merge"));
     assert!(t.release_outcome(at(now), B, &id, "noop"));
     let c = t.cooldown(at(now), "acme/w", 9, "champion_merge").unwrap();
@@ -659,7 +663,10 @@ fn a_progressing_release_holds_nothing_and_clears_every_hold_on_the_item() {
     for outcome in PROGRESS_OUTCOMES {
         let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "judge"));
         assert!(t.release_outcome(at(100), A, &id, outcome));
-        granted_id(&t.claim(at(101), B, "acme/w", 9, "judge"));
+        let id = granted_id(&t.claim(at(101), A, "acme/w", 9, "judge"));
+        assert!(t.release_outcome(at(101), A, &id, outcome));
+        let after = 101 + DEFAULT_SOFT_AFFINITY.as_secs();
+        granted_id(&t.claim(at(after), B, "acme/w", 9, "judge"));
         let id = t.row("acme/w", 9).unwrap().assignment_id.clone();
         assert!(t.release(B, &id));
     }
@@ -671,7 +678,9 @@ fn a_progressing_release_holds_nothing_and_clears_every_hold_on_the_item() {
     let id = granted_id(&t.claim(at(201), B, "acme/w", 9, "judge"));
     assert!(t.release_outcome(at(202), B, &id, "verdict"));
     assert!(t.cooldown(at(203), "acme/w", 9, "champion_merge").is_none());
-    granted_id(&t.claim(at(203), C, "acme/w", 9, "champion_merge"));
+    let after = 202 + DEFAULT_SOFT_AFFINITY.as_secs();
+    t.heartbeat(at(after), C, &hb(C, vec![], 8));
+    granted_id(&t.claim(at(after), C, "acme/w", 9, "champion_merge"));
 }
 
 #[test]
@@ -1868,7 +1877,13 @@ fn only_a_rate_limited_release_keeps_a_relaunch_row() {
             t.release_for_relaunch(at(150), A, &id, outcome, None, Some(600), None, None)
                 .known
         );
-        granted_id(&t.claim(at(151), B, "acme/w", 9, "builder"));
+        if release_progressed(outcome) {
+            let after = 150 + DEFAULT_SOFT_AFFINITY.as_secs();
+            t.heartbeat(at(after), B, &hb(B, vec![], 8));
+            granted_id(&t.claim(at(after), B, "acme/w", 9, "builder"));
+        } else {
+            granted_id(&t.claim(at(151), B, "acme/w", 9, "builder"));
+        }
     }
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
@@ -2146,4 +2161,120 @@ fn held_says_when_the_captain_is_still_rebuilding() {
     t.heartbeat(at(30), B, &hb(B, vec![], 4));
     let closed = t.held(at(31), "acme/w", 6);
     assert!(closed.row.is_none() && !closed.grace);
+}
+
+// ---- #18123: 90s soft host affinity -----------------------------------------
+
+#[test]
+fn soft_affinity_holds_peers_for_ninety_seconds_while_the_releasing_host_can_take_the_next_step() {
+    let mut t = open_table();
+    t.heartbeat(at(100), A, &hb(A, vec![], 4));
+    t.heartbeat(at(100), B, &hb(B, vec![], 4));
+
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "builder"));
+    assert!(t.release_outcome(at(110), A, &id, "verdict"));
+
+    // Within the 90s window, peer B is held naming preferred host A, with the
+    // remaining affinity window as retry_after_s and no no-progress cooldown.
+    let (decision, cooled) = t.claim_traced(at(115), B, "acme/w", 42, "judge");
+    assert_eq!(refusal(&decision), (RefusalReason::Held, Some(A.to_string())));
+    assert_eq!(retry(&decision), 85);
+    assert!(cooled.is_none(), "soft affinity is not a no-progress cooldown");
+
+    // Soft affinity is scoped to (repo, item): other items are unaffected.
+    granted_id(&t.claim(at(115), B, "acme/w", 43, "judge"));
+
+    // Still held 1s before the 90s window expires; granted right at expiry.
+    t.heartbeat(at(190), A, &hb(A, vec![], 4));
+    t.heartbeat(at(190), B, &hb(B, vec![], 4));
+    let d = t.claim(at(199), B, "acme/w", 42, "judge");
+    assert_eq!(refusal(&d), (RefusalReason::Held, Some(A.to_string())));
+    assert_eq!(retry(&d), 1);
+    granted_id(&t.claim(at(200), B, "acme/w", 42, "judge"));
+}
+
+#[test]
+fn soft_affinity_grants_the_preferred_host_immediately_and_clears_the_preference() {
+    let mut t = open_table();
+    t.heartbeat(at(100), A, &hb(A, vec![], 4));
+    t.heartbeat(at(100), B, &hb(B, vec![], 4));
+
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "judge"));
+    assert!(t.release_outcome(at(110), A, &id, "verdict"));
+
+    // Preferred host A takes the follow-up Doctor step immediately.
+    let next = granted_id(&t.claim(at(112), A, "acme/w", 42, "doctor"));
+    // If A subsequently refuses that grant without progressing, the consumed
+    // affinity does not block B.
+    assert_eq!(t.refuse(at(113), A, &next, "pool_exhausted"), RefuseOutcome::Dropped);
+    granted_id(&t.claim(at(114), B, "acme/w", 42, "doctor"));
+}
+
+#[test]
+fn soft_affinity_falls_open_without_starvation_when_preferred_host_cannot_take_the_step() {
+    // 1. Preferred host reported free_slots == 0.
+    let mut t = open_table();
+    t.heartbeat(at(100), A, &hb(A, vec![], 4));
+    t.heartbeat(at(100), B, &hb(B, vec![], 4));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "builder"));
+    assert!(t.release_outcome(at(110), A, &id, "verdict"));
+    t.heartbeat(at(112), A, &hb(A, vec![], 0));
+    granted_id(&t.claim(at(115), B, "acme/w", 42, "judge"));
+
+    // 2. Preferred host lacks the requested step's role in roles_ok.
+    let mut t = open_table();
+    let mut builder_only = hb(A, vec![], 4);
+    builder_only.roles_ok = vec!["builder".to_string()];
+    t.heartbeat(at(100), A, &builder_only);
+    t.heartbeat(at(100), B, &hb(B, vec![], 4));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "builder"));
+    assert!(t.release_outcome(at(110), A, &id, "verdict"));
+    granted_id(&t.claim(at(115), B, "acme/w", 42, "judge"));
+
+    // 3. Preferred host's heartbeat is stale (> HEARTBEAT_FRESH).
+    let mut t = open_table();
+    t.heartbeat(at(100), A, &hb(A, vec![], 4));
+    t.heartbeat(at(100), B, &hb(B, vec![], 4));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "builder"));
+    assert!(t.release_outcome(at(210), A, &id, "verdict"));
+    t.heartbeat(at(220), B, &hb(B, vec![], 4));
+    assert!(225 - 100 > HEARTBEAT_FRESH.as_secs());
+    granted_id(&t.claim(at(225), B, "acme/w", 42, "judge"));
+
+    // 4. Preferred host has no heartbeat state recorded at all.
+    let mut t = open_table();
+    t.heartbeat(at(100), B, &hb(B, vec![], 4));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "builder"));
+    assert!(t.release_outcome(at(110), A, &id, "verdict"));
+    granted_id(&t.claim(at(115), B, "acme/w", 42, "judge"));
+}
+
+#[test]
+fn non_progressing_and_environmental_releases_arm_no_soft_affinity() {
+    for outcome in [
+        HOST_LOST_OUTCOME,
+        PROVIDER_EXHAUSTED_OUTCOME,
+        RATE_LIMITED_OUTCOME,
+        SANDBOX_UNAVAILABLE_OUTCOME,
+        BROKER_UNAVAILABLE_OUTCOME,
+        HOST_CHECKOUT_REQUIRED_OUTCOME,
+        crate::session_exec::refusal::SEAT_BUSY_REASON,
+    ] {
+        let mut t = open_table();
+        t.heartbeat(at(100), A, &hb(A, vec![], 4));
+        t.heartbeat(at(100), B, &hb(B, vec![], 4));
+        let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "builder"));
+        assert!(t.release_outcome(at(110), A, &id, outcome), "{outcome}");
+        granted_id(&t.claim(at(111), B, "acme/w", 42, "builder"));
+    }
+    for outcome in ["noop", "failed", CI_WAIT_OUTCOME] {
+        let mut t = open_table();
+        t.heartbeat(at(100), A, &hb(A, vec![], 4));
+        t.heartbeat(at(100), B, &hb(B, vec![], 4));
+        let id = granted_id(&t.claim(at(100), A, "acme/w", 42, "builder"));
+        assert!(t.release_outcome(at(110), A, &id, outcome), "{outcome}");
+        // Only (repo, item, "builder") is cooled; a different step on the item
+        // is not held by soft affinity.
+        granted_id(&t.claim(at(111), B, "acme/w", 42, "judge"));
+    }
 }

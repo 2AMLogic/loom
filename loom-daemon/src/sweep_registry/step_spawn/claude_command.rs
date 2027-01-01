@@ -35,6 +35,37 @@ impl ContainmentPreparer for StepPreparer<'_> {
         model: Option<&str>,
         rejection: RuntimeRejection,
     ) -> Result<ResolvedRuntime, RuntimeRejection> {
+        self.command.resume = None;
+        if rejection.containment_eligible() && rejection.runtime == "codex" {
+            let root = &self.config.workspace_root;
+            if let Some(resume) =
+                SweepRegistry::step_session_resume_for(root, self.request, Some("codex"))
+            {
+                if let Some(store) = resume.session_store.as_deref() {
+                    match self.seats.contain_pinned(
+                        role,
+                        explicit,
+                        model,
+                        rejection.clone(),
+                        Path::new(store),
+                    ) {
+                        Ok(admitted) => {
+                            self.command.resume = Some(resume);
+                            return Ok(admitted);
+                        }
+                        Err(pinned_err) => {
+                            log::info!(
+                                "sweep_registry: {} step on #{} runs fresh on codex \
+                                 (pinned seat unavailable: {})",
+                                self.request.role,
+                                self.request.item,
+                                pinned_err.refusal_line()
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.seats.contain(role, explicit, model, rejection)
     }
 
@@ -65,13 +96,52 @@ impl ContainmentPreparer for StepPreparer<'_> {
     ) -> Result<(), RuntimeRejection> {
         self.command.account = None;
         self.command.container_id = None;
+        if admitted.runtime == "codex" {
+            if admitted.execution.is_some() {
+                return self.seats.reserve_seat(admitted, drawn);
+            }
+            self.command.resume = None;
+            let root = &self.config.workspace_root;
+            if let Some(resume) =
+                SweepRegistry::step_session_resume_for(root, self.request, Some("codex"))
+            {
+                if let Some(store) = resume.session_store.as_deref() {
+                    match self
+                        .seats
+                        .reserve_pinned_seat(admitted, drawn, Path::new(store))
+                    {
+                        Ok(()) => {
+                            self.command.resume = Some(resume);
+                            return Ok(());
+                        }
+                        Err(pinned_err) => {
+                            log::info!(
+                                "sweep_registry: {} step on #{} runs fresh on codex \
+                                 (pinned seat unavailable: {})",
+                                self.request.role,
+                                self.request.item,
+                                pinned_err.refusal_line()
+                            );
+                        }
+                    }
+                } else {
+                    let result = self.seats.reserve_seat(admitted, drawn);
+                    if result.is_ok() {
+                        self.command.resume = Some(resume);
+                    }
+                    return result;
+                }
+            }
+            return self.seats.reserve_seat(admitted, drawn);
+        }
         if admitted.runtime != "claude" {
             self.command.resume = None;
             return self.seats.reserve_seat(admitted, drawn);
         }
         let root = &self.config.workspace_root;
         let role = self.request.role;
-        self.command.resume = SweepRegistry::step_session_resume(root, self.request);
+        self.command.resume =
+            SweepRegistry::step_session_resume_for(root, self.request, Some("claude"));
         if self.command.resume.is_some() {
             return Ok(());
         }

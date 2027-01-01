@@ -881,6 +881,14 @@ impl SweepRegistry {
         root: &Path,
         request: &StepSpawnRequest,
     ) -> Option<super::resume_handle::RollResumeLaunch> {
+        Self::step_session_resume_for(root, request, None)
+    }
+
+    fn step_session_resume_for(
+        root: &Path,
+        request: &StepSpawnRequest,
+        admitted_runtime: Option<&str>,
+    ) -> Option<super::resume_handle::RollResumeLaunch> {
         use crate::step_dispatch::session_ledger::{self as ledger, Decision};
         // The grant's head and scope enter the session through its fresh prompt.
         if request.cycle_grant.is_some() {
@@ -888,19 +896,28 @@ impl SweepRegistry {
         }
         let (item, role) = (request.item, request.role);
         match ledger::decide_for(root, item, role) {
-            Decision::Resume(record) => Some(super::resume_handle::RollResumeLaunch {
-                runtime: record.runtime.clone(),
-                session_id: record.session_id.clone(),
-                prompt: ledger::resume_prompt(&record, role),
-                resume_of: format!("step-ledger:{item}:{}", record.role),
-                resume_count: 1,
-                agent_started_at: None,
-                session_store: record.session_store.clone(),
-                account: record.account.clone(),
-                container: None,
-                sandbox: None,
-                lease_sweep_id: None,
-            }),
+            Decision::Resume(record) if admitted_runtime.is_none_or(|rt| record.runtime == rt) => {
+                Some(super::resume_handle::RollResumeLaunch {
+                    runtime: record.runtime.clone(),
+                    session_id: record.session_id.clone(),
+                    prompt: ledger::resume_prompt(&record, role),
+                    resume_of: format!("step-ledger:{item}:{}", record.role),
+                    resume_count: 1,
+                    agent_started_at: None,
+                    session_store: record.session_store.clone(),
+                    account: record.account.clone(),
+                    container: record.container.clone(),
+                    sandbox: record.sandbox.clone(),
+                    lease_sweep_id: None,
+                })
+            }
+            Decision::Resume(record) => {
+                log::info!(
+                    "sweep_registry: {role} step on #{item} runs fresh (runtime_changed): {}",
+                    ledger::handoff(&record, role)
+                );
+                None
+            }
             Decision::Fresh { reason, handoff } => {
                 if let Some(handoff) = handoff {
                     log::info!(
@@ -1626,6 +1643,7 @@ impl SweepRegistry {
         let (model, model_configured, model_fallback) =
             with_model_fallback(root, kind, role, model);
         let selection = if selection.is_none()
+            && preparer.command.resume.is_none()
             && admitted.runtime == "codex"
             && crate::runtime_preference::codex_guard::guarded(name)
             && crate::role_runner::runtime_preflight::codex_pool_is_the_wall(root, &admitted)
@@ -1702,6 +1720,10 @@ impl SweepRegistry {
             .as_ref()
             .and_then(|p| p.escalation.as_deref())
             .cloned();
+        preparer.command.resume = preparer
+            .command
+            .resume
+            .filter(|r| r.runtime == admitted.runtime);
         Ok(StepLaunch {
             command: preparer.command,
             admission: crate::runtime_preference::DispatchAdmission {
