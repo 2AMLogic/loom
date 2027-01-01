@@ -1395,13 +1395,7 @@ fn empty_pool_errors_identically_with_a_class() {
 
 fn make_git_workspace(slug: &str) -> tempfile::TempDir {
     let ws = tempfile::tempdir().unwrap();
-    let git_dir = ws.path().join(".git");
-    fs::create_dir_all(&git_dir).unwrap();
-    fs::write(
-        git_dir.join("config"),
-        format!("[remote \"origin\"]\n\turl = https://github.com/{slug}.git\n"),
-    )
-    .unwrap();
+    super::super::repo_affinity::init_with_origin(ws.path(), slug);
     ws
 }
 
@@ -1651,4 +1645,77 @@ fn unranked_tiers_use_active_window_when_repo_affinity_resolves() {
     assert_eq!(pin1.mode, "allowlist");
     assert_eq!(pin1.name, pin2.name);
     assert!(pin1.name == "acct-2" || pin1.name == "acct-4");
+}
+
+#[test]
+#[serial]
+fn rotation_skips_the_sticky_account_for_one_draw_in_every_tier() {
+    use crate::env_test_support::EnvGuard;
+
+    let ws = make_git_workspace("a/b");
+    let pool = make_shared_pool(&["alpha", "beta"]);
+    let _pool = EnvGuard::set(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+    let _env = EnvGuard::clear(&[
+        "LOOM_REPO",
+        super::super::repo_affinity::REPO_AFFINITY_SLUG_ENV,
+        ACTIVE_WINDOW_SIZE_ENV,
+        ACTIVE_WINDOW_ROTATE_SECS_ENV,
+        "LOOM_TOKEN_SPREAD_TOP_N",
+    ]);
+    let now = 1_800;
+    let launch = Draw {
+        workspace: ws.path(),
+        model_class: Some("opus"),
+        rotate_from: None,
+    };
+    for mode in ["random", "allowlist", "ranked"] {
+        match mode {
+            "allowlist" => fs::write(pool.path().join(".allowlist"), "alpha\nbeta\n").unwrap(),
+            "ranked" => {
+                fs::write(pool.path().join(".ranking"), "alpha|available\nbeta|available\n")
+                    .unwrap()
+            }
+            _ => {}
+        }
+        let first = select_inner(launch, None, now).unwrap();
+        assert_eq!(first.mode, mode);
+        let retry = Draw {
+            rotate_from: Some(&first.name),
+            ..launch
+        };
+        let sibling = select_inner(retry, None, now + 5).unwrap();
+        assert_eq!(sibling.mode, mode);
+        assert_ne!(sibling.name, first.name);
+        assert_eq!(select_inner(launch, None, now + 10).unwrap().name, first.name);
+        assert!(!pool.path().join(".bad_tokens").exists());
+    }
+}
+
+#[test]
+#[serial]
+fn rotation_does_not_readmit_the_current_account_on_stale_ranking_fallback() {
+    let ws = make_pool(&["alpha", "beta"]);
+    let ranking = pool_dir(ws.path()).join(".ranking");
+    fs::write(&ranking, "alpha|rate_limited\nbeta|exhausted\n").unwrap();
+    fs::File::open(&ranking)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(700))
+        .unwrap();
+    let request = LaunchSeatRequest {
+        rotate_from: Some("alpha"),
+        ..Default::default()
+    };
+    let err = select_launch_seat(ws.path(), request).unwrap_err();
+    assert!(
+        err.0
+            .contains("alpha: current account skipped for this rotation"),
+        "{err}"
+    );
+    assert!(err.0.contains("beta: hard-excluded"), "{err}");
+    assert_eq!(
+        select_launch_seat(ws.path(), LaunchSeatRequest::default())
+            .unwrap()
+            .name,
+        "alpha"
+    );
 }

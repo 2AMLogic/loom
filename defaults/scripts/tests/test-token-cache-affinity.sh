@@ -1,34 +1,11 @@
 #!/usr/bin/env bash
-# test-token-cache-affinity.sh — prompt-cache affinity must NOT leak into
-# claude-wrapper.sh's post-failure account rotation (issue #8146).
+# test-token-cache-affinity.sh — a concurrent-session retry must leave the
+# saturated account healthy and draw a sibling. Repository affinity (#18122)
+# would otherwise select the same account again. The wrapper still unsets
+# LOOM_ROLE (#8146) in case a role-scoped preference returns.
 #
-# Background. `loom-daemon tokens select --role` is the second half of the
-# prompt-cache affinity key, and it is declared with clap's `env = "LOOM_ROLE"`
-# — so it is active for EVERY `tokens select` whose environment carries
-# LOOM_ROLE, with no `--role` on the command line at all. The role runner
-# exports LOOM_ROLE into every spawn and it is inherited straight through
-# spawn-claude.sh into claude-wrapper.sh.
-#
-# That is correct for the initial selection and WRONG for the rotation paths.
-# `reselect_account_no_mark()` exists to spread to a healthy sibling after a
-# concurrent-session-limit fault, and it deliberately does NOT bad-mark — so
-# the saturated account is still a candidate, and an active affinity key names
-# it as the PREFERRED one. The retry would then re-pick the account that just
-# failed, re-fail on the same limit, and burn the retry budget. The fix is
-# `env -u LOOM_ROLE` on the three `tokens select` invocations in the wrapper;
-# this suite is what stops that coupling silently returning.
-#
-# Since #17518 the prompt-cache account affinity itself is gone (it was granted
-# on 0 of 2,381 fleet draws and could not have bought first-turn reuse under
-# the 5-minute cache TTL), so the unset is now hygiene rather than
-# load-bearing; the suite stays as the guard for any future role-scoped rule.
-#
-# Hermetic: no network, no live pool, no real `claude`. A stub `loom-daemon`
-# records whether LOOM_ROLE was present in the environment of each
-# `tokens select` call it received.
-#
-# Style matches test-token-model-class.sh — plain bash, hand-rolled assertions.
-# Bats is NOT used in this repository.
+# Run against the checkout's selector when available. A stub records what
+# the wrapper passed and covers the same contract on shell-only hosts.
 #
 # Usage:
 #   ./.loom/scripts/tests/test-token-cache-affinity.sh
@@ -132,17 +109,33 @@ printf '%s' "tok-alpha" > "$AFF_WS/.loom/tokens/alpha.token"
 printf '%s' "tok-beta"  > "$AFF_WS/.loom/tokens/beta.token"
 chmod 600 "$AFF_WS/.loom/tokens/"*.token
 
-# Stub daemon: log whether LOOM_ROLE reached this `tokens select`, then hand
-# back a valid `--export` payload naming the sibling account. Everything else
-# the wrapper may ask of `loom-daemon` is a silent no-op.
+# Make alpha the first eligible account regardless of the rotation epoch.
+# With spreadTopN=1 the selector must exclude alpha before applying the cap.
+printf 'alpha|available\nbeta|available\n' > "$AFF_WS/.loom/tokens/.ranking"
+selector=""
+for candidate in "${LOOM_TEST_SELF_DAEMON:-}" \
+    "${CARGO_TARGET_DIR:-$SCRIPTS_DIR/../../target}/release/loom-daemon" \
+    "${CARGO_TARGET_DIR:-$SCRIPTS_DIR/../../target}/debug/loom-daemon"; do
+    if [[ -x "$candidate" ]]; then
+        selector="$candidate"
+        break
+    fi
+done
+
 cat > "$AFF_STUB/loom-daemon" <<STUB
 #!/usr/bin/env bash
+if [[ "\$1" == "tokens" && "\$2" == "mark-bad" ]]; then
+    echo MARK_BAD >> "$AFF_ROLE_LOG"
+fi
 if [[ "\$1" == "tokens" && "\$2" == "select" && "\$3" != "--help" ]]; then
     if [[ -n "\${LOOM_ROLE+set}" ]]; then
         printf 'LOOM_ROLE_PRESENT=%s\n' "\${LOOM_ROLE}" >> "$AFF_ROLE_LOG"
     else
         printf 'LOOM_ROLE_ABSENT\n' >> "$AFF_ROLE_LOG"
     fi
+    printf 'ROTATE_FROM=%s\n' "\${LOOM_TOKEN_ROTATE_FROM:-}" >> "$AFF_ROLE_LOG"
+    if [[ -n "\${TEST_SELECTOR:-}" ]]; then exec "\$TEST_SELECTOR" "\$@"; fi
+    [[ "\${LOOM_TOKEN_ROTATE_FROM:-}" == alpha ]] || exit 78
     printf "export CLAUDE_CODE_OAUTH_TOKEN='tok-beta'\n"
     printf "export LOOM_TOKEN_NAME='beta'\n"
     printf "LOOM_TOKEN_MODE='random'\n"
@@ -171,6 +164,11 @@ STUB
 chmod +x "$AFF_STUB/claude"
 
 set +e
+TEST_SELECTOR="$selector" \
+LOOM_RUNTIME=claude \
+LOOM_SHARED_TOKENS_DIR="" \
+LOOM_TOKEN_SPREAD_TOP_N=1 \
+LOOM_REPO_AFFINITY_SLUG=a/c \
 LOOM_WORKSPACE="$AFF_WS" \
 LOOM_TOKEN_NAME="alpha" \
 CLAUDE_CODE_OAUTH_TOKEN="tok-alpha" \
@@ -182,6 +180,7 @@ LOOM_SHEPHERD_TASK_ID="test-cache-affinity" \
 LOOM_STARTUP_MONITOR_WINDOW=1 \
 PATH="$AFF_STUB:$PATH" \
     bash "$WRAPPER" -p "ping" >/dev/null 2>&1
+wrapper_status=$?
 set -e
 
 role_log="$(cat "$AFF_ROLE_LOG" 2>/dev/null || true)"
@@ -190,6 +189,11 @@ assert_contains "LOOM_ROLE_ABSENT" "$role_log" \
     "the rotation's 'tokens select' ran with LOOM_ROLE unset (#8146)"
 assert_not_contains "LOOM_ROLE_PRESENT" "$role_log" \
     "an inherited LOOM_ROLE never reaches a rotation 'tokens select' (#8146)"
+assert_contains "ROTATE_FROM=alpha" "$role_log" \
+    "a concurrent-session retry excludes the saturated account (#18122)"
+assert_eq "0" "$wrapper_status" "the wrapper completes on the sibling account"
+assert_not_contains "MARK_BAD" "$role_log" \
+    "a concurrent-session limit never calls tokens mark-bad"
 
 # ============================================================
 # Summary

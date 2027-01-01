@@ -56,9 +56,13 @@ impl FakePool {
 
     fn probing(name: &str, credential: &str, verdict: AuthProbe) -> Arc<Self> {
         let pool = Self::default();
-        *pool.next.lock().unwrap() = Some((name.into(), credential.into()));
+        pool.offer(name, credential);
         *pool.verdict.lock().unwrap() = verdict;
         Arc::new(pool)
+    }
+
+    fn offer(&self, name: &str, credential: &str) {
+        *self.next.lock().unwrap() = Some((name.into(), credential.into()));
     }
 }
 
@@ -71,7 +75,7 @@ impl AccountPool for FakePool {
         Ok(())
     }
 
-    fn select(&self) -> Result<Selected, String> {
+    fn select(&self, _rotate_from: &str) -> Result<Selected, String> {
         *self.selects.lock().unwrap() += 1;
         self.next
             .lock()
@@ -260,6 +264,7 @@ fn exhaustion_and_concurrent_session_rotations_never_probe() {
             .unwrap()
             .marked
     );
+    pool.offer("gamma", "fake-gamma");
     ask(&registry, &placeholder, Reason::ConcurrentSession).unwrap();
     assert!(pool.probes.lock().unwrap().is_empty());
 }
@@ -336,6 +341,7 @@ fn a_rotation_swaps_in_place_and_resets_evidence_for_the_new_credential() {
         Err(ControlRefusal::NoUpstreamEvidence)
     );
     registry.observe("launch-8818", 1, 429);
+    pool.offer("gamma", "fake-gamma");
     assert!(ask(&registry, &placeholder, Reason::UsageLimit).is_ok());
 }
 
@@ -347,6 +353,38 @@ fn concurrent_session_swaps_without_marking_or_evidence() {
     assert!(!rotated.marked);
     assert!(pool.marks.lock().unwrap().is_empty());
     assert_eq!(current_credential(&registry), NEW);
+}
+
+#[test]
+#[serial_test::serial]
+fn concurrent_session_skips_only_the_current_host_account_without_spending_a_swap_on_failure() {
+    let _affinity = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::repo_affinity::REPO_AFFINITY_SLUG_ENV,
+        "a/c",
+    );
+    let ws = host_pool();
+    let dir = ws.path().join(".loom/tokens");
+    let (registry, placeholder) = armed(
+        Arc::new(HostPool {
+            workspace: ws.path().to_owned(),
+            model: Some("opus".into()),
+        }),
+        "https://api.anthropic.com",
+        2,
+    );
+    std::fs::write(dir.join("beta.token"), "").unwrap();
+    let rotate = || ask(&registry, &placeholder, Reason::ConcurrentSession);
+    assert_eq!(rotate(), Err(ControlRefusal::PoolExhausted));
+    assert_eq!(current_credential(&registry), OLD);
+
+    std::fs::write(dir.join("beta.token"), NEW).unwrap();
+    for name in ["beta", "alpha"] {
+        let rotated = rotate().unwrap();
+        assert_eq!(rotated.account, name);
+        assert!(!rotated.marked);
+    }
+    assert_eq!(rotate(), Err(ControlRefusal::RotationLimit));
+    assert!(!dir.join(".bad_tokens").exists());
 }
 
 #[test]
@@ -362,6 +400,7 @@ fn model_scope_is_honored_for_exhaustion_and_ignored_for_auth_death() {
         .rotate(&[placeholder.as_str().to_string()], scoped)
         .unwrap();
     registry.observe("launch-8818", 1, 401);
+    pool.offer("gamma", "fake-gamma");
     let auth = RotateRequest {
         reason: Reason::AuthDead,
         model_scoped: true,
@@ -378,14 +417,19 @@ fn model_scope_is_honored_for_exhaustion_and_ignored_for_auth_death() {
 fn the_per_launch_cap_bounds_how_far_a_container_can_walk_the_pool() {
     let pool = FakePool::offering("beta", NEW);
     let (registry, placeholder) = armed(pool.clone(), "https://api.anthropic.com", 2);
-    for _ in 0..2 {
-        ask(&registry, &placeholder, Reason::ConcurrentSession).unwrap();
-    }
+    ask(&registry, &placeholder, Reason::ConcurrentSession).unwrap();
+    // A misbehaving pool offering the same account cannot spend a swap.
+    assert_eq!(
+        ask(&registry, &placeholder, Reason::ConcurrentSession),
+        Err(ControlRefusal::PoolExhausted)
+    );
+    pool.offer("alpha", OLD);
+    ask(&registry, &placeholder, Reason::ConcurrentSession).unwrap();
     assert_eq!(
         ask(&registry, &placeholder, Reason::ConcurrentSession),
         Err(ControlRefusal::RotationLimit)
     );
-    assert_eq!(*pool.selects.lock().unwrap(), 2);
+    assert_eq!(*pool.selects.lock().unwrap(), 3);
 }
 
 #[test]

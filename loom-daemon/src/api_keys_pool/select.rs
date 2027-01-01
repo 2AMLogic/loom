@@ -8,7 +8,7 @@
 //! | 0 | — | per-account concurrency cap (#8424 item 4) |
 //! | 1 | `.ranking` health order | *not yet* — no health probe exists |
 //! | 2 | `.allowlist` operator pin | `.allowlist` operator pin |
-//! | 3 | rotation cursor / random | rotation cursor (round-robin) |
+//! | 3 | active window or random | lowest in-flight with repo affinity, otherwise round-robin |
 //!
 //! Tier 1 is a deliberate, documented gap rather than a stub: until a health
 //! probe exists there is nothing truthful to rank on, and an invented ordering

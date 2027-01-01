@@ -296,8 +296,9 @@ impl AuthProbe {
 pub trait AccountPool: Send + Sync {
     /// Append a `.bad_tokens` entry for `account`.
     fn mark_bad(&self, account: &str, reason: &str, model_scoped: bool) -> Result<(), String>;
-    /// Select an eligible account (the just-marked one is no longer eligible).
-    fn select(&self) -> Result<Selected, String>;
+    /// Select a different eligible account, even if the current one was
+    /// not marked (e.g. a concurrent-session limit).
+    fn select(&self, rotate_from: &str) -> Result<Selected, String>;
     /// Independently probe `credential` (the launch's CURRENT credential, held
     /// host-side) with a request the host builds itself. Gates every
     /// permanent mark.
@@ -326,11 +327,12 @@ impl AccountPool for HostPool {
         crate::tokens_pool::bad_tokens::mark_bad_for_model(&self.workspace, account, reason, model)
     }
 
-    fn select(&self) -> Result<Selected, String> {
-        crate::tokens_pool::select::select_token_for_model(
+    fn select(&self, rotate_from: &str) -> Result<Selected, String> {
+        crate::tokens_pool::select::select_token_for_model_excluding(
             &self.workspace,
             None,
             self.model.as_deref(),
+            Some(rotate_from),
         )
         .map(|sel| Selected::new(sel.name, sel.key))
         .map_err(|e| e.to_string())
@@ -504,11 +506,12 @@ impl Registry {
 
         let selected = control
             .pool
-            .select()
+            .select(&from)
             .map_err(|_| ControlRefusal::PoolExhausted)?;
         // A pool entry that is itself a placeholder, or blank, or whose name
         // cannot be returned safely is not an account this proxy will send.
-        if selected.credential.trim().is_empty()
+        if selected.name == from
+            || selected.credential.trim().is_empty()
             || selected.credential.starts_with(PLACEHOLDER_PREFIX)
             || !is_account_name(&selected.name)
         {

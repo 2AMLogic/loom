@@ -637,6 +637,7 @@ fn draw_claude_seat(
         crate::tokens_pool::select::LaunchSeatRequest {
             model: model.as_deref(),
             pin_account: pin_account.as_deref(),
+            rotate_from: None,
             auto_unpin: true,
         },
     )

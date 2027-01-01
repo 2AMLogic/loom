@@ -1,20 +1,14 @@
 //! Token selection algorithm — 3-tier priority, ported from
 //! `loom_tools.tokens.select`.
 //!
-//! Selection order:
-//!   1. Ranking file (`.ranking`, fresh < 10 min): rotate one-per-account
-//!      across accounts whose probe status is a known-good status (#3991),
-//!      using the persistent rotation cursor ([`super::rotation`]) so a
-//!      burst of N concurrent dispatches spreads across `min(N, available)`
-//!      distinct accounts (#3909). `LOOM_TOKEN_SPREAD_TOP_N` /
-//!      `tokens.spreadTopN` optionally caps the rotation window. The preferred
-//!      pass additionally excludes accounts at/above the 5h-window load
-//!      threshold (`name|status|5h_util` third field, `LOOM_TOKEN_5H_LOAD_GATE`,
-//!      default 0.70) — a soft eligibility gate layered on the rotation cursor
-//!      (#4195); the fallback pass readmits them so the pool never hard-fails on
-//!      load alone.
-//!   2. Allowlist file (`.allowlist`): random pick from allowed accounts.
-//!   3. Random pick from all `.token` files.
+//! When a repository identity resolves and the active window is enabled,
+//! each tier uses the same deterministic, time-rotating choice (#18122).
+//! In order of preference, with their legacy fallbacks:
+//!   1. Fresh ranking (< 10 min): prefer healthy accounts below the 5h load
+//!      gate (#4195), falling back to other eligible rows. `tokens.spreadTopN`
+//!      caps the candidate set. Without affinity, use the rotation cursor.
+//!   2. Allowlist: choose among allowed accounts, otherwise at random within it.
+//!   3. All token files: fall back to a uniform random pick.
 //!
 //! In all tiers, bad-marked tokens ([`super::bad_tokens::is_bad`]) are
 //! skipped. When the caller names a model class ([`select_token_for_class`],
@@ -955,20 +949,29 @@ pub(crate) fn resolve_load_gate() -> f64 {
     DEFAULT_5H_LOAD_GATE
 }
 
-// Eight parameters, one over clippy's default. Collapsing them into a struct
-// would add a type whose only purpose is to carry this call's locals two frames
-// — `try_ranking` calls this twice, with one field flipped — so the threshold is
-// waived rather than worked around.
-#[allow(clippy::too_many_arguments)]
+/// Eligibility shared by every tier, including fallback passes. A rotation
+/// excludes the current account for this draw even when it is still healthy.
+#[derive(Clone, Copy)]
+struct Draw<'a> {
+    workspace: &'a Path,
+    model_class: Option<&'a str>,
+    rotate_from: Option<&'a str>,
+}
+
+impl Draw<'_> {
+    fn skips(self, name: &str) -> bool {
+        self.rotate_from == Some(name) || is_bad_for_class(self.workspace, name, self.model_class)
+    }
+}
+
 fn collect_ranked_candidates(
     tokens_dir: &Path,
     ranking_file: &Path,
-    workspace: &Path,
+    draw: Draw<'_>,
     cap: Option<usize>,
     healthy_only: bool,
     load_gate: f64,
     manifest: &HashMap<String, ManifestRow>,
-    model_class: Option<&str>,
 ) -> Vec<SelectedToken> {
     let mut out = Vec::new();
     for (name, status, util) in read_ranking(ranking_file) {
@@ -986,9 +989,7 @@ fn collect_ranked_candidates(
         // Load gate (issue #4195): the preferred pass additionally excludes
         // accounts at/above the 5h-window load threshold. An unknown
         // (unmeasured) utilization is never gated. The fallback pass drops the
-        // gate so a fully-loaded pool still dispatches. The rotation cursor
-        // then rotates across the load-eligible set, so no per-spawn in-burst
-        // bump is needed — the cursor already prevents intra-burst stacking.
+        // gate so a fully-loaded pool still dispatches.
         if healthy_only {
             if let Some(u) = util {
                 if u >= load_gate {
@@ -1000,7 +1001,7 @@ fn collect_ranked_candidates(
         if !token_file.is_file() {
             continue;
         }
-        if is_bad_for_class(workspace, &name, model_class) {
+        if draw.skips(&name) {
             continue;
         }
         let Ok(key) = read_token_file(&token_file) else {
@@ -1032,10 +1033,9 @@ fn collect_ranked_candidates(
 fn try_ranking(
     tokens_dir: &Path,
     ranking_file: &Path,
-    workspace: &Path,
+    draw: Draw<'_>,
     rng: &mut Rng,
     manifest: &HashMap<String, ManifestRow>,
-    model_class: Option<&str>,
     active_window: Option<ActiveWindow<'_>>,
 ) -> Option<SelectedToken> {
     let age = file_age_seconds(ranking_file)?;
@@ -1043,29 +1043,20 @@ fn try_ranking(
         return None;
     }
 
-    let cap = resolve_spread_top_n(workspace);
+    let cap = resolve_spread_top_n(draw.workspace);
     let load_gate = resolve_load_gate();
 
-    let mut eligible = collect_ranked_candidates(
-        tokens_dir,
-        ranking_file,
-        workspace,
-        cap,
-        true,
-        load_gate,
-        manifest,
-        model_class,
-    );
+    let mut eligible =
+        collect_ranked_candidates(tokens_dir, ranking_file, draw, cap, true, load_gate, manifest);
     if eligible.is_empty() {
         eligible = collect_ranked_candidates(
             tokens_dir,
             ranking_file,
-            workspace,
+            draw,
             cap,
             false,
             load_gate,
             manifest,
-            model_class,
         );
     }
     if eligible.is_empty() {
@@ -1189,10 +1180,9 @@ fn select_from_unranked_files(
 fn try_allowlist(
     tokens_dir: &Path,
     allowlist_file: &Path,
-    workspace: &Path,
+    draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
-    model_class: Option<&str>,
     active_window: Option<ActiveWindow<'_>>,
 ) -> Option<SelectedToken> {
     if !allowlist_file.is_file() {
@@ -1202,7 +1192,7 @@ fn try_allowlist(
         .into_iter()
         .filter(|name| !exclude.contains(name))
         .map(|name| tokens_dir.join(format!("{name}.token")))
-        .filter(|f| f.is_file() && !is_bad_for_class(workspace, &stem(f), model_class))
+        .filter(|f| f.is_file() && !draw.skips(&stem(f)))
         .collect();
     select_from_unranked_files(eligible, "allowlist", rng, active_window)
 }
@@ -1211,16 +1201,16 @@ fn try_allowlist(
 /// resolves, else random).
 fn try_random(
     tokens_dir: &Path,
-    workspace: &Path,
+    draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
-    model_class: Option<&str>,
     active_window: Option<ActiveWindow<'_>>,
 ) -> Option<SelectedToken> {
     let candidates: Vec<PathBuf> = list_token_files(tokens_dir)
         .into_iter()
         .filter(|p| {
-            !is_bad_for_class(workspace, &stem(p), model_class) && !exclude.contains(&stem(p))
+            let name = stem(p);
+            !exclude.contains(&name) && !draw.skips(&name)
         })
         .collect();
     select_from_unranked_files(candidates, "random", rng, active_window)
@@ -1272,6 +1262,16 @@ pub fn select_token_for_model(
     rng: Option<&mut Rng>,
     model: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_token_for_model_excluding(workspace, rng, model, None)
+}
+
+/// A rotation can move off a saturated account without writing a bad mark.
+pub(crate) fn select_token_for_model_excluding(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model: Option<&str>,
+    rotate_from: Option<&str>,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
     let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
         Some(raw) => match super::bad_tokens::model_class_of(raw) {
             Some(class) => Some(class),
@@ -1285,7 +1285,15 @@ pub fn select_token_for_model(
         },
         None => None,
     };
-    select_token_for_class(workspace, rng, model_class.as_deref())
+    select_inner(
+        Draw {
+            workspace,
+            model_class: model_class.as_deref(),
+            rotate_from,
+        },
+        rng,
+        current_unix_secs(),
+    )
 }
 
 /// [`select_token_for_model`] with an **already-normalized** class
@@ -1311,8 +1319,15 @@ pub fn select_token_for_class_at(
     model_class: Option<&str>,
     now_secs: u64,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
-    let tokens_dir = resolve_tokens_dir(workspace);
-    select_inner(workspace, &tokens_dir, rng, model_class, now_secs)
+    select_inner(
+        Draw {
+            workspace,
+            model_class,
+            rotate_from: None,
+        },
+        rng,
+        now_secs,
+    )
 }
 
 /// The inputs of the one `tokens select` that draws a Claude launch's seat
@@ -1326,6 +1341,8 @@ pub struct LaunchSeatRequest<'a> {
     /// `--pin-account` (issue #14981): the one Claude account a session
     /// resume may run in; `None` selects as usual.
     pub pin_account: Option<&'a str>,
+    /// Current account to skip on an unpinned retry. Never persists a mark.
+    pub rotate_from: Option<&'a str>,
     /// `--auto-unpin`: clear a pinned allowlist first when every pinned
     /// account has hit the failure-count threshold.
     pub auto_unpin: bool,
@@ -1375,18 +1392,20 @@ pub fn select_launch_seat(
                 .and_then(|m| super::bad_tokens::model_class_of(m.trim()));
             select_pinned_token(workspace, pin, class.as_deref())
         }
-        None => select_token_for_model(workspace, None, request.model),
+        None => {
+            select_token_for_model_excluding(workspace, None, request.model, request.rotate_from)
+        }
     }
 }
 
 /// The 3-tier algorithm proper.
 fn select_inner(
-    workspace: &Path,
-    tokens_dir: &Path,
+    draw: Draw<'_>,
     rng: Option<&mut Rng>,
-    model_class: Option<&str>,
     now_secs: u64,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    let workspace = draw.workspace;
+    let tokens_dir = &resolve_tokens_dir(workspace);
     if !tokens_dir.is_dir() {
         return Err(EmptyTokenPoolError(format!(
             "Token directory does not exist: {}{}. Run `loom-daemon tokens bootstrap` to populate \
@@ -1440,15 +1459,9 @@ fn select_inner(
         _ => None,
     };
 
-    if let Some(selected) = try_ranking(
-        tokens_dir,
-        &ranking_file,
-        workspace,
-        rng,
-        &manifest,
-        model_class,
-        active_window,
-    ) {
+    if let Some(selected) =
+        try_ranking(tokens_dir, &ranking_file, draw, rng, &manifest, active_window)
+    {
         return Ok(selected);
     }
 
@@ -1473,21 +1486,13 @@ fn select_inner(
     let mut exclude = stale_ranking_exclusions(&ranking_file);
     exclude.extend(hard.iter().cloned());
 
-    if let Some(mut selected) = try_allowlist(
-        tokens_dir,
-        &allowlist_file,
-        workspace,
-        rng,
-        &exclude,
-        model_class,
-        active_window,
-    ) {
+    if let Some(mut selected) =
+        try_allowlist(tokens_dir, &allowlist_file, draw, rng, &exclude, active_window)
+    {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
-    if let Some(mut selected) =
-        try_random(tokens_dir, workspace, rng, &exclude, model_class, active_window)
-    {
+    if let Some(mut selected) = try_random(tokens_dir, draw, rng, &exclude, active_window) {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
@@ -1498,21 +1503,13 @@ fn select_inner(
     // exhausted/blocked, or that the manifest positively reports as a
     // non-Claude provider, is still never handed out.
     if exclude.len() > hard.len() {
-        if let Some(mut selected) = try_allowlist(
-            tokens_dir,
-            &allowlist_file,
-            workspace,
-            rng,
-            &hard,
-            model_class,
-            active_window,
-        ) {
+        if let Some(mut selected) =
+            try_allowlist(tokens_dir, &allowlist_file, draw, rng, &hard, active_window)
+        {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }
-        if let Some(mut selected) =
-            try_random(tokens_dir, workspace, rng, &hard, model_class, active_window)
-        {
+        if let Some(mut selected) = try_random(tokens_dir, draw, rng, &hard, active_window) {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }
@@ -1523,12 +1520,19 @@ fn select_inner(
     // alone instead of by reading this source file.
     let detail: String = all_tokens
         .iter()
-        .map(|f| format!("\n  - {}", describe_exclusion(workspace, f, &hard_map, &manifest)))
+        .map(|f| {
+            let name = stem(f);
+            if draw.rotate_from == Some(name.as_str()) {
+                format!("\n  - {name}: current account skipped for this rotation")
+            } else {
+                format!("\n  - {}", describe_exclusion(workspace, f, &hard_map, &manifest))
+            }
+        })
         .collect();
     // #8058: name the class the selection was scoped to, so an operator
     // reading an empty-pool failure can tell "every account is dead" apart
     // from "every account is dead *for opus*".
-    let class_note = match model_class {
+    let class_note = match draw.model_class {
         Some(class) => format!(
             "\n  model class: {class} (accounts bad-marked only for another class were \
              still eligible)"

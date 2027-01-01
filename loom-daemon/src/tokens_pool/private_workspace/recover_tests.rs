@@ -5558,6 +5558,16 @@ fn seed_seat(env: &Env, name: &str, id: &str, trusted: bool) -> Seat {
     Seat { dir, profile }
 }
 
+/// These two-seat walks must visit Alice before Bob to exercise the stale
+/// seat probe or see Alice's refusal before the diagnostic cap. The fixture
+/// origin a/b hashes to Bob, while a/c selects index zero in [alice, bob].
+fn alice_first() -> crate::env_test_support::EnvGuard {
+    crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::repo_affinity::REPO_AFFINITY_SLUG_ENV,
+        "a/c",
+    )
+}
+
 /// The `concurrent_judge_draws_share_one_idle_seat` fixture, with a Builder
 /// draw table and a second seat whose controls are (`trusted`) or are not
 /// (`!trusted`) hook-trusted.
@@ -5964,6 +5974,7 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let _affinity = alice_first();
     let env = setup();
     let bob = builder_draw_env(&env, true);
     // Bob is idle but his proof fails: a sealed registration on an image
@@ -6406,6 +6417,7 @@ fn a_builder_walk_skips_a_stale_image_seat_and_admits_the_recorded_one() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let _affinity = alice_first();
     let env = setup();
     let bob = builder_draw_env(&env, true);
     env.seed_volume();
@@ -6509,6 +6521,7 @@ fn a_judge_draw_skips_a_stale_image_seat_and_reserves_the_recorded_one() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let _affinity = alice_first();
     let env = setup();
     judge_draw_env(&env);
     let bob = seed_seat(&env, "bob", OTHER_ID, true);
@@ -6699,6 +6712,7 @@ fn a_blocking_exec_is_named_by_the_admission_refusal_and_the_explain_view() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let _affinity = alice_first();
     let env = setup();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);

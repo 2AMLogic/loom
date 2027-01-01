@@ -124,11 +124,15 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
     // #15975: the launcher draws an unpinned Claude launch's seat itself, through
     // this same function, so the adapter's `tokens select` and that draw ask
     // the pool for exactly the same thing.
+    // Only claude-wrapper's post-failure draw sets this. LOOM_TOKEN_NAME
+    // alone is inherited by normal launches and must not defeat affinity.
+    let rotate_from = std::env::var("LOOM_TOKEN_ROTATE_FROM").ok();
     let selection = select::select_launch_seat(
         &ws,
         select::LaunchSeatRequest {
             model: model.as_deref(),
             pin_account: pin_account.as_deref(),
+            rotate_from: rotate_from.as_deref().filter(|name| !name.is_empty()),
             auto_unpin,
         },
     );

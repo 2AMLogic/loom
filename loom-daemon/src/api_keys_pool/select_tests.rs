@@ -651,23 +651,14 @@ fn an_unusable_model_degrades_to_the_account_wide_question() {
 
 // ---- Lowest-inflight repo affinity in tier 3 (#18122) ----
 
-fn attach_git_origin(workspace: &std::path::Path, slug: &str) {
-    let git_dir = workspace.join(".git");
-    fs::create_dir_all(&git_dir).unwrap();
-    fs::write(
-        git_dir.join("config"),
-        format!("[remote \"origin\"]\n\turl = https://github.com/{slug}.git\n"),
-    )
-    .unwrap();
-}
-
 /// Sequential runs of a repository stick to the same idle (`0`-inflight) key,
 /// while a concurrent launch while that key is busy spills over to an idle key
 /// instead of stacking onto the in-flight one.
 #[test]
+#[serial_test::serial]
 fn repo_affinity_sticks_to_idle_key_and_spills_to_zero_inflight_when_busy() {
     let tmp = workspace_with(&["key-a", "key-b", "key-c", "key-d"]);
-    attach_git_origin(tmp.path(), "2AMLogic/klayout-tools");
+    crate::tokens_pool::repo_affinity::init_with_origin(tmp.path(), "2AMLogic/klayout-tools");
 
     // Sequential runs (each releasing its lease on completion) pick the exact
     // same idle key every time.
@@ -702,9 +693,10 @@ fn repo_affinity_sticks_to_idle_key_and_spills_to_zero_inflight_when_busy() {
 /// `min_inflight == 1`), repo affinity still selects deterministically among
 /// the tied minimum-inflight keys.
 #[test]
+#[serial_test::serial]
 fn repo_affinity_picks_deterministically_when_all_keys_tie_at_nonzero_inflight() {
     let tmp = workspace_with(&["key-a", "key-b", "key-c"]);
-    attach_git_origin(tmp.path(), "2AMLogic/kicad-tools");
+    crate::tokens_pool::repo_affinity::init_with_origin(tmp.path(), "2AMLogic/kicad-tools");
     let root = super::super::paths::per_repo_api_keys_dir(tmp.path());
 
     let mut held = Vec::new();

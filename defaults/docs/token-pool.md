@@ -543,8 +543,8 @@ but is no longer on the runtime path:
 
 1. **Ranking** — `.loom/tokens/.ranking` (pipe-delimited
    `name|status|5h_util|limit_reset`, refreshed every <10 min). When a
-   repository identity resolves for the workspace (`origin` remote `owner/repo`
-   or `$LOOM_REPO`), selection sorts the eligible healthy accounts by name,
+   repository identity resolves for the workspace (see below), selection
+   sorts the eligible healthy accounts by name,
    slices a rotating active window of `tokens.activeWindowSize` accounts
    (default `4`, advancing one slot every `tokens.activeWindowRotateSecs` =
    `1800`s), and maps the repository deterministically into that window via
@@ -644,13 +644,13 @@ every crew host without rotating load through the rest of the pool.
 `tokens_pool::select` instead combines a **time-rotating active window** with
 **stateless repository affinity** (`tokens_pool::repo_affinity`):
 
-- **Canonical repository key (`repo_affinity_slug`)**: resolved from the
-  workspace's git `origin` remote (`owner/repo`, lowercased — following linked
-  worktree `gitdir:` + `commondir` pointers so a primary checkout and all of
-  its `.loom/worktrees/issue-<N>` worktrees share one key), else `$LOOM_REPO`
-  / git checkout basename, overridable via `LOOM_REPO_AFFINITY_SLUG` (`""`
-  disables repo affinity). Hashed with deterministic 64-bit FNV-1a
-  (`repo_affinity_hash`).
+- **Canonical repository key**. An explicit `LOOM_REPO_AFFINITY_SLUG` wins
+  (an empty value disables affinity). Otherwise Loom uses `LOOM_REPO`, then
+  the effective Git `origin` as `owner/repo`, then the checkout directory
+  name. The bounded, cached Git lookup honors includes, URL rewrites and
+  linked worktrees. A plain directory without an explicit identity keeps
+  the legacy selection behavior. Loom lowercases the key and hashes it with
+  64-bit FNV-1a (`repo_affinity_hash`).
 - **Active window (`tokens.activeWindowSize` / `tokens.activeWindowRotateSecs`)**:
   over the filtered healthy, load-eligible, model-class-eligible candidate set,
   candidates are sorted by account name so every host with the same healthy
@@ -668,6 +668,12 @@ every crew host without rotating load through the rest of the pool.
   acquires a `.bad_tokens` mark (including a model-class-scoped mark, #8058) or
   `.ranking` exclusion drops out of `eligible` immediately so the next draw
   spills over to a remaining healthy account.
+- **Retry after a concurrent-session limit**. For one `tokens select` call,
+  `claude-wrapper.sh` sets `LOOM_TOKEN_ROTATE_FROM` to the current account.
+  The egress proxy takes the name from its own launch record. Both paths
+  skip that account in every tier without marking it bad. If no sibling is
+  eligible, selection fails and the proxy keeps its swap budget. A later
+  launch can still use the original account.
 
 The same deterministic `repo_affinity_hash` breaks ties in the other two
 credential pools when a workspace repository identity resolves:
@@ -715,10 +721,10 @@ and an account with no measured 5h utilization is written in the 2-field form
 — the Python probe (`check.py`) and monitor (`monitor.py`) paths and their
 byte-identical Rust ports (`tokens_pool::check` / `tokens_pool::monitor`).
 
-The ranked tier layers a **soft load gate** on top of the rotation cursor: in
-the preferred pass an account **at/above** the 5h threshold is excluded (so the
-cursor rotates only across the lightly-loaded accounts), and the fallback pass
-readmits them — the pool never hard-fails on load alone. A **missing or
+The ranked tier applies a **soft load gate** before the active window or
+rotation cursor. The preferred pass excludes accounts **at or above** the 5h
+threshold. The fallback pass readmits them so the pool never fails on load
+alone. A **missing or
 unparseable** utilization is treated as *unknown* → never gated. The threshold
 defaults to `0.70` and is overridable via the `LOOM_TOKEN_5H_LOAD_GATE` env var
 (a value `> 1.0` disables the gate); it follows the `LOOM_TOKEN_SPREAD_TOP_N`
@@ -2084,7 +2090,8 @@ from the seat's own rollout logs because provisioned profiles can share session
 history. A reading expires at its reported reset or after one known window
 from the observation when a reset is unavailable.
 If **any** candidate in the group lacks a live weekly reading, the whole group
-falls back to plain round-robin. A measured `0%` is a reading. Live-session
+remains tied for repository affinity or round-robin selection. A measured
+`0%` is a reading. Live-session
 preference, repository and model eligibility, and explicit profile pins apply
 first. A seat that turns out busy at lease time is skipped and the next-best
 eligible seat is tried. If none are healthy, selection exits closed rather than using

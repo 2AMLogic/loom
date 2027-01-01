@@ -3074,6 +3074,7 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
                     LaunchSeatRequest {
                         model: None,
                         pin_account: Some(pin),
+                        rotate_from: None,
                         auto_unpin: true,
                     },
                 )

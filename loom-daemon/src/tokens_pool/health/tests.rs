@@ -2429,20 +2429,24 @@ fn no_healthy_account_error_names_reasons_only_when_there_are_any() {
 // ============================================================================
 
 #[test]
+#[serial_test::serial]
 fn tied_codex_seats_stick_to_repo_and_worktree_while_respecting_health_and_headroom() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_a = tmp.path().join("klayout-tools");
     let wt_a = repo_a.join(".loom").join("worktrees").join("issue-101");
-    let wt_git = repo_a.join(".git").join("worktrees").join("issue-101");
-    fs::create_dir_all(&wt_git).unwrap();
-    fs::create_dir_all(&wt_a).unwrap();
-    fs::write(
-        repo_a.join(".git").join("config"),
-        "[remote \"origin\"]\n\turl = https://github.com/2AMLogic/klayout-tools.git\n",
-    )
-    .unwrap();
-    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
-    fs::write(wt_a.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+    fs::create_dir(&repo_a).unwrap();
+    crate::tokens_pool::repo_affinity::init_with_origin(&repo_a, "2AMLogic/klayout-tools");
+    crate::test_git_helpers::run(&repo_a, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    crate::test_git_helpers::run(
+        &repo_a,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".loom/worktrees/issue-101",
+        ],
+    );
 
     // Three seats tied at 5% weekly usage plus one heavier 49% seat.
     let accounts = vec![

@@ -1955,9 +1955,8 @@ is_account_session_limit() { _retry_classify_bool session-limit "$1" "${2:-1}"; 
 # Re-select a DIFFERENT rotation account WITHOUT marking the current one bad
 # (#3947). Used for concurrent-session-limit faults: the account isn't broken,
 # it just can't take another simultaneous session, so we spread to a sibling
-# and retry. Advances the rotation cursor (native `loom-daemon tokens select`,
-# cut over from `loom_tools.tokens.select` in issue #4228) so a healthy
-# sibling is preferred over re-picking the saturated account. Returns 0 when a
+# and retry. Exclude the saturated account for this draw only, even when
+# repository affinity would keep picking it (#18122). Returns 0 when a
 # new token was exported, 1 when selection yielded nothing (including "no
 # loom-daemon binary resolved" — the same observable failure a broken Python
 # selector used to produce).
@@ -1965,6 +1964,9 @@ reselect_account_no_mark() {
     _proxied_launch && { _proxy_rotate concurrent-session && return 0 || return 1; }
     local ws daemon_bin
     ws="$(_resolve_token_workspace)"
+    if [[ -z "${ACTIVE_TOKEN_NAME}" ]]; then
+        ACTIVE_TOKEN_NAME="$(_derive_token_name "${ws}" "${CLAUDE_CODE_OAUTH_TOKEN:-}" || true)"
+    fi
     daemon_bin="$(declare -F loom_locate_daemon_bin >/dev/null 2>&1 && loom_locate_daemon_bin "${ws}" || true)"
     if [[ -z "${daemon_bin}" ]]; then
         log_warn "No loom-daemon binary resolved — cannot re-select an OAuth account"
@@ -1999,12 +2001,13 @@ reselect_account_no_mark() {
 # role it was running. The prompt-cache account affinity that once made this
 # load-bearing (#8146: it named the very account being rotated away from, and
 # reselect_account_no_mark does not bad-mark) was removed by #17518;
-# test-token-cache-affinity.sh still guards the unset.
+# test-token-cache-affinity.sh still guards the unset. LOOM_TOKEN_ROTATE_FROM
+# is scoped to this command so a later launch can reuse the same account.
 _select_rotation_account() {
     local ws="$1" daemon_bin="$2" sel_output _sel_rc
     set +e
     # shellcheck disable=SC2046
-    sel_output="$(env -u LOOM_ROLE "${daemon_bin}" tokens select --workspace "${ws}" --export $(declare -F loom_daemon_model_select_flag >/dev/null 2>&1 && loom_daemon_model_select_flag "${daemon_bin}" "${LOOM_MODEL:-}" || true) 2>/dev/null)"
+    sel_output="$(LOOM_TOKEN_ROTATE_FROM="${ACTIVE_TOKEN_NAME}" env -u LOOM_ROLE "${daemon_bin}" tokens select --workspace "${ws}" --export $(declare -F loom_daemon_model_select_flag >/dev/null 2>&1 && loom_daemon_model_select_flag "${daemon_bin}" "${LOOM_MODEL:-}" || true) 2>/dev/null)"
     _sel_rc=$?
     set -e
     [[ ${_sel_rc} -eq 0 && -n "${sel_output}" ]] || return 1
