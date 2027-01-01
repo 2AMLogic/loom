@@ -130,6 +130,10 @@ if [[ "\$1" == "tokens" && "\$2" == "mark-bad" ]]; then
     echo MARK_BAD >> "$AFF_ROLE_LOG"
 fi
 if [[ "\$1" == "tokens" && "\$2" == "select" && "\$3" != "--help" ]]; then
+    # Capture the shared pool's marks as they stood before selection (#18132).
+    if [[ -s "\$LOOM_SHARED_TOKENS_DIR/.bad_tokens" ]]; then
+        cat "\$LOOM_SHARED_TOKENS_DIR/.bad_tokens" >> "$AFF_ROLE_LOG"
+    fi
     if [[ -n "\${LOOM_ROLE+set}" ]]; then
         printf 'LOOM_ROLE_PRESENT=%s\n' "\${LOOM_ROLE}" >> "$AFF_ROLE_LOG"
     else
@@ -166,7 +170,7 @@ fi
 account="${CLAUDE_CODE_OAUTH_TOKEN#tok-}"
 printf '%s\n' "$account" >> "$ATTEMPTS"
 if [[ "$account" != "$FREE_ACCOUNT" ]]; then
-    echo "Error: maximum number of concurrent sessions reached for this account"
+    echo "${ACCOUNT_FAULT:-Error: maximum number of concurrent sessions reached for this account}"
     exit 1
 fi
 echo "stub-claude success"
@@ -178,8 +182,10 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$AFF_STUB/curl"
 chmod +x "$AFF_STUB/curl"
 
 # Arguments are the free account, window size, ranking cap, initial name
-# (empty for an unnamed launch), and session retry budget.
+# (empty for an unnamed launch), session retry budget and optional fault.
 run_wrapper() {
+    local -a name_env=(-u LOOM_TOKEN_NAME)
+    if [[ -n "$4" ]]; then name_env=("LOOM_TOKEN_NAME=$4"); fi
     : > "$AFF_STUB/attempts"
     wrapper_status=0
     TEST_SELECTOR="$selector" \
@@ -194,7 +200,7 @@ run_wrapper() {
     LOOM_TOKEN_SPREAD_TOP_N="$3" \
     LOOM_REPO_AFFINITY_SLUG=a/c \
     LOOM_WORKSPACE="$AFF_WS" \
-    LOOM_TOKEN_NAME="$4" \
+    ACCOUNT_FAULT="${6:-}" \
     CLAUDE_CODE_OAUTH_TOKEN="tok-alpha" \
     LOOM_DAEMON_BIN="$AFF_STUB/loom-daemon" \
     LOOM_DAEMON_SELF_BIN="${selector:-$AFF_STUB/loom-daemon}" \
@@ -205,7 +211,7 @@ run_wrapper() {
     LOOM_SHEPHERD_TASK_ID="test-cache-affinity" \
     LOOM_STARTUP_MONITOR_WINDOW=1 \
     PATH="$AFF_STUB:$PATH" \
-        bash "$WRAPPER" -p "ping" >"$AFF_STUB/output" 2>&1 || wrapper_status=$?
+        env "${name_env[@]}" bash "$WRAPPER" -p "ping" >"$AFF_STUB/output" 2>&1 || wrapper_status=$?
     attempts="$(paste -sd, "$AFF_STUB/attempts")"
 }
 
@@ -378,6 +384,26 @@ if [[ -n "$selector" ]]; then
 fi
 assert_not_contains "MARK_BAD" "$(cat "$AFF_ROLE_LOG")" \
     "a concurrent-session limit never calls tokens mark-bad"
+
+# Unlike a session limit, both failures must mark alpha before the retry.
+# The retired pool still names the same credential obsolete (#18132).
+if [[ -n "$selector" ]]; then
+    for reason in exhausted auth-dead; do
+        fault="You have hit your weekly limit"
+        if [[ "$reason" == auth-dead ]]; then fault="OAuth token has expired"; fi
+        for initial in "" alpha; do
+            : > "$AFF_ROLE_LOG"
+            rm -f "$AFF_POOL/.bad_tokens"
+            run_wrapper beta 4 1 "$initial" 1 "$fault"
+            label="$reason (${initial:-unnamed})"
+            assert_contains " alpha $reason:" "$(cat "$AFF_ROLE_LOG")" "$label marks alpha before selection"
+            assert_eq "alpha,beta" "$attempts" "$label reaches beta on the first retry"
+            assert_eq "0" "$wrapper_status" "$label completes on beta"
+            assert_not_contains "TOKEN_IN_ARGV" "$(cat "$AFF_ROLE_LOG")" "$label keeps the token out of argv"
+            assert_not_contains "tok-alpha" "$(cat "$AFF_STUB/output")" "$label keeps the token out of logs"
+        done
+    done
+fi
 
 # ============================================================
 # Summary

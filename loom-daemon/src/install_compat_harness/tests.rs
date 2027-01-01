@@ -506,6 +506,15 @@ fn a_clean_probe_summary_keeps_its_wording() {
 /// runs the real pair-emission logic — the same `--list` CI consumes.
 const DETECTOR: &str = include_str!("../../../scripts/check-daemon-subcommand-versions.sh");
 
+/// #18132: a positional binary argument hid the lookup even with a hard floor.
+#[test]
+fn claude_wrapper_probes_tokens_current_name() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let wrapper = root.join("defaults/scripts/claude-wrapper.sh");
+    let pairs = hard_pairs(script_pairs(root, std::slice::from_ref(&wrapper)).unwrap());
+    assert!(pairs.contains(&(wrapper, "tokens current-name".into())), "{pairs:?}");
+}
+
 /// A checkout whose `defaults/scripts/seat.sh` carries `marker` for
 /// `session-exec` and calls `session-exec claude-seat` — the PR #14596
 /// shape: a nested verb under a hard-floored subcommand.

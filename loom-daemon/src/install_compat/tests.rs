@@ -367,6 +367,23 @@ fn requires_daemon_covers_the_champion_hold_recency_gate() {
     assert_eq!(classify(&installed, &capable), Compat::Compatible);
 }
 
+/// #18132: 0.20.216 has `tokens` but lacks `tokens current-name`. Without
+/// that lookup an unnamed launch can reselect the account that just failed.
+#[test]
+fn unnamed_account_rotation_requires_tokens_current_name() {
+    let installed = meta(Some("0.20.217"), Some(REQUIRES_DAEMON));
+    let stale = DaemonCompat {
+        running: v("0.20.216"),
+        ..daemon()
+    };
+    assert_eq!(classify(&installed, &stale), Compat::NeedsNewerDaemon);
+    let capable = DaemonCompat {
+        running: v(REQUIRES_DAEMON),
+        ..stale
+    };
+    assert_eq!(classify(&installed, &capable), Compat::Compatible);
+}
+
 /// #17966: the source checkout is exempt from daemon resync. Its dispatch
 /// floor must cover the shipped prompts, even before a release bump. The
 /// publisher permits only loom_version to change in the install stamp.
