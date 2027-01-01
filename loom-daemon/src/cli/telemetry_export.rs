@@ -33,7 +33,7 @@ impl TelemetryExportArgs {
             .read_to_end(&mut input)?;
         anyhow::ensure!(input.len() <= 1_048_576, "fixture exceeds 1 MiB");
         let text = std::str::from_utf8(&input)?;
-        let envelopes: Vec<crate::telemetry::TelemetryEnvelope> = text
+        let mut envelopes: Vec<crate::telemetry::TelemetryEnvelope> = text
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(serde_json::from_str)
@@ -42,6 +42,14 @@ impl TelemetryExportArgs {
             !envelopes.is_empty() && envelopes.len() <= 1000,
             "fixture must contain 1..=1000 envelopes"
         );
+        // A raw host.health fixture needs the collector's companion log.
+        // A fixture taken from the queue can already contain the pair.
+        let snapshots: Vec<_> = envelopes
+            .iter()
+            .filter_map(crate::telemetry::kinds::scope_orphans::scope_snapshot)
+            .filter(|s| !envelopes.contains(s))
+            .collect();
+        envelopes.extend(snapshots);
         let key =
             std::fs::read_to_string(self.key_file).context("cannot read collector key file")?;
         anyhow::ensure!(!key.trim().is_empty(), "collector key file is empty");

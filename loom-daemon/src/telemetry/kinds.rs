@@ -233,6 +233,9 @@ pub mod kind_producer;
 /// `scope.memory` (#12241) — one agent scope's memory limit, peak and OOM kills.
 pub mod scope_memory;
 
+/// `scope.orphans` (#18128) — the listed orphans in a measured host census.
+pub mod scope_orphans;
+
 /// `checkout.freshness` (#12509) — one managed checkout, measured against GitHub's tip.
 pub mod checkout_freshness;
 
@@ -649,6 +652,10 @@ macro_rules! telemetry_kind_table {
             /// and commit read — so a failed store read is queryable even when
             /// it made no forge call. OTLP-only. See [`fleet_sync`].
             FleetSync = "loom.fleet.sync" => $crate::telemetry::kinds::fleet_sync::FleetSyncRecord,
+                gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
+
+            /// One measured agent-scope census, including zero orphans (#18128).
+            ScopeOrphans = "scope.orphans" => $crate::telemetry::kinds::scope_orphans::ScopeOrphansRecord,
                 gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
 
             // APPEND NEW KINDS ABOVE THIS LINE (one row; `gate:` stays

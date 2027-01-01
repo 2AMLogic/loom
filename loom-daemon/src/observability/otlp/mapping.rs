@@ -39,6 +39,7 @@ mod role_draw;
 mod roster_change;
 mod run_state_request;
 mod scope_memory;
+mod scope_orphans;
 mod session_output;
 mod stage_entry;
 mod stage_occupancy;
@@ -201,10 +202,16 @@ pub(super) fn record_id(envelope: &TelemetryEnvelope) -> String {
 fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
     let mut observed_time_unix_nano = nanos(envelope.emitted_at);
     let mut time_unix_nano = observed_time_unix_nano;
-    // Only `ci.job.log` (#8825) and the ETA kinds (#9289) set this; every
-    // other kind's body stays the event name, byte-identical on the wire.
+    // Kinds with a structured payload or a reviewed text body override
+    // the default event-name body here.
     let mut body_override: Option<String> = None;
     let (event_name, severity, _body, attributes) = match &envelope.record {
+        TelemetryRecord::ScopeOrphans(r) => {
+            // Keep the gauge timestamp for a direct join. The body carries
+            // the earlier census capture time and the bounded list.
+            body_override = Some(scope_orphans::body(r)?);
+            ("scope.orphans", SeverityNumber::Info, String::new(), Vec::new())
+        }
         TelemetryRecord::SweepStarted(r) => {
             let mut attributes = vec![
                 kv_string("loom.repo", r.repo.clone()),
@@ -1001,7 +1008,7 @@ fn metric_samples_for(envelope: &TelemetryEnvelope) -> Vec<MetricSample> {
             }
             // Cgroup-derived agent-scope census (#12166). Aggregate gauges only
             // (per-scope names would be unbounded label cardinality); the
-            // per-scope detail rides on the host.health record itself. Absent
+            // per-scope detail rides on the scope.orphans log (#18128). Absent
             // when the agents slice was unreadable, never a fabricated zero.
             if let Some(total) = r.agent_scopes_total {
                 samples.push(memory_gauge(
@@ -1011,7 +1018,7 @@ fn metric_samples_for(envelope: &TelemetryEnvelope) -> Vec<MetricSample> {
                     number_data_point::Value::AsInt(i64::from(total)),
                     time_unix_nano,
                 ));
-                let orphans: Vec<_> = r.agent_scopes.iter().filter(|s| !s.agent_alive).collect();
+                let orphans: Vec<_> = r.orphan_scopes().collect();
                 samples.push(memory_gauge(
                     "loom.host.agent_scopes_orphaned",
                     "Listed agent scopes with no agent process left (residue).",
