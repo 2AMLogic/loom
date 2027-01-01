@@ -6225,11 +6225,11 @@ not quota exhaustion, so `classify-error.sh` classifies it distinctly as
 is not swallowed by the exhaustion regex). `claude-wrapper.sh` responds by
 re-selecting a **different** account and retrying **without** appending the
 current token to `.bad_tokens` — a capacity fault must never poison the healthy
-pool. Re-selection advances the rotation cursor so a healthy sibling is preferred,
-which backs off stacking for the saturated account; a bounded
-`LOOM_MAX_SESSION_LIMIT_RETRIES` (default 10) guards a fully-saturated pool from
-spinning, after which it falls through to normal transient backoff (still without
-marking the token bad).
+pool. Each launch tries unvisited eligible accounts before revisiting a sibling.
+This also applies when the active window is disabled. The egress proxy keeps
+this history on the host. After `LOOM_MAX_SESSION_LIMIT_RETRIES` retries
+(default 10), the wrapper returns to normal transient backoff without marking
+the token bad.
 
 **Per-model limit handling + one retry verdict (#4501).** The CLI also emits a
 **per-model** ceiling — `You've reached your Fable 5 limit. Run /usage-credits to

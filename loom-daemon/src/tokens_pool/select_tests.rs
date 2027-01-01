@@ -1649,11 +1649,11 @@ fn unranked_tiers_use_active_window_when_repo_affinity_resolves() {
 
 #[test]
 #[serial]
-fn rotation_skips_the_sticky_account_for_one_draw_in_every_tier() {
+fn rotation_visits_all_siblings_before_repeating_in_every_tier() {
     use crate::env_test_support::EnvGuard;
 
     let ws = make_git_workspace("a/b");
-    let pool = make_shared_pool(&["alpha", "beta"]);
+    let pool = make_shared_pool(&["alpha", "beta", "gamma"]);
     let _pool = EnvGuard::set(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
     let _env = EnvGuard::clear(&[
         "LOOM_REPO",
@@ -1666,26 +1666,39 @@ fn rotation_skips_the_sticky_account_for_one_draw_in_every_tier() {
     let launch = Draw {
         workspace: ws.path(),
         model_class: Some("opus"),
-        rotate_from: None,
+        tried: &[],
     };
     for mode in ["random", "allowlist", "ranked"] {
         match mode {
-            "allowlist" => fs::write(pool.path().join(".allowlist"), "alpha\nbeta\n").unwrap(),
-            "ranked" => {
-                fs::write(pool.path().join(".ranking"), "alpha|available\nbeta|available\n")
-                    .unwrap()
+            "allowlist" => {
+                fs::write(pool.path().join(".allowlist"), "alpha\nbeta\ngamma\n").unwrap()
             }
+            "ranked" => fs::write(
+                pool.path().join(".ranking"),
+                "alpha|available\nbeta|available\ngamma|available\n",
+            )
+            .unwrap(),
             _ => {}
         }
         let first = select_inner(launch, None, now).unwrap();
         assert_eq!(first.mode, mode);
-        let retry = Draw {
-            rotate_from: Some(&first.name),
-            ..launch
-        };
-        let sibling = select_inner(retry, None, now + 5).unwrap();
-        assert_eq!(sibling.mode, mode);
-        assert_ne!(sibling.name, first.name);
+        let mut history = RotationHistory::default();
+        let mut current = first.name.clone();
+        for _ in 0..2 {
+            let mut visited = HashSet::new();
+            for _ in 0..3 {
+                assert!(visited.insert(current.clone()), "repeated {current} in {mode}");
+                history.record(&current);
+                let retry = Draw {
+                    tried: &history.0,
+                    ..launch
+                };
+                let sibling = select_inner(retry, None, now + 5).unwrap();
+                assert_eq!(sibling.mode, mode);
+                assert_ne!(sibling.name, current);
+                current = sibling.name;
+            }
+        }
         assert_eq!(select_inner(launch, None, now + 10).unwrap().name, first.name);
         assert!(!pool.path().join(".bad_tokens").exists());
     }
@@ -1701,8 +1714,11 @@ fn rotation_does_not_readmit_the_current_account_on_stale_ranking_fallback() {
         .unwrap()
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(700))
         .unwrap();
+    let mut history = RotationHistory::default();
+    history.record("beta");
+    history.record("alpha");
     let request = LaunchSeatRequest {
-        rotate_from: Some("alpha"),
+        rotate_from: Some(&history),
         ..Default::default()
     };
     let err = select_launch_seat(ws.path(), request).unwrap_err();
@@ -1718,4 +1734,24 @@ fn rotation_does_not_readmit_the_current_account_on_stale_ranking_fallback() {
             .name,
         "alpha"
     );
+}
+
+#[test]
+#[serial]
+fn unnamed_account_lookup_matches_only_the_effective_pool() {
+    use crate::env_test_support::EnvGuard;
+
+    let ws = make_git_workspace("a/c");
+    let shared = make_shared_pool(&["alpha", "beta"]);
+    let _pool = EnvGuard::set(super::super::paths::SHARED_TOKENS_DIR_ENV, shared.path());
+    fs::write(shared.path().join("alpha.token"), "key-alpha\n").unwrap();
+    assert_eq!(account_for_token(ws.path(), "key-alpha").as_deref(), Some("alpha"));
+
+    let retired = pool_dir(ws.path());
+    fs::create_dir_all(&retired).unwrap();
+    fs::write(retired.join("obsolete.token"), "key-alpha").unwrap();
+    fs::write(retired.join("local.token"), "key-local").unwrap();
+    assert_eq!(account_for_token(ws.path(), "key-alpha").as_deref(), Some("alpha"));
+    assert_eq!(account_for_token(ws.path(), "key-local"), None);
+    assert_eq!(account_for_token(ws.path(), ""), None);
 }

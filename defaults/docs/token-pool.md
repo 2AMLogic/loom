@@ -668,12 +668,19 @@ every crew host without rotating load through the rest of the pool.
   acquires a `.bad_tokens` mark (including a model-class-scoped mark, #8058) or
   `.ranking` exclusion drops out of `eligible` immediately so the next draw
   spills over to a remaining healthy account.
-- **Retry after a concurrent-session limit**. For one `tokens select` call,
-  `claude-wrapper.sh` sets `LOOM_TOKEN_ROTATE_FROM` to the current account.
-  The egress proxy takes the name from its own launch record. Both paths
-  skip that account in every tier without marking it bad. If no sibling is
-  eligible, selection fails and the proxy keeps its swap budget. A later
-  launch can still use the original account.
+- **Retry after a concurrent-session limit**. The selector tries unvisited
+  eligible accounts first, even with the active window disabled. After a
+  full pass it can revisit a sibling, always skipping the current account.
+  A capacity fault never marks an account bad. If no sibling is eligible,
+  selection fails and the proxy keeps its swap budget.
+  - `claude-wrapper.sh` passes the current account and the names it has
+    already tried to `tokens select` via `LOOM_TOKEN_ROTATE_FROM` and
+    `LOOM_TOKEN_ROTATE_HISTORY`. If `LOOM_TOKEN_NAME` is missing,
+    `loom-daemon tokens current-name --workspace <root>` matches the inherited
+    `CLAUDE_CODE_OAUTH_TOKEN` against the effective pool and prints only the
+    account name. It ignores retired in-worktree credentials.
+  - The egress proxy keeps the history on the host in the launch record.
+    Each new launch starts with an empty history and its usual affinity.
 
 The same deterministic `repo_affinity_hash` breaks ties in the other two
 credential pools when a workspace repository identity resolves:

@@ -75,7 +75,7 @@ impl AccountPool for FakePool {
         Ok(())
     }
 
-    fn select(&self, _rotate_from: &str) -> Result<Selected, String> {
+    fn select(&self, _history: &RotationHistory) -> Result<Selected, String> {
         *self.selects.lock().unwrap() += 1;
         self.next
             .lock()
@@ -357,7 +357,7 @@ fn concurrent_session_swaps_without_marking_or_evidence() {
 
 #[test]
 #[serial_test::serial]
-fn concurrent_session_skips_only_the_current_host_account_without_spending_a_swap_on_failure() {
+fn concurrent_session_can_revisit_a_sibling_without_spending_a_swap_on_failure() {
     let _affinity = crate::env_test_support::EnvGuard::set(
         crate::tokens_pool::repo_affinity::REPO_AFFINITY_SLUG_ENV,
         "a/c",
@@ -385,6 +385,43 @@ fn concurrent_session_skips_only_the_current_host_account_without_spending_a_swa
     }
     assert_eq!(rotate(), Err(ControlRefusal::RotationLimit));
     assert!(!dir.join(".bad_tokens").exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn concurrent_session_visits_all_three_host_accounts_before_repeating() {
+    use crate::env_test_support::EnvGuard;
+
+    let _slug = EnvGuard::set("LOOM_REPO_AFFINITY_SLUG", "a/c");
+    // Keep the window in epoch zero. Of two remaining names a/c picks the first.
+    let _epoch = EnvGuard::set("LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS", "4000000000");
+    let _cap = EnvGuard::set("LOOM_TOKEN_SPREAD_TOP_N", "0");
+    for (window, expected) in [("4", ["beta", "gamma"]), ("0", ["gamma", "beta"])] {
+        let _window = EnvGuard::set("LOOM_TOKEN_ACTIVE_WINDOW_SIZE", window);
+        let ws = host_pool();
+        let dir = ws.path().join(".loom/tokens");
+        std::fs::write(dir.join("gamma.token"), "fake-gamma").unwrap();
+        std::fs::write(dir.join(".ranking"), "alpha|available\nbeta|available\ngamma|available\n")
+            .unwrap();
+        // The initial draw of alpha consumed cursor zero in legacy mode.
+        std::fs::write(dir.join(".rotation_cursor"), "1").unwrap();
+        let (registry, placeholder) = armed(
+            Arc::new(HostPool {
+                workspace: ws.path().to_owned(),
+                model: Some("opus".into()),
+            }),
+            "https://api.anthropic.com",
+            2,
+        );
+        let rotate = || ask(&registry, &placeholder, Reason::ConcurrentSession);
+        for name in expected {
+            let swap = rotate().unwrap();
+            assert_eq!(swap.account, name, "window={window}");
+            assert!(!swap.marked);
+        }
+        assert_eq!(rotate(), Err(ControlRefusal::RotationLimit));
+        assert!(!dir.join(".bad_tokens").exists());
+    }
 }
 
 #[test]

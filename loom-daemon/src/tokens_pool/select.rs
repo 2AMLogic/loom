@@ -658,6 +658,23 @@ fn list_token_files(tokens_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Recover an unnamed Claude account for a rotation. Use the same pool and
+/// token normalization as selection, including the in-worktree refusal.
+pub(crate) fn account_for_token(workspace: &Path, token: &str) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    let dir = resolve_tokens_dir(workspace);
+    let manifest = read_manifest_index(&dir);
+    list_token_files(&dir).into_iter().find_map(|path| {
+        let name = stem(&path);
+        (!is_non_claude(&manifest, &name)
+            && path.is_file()
+            && read_token_file(&path).is_ok_and(|key| key == token))
+        .then_some(name)
+    })
+}
+
 fn stem(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -949,18 +966,35 @@ pub(crate) fn resolve_load_gate() -> f64 {
     DEFAULT_5H_LOAD_GATE
 }
 
-/// Eligibility shared by every tier, including fallback passes. A rotation
-/// excludes the current account for this draw even when it is still healthy.
+/// Names tried in one pass through a launch's pool, newest last. The wrapper
+/// carries these between selector calls and the proxy holds them on the host.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct RotationHistory(Vec<String>);
+
+impl RotationHistory {
+    pub fn record(&mut self, current: &str) {
+        // A repeat means the previous draw exhausted the untried accounts.
+        // Start a new pass with that account as the first one tried.
+        if self.0.iter().any(|name| name == current) {
+            self.0.clear();
+        }
+        self.0.push(current.to_owned());
+    }
+}
+
+/// Eligibility shared by every tier, including fallback passes.
 #[derive(Clone, Copy)]
 struct Draw<'a> {
     workspace: &'a Path,
     model_class: Option<&'a str>,
-    rotate_from: Option<&'a str>,
+    tried: &'a [String],
 }
 
 impl Draw<'_> {
     fn skips(self, name: &str) -> bool {
-        self.rotate_from == Some(name) || is_bad_for_class(self.workspace, name, self.model_class)
+        self.tried.iter().any(|tried| tried == name)
+            || is_bad_for_class(self.workspace, name, self.model_class)
     }
 }
 
@@ -1270,7 +1304,7 @@ pub(crate) fn select_token_for_model_excluding(
     workspace: &Path,
     rng: Option<&mut Rng>,
     model: Option<&str>,
-    rotate_from: Option<&str>,
+    rotate_from: Option<&RotationHistory>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
     let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
         Some(raw) => match super::bad_tokens::model_class_of(raw) {
@@ -1289,7 +1323,7 @@ pub(crate) fn select_token_for_model_excluding(
         Draw {
             workspace,
             model_class: model_class.as_deref(),
-            rotate_from,
+            tried: rotate_from.map_or(&[], |history| history.0.as_slice()),
         },
         rng,
         current_unix_secs(),
@@ -1323,7 +1357,7 @@ pub fn select_token_for_class_at(
         Draw {
             workspace,
             model_class,
-            rotate_from: None,
+            tried: &[],
         },
         rng,
         now_secs,
@@ -1341,8 +1375,8 @@ pub struct LaunchSeatRequest<'a> {
     /// `--pin-account` (issue #14981): the one Claude account a session
     /// resume may run in; `None` selects as usual.
     pub pin_account: Option<&'a str>,
-    /// Current account to skip on an unpinned retry. Never persists a mark.
-    pub rotate_from: Option<&'a str>,
+    /// Launch-local exclusions for an unpinned retry. Never persists a mark.
+    pub rotate_from: Option<&'a RotationHistory>,
     /// `--auto-unpin`: clear a pinned allowlist first when every pinned
     /// account has hit the failure-count threshold.
     pub auto_unpin: bool,
@@ -1515,6 +1549,20 @@ fn select_inner(
         }
     }
 
+    // Only after every tier (including stale-ranking fallback) has failed
+    // may we revisit a sibling. Keep the current account excluded. The
+    // single-element slice makes this second pass terminal.
+    if let [.., _, current] = draw.tried {
+        return select_inner(
+            Draw {
+                tried: std::slice::from_ref(current),
+                ..draw
+            },
+            Some(rng),
+            now_secs,
+        );
+    }
+
     // Per-token exclusion detail (#4643): say WHY each account was excluded and
     // WHICH binary decided, so a recurrence is diagnosable from the sweep log
     // alone instead of by reading this source file.
@@ -1522,7 +1570,7 @@ fn select_inner(
         .iter()
         .map(|f| {
             let name = stem(f);
-            if draw.rotate_from == Some(name.as_str()) {
+            if draw.tried.contains(&name) {
                 format!("\n  - {name}: current account skipped for this rotation")
             } else {
                 format!("\n  - {}", describe_exclusion(workspace, f, &hard_map, &manifest))

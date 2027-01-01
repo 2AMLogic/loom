@@ -126,13 +126,23 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
     // the pool for exactly the same thing.
     // Only claude-wrapper's post-failure draw sets this. LOOM_TOKEN_NAME
     // alone is inherited by normal launches and must not defeat affinity.
-    let rotate_from = std::env::var("LOOM_TOKEN_ROTATE_FROM").ok();
+    let rotation = std::env::var("LOOM_TOKEN_ROTATE_FROM")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            let mut history = std::env::var("LOOM_TOKEN_ROTATE_HISTORY")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<select::RotationHistory>(&raw).ok())
+                .unwrap_or_default();
+            history.record(&name);
+            history
+        });
     let selection = select::select_launch_seat(
         &ws,
         select::LaunchSeatRequest {
             model: model.as_deref(),
             pin_account: pin_account.as_deref(),
-            rotate_from: rotate_from.as_deref().filter(|name| !name.is_empty()),
+            rotate_from: rotation.as_ref(),
             auto_unpin,
         },
     );
@@ -157,6 +167,13 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
                     // output directly instead of round-tripping
                     // through `python3 -c 'import json...'`.
                     println!("export LOOM_TOKEN_NAME='{}'", sel.name);
+                    if let Some(history) = rotation {
+                        // Like LOOM_TOKEN_MODE, this stays local to the wrapper.
+                        println!(
+                            "_rotation_history={}",
+                            shell_quote(&serde_json::to_string(&history)?)
+                        );
+                    }
                     // #5609 AC 6: alongside the existing
                     // LOOM_TOKEN_NAME, so a dispatched sweep can be
                     // correlated back to the exact upstream account.

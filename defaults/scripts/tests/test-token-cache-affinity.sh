@@ -101,7 +101,8 @@ echo "Testing reselect_account_no_mark() is not steered by an inherited LOOM_ROL
 AFF_WS="$(mktemp -d)"
 AFF_STUB="$(mktemp -d)"
 AFF_ROLE_LOG="$(mktemp)"
-trap 'rm -rf "$AFF_WS" "$AFF_STUB"; rm -f "$AFF_ROLE_LOG"' EXIT
+AFF_POOL="$(mktemp -d)"
+trap 'rm -rf "$AFF_WS" "$AFF_STUB" "$AFF_POOL"; rm -f "$AFF_ROLE_LOG"' EXIT
 
 mkdir -p "$AFF_WS/.loom/tokens"
 chmod 700 "$AFF_WS/.loom/tokens"
@@ -124,6 +125,7 @@ done
 
 cat > "$AFF_STUB/loom-daemon" <<STUB
 #!/usr/bin/env bash
+if [[ "\$*" == *tok-alpha* ]]; then echo TOKEN_IN_ARGV >> "$AFF_ROLE_LOG"; fi
 if [[ "\$1" == "tokens" && "\$2" == "mark-bad" ]]; then
     echo MARK_BAD >> "$AFF_ROLE_LOG"
 fi
@@ -141,47 +143,64 @@ if [[ "\$1" == "tokens" && "\$2" == "select" && "\$3" != "--help" ]]; then
     printf "LOOM_TOKEN_MODE='random'\n"
     exit 0
 fi
+if [[ "\$1" == tokens && -n "\${TEST_SELECTOR:-}" ]]; then exec "\$TEST_SELECTOR" "\$@"; fi
 exit 0
 STUB
 chmod +x "$AFF_STUB/loom-daemon"
 
-# Stub claude: the alpha account hits a concurrent-session limit (a capacity
-# fault, NOT exhaustion — the wrapper must re-select without bad-marking);
-# beta succeeds, so the run terminates.
+# Stub Claude only has room on the specified account. Track actual attempts
+# by fixture name, including the initial draw without LOOM_TOKEN_NAME.
 cat > "$AFF_STUB/claude" <<'STUB'
 #!/usr/bin/env bash
 case " $* " in
   *" -p "*) ;;
   *) exit 0 ;;
 esac
-if [[ "${CLAUDE_CODE_OAUTH_TOKEN}" == "tok-alpha" ]]; then
+if [[ -n "${LOOM_TOKEN_ROTATE_HISTORY:-}${_rotation_history:-}${LOOM_TOKEN_ROTATE_FROM:-}" ]]; then
+    echo LEAKED_HISTORY >> "$ATTEMPTS"
+fi
+account="${CLAUDE_CODE_OAUTH_TOKEN#tok-}"
+printf '%s\n' "$account" >> "$ATTEMPTS"
+if [[ "$account" != "$FREE_ACCOUNT" ]]; then
     echo "Error: maximum number of concurrent sessions reached for this account"
     exit 1
 fi
-echo "stub-claude success on token=${CLAUDE_CODE_OAUTH_TOKEN}"
+echo "stub-claude success"
 exit 0
 STUB
 chmod +x "$AFF_STUB/claude"
 
-set +e
-TEST_SELECTOR="$selector" \
-LOOM_RUNTIME=claude \
-LOOM_SHARED_TOKENS_DIR="" \
-LOOM_TOKEN_SPREAD_TOP_N=1 \
-LOOM_REPO_AFFINITY_SLUG=a/c \
-LOOM_WORKSPACE="$AFF_WS" \
-LOOM_TOKEN_NAME="alpha" \
-CLAUDE_CODE_OAUTH_TOKEN="tok-alpha" \
-LOOM_DAEMON_BIN="$AFF_STUB/loom-daemon" \
-LOOM_ROLE="judge" \
-LOOM_MAX_RETRIES=1 \
-LOOM_SESSION_LIMIT_BACKOFF=0 \
-LOOM_SHEPHERD_TASK_ID="test-cache-affinity" \
-LOOM_STARTUP_MONITOR_WINDOW=1 \
-PATH="$AFF_STUB:$PATH" \
-    bash "$WRAPPER" -p "ping" >/dev/null 2>&1
-wrapper_status=$?
-set -e
+# Arguments are the free account, window size, ranking cap, initial name
+# (empty for an unnamed launch), and session retry budget.
+run_wrapper() {
+    : > "$AFF_STUB/attempts"
+    wrapper_status=0
+    TEST_SELECTOR="$selector" \
+    ATTEMPTS="$AFF_STUB/attempts" \
+    FREE_ACCOUNT="$1" \
+    LOOM_RUNTIME=claude \
+    LOOM_SHARED_TOKENS_DIR="$AFF_POOL" \
+    LOOM_TOKEN_ACTIVE_WINDOW_SIZE="$2" \
+    LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS=4000000000 \
+    LOOM_TOKEN_SPREAD_TOP_N="$3" \
+    LOOM_REPO_AFFINITY_SLUG=a/c \
+    LOOM_WORKSPACE="$AFF_WS" \
+    LOOM_TOKEN_NAME="$4" \
+    CLAUDE_CODE_OAUTH_TOKEN="tok-alpha" \
+    LOOM_DAEMON_BIN="$AFF_STUB/loom-daemon" \
+    LOOM_DAEMON_SELF_BIN="${selector:-$AFF_STUB/loom-daemon}" \
+    LOOM_ROLE="judge" \
+    LOOM_MAX_RETRIES=1 \
+    LOOM_MAX_SESSION_LIMIT_RETRIES="$5" \
+    LOOM_SESSION_LIMIT_BACKOFF=0 \
+    LOOM_SHEPHERD_TASK_ID="test-cache-affinity" \
+    LOOM_STARTUP_MONITOR_WINDOW=1 \
+    PATH="$AFF_STUB:$PATH" \
+        bash "$WRAPPER" -p "ping" >"$AFF_STUB/output" 2>&1 || wrapper_status=$?
+    attempts="$(paste -sd, "$AFF_STUB/attempts")"
+}
+
+run_wrapper beta 4 1 alpha 1
 
 role_log="$(cat "$AFF_ROLE_LOG" 2>/dev/null || true)"
 
@@ -192,7 +211,38 @@ assert_not_contains "LOOM_ROLE_PRESENT" "$role_log" \
 assert_contains "ROTATE_FROM=alpha" "$role_log" \
     "a concurrent-session retry excludes the saturated account (#18122)"
 assert_eq "0" "$wrapper_status" "the wrapper completes on the sibling account"
-assert_not_contains "MARK_BAD" "$role_log" \
+
+if [[ -n "$selector" ]]; then
+    # At epoch zero a/c picks the first of two. With only the current
+    # exclusion the wrapper would bounce alpha -> beta -> alpha.
+    printf '%s' "tok-gamma" > "$AFF_WS/.loom/tokens/gamma.token"
+    printf 'gamma|available\n' >> "$AFF_WS/.loom/tokens/.ranking"
+    run_wrapper gamma 4 0 alpha 2
+    assert_eq "alpha,beta,gamma" "$attempts" "affinity visits the free third account"
+    assert_eq "0" "$wrapper_status" "the third account succeeds within two swaps"
+
+    # The initial draw consumed cursor 0. Selecting from a shrinking pool
+    # must reach beta even though cursor 1 selects gamma first.
+    printf '1' > "$AFF_WS/.loom/tokens/.rotation_cursor"
+    run_wrapper beta 0 0 alpha 2
+    assert_eq "alpha,gamma,beta" "$attempts" "cursor rotation also visits every account"
+    assert_eq "0" "$wrapper_status" "the third account succeeds with the window disabled"
+
+    # A Git checkout must ignore the obsolete name in its retired pool.
+    git init -q "$AFF_WS"
+    mv "$AFF_WS/.loom/tokens/alpha.token" "$AFF_WS/.loom/tokens/obsolete.token"
+    printf 'tok-alpha\n' > "$AFF_POOL/alpha.token"
+    printf 'tok-beta\n' > "$AFF_POOL/beta.token"
+    printf 'alpha|available\nbeta|available\n' > "$AFF_POOL/.ranking"
+    run_wrapper beta 4 1 "" 1
+    assert_eq "alpha,beta" "$attempts" "an unnamed shared credential leaves alpha on the first retry"
+    assert_eq "0" "$wrapper_status" "the retired pool cannot steer the retry"
+    assert_not_contains "obsolete" "$(cat "$AFF_ROLE_LOG")" "the retired account is never used"
+    assert_not_contains "TOKEN_IN_ARGV" "$(cat "$AFF_ROLE_LOG")" "lookup keeps the token out of argv"
+    assert_not_contains "tok-alpha" "$(cat "$AFF_STUB/output")" "the wrapper never logs the token"
+    assert_not_contains "tail=…" "$(cat "$AFF_STUB/output")" "diagnostics omit even a token suffix"
+fi
+assert_not_contains "MARK_BAD" "$(cat "$AFF_ROLE_LOG")" \
     "a concurrent-session limit never calls tokens mark-bad"
 
 # ============================================================

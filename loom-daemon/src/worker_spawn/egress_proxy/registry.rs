@@ -276,6 +276,8 @@ pub struct Record {
     pub(super) generation: u32,
     /// Swaps performed so far for this launch.
     pub(super) rotations: u32,
+    /// Account names tried by this launch. Never supplied by the container.
+    pub(super) rotation_history: crate::tokens_pool::select::RotationHistory,
     /// What the upstream said about the CURRENT credential.
     pub(super) evidence: Evidence,
     /// This launch's pool account name, and the workspace root its pool lives
@@ -372,6 +374,7 @@ impl Record {
             account: None,
             generation: 0,
             rotations: 0,
+            rotation_history: Default::default(),
             evidence: Evidence::default(),
             observe: None,
         }
