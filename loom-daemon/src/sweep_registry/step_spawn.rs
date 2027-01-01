@@ -672,6 +672,44 @@ pub(crate) fn step_prompt(
     )
 }
 
+/// The adapter takes a resume prompt verbatim. When changing roles the
+/// previous session has never received the new role's instructions, and a
+/// minimal launch may have the role's slash command disabled.
+fn step_resume_prompt(
+    root: &Path,
+    record: &crate::step_dispatch::session_ledger::SessionRecord,
+    role: StepRole,
+) -> Option<String> {
+    use crate::expand_prompt_cli::{expand_adapter_role_prompt, resolve_effective_prompt_profile};
+    let reminder = crate::step_dispatch::session_ledger::resume_prompt(record, role);
+    if record.role == role {
+        return Some(reminder);
+    }
+    let invocation = role.prompt(record.item);
+    let requested = crate::worker_spawn::prompt::resolve_prompt_profile(
+        &crate::config_resolver::resolve_effective_config(root),
+        Some(role.role_name()),
+        std::env::var("LOOM_PROMPT_PROFILE").ok().as_deref(),
+    );
+    let profile = resolve_effective_prompt_profile(
+        &requested,
+        &record.runtime,
+        None,
+        Some(&invocation),
+        root,
+    );
+    let timeout = step_timeout(root, role).as_secs().to_string();
+    let instructions =
+        expand_adapter_role_prompt(root, &invocation, profile, None, Some(&timeout), None);
+    // An unresolved invocation is passed through by the adapter. The full
+    // prompt must also fit in a single environment variable and argument.
+    if instructions == invocation || instructions.contains('\0') {
+        return None;
+    }
+    let prompt = format!("{reminder}\n\n{instructions}");
+    (prompt.len() <= 100_000).then_some(prompt)
+}
+
 fn non_empty(value: String) -> Option<String> {
     let value = value.trim().to_string();
     (!value.is_empty()).then_some(value)
@@ -897,10 +935,17 @@ impl SweepRegistry {
         let (item, role) = (request.item, request.role);
         match ledger::decide_for(root, item, role) {
             Decision::Resume(record) if admitted_runtime.is_none_or(|rt| record.runtime == rt) => {
+                let Some(prompt) = step_resume_prompt(root, &record, role) else {
+                    log::info!(
+                        "sweep_registry: {role} step on #{item} runs fresh (role instructions unavailable): {}",
+                        ledger::handoff(&record, role)
+                    );
+                    return None;
+                };
                 Some(super::resume_handle::RollResumeLaunch {
                     runtime: record.runtime.clone(),
                     session_id: record.session_id.clone(),
-                    prompt: ledger::resume_prompt(&record, role),
+                    prompt,
                     resume_of: format!("step-ledger:{item}:{}", record.role),
                     resume_count: 1,
                     agent_started_at: None,

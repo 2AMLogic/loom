@@ -244,7 +244,7 @@ fn with_attempt(
         memory_ceiling: None,
         runtime: None,
         pr_recovery: None,
-        pr_number: None,
+        open_branch_pr: None,
         hold_observation: None,
         rate_limit: None,
     });

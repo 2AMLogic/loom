@@ -156,13 +156,13 @@ const STORE_SID: &str = "4910f978-64b9-4654-942a-dae6514e859c";
 fn a_claude_session_is_reachable_only_with_its_transcript_on_disk() {
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path().to_string_lossy().into_owned();
-    let missing = session_store_reachable("claude", STORE_SID, Some(&store)).unwrap_err();
+    let missing = session_store_reachable("claude", STORE_SID, Some(&store), None).unwrap_err();
     assert!(missing.contains("no transcript"), "{missing}");
     let project = tmp.path().join("projects").join("-r-repo");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join(format!("{STORE_SID}.jsonl")), "{}").unwrap();
-    session_store_reachable("claude", STORE_SID, Some(&store)).unwrap();
-    assert!(session_store_reachable("claude", "not-a-session", Some(&store)).is_err());
+    session_store_reachable("claude", STORE_SID, Some(&store), None).unwrap();
+    assert!(session_store_reachable("claude", "not-a-session", Some(&store), None).is_err());
 }
 
 #[test]
@@ -170,24 +170,28 @@ fn a_codex_session_needs_its_recorded_home_with_usable_auth_and_its_rollout() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("agent-3");
     let store = home.to_string_lossy().into_owned();
-    let no_home = session_store_reachable("codex", STORE_SID, None).unwrap_err();
+    let no_home = session_store_reachable("codex", STORE_SID, None, None).unwrap_err();
     assert!(no_home.contains("no CODEX_HOME"), "{no_home}");
-    assert!(session_store_reachable("codex", STORE_SID, Some(&store))
+    assert!(session_store_reachable("codex", STORE_SID, Some(&store), None)
         .unwrap_err()
         .contains("is gone"));
     std::fs::create_dir_all(&home).unwrap();
-    assert!(session_store_reachable("codex", STORE_SID, Some(&store))
+    assert!(session_store_reachable("codex", STORE_SID, Some(&store), None)
         .unwrap_err()
         .contains("auth.json"));
     std::fs::write(home.join("auth.json"), "{}").unwrap();
-    // No `sessions/` tree on this host (it lives in the session container).
-    session_store_reachable("codex", STORE_SID, Some(&store)).unwrap();
+    // Only a container session may have no sessions/ tree on this host.
+    assert!(session_store_reachable("codex", STORE_SID, Some(&store), None).is_err());
+    let container = Some("loom-codex-session-agent-3");
+    session_store_reachable("codex", STORE_SID, Some(&store), container).unwrap();
     // A visible tree must hold the rollout.
     let day = home.join("sessions").join("2026").join("10").join("08");
     std::fs::create_dir_all(&day).unwrap();
-    assert!(session_store_reachable("codex", STORE_SID, Some(&store))
+    assert!(session_store_reachable("codex", STORE_SID, Some(&store), None)
         .unwrap_err()
         .contains("no rollout"));
+    std::fs::write(day.join(format!("notes-{STORE_SID}.txt")), "unrelated").unwrap();
+    assert!(session_store_reachable("codex", STORE_SID, Some(&store), container).is_err());
     std::fs::write(day.join(format!("rollout-2026-10-08T00-00-00-{STORE_SID}.jsonl")), "").unwrap();
-    session_store_reachable("codex", STORE_SID, Some(&store)).unwrap();
+    session_store_reachable("codex", STORE_SID, Some(&store), None).unwrap();
 }

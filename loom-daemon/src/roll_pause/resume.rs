@@ -300,20 +300,39 @@ pub fn capture_codex(spec: &CaptureSpec) -> CaptureOutcome {
     }
 }
 
-/// Whether a rollout for `session_id` exists under a Codex `sessions/` tree
-/// (`sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`). Bounded to that depth.
-fn codex_rollout_exists(dir: &Path, session_id: &str, depth: u8) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.filter_map(Result::ok).any(|e| {
-        let path = e.path();
-        if path.is_dir() {
-            depth > 0 && codex_rollout_exists(&path, session_id, depth - 1)
-        } else {
-            e.file_name().to_string_lossy().contains(session_id)
-        }
-    })
+/// Measure and validate the same rollout at step end and at resume. A
+/// readable, empty file is distinct from a missing or inaccessible one.
+pub(crate) fn codex_rollout_size(sessions: &Path, session_id: &str) -> Option<u64> {
+    fn walk(dir: &Path, session_id: &str, depth: u8) -> Option<u64> {
+        std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let kind = entry.file_type().ok()?;
+                if kind.is_dir() && depth > 0 {
+                    return walk(&entry.path(), session_id, depth - 1);
+                }
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if !kind.is_file()
+                    || !name.starts_with("rollout-")
+                    || !name.contains(session_id)
+                    || !name.ends_with(".jsonl")
+                {
+                    return None;
+                }
+                Some(
+                    std::fs::File::open(entry.path())
+                        .ok()?
+                        .metadata()
+                        .ok()?
+                        .len(),
+                )
+            })
+            .max()
+    }
+    // sessions/YYYY/MM/DD/rollout-…-<id>.jsonl
+    walk(sessions, session_id, 4)
 }
 
 /// H5's "the session store is reachable" check (#10832; design §4, reason
@@ -325,8 +344,9 @@ fn codex_rollout_exists(dir: &Path, session_id: &str, depth: u8) -> bool {
 ///   `claude-wrapper.sh` uses to decide between `--session-id` and `--resume`.
 /// * **Codex**: `session_store` is the account's `CODEX_HOME`. It must be
 ///   recorded, exist, and hold a usable `auth.json` (what `spawn-codex.sh`
-///   itself requires of a pinned profile). When the profile's `sessions/`
-///   tree is visible on this host, it must hold the session's rollout.
+///   itself requires of a pinned profile). Only a recorded container can
+///   keep its entire `sessions/` tree off the host. A visible tree must
+///   hold the session's rollout.
 ///
 /// # Errors
 /// What is missing, for the requeue record.
@@ -334,6 +354,7 @@ pub fn session_store_reachable(
     runtime: &str,
     session_id: &str,
     session_store: Option<&str>,
+    container: Option<&str>,
 ) -> Result<(), String> {
     if !valid_session_id(session_id) {
         return Err(format!("`{session_id}` is not a session id"));
@@ -351,7 +372,9 @@ pub fn session_store_reachable(
             return Err(format!("{} has no usable auth.json", home.display()));
         }
         let sessions = home.join("sessions");
-        if sessions.is_dir() && !codex_rollout_exists(&sessions, session_id, 4) {
+        let container_only = container.is_some_and(|name| !name.trim().is_empty())
+            && matches!(sessions.try_exists(), Ok(false));
+        if !container_only && codex_rollout_size(&sessions, session_id).is_none() {
             return Err(format!("no rollout for the session under {}", sessions.display()));
         }
         return Ok(());

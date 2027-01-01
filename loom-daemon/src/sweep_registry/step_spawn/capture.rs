@@ -1153,11 +1153,6 @@ impl SweepRegistry {
         let pr_number = recovery
             .and_then(PrRecovery::opened_pr)
             .or_else(|| pr_read.and_then(PrRead::number));
-        let linked_pr_number = pr_number.or_else(|| {
-            (role == StepRole::Builder)
-                .then(|| self.fresh_open_pr_memo(item, Utc::now()).map(|m| m.pr))
-                .flatten()
-        });
         if !self.config.skip_label_flip {
             super::ended::push(
                 &self.config.workspace_root,
@@ -1192,7 +1187,9 @@ impl SweepRegistry {
                             .map(|i| i.runtime.clone())
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
                         pr_recovery: recovery,
-                        pr_number: linked_pr_number,
+                        // The span can name a closed branch PR. Only an open
+                        // one is a candidate for the session ledger.
+                        open_branch_pr: pr_read.filter(|pr| pr.open()).and_then(PrRead::number),
                         hold_observation,
                         // #16601: the rate limit's cooldown on the key, for
                         // the relaunch the ledger arms.

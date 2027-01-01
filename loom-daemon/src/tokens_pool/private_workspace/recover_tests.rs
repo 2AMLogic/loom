@@ -5947,6 +5947,80 @@ fn an_explicit_profile_pin_keeps_binding_while_its_seat_is_busy() {
     drop(super::tests::reacquire(&env.dir));
 }
 
+/// A saved session is only a preference. Exercise both the contained Builder
+/// and the host-admitted Judge through the production step admission walk.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn step_resume_cannot_bypass_a_busy_operator_pin() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+    use crate::step_role::StepRole;
+    use crate::sweep_registry::{step_spawn::StepSpawnRequest, SweepRegistry, SweepRegistryConfig};
+
+    let _home = crate::tokens_pool::codex_home_env::lock();
+    let _runtime = builder_runtime_env()
+        .and_set("LOOM_RUNTIME", Some("codex".as_ref()))
+        .and_set("LOOM_RUNTIME_JUDGE", None)
+        .and_set("LOOM_CODEX_SESSION_PROBE", Some("0".as_ref()))
+        .and_set(session_ledger::ENABLED_ENV, Some("1".as_ref()));
+    let (_tokens_dir, _tokens) = token_pool();
+    for role in [StepRole::Builder, StepRole::Judge] {
+        let env = setup();
+        let bob = if role == StepRole::Builder {
+            builder_draw_env(&env, true)
+        } else {
+            judge_draw_env(&env);
+            seed_seat(&env, "bob", OTHER_ID, true)
+        };
+        let root = env.workspace.path();
+        let config = SweepRegistryConfig::new(root.to_owned());
+        let request = StepSpawnRequest::new(8715, role);
+        let launch = || SweepRegistry::resolve_step_launch(&config, &request, None);
+        let _busy = lease::Lease::acquire(&env.dir).unwrap();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let sessions = bob.profile.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join(format!("rollout-test-{session_id}.jsonl")), "{}").unwrap();
+        session_ledger::save(
+            root,
+            &Ledger {
+                records: vec![SessionRecord {
+                    item: request.item,
+                    role,
+                    host: crate::host_identity::lease_host_identity(),
+                    runtime: "codex".into(),
+                    session_id,
+                    account: Some("bob".into()),
+                    session_store: Some(bob.profile.display().to_string()),
+                    container: Some(container_name("bob")),
+                    sandbox: None,
+                    ended_at: chrono::Utc::now(),
+                    context_size: 2,
+                }],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            session_ledger::decide_for(root, request.item, role),
+            session_ledger::Decision::Resume(_)
+        ));
+        {
+            let _matching = EnvGuard::set("LOOM_CODEX_PROFILE", "bob");
+            assert_eq!(launch().unwrap().selection.unwrap().name, "bob");
+        }
+        for (key, pin) in [
+            ("LOOM_CODEX_PROFILE", std::ffi::OsStr::new("alice")),
+            ("LOOM_CODEX_HOME", env.config.profile.as_os_str()),
+            ("CODEX_HOME", env.config.profile.as_os_str()),
+        ] {
+            let _pin = EnvGuard::set(key, pin);
+            assert!(launch().is_err(), "{role} must honor {key} even when Alice is busy");
+            drop(super::tests::reacquire(&bob.dir));
+        }
+    }
+}
+
 #[test]
 #[serial]
 fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {

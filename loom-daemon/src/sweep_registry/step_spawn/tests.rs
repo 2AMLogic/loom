@@ -3152,6 +3152,7 @@ fn a_granted_doctor_checks_the_fresh_command_even_with_a_resumable_session() {
     )
     .unwrap();
     let mut request = StepSpawnRequest::new(17415, StepRole::Doctor);
+    std::fs::write(ws.path().join(".loom/roles/doctor.md"), "Repair $ARGUMENTS").unwrap();
     let session_id = uuid::Uuid::new_v4().to_string();
     let projects = home.path().join("projects/test");
     std::fs::create_dir_all(&projects).unwrap();
@@ -3176,7 +3177,9 @@ fn a_granted_doctor_checks_the_fresh_command_even_with_a_resumable_session() {
     )
     .unwrap();
     let ordinary = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
-    assert_eq!(ordinary.command.resume.unwrap().session_id, session_id);
+    let resume = ordinary.command.resume.unwrap();
+    assert_eq!(resume.session_id, session_id);
+    assert!(resume.prompt.contains("Repair 17415"));
 
     request.cycle_grant = Some(crate::champion_hold::doctor_grant::Grant {
         head: "1".repeat(40),
@@ -3189,7 +3192,6 @@ fn a_granted_doctor_checks_the_fresh_command_even_with_a_resumable_session() {
     std::fs::create_dir_all(&scripts).unwrap();
     std::fs::write(scripts.join("expand-role-prompt.sh"), "# adapter supports role expansion")
         .unwrap();
-    std::fs::write(ws.path().join(".loom/roles/doctor.md"), "Repair $ARGUMENTS").unwrap();
     let pr_lock = reg.config.locks_dir().join("pr-17415");
     let registry = Arc::new(Mutex::new(reg));
 
@@ -5711,8 +5713,10 @@ fn codex_step_session_resume_threads_container_and_sandbox_and_rejects_runtime_m
     )
     .unwrap();
 
+    let _home = crate::tokens_pool::codex_home_env::lock();
     let _profile_root = ProfileRootEnv::set(&profiles);
     let _env = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults_file)
+        .and_set("LOOM_PROMPT_PROFILE", Some("minimal".as_ref()))
         .and_set(session_ledger::ENABLED_ENV, None);
 
     session_ledger::save(
@@ -5736,6 +5740,18 @@ fn codex_step_session_resume_threads_container_and_sandbox_and_rejects_runtime_m
     .unwrap();
 
     let request = StepSpawnRequest::new(9_250, StepRole::Doctor);
+    // A Builder session has never seen the Doctor contract. A resume with
+    // just a reminder (or a bare slash invocation) must run fresh instead.
+    assert!(SweepRegistry::step_session_resume_for(dir.path(), &request, Some("codex")).is_none());
+    let roles = dir.path().join(".loom/roles/minimal");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::fs::write(roles.join("doctor.md"), " \n").unwrap();
+    assert!(SweepRegistry::step_session_resume_for(dir.path(), &request, Some("codex")).is_none());
+    std::fs::write(
+        roles.join("doctor.md"),
+        include_str!("../../../../defaults/roles/minimal/doctor.md"),
+    )
+    .unwrap();
     // Mismatched admitted runtime never attempts a cross-runtime resume.
     assert!(SweepRegistry::step_session_resume_for(dir.path(), &request, Some("claude")).is_none());
     let resume =
@@ -5767,6 +5783,22 @@ fn codex_step_session_resume_threads_container_and_sandbox_and_rejects_runtime_m
     assert_eq!(env_val("LOOM_ACCOUNT_NAME").as_deref(), Some("seat01"));
     assert_eq!(env_val("LOOM_CODEX_SESSION_EXEC").as_deref(), Some("1"));
     assert_eq!(env_val("LOOM_CODEX_SANDBOX").as_deref(), Some("workspace-write"));
+    let prompt = crate::roll_pause::resume::codex_resume_prompt(
+        CODEX_SID,
+        env_val("LOOM_RESUME_PROMPT").as_deref(),
+        env_val("LOOM_CODEX_HOME").as_deref(),
+    )
+    .unwrap();
+    for required in [
+        "/loom:doctor 9250",
+        "Target: `9250`",
+        "Pre-claim gate",
+        "doctor-handback",
+        "LOOM_STEP_OUTCOME role=doctor",
+    ] {
+        assert!(prompt.contains(required), "missing {required} in the final prompt");
+    }
+    assert!(!prompt.contains("$ARGUMENTS"));
 
     // Spawning the resumed Codex step does not mis-record it in the Claude `noted` map.
     let launch = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();

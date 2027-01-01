@@ -544,6 +544,32 @@ fn codex_handle_settles_into_ledger_measures_rollout_and_checks_seat_health() {
     assert_eq!(resumed.container.as_deref(), Some("loom-codex-session-seat01"));
     assert_eq!(resumed.sandbox.as_deref(), Some("danger-full-access"));
 
+    // A container-only store need not expose sessions/ on the host. A host
+    // launch must still find the rollout at dispatch, even if it was measured
+    // successfully when the step ended.
+    let sessions = seat_dir.join("sessions");
+    let moved = seat_dir.join("moved");
+    std::fs::rename(&sessions, &moved).unwrap();
+    assert!(matches!(decide_for(&ws, 26, StepRole::Doctor), Decision::Resume(_)));
+    let mut host = saved.clone();
+    for record in &mut host.records {
+        record.container = None;
+    }
+    save(&ws, &host).unwrap();
+    let assert_unreachable = || {
+        let d = decide_for(&ws, 26, StepRole::Doctor);
+        assert_eq!(reason(&d), Some(FreshReason::StoreUnreachable));
+        assert!(matches!(d, Decision::Fresh { handoff: Some(h), .. } if h.contains("#26")));
+    };
+    assert_unreachable();
+    std::fs::rename(&moved, &sessions).unwrap();
+    assert!(matches!(decide_for(&ws, 26, StepRole::Doctor), Decision::Resume(_)));
+    let rollout = rollout_dir.join(format!("rollout-2026-12-31T10-00-00-{CODEX_SID}.jsonl"));
+    std::fs::rename(&rollout, &moved).unwrap();
+    assert_unreachable();
+    std::fs::rename(&moved, &rollout).unwrap();
+    save(&ws, &saved).unwrap();
+
     // Session container down -> fail-safe Fresh(StoreUnreachable) with handoff.
     {
         let _down = liveness::test_support::set(liveness::test_support::states(&[(

@@ -20,6 +20,34 @@ pub(super) const NO_SEAT_SERVES_REPOSITORY: &str = "no seat serves this reposito
 pub(super) const WRONG_ACCOUNT: &str =
     "private dispatch account or profile does not match the named account";
 
+/// Match the adapter's home precedence. A session may supply a home only
+/// when it agrees with the operator's binding, including a named account.
+/// Refuse the resume before any lease or host-mode early return so the
+/// caller can retry fresh with the original binding intact.
+fn pinned_home(root: &Path, resume: Option<&Path>, name: Option<&str>) -> Result<Option<PathBuf>> {
+    let home = ["LOOM_CODEX_HOME", "CODEX_HOME"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+    let Some(resume) = resume else {
+        return Ok(home);
+    };
+    let explicit = match (home, name) {
+        (Some(path), _) => Some(path),
+        (None, Some(name)) => Some(account(root, name)?.credential_reference),
+        (None, None) => None,
+    };
+    if let Some(path) = explicit {
+        if path.canonicalize()? != resume.canonicalize()? {
+            bail!("{WRONG_ACCOUNT}");
+        }
+    }
+    Ok(Some(resume.to_owned()))
+}
+
 /// Champion is not started on a seat whose image answers
 /// `champion.standingAuthorizations` from the clone's committed config (#17695):
 /// a prompt older than that image's fix would merge under it. A stock seat is
@@ -587,6 +615,10 @@ impl Selection {
         if runtime == "codex" {
             adapter::check_environment()?;
         }
+        let profile_name = std::env::var("LOOM_CODEX_PROFILE")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let pinned = pinned_home(root, pinned_profile, profile_name.as_deref())?;
         if runtime == "codex"
             && ["LOOM_CODEX_NO_EXEC", "LOOM_SPAWN_NO_EXPORT"]
                 .iter()
@@ -599,13 +631,9 @@ impl Selection {
             SeatPolicy::Idle { host_only, .. } => host_only,
             _ => None,
         };
-        let pinned = pinned_profile
-            .map(|p| p.as_os_str().to_os_string())
-            .or_else(|| std::env::var_os("LOOM_CODEX_HOME").filter(|v| !v.is_empty()))
-            .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()));
         if runtime == "codex" {
             if let Some(profile) = &pinned {
-                let profile = PathBuf::from(profile).canonicalize()?;
+                let profile = profile.canonicalize()?;
                 if host_only.is_none() && !state_dir(&profile)?.join("workspace.json").exists() {
                     export::check_failover(root, issue, "legacy-explicit-profile")?;
                     return Ok(None);
@@ -686,17 +714,14 @@ impl Selection {
             Ok(selection)
         };
         if let Some(profile) = pinned {
-            let profile = PathBuf::from(profile).canonicalize()?;
+            let profile = profile.canonicalize()?;
             let account = account_inventory(root, AccountProvider::Codex)?
                 .into_iter()
                 .find(|a| a.credential_reference.canonicalize().ok().as_ref() == Some(&profile))
                 .context("explicit Codex profile is not an inventoried account")?;
             return prepare(account.id.name, profile).map(Some);
         }
-        if let Some(name) = std::env::var("LOOM_CODEX_PROFILE")
-            .ok()
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(name) = profile_name {
             let account = account(root, &name)?;
             return prepare(account.id.name, account.credential_reference).map(Some);
         }

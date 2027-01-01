@@ -413,6 +413,41 @@ pub(crate) fn refusal_forge(
         .with_call_site("step_ledger.reeval_ladder")
 }
 
+/// Use the PR opened by recovery or the verified issue link before falling
+/// back to an open branch PR. Probe only when a verdict still lacks a link,
+/// with the registry lock released.
+fn builder_session_pr(
+    root: &Path,
+    registry: &Mutex<SweepRegistry>,
+    step: &EndedStep,
+    verdict: bool,
+) -> Option<u32> {
+    if step.role != StepRole::Builder {
+        return None;
+    }
+    step.attempt
+        .pr_recovery
+        .and_then(PrRecovery::opened_pr)
+        .or_else(|| {
+            registry
+                .lock()
+                .ok()?
+                .fresh_open_pr_memo(step.item, chrono::Utc::now())
+                .map(|m| m.pr)
+        })
+        .or(step.attempt.open_branch_pr)
+        .or_else(|| {
+            if !verdict || !session_ledger::Config::load(root).enabled {
+                return None;
+            }
+            let twin = registry.lock().ok()?.forge_twin();
+            match twin.probe_open_linked_pr(step.item) {
+                crate::sweep_registry::OpenPrProbe::Open(pr) => Some(pr),
+                _ => None,
+            }
+        })
+}
+
 /// Record every step of `root` that ended since the last tick (module docs).
 pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
     let steps = ended::take(root);
@@ -458,33 +493,12 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         }
         // #11913 / #18123: the step's session (Claude noted or Codex captured
         // handle), linked to a Builder step's opened PR as well as its issue.
-        let linked_pr = (step.role == StepRole::Builder)
-            .then(|| {
-                step.attempt
-                    .pr_number
-                    .or_else(|| step.attempt.pr_recovery.and_then(PrRecovery::opened_pr))
-                    .or_else(|| {
-                        registry
-                            .lock()
-                            .ok()
-                            .and_then(|reg| reg.fresh_open_pr_memo(step.item, chrono::Utc::now()))
-                            .map(|m| m.pr)
-                    })
-                    .or_else(|| {
-                        (run.outcome.class == outcome_ledger::OutcomeClass::Verdict
-                            && session_ledger::Config::load(&root).enabled)
-                            .then(|| {
-                                let twin = registry.lock().ok().map(|reg| reg.forge_twin())?;
-                                match twin.probe_open_linked_pr(step.item) {
-                                    crate::sweep_registry::OpenPrProbe::Open(pr) => Some(pr),
-                                    _ => None,
-                                }
-                            })
-                            .flatten()
-                    })
-            })
-            .flatten()
-            .filter(|&pr| pr > 0 && pr != step.item);
+        let linked_pr = builder_session_pr(
+            &root,
+            registry,
+            &step,
+            run.outcome.class == outcome_ledger::OutcomeClass::Verdict,
+        );
         session_ledger::settle_step_session(
             &root,
             &step.sweep_id,
@@ -1433,7 +1447,7 @@ mod tests {
                 memory_ceiling: None,
                 runtime: None,
                 pr_recovery: None,
-                pr_number: None,
+                open_branch_pr: None,
                 hold_observation: None,
                 rate_limit: None,
             },
@@ -1788,7 +1802,7 @@ mod tests {
                 sandbox_unavailable: false,
                 attempt: ended::AttemptEvidence {
                     runtime: Some("codex".into()),
-                    pr_number: Some(88),
+                    open_branch_pr: Some(88),
                     ..ended::AttemptEvidence::default()
                 },
             },

@@ -11,7 +11,7 @@
 //!   `.loom/`; a session store is only reachable from the host that ran it, so
 //!   a fleet-wide ledger would add nothing. A host never learns of another
 //!   host's sessions.
-//! * **Written at the step end** ([`record_ended`], called from
+//! * **Written at the step end** ([`settle_step_session`], called from
 //!   `step_end::settle`) and **read at dispatch** ([`decide`], called from
 //!   `step_spawn::spawn_prepared_step`).
 //! * **A preference, never eligibility.** [`decide`] only ever answers
@@ -340,8 +340,8 @@ pub fn save(root: &Path, ledger: &Ledger) -> std::io::Result<()> {
 }
 
 /// The Claude session a spawned step runs, noted at spawn and taken at its
-/// end. Only Claude sessions are pinned by id at launch, so only they are
-/// ledgered; a Codex id appears after launch, in a handle file.
+/// end. A Codex id appears after launch in a handle file and is recorded
+/// directly from there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotedSession {
     pub session_id: String,
@@ -411,48 +411,6 @@ pub fn claude_transcript_size(config_dir: &Path, session_id: &str) -> u64 {
                 .unwrap_or(0)
         })
         .unwrap_or(0)
-}
-
-/// Bytes of `session_id`'s Codex rollout under `codex_home`'s `sessions` tree
-/// (`sessions/YYYY/MM/DD/rollout-…-<session_id>.jsonl`). Bounded to the same
-/// depth as [`crate::roll_pause::resume::session_store_reachable`].
-#[must_use]
-pub fn codex_rollout_size(codex_home: &Path, session_id: &str) -> u64 {
-    fn walk(dir: &Path, session_id: &str, depth: u8) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        entries
-            .filter_map(Result::ok)
-            .map(|e| {
-                let Ok(ft) = e.file_type() else {
-                    return 0;
-                };
-                if ft.is_dir() {
-                    if depth > 0 {
-                        walk(&e.path(), session_id, depth - 1)
-                    } else {
-                        0
-                    }
-                } else if ft.is_file() {
-                    let name = e.file_name();
-                    let name = name.to_string_lossy();
-                    if name.starts_with("rollout-")
-                        && name.contains(session_id)
-                        && name.ends_with(".jsonl")
-                    {
-                        e.metadata().map(|m| m.len()).unwrap_or(0)
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                }
-            })
-            .max()
-            .unwrap_or(0)
-    }
-    walk(&codex_home.join("sessions"), session_id, 4)
 }
 
 /// The live-captured handle file path for step `sweep_id` under `root`, when
@@ -637,7 +595,11 @@ pub fn record_codex_ended(
     else {
         return;
     };
-    let size = codex_rollout_size(Path::new(store), &captured.session_id);
+    let size = crate::roll_pause::resume::codex_rollout_size(
+        &Path::new(store).join("sessions"),
+        &captured.session_id,
+    )
+    .unwrap_or(0);
     let non_empty = |v: &Option<String>| {
         v.as_deref()
             .map(str::trim)
@@ -770,6 +732,7 @@ pub fn decide_for(root: &Path, item: u32, role: StepRole) -> Decision {
                 &r.runtime,
                 &r.session_id,
                 r.session_store.as_deref(),
+                r.container.as_deref(),
             )
             .is_ok()
                 && pinned_account_usable(root, r)
