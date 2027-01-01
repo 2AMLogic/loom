@@ -2082,13 +2082,15 @@ _resolve_token_workspace() {
 
 # An unnamed launch may be using the shared pool. Let the daemon resolve
 # the effective directory and match the inherited token without argv or logs.
+# requires-daemon: tokens >= 0.20.217   #18132 — first release with current-name.
 _resolve_active_token_name() {
+    local ws="$1" daemon_bin="$2"
     if [[ -z "${ACTIVE_TOKEN_NAME}" && -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
-        ACTIVE_TOKEN_NAME="$("$2" tokens current-name --workspace "$1" 2>/dev/null || true)"
+        ACTIVE_TOKEN_NAME="$("${daemon_bin}" tokens current-name --workspace "${ws}" 2>/dev/null || true)"
     fi
 }
 
-# Mark the active account exhausted in .loom/tokens/.bad_tokens, then re-run
+# Mark the active account exhausted in the effective pool's .bad_tokens, then re-run
 # Loom token selection (which now skips it) and re-export
 # CLAUDE_CODE_OAUTH_TOKEN. Reuses the existing Loom primitives via the native
 # `loom-daemon tokens mark-bad` / `tokens select` CLI (cut over from
@@ -2145,7 +2147,7 @@ rotate_exhausted_account() {
     return 0
 }
 
-# Mark the active account auth-dead in .loom/tokens/.bad_tokens (issue #6030),
+# Mark the active account auth-dead in the effective pool's .bad_tokens (#6030),
 # then re-run Loom token selection (which now skips it) and re-export
 # CLAUDE_CODE_OAUTH_TOKEN. Structurally identical to [rotate_exhausted_account]
 # above, but marks the entry with an "auth-dead: ..." reason instead of

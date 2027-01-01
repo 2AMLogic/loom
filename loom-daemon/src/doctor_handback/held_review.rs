@@ -2,8 +2,9 @@
 //! makes the exact operation retryable while the hold remains in force.
 
 use super::{same_sha, Snapshot, CHANGES, CLAIM, QUEUE};
-use crate::champion_hold::{self, standing_hold, unreleased_hold_head, HoldKind};
+use crate::champion_hold::{self, repairable_hold_head, standing_hold, HoldKind};
 use crate::claim_reconciliation::{extract_latest_verdict_sha, VerdictKind};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(super) const APPROVED: &str = "loom:pr";
@@ -50,11 +51,11 @@ pub(crate) fn candidate(labels: &[String]) -> bool {
 }
 
 /// Reconstruct the currently admissible operation from fresh, trusted records.
-/// A distinct hold episode, any intervening verdict, and release signals all
-/// invalidate an earlier intent. The hold's recorded head must be the same
-/// head as the still-standing approval. A PR Doctor must stop working — the
-/// cycle cap, or the thrash bound at `thrash_heads` (#17167) — is not routed
-/// back to Judge: the PR is a person's.
+/// A distinct hold episode, a release signal, and any newer verdict except
+/// another approval of the same head invalidate an earlier intent. The hold's
+/// recorded head must be the same head as the still-standing approval. A PR
+/// Doctor must stop working — the cycle cap, or the thrash bound at
+/// `thrash_heads` (#17167) — is not routed back to Judge: the PR is a person's.
 fn classify(
     snapshot: &Snapshot,
     park_body: &str,
@@ -69,14 +70,12 @@ fn classify(
     if champion_hold::doctor_stopped(&bodies, thrash_heads) {
         return None;
     }
-    let kind = standing_hold(&bodies)?;
-    let from = unreleased_hold_head(&bodies)?;
-    if same_sha(&from, expected) || !full_sha(expected) || !park_allows(park_body, kind) {
+    let (held, index, hold) = approved_notice(&bodies, comments)?;
+    if same_sha(&held.head, expected) || !full_sha(expected) || !park_allows(park_body, held.kind) {
         return None;
     }
-    let (index, hold) = approved_notice(&bodies, comments, kind, &from)?;
     let intent = Intent {
-        from,
+        from: held.head,
         to: expected.to_ascii_lowercase(),
         hold,
     };
@@ -97,20 +96,28 @@ pub(crate) fn park_allows(park_body: &str, kind: HoldKind) -> bool {
     })
 }
 
+/// A standing Champion hold and the approved head it covers (#18136).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedHold {
+    pub kind: HoldKind,
+    pub head: String,
+}
+
 /// Locate the standing notice (thread position and forge id) that can anchor
-/// a repair. Both dispatch and hand-back require its unreleased head to match
-/// the latest approval, including after a previous repair and re-approval.
+/// a repair. Dispatch and hand-back both decide from this: the hold must still
+/// cover the latest approved head ([`repairable_hold_head`]), including after
+/// a second approval of it or a previous repair and re-approval.
 pub(crate) fn approved_notice(
     bodies: &[String],
     comments: &[Value],
-    kind: HoldKind,
-    from: &str,
-) -> Option<(usize, u64)> {
-    if bodies.len() != comments.len() || !full_sha(from) {
+) -> Option<(ApprovedHold, usize, u64)> {
+    let kind = standing_hold(bodies)?;
+    let from = repairable_hold_head(bodies)?;
+    if bodies.len() != comments.len() || !full_sha(&from) {
         return None;
     }
     let approved = extract_latest_verdict_sha(bodies, VerdictKind::Approved)?;
-    if !same_sha(from, &approved) {
+    if !same_sha(&from, &approved) {
         return None;
     }
     let hold_marker = match kind {
@@ -122,10 +129,11 @@ pub(crate) fn approved_notice(
         .iter()
         .rposition(|body| body.starts_with(hold_marker))?;
     let head = crate::merge_pr::hold_state::recorded_head(&bodies[index])?;
-    if !same_sha(&head, from) {
+    if !same_sha(&head, &from) {
         return None;
     }
-    Some((index, comments[index].get("id")?.as_u64()?))
+    let id = comments[index].get("id")?.as_u64()?;
+    Some((ApprovedHold { kind, head: from }, index, id))
 }
 
 fn full_sha(value: &str) -> bool {

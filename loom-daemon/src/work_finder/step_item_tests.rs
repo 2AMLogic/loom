@@ -1162,6 +1162,23 @@ fn confirmed_held_conflicts_go_to_doctor_before_champion_or_a_second_judge() {
             assert_ne!(run(candidate).step(), Some(Step::Doctor), "{kind:?} {candidate:?}");
             assert_eq!(candidate.held_repair_head(), None);
         };
+        // A second approval of the held head reopens Champion's recheck. The
+        // hold still stands, so a conflict there still needs Doctor.
+        let mut second = approval.clone();
+        second["id"] = json!(3);
+        let mut twice = PullInput {
+            markers: markers(vec![approval.clone(), held.clone(), second]),
+            ..pr.clone()
+        };
+        assert_eq!(twice.markers.hold_head, None);
+        assert_eq!(run(&twice).step(), Some(Step::Doctor), "{kind:?}");
+        twice.conflicting_head = None;
+        assert_eq!(run(&twice).step(), Some(Step::ChampionHoldReevaluate), "{kind:?}");
+        let moved = format!("<!-- loom:verdict-sha sha={} verdict=approved -->", "b".repeat(40));
+        refused(&PullInput {
+            markers: markers(vec![approval.clone(), held.clone(), record(3, &moved)]),
+            ..pr.clone()
+        });
         for label in [
             "loom:operator",
             FROZEN,

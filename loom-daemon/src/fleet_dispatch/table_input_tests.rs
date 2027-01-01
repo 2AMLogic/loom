@@ -47,6 +47,7 @@ fn table(now: u64) -> Table {
 fn fp() -> InputFingerprint {
     InputFingerprint {
         head: Some("head-1".into()),
+        blockers: None,
         base: Some("base-1".into()),
         labels: Some(labels_field(["loom:pr"])),
         checks: Some("p0:aaaa".into()),

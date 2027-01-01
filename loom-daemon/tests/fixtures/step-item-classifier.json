@@ -1048,7 +1048,10 @@
             "conflicting_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "markers": {
               "champion_hold": true,
-              "approved_hold": "critical_file",
+              "approved_hold": {
+                "kind": "critical_file",
+                "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
               "hold_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "orphan_stack_replaced": false
             }

@@ -212,6 +212,40 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     Some((head, auth))
 }
 
+/// The head a hold still covers for a conflict repair (#18136). A Judge
+/// verdict makes [`unreleased_hold_head`] `None` so Champion reads the hold
+/// again, and a recheck that leaves the hold in place need not write a new
+/// record. An approval of the recorded head therefore keeps the coverage
+/// here. A trusted operator release ends it, and so does any other verdict
+/// until an approval of the recorded head supersedes it.
+pub(crate) fn repairable_hold_head<C: AsRef<str>>(trusted: &[C]) -> Option<String> {
+    use crate::claim_reconciliation::{verdict_marker_regex, VerdictKind, VERDICT_MARKER_PREFIX};
+    let at = trusted
+        .iter()
+        .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())?;
+    let head = crate::merge_pr::hold_state::recorded_head(trusted[at].as_ref())?;
+    let later = &trusted[at + 1..];
+    if later.iter().any(|c| is_operator_release(c.as_ref())) {
+        return None;
+    }
+    let newest = later
+        .iter()
+        .rev()
+        .map(AsRef::as_ref)
+        .find(|c| c.contains(VERDICT_MARKER_PREFIX));
+    if let Some(verdict) = newest {
+        // Every marker in the comment must approve this head.
+        let approvals = verdict_marker_regex(VerdictKind::Approved)?
+            .captures_iter(verdict)
+            .filter(|c| c[1].eq_ignore_ascii_case(&head))
+            .count();
+        if approvals != verdict.matches(VERDICT_MARKER_PREFIX).count() {
+            return None;
+        }
+    }
+    Some(head)
+}
+
 /// Champion starts a notice with a marker or ends it with its signature.
 /// The forge may append a dashboard link after that signature.
 pub(crate) fn is_champion_output(comment: &str) -> bool {
@@ -297,7 +331,7 @@ fn edited_since(records: &[serde_json::Value], hold_at: DateTime<Utc>) -> bool {
 /// trusted person or reviewer spoke after it, in a new comment or in an edit
 /// to an older one ([`edited_since`]). One reverse scan keeps both
 /// observations tied to the same record. Doctor's handback uses its own
-/// release rule in [`unreleased_hold`].
+/// release rule in [`repairable_hold_head`].
 pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc>>, bool) {
     let mut newer_input = false;
     let mut newer_key = false;
@@ -1550,8 +1584,9 @@ mod tests {
 
     /// #16722: a trusted comment after the record that is neither the
     /// dispatch's own bookkeeping nor Champion's own output is a new input
-    /// for the draw's re-read. `unreleased_hold_head`, the Doctor handback's
-    /// rule, is left as it was: chatter does not release a hold.
+    /// for the draw's re-read. `unreleased_hold_head` and the Doctor
+    /// handback's `repairable_hold_head` ignore it: chatter does not release
+    /// a hold.
     #[test]
     fn a_newer_trusted_comment_is_a_new_hold_input() {
         let newer_hold_input = |bodies: &[&str]| {
@@ -1609,6 +1644,7 @@ mod tests {
         ]));
         // The Doctor handback's rule is unchanged.
         assert_eq!(unreleased_hold_head(&[hold.as_str(), "please look"]), Some("abc1234".into()));
+        assert_eq!(repairable_hold_head(&[hold.as_str(), "please look"]), Some("abc1234".into()));
     }
 
     /// #16722: the draw compares trusted reviews with the newest record

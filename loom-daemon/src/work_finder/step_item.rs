@@ -368,10 +368,11 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
-    /// A trusted hold notice eligible for Doctor's held hand-back at
-    /// `hold_head` (#18136). An intervening verdict requires a new notice.
+    /// The trusted hold, with the approved head it covers, that Doctor's held
+    /// hand-back accepts (#18136). Another approval of that head clears
+    /// `hold_head` for Champion's recheck and leaves this in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approved_hold: Option<crate::champion_hold::HoldKind>,
+    pub approved_hold: Option<crate::doctor_handback::held_review::ApprovedHold>,
     /// Latest trusted critical-file acknowledgement of the operator removing `loom:blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_release_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1706,15 +1707,9 @@ impl PullMarkers {
         let record_due = thrash.record_due;
         let explicit_cycle_cap = champion_hold::doctor_cycle_capped(bodies);
         let doctor_cycle_capped = explicit_cycle_cap || stopped;
-        let approved_hold = standing.and_then(|kind| {
-            crate::doctor_handback::held_review::approved_notice(
-                bodies,
-                trusted.records(),
-                kind,
-                hold_head.as_deref()?,
-            )?;
-            Some(kind)
-        });
+        let approved_hold =
+            crate::doctor_handback::held_review::approved_notice(bodies, trusted.records())
+                .map(|(held, ..)| held);
         Self {
             champion_hold: standing.is_some(),
             approved_hold,
@@ -1817,7 +1812,7 @@ impl PullInput {
     /// A partial hand-back (both approval and review labels) is recovery's.
     pub(crate) fn held_repair_head(&self) -> Option<&str> {
         use crate::doctor_handback::held_review;
-        let kind = self.markers.approved_hold?;
+        let held = self.markers.approved_hold.as_ref()?;
         if self.queued
             || self.markers.hold_thread_stale
             || self.markers.doctor_cycle_capped
@@ -1826,11 +1821,11 @@ impl PullInput {
             || is_claimed(&self.labels, true, None)
             || has(&self.labels, SEQUENCED)
             || has(&self.labels, REVIEW_REQUESTED)
-            || !held_review::park_allows(self.body.as_deref().unwrap_or_default(), kind)
+            || !held_review::park_allows(self.body.as_deref().unwrap_or_default(), held.kind)
         {
             return None;
         }
-        self.markers.hold_head.as_deref()
+        Some(&held.head)
     }
 
     fn granted_doctor(&self, labels: &[String]) -> bool {

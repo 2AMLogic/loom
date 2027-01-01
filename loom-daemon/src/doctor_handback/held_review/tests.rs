@@ -143,6 +143,43 @@ fn verified_held_repairs_take_the_existing_judge_queue_with_the_hold_intact() {
     }
 }
 
+/// #18136: Champion can recheck a hold after a second approval of the same
+/// head and leave no new record. The repair of that head still goes to Judge.
+/// A rejection or release after the notice still refuses it.
+#[test]
+fn a_second_approval_of_the_held_head_keeps_the_repair_routable() {
+    let verdict = |id: u64, head: &str, verdict: &str| json!({"id":id,"body":format!("<!-- loom:verdict-sha sha={head} verdict={verdict} -->")});
+    let approved = || verdict(10, A, "approved");
+    let rejected = || verdict(11, A, "changes-requested");
+    let release = || json!({"id":12,"body":"clear the hold"});
+    for kind in [
+        HoldKind::Ratification,
+        HoldKind::MergeRisk,
+        HoldKind::CriticalFile,
+    ] {
+        for (later, routed) in [
+            (vec![approved()], true),
+            (vec![rejected(), approved()], true),
+            (vec![approved(), rejected()], false),
+            (vec![approved(), verdict(13, C, "approved")], false),
+            (vec![release(), approved()], false),
+        ] {
+            let mut forge = Fixture::new(kind);
+            forge.trusted.extend(later.clone());
+            let outcome = route(&mut forge, Mode::Doctor, B);
+            if routed {
+                assert_eq!(outcome, Outcome::Requeued, "{kind:?} {later:?}");
+                assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+                let trusted = crate::comment_trust::records::bodies(&forge.trusted);
+                assert_eq!(standing_hold(&trusted), Some(kind));
+            } else {
+                assert_eq!(outcome, Outcome::Ineligible, "{kind:?} {later:?}");
+                assert!(forge.writes.is_empty());
+            }
+        }
+    }
+}
+
 /// #17167: a held approval whose last five reviewed heads each drew a
 /// blocking verdict is not routed back to Judge — the thrash bound stops
 /// Doctor here as the cycle cap does, with no cap record on the thread. The

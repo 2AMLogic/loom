@@ -4882,7 +4882,9 @@ decision in place. A conflict label alone cannot trigger this repair.
 
 Doctor keeps `loom:pr` and `loom:blocked` during repair. The verified hand-back
 replaces `loom:pr` with `loom:review-requested` and leaves the hold in force.
-A later conflict after re-approval needs a hold notice covering that new head.
+A second approval of the same head does not end the hold's coverage, even when
+Champion's recheck posts no new notice. A later conflict after re-approval needs
+a hold notice covering that new head.
 
 #### Orphaned stacked children (parent closed unmerged, #12760)
 

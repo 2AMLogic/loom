@@ -4,6 +4,30 @@
 use super::*;
 use crate::work_finder::step_item::{Step, Verdict};
 
+#[path = "gather/issue_blockers_tests.rs"]
+mod issue_blockers;
+
+/// Gather a fixture worklist through the production classifier and gates.
+fn gather_worklist(
+    root: &Path,
+    registry: &Arc<Mutex<SweepRegistry>>,
+    body: serde_json::Value,
+    now: DateTime<Utc>,
+) -> Gathered {
+    let snapshot = crate::discovery::mirror::fixture_tick(body, now);
+    gather(
+        root,
+        registry,
+        &snapshot,
+        |_| false,
+        &Default::default(),
+        &mut StageEntryProvider::load(None, 0),
+        now,
+    )
+    .unwrap()
+    .unwrap()
+}
+
 fn final_review_page(json: &[u8]) -> Option<crate::comment_trust::records::reviews::ReviewPage> {
     Some(crate::comment_trust::records::reviews::ReviewPage {
         records: serde_json::from_slice(json).ok()?,
@@ -1187,8 +1211,10 @@ fn held_conflict_reads_rotate_and_require_a_current_listing_head() {
             labels: vec!["loom:pr".into(), "loom:blocked".into()],
             markers: PullMarkers {
                 champion_hold: true,
-                approved_hold: Some(crate::champion_hold::HoldKind::MergeRisk),
-                hold_head: Some(head.clone()),
+                approved_hold: Some(crate::doctor_handback::held_review::ApprovedHold {
+                    kind: crate::champion_hold::HoldKind::MergeRisk,
+                    head: head.clone(),
+                }),
                 orphan_stack_replaced: Some(false),
                 ..Default::default()
             },
@@ -1300,11 +1326,19 @@ cat "$file"
     ] {
         assert_eq!(draw(state), Step::ChampionHoldReevaluate);
     }
+    // A second runtime approves the same head. Champion's recheck keeps the
+    // hold and writes nothing, and then the base moves.
+    comments.push(approval(3, A));
+    list(A, "loom:pr", &comments);
+    for _ in 0..2 {
+        assert_eq!(draw(json!({"mergeable":true,"head":{"sha":A}})), Step::ChampionHoldReevaluate);
+    }
+    assert_eq!(draw(conflict(A)), Step::Doctor);
     // Hand-back and re-approval leave the original hold standing. A second
     // repair needs the new approval covered by a fresh hold notice.
     list(B, "loom:review-requested", &comments);
     assert_eq!(draw(conflict(B)), Step::Judge);
-    comments.push(approval(3, B));
+    comments.push(approval(4, B));
     list(B, "loom:pr", &comments);
     assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
     assert_eq!(
@@ -1312,9 +1346,9 @@ cat "$file"
             .unwrap()
             .lines()
             .count(),
-        6
+        9
     );
-    comments.push(notice(4, B));
+    comments.push(notice(5, B));
     list(B, "loom:pr", &comments);
     assert_eq!(draw(json!({"mergeable":true,"head":{"sha":B}})), Step::ChampionHoldReevaluate);
     assert_eq!(draw(conflict(B)), Step::Doctor);

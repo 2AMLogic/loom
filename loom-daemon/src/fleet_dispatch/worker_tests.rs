@@ -1216,6 +1216,7 @@ fn judge_inputs() -> Inputs {
         fingerprint: crate::step_dispatch::input_fingerprint::InputFingerprint {
             head: Some("abc123".into()),
             labels: Some("l1:x".into()),
+            blockers: None,
             checks: Some("s0:y".into()),
             trusted: Some("v2/t0:z/r0:x".into()),
             base: None,

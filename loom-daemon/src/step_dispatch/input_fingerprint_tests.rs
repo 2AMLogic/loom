@@ -5,6 +5,7 @@ use super::*;
 fn full() -> InputFingerprint {
     InputFingerprint {
         head: Some("abc123".into()),
+        blockers: None,
         base: Some("def456".into()),
         labels: Some(labels_field(["loom:review-requested"])),
         checks: Some("p0:0123456789abcdef".into()),
@@ -425,14 +426,32 @@ fn formal_reviews_are_an_input_by_id_and_state() {
 #[test]
 fn an_out_of_scope_kind_is_never_compared() {
     let a = full();
-    for kind in [
-        "builder",
-        "curator",
-        "champion_promote",
-        "champion_triage",
-        "",
-    ] {
+    for kind in ["builder", "curator", "champion_triage", ""] {
+        assert!(!is_scoped(kind));
         assert_eq!(a.compare(&a, kind), Comparison::Incomparable, "{kind}");
+    }
+}
+
+#[test]
+fn issue_steps_compare_labels_even_if_the_blocker_read_failed() {
+    let unread = InputFingerprint {
+        labels: Some(labels_field(["loom:curated"])),
+        ..Default::default()
+    };
+    let complete = InputFingerprint {
+        blockers: Some(7),
+        ..unread.clone()
+    };
+    let changed = InputFingerprint {
+        labels: Some(labels_field(["loom:curated", "loom:important"])),
+        ..Default::default()
+    };
+    for kind in ["champion_promote", "champion_reevaluate"] {
+        assert!(is_scoped(kind));
+        assert_eq!(full().compare(&full(), kind), Comparison::Incomparable);
+        assert_eq!(complete.compare(&unread, kind), Comparison::Incomparable);
+        assert_eq!(complete.compare(&complete, kind), Comparison::Equal);
+        assert_eq!(complete.compare(&changed, kind), Comparison::Changed);
     }
 }
 
