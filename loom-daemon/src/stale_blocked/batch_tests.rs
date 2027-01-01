@@ -836,6 +836,85 @@ fn a_body_record_with_a_reason_and_no_blocker_is_held_with_reason() {
     assert_eq!(verdict_of(find(&out, 2)), Verdict::Undocumented);
 }
 
+// --- #18133: retracted park records must not reappear as prose ----------------
+
+fn after_retractions(active: &str, extra: &str) -> Fake {
+    use crate::park_record::{apply::compose_retract_body, BlockerRef};
+
+    let mut body = format!(
+        "<!-- loom:park Blocked by: #1049 by=builder -->\n\
+         <!-- loom:park Blocked by: #1050 by=builder -->\n\
+         <!-- loom:park Blocked by: {active} by=builder -->"
+    );
+    for n in [1049, 1050] {
+        body = compose_retract_body(
+            &body,
+            &BlockerRef::local(n),
+            Some("guide"),
+            "2027-01-01T12:00:00Z",
+            "no longer a prerequisite",
+        )
+        .unwrap()
+        .expect("live marker withdrawn");
+    }
+    body.push_str(extra);
+    Fake {
+        rows: vec![issue(1048, &body)],
+        states: HashMap::from([
+            ((None, 1049), state("CLOSED")),
+            ((None, 1050), state("CLOSED")),
+        ]),
+        ..Fake::default()
+    }
+}
+
+#[test]
+fn retracted_parks_leave_only_the_active_local_blocker() {
+    for (status, expected) in [
+        ("OPEN", Verdict::StillBlocked),
+        (
+            "CLOSED",
+            Verdict::Stale(vec!["a cited blocker is no longer open: 1051:CLOSED".into()]),
+        ),
+    ] {
+        let mut fake = after_retractions("#1051", "");
+        fake.states.insert((None, 1051), state(status));
+        let (out, _) = run(&mut fake);
+        assert_eq!(fake.state_calls, vec![(None, 1051)]);
+        assert_eq!(verdict_of(find(&out, 1048)), expected);
+    }
+}
+
+#[test]
+fn retracted_parks_leave_only_the_active_cross_repo_blocker() {
+    let mut fake = after_retractions("other/repo#885", "");
+    let remote = (Some("other/repo".to_string()), 885);
+    fake.states.insert(remote.clone(), state("OPEN"));
+    let (out, _) = run(&mut fake);
+    assert_eq!(fake.state_calls, vec![remote]);
+    assert_eq!(verdict_of(find(&out, 1048)), Verdict::StillBlocked);
+}
+
+#[test]
+fn retracted_parks_do_not_hide_independent_citations_of_the_same_number() {
+    for citation in [
+        "<!-- loom:park Blocked by: #1049 by=guide -->",
+        "Depends on #1049",
+    ] {
+        let mut fake = after_retractions("#1051", citation);
+        fake.states.insert((None, 1051), state("OPEN"));
+        let (out, _) = run(&mut fake);
+        assert_eq!(fake.state_calls, vec![(None, 1049), (None, 1051)], "{citation}");
+        assert_eq!(
+            verdict_of(find(&out, 1048)),
+            Verdict::Stale(
+                vec!["a cited blocker is no longer open: 1049:CLOSED, 1051:OPEN".into()]
+            ),
+            "{citation}"
+        );
+    }
+}
+
 // --- #17442: an epic-phase child's parent link is not a blocker ----------------
 
 /// iapyx#8's shape: `[Epic #7] …` carries `loom:epic-phase`, opens with the

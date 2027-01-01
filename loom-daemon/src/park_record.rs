@@ -77,6 +77,7 @@ mod code;
 pub(crate) use code::blank_block_code;
 
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -303,6 +304,21 @@ fn markers(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
         .captures_iter(&masked)
         .filter_map(|c| Some((c.get(0)?.range(), c.get(1)?.range())))
         .collect()
+}
+
+/// Keep quoted park records (including retractions) out of prose dependency
+/// scans. Apply the parser's byte-preserving code mask only within markers so
+/// the prose grammar outside them stays unchanged (#18133).
+pub(crate) fn mask_quoted_markers(text: &str) -> Cow<'_, str> {
+    let visible = std::cell::LazyCell::new(|| code::blank(text));
+    let mut out = Cow::Borrowed(text);
+    for marker in marker_re().find_iter(text) {
+        let span = &visible[marker.range()];
+        if span != marker.as_str() {
+            out.to_mut().replace_range(marker.range(), span);
+        }
+    }
+    out
 }
 
 /// Parse one marker's interior (everything between the sentinels) into one

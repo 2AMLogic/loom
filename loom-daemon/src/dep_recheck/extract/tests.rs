@@ -55,6 +55,20 @@ fn a_bare_mention_with_no_phrase_is_not_a_reference() {
 }
 
 #[test]
+fn retracted_park_markers_are_not_prose_in_bodies_or_comments() {
+    let marker = "<!-- loom:park Blocked by: #1049 by=guide -->";
+    assert_eq!(refs(&format!("`{marker}`"), vec![]), "");
+    // Existing prose extraction accepts an indented dependency.
+    let body = format!("    Depends on #1051\n\n```text\n{marker}\n```");
+    let human = comment("a-human", &format!("`{marker}` Requires #1052"));
+    assert_eq!(refs(&body, vec![human]), "1051 1052");
+
+    // An unclosed example in the body ends at the comment boundary.
+    let live = comment("a-human", "<!-- loom:park Blocked by: #1053 -->");
+    assert_eq!(refs(&format!("```\n{marker}"), vec![live]), "1053");
+}
+
+#[test]
 fn references_are_sorted_numerically_and_deduplicated() {
     // `sort -un` — numeric here, unlike the lexicographic line sorts that feed
     // a hash. 9 precedes 10.

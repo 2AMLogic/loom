@@ -15,6 +15,8 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use crate::park_record::mask_quoted_markers;
+
 /// Default `--bot-login`.
 pub const DEFAULT_BOT_LOGIN: &str = "loom-fleet-dispatch";
 
@@ -246,11 +248,13 @@ pub fn extract(input: &Input, bot_login: &str) -> String {
 /// number: the same `#N` cited again as `Blocked by #N` still counts.
 #[must_use]
 pub fn extract_with(input: &Input, fleet: &crate::forge_identity::FleetLogins) -> String {
-    let mut text = input.body.clone();
+    // Each comment is a separate Markdown document. An open fence in one
+    // must never hide a live park in the next.
+    let mut text = mask_quoted_markers(&input.body).into_owned();
     for c in &input.comments {
         if comment_counts_with(c, fleet) {
             text.push('\n');
-            text.push_str(&c.body);
+            text.push_str(&mask_quoted_markers(&c.body));
         }
     }
 
