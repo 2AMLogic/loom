@@ -265,15 +265,6 @@ pub enum ImageChoice {
 }
 
 impl Config {
-    /// Persisted state describes the bind, but cannot vouch for what a
-    /// host path points at when the engine opens it again.
-    fn check_seat_secret(&self) -> Result<()> {
-        if let Some(bind) = &self.seat_secret {
-            bind.revalidate()?;
-        }
-        Ok(())
-    }
-
     /// Whether the seat follows the configured `accounts.session.image`: the
     /// unattended roll moves it onto the pin in place of its recorded one.
     pub(crate) fn follows_pin(&self) -> bool {

@@ -89,6 +89,9 @@ pub fn create_roots(workspace: &Path) -> Result<Vec<PathBuf>> {
 /// Compare host paths in the same namespace even when a credential directory
 /// or a child of a symlinked directory has not been created yet.
 fn normalize_source(path: &Path) -> Result<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
     let mut resolved = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         if component == std::path::Component::ParentDir {
@@ -99,6 +102,49 @@ fn normalize_source(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+fn seat_secret_dirs(home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+    // An override doesn't make the old default safe to mount.
+    home.map(|home| home.join(crate::seat_env::DEFAULT_DIR_REL))
+        .into_iter()
+        .chain(crate::seat_env::secrets_dir())
+}
+
+fn check_protected_sources(
+    sources: &[PathBuf],
+    protected: impl IntoIterator<Item = PathBuf>,
+    kind: &str,
+) -> Result<()> {
+    for shield in protected {
+        let shield_path = normalize_source(&shield)?;
+        for source in sources {
+            if source.starts_with(&shield_path) || shield_path.starts_with(source) {
+                bail!(
+                    "refusing the {kind} from {}: it overlaps protected host path {}",
+                    source.display(),
+                    shield.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A regular bind must not provide a second path to any seat's file.
+/// This applies even to a seat that has no dedicated secret bind.
+pub(super) fn check_seat_secret_sources<'a>(
+    sources: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    let sources = sources
+        .into_iter()
+        .map(normalize_source)
+        .collect::<Result<Vec<_>>>()?;
+    check_protected_sources(
+        &sources,
+        seat_secret_dirs(dirs::home_dir().as_deref()),
+        "session mount",
+    )
 }
 
 /// Docker parses --mount as comma-separated fields. The engine must see
@@ -149,28 +195,13 @@ pub fn check_extra_mount_denials(
     let mut protected = account_sources.to_vec();
     if let Some(home) = home {
         protected.extend([".ssh", ".aws", ".config/gh"].map(|dir| home.join(dir)));
-        protected.push(home.join(crate::seat_env::DEFAULT_DIR_REL));
     }
-    // Protect the host override as well as the default. Both go through
-    // normalize_source so a symlink or an enclosing mount cannot expose
-    // the other seat classes' files at an unrelated container target.
-    protected.extend(crate::seat_env::secrets_dir());
+    protected.extend(seat_secret_dirs(home));
     let sources = mounts
         .iter()
         .map(|mount| normalize_source(&mount.host))
         .collect::<Result<Vec<_>>>()?;
-    for shield in &protected {
-        let shield_path = normalize_source(shield)?;
-        for source in &sources {
-            if source.starts_with(&shield_path) || shield_path.starts_with(source) {
-                bail!(
-                    "refusing the extra read-only mount from {}: it overlaps protected host path {}",
-                    source.display(),
-                    shield.display()
-                );
-            }
-        }
-    }
+    check_protected_sources(&sources, protected, "extra read-only mount")?;
     check_mount_denials(&sources, home, firewalled)?;
     let mut forbidden: Vec<PathBuf> = workspace_roots
         .iter()

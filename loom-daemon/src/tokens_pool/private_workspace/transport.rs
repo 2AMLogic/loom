@@ -39,6 +39,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
             bail!("a private account lease was inherited but this session is not a configured private clone; refusing a non-private launch");
         }
         if let Some((root, config)) = session_for_container(&roots, &args.container) {
+            lifecycle::check_mounts(&root, &config)?;
             authorize_unleased(&mut args, &root, &config, &forge_auth::ExecAuth::resolve);
         }
         crate::seat_env::extend_exec_env(&mut args.env);
@@ -105,7 +106,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     }
     let state =
         docker::inspect(&config.container)?.context("private session disappeared before launch")?;
-    docker::validate(&config, &state)?;
+    lifecycle::validate_for_work(&root, &config, &state)?;
     if state["Id"] != job.container_id || args.container != config.container {
         bail!("private session identity changed before spawn");
     }

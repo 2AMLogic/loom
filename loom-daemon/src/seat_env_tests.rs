@@ -188,6 +188,16 @@ fn loom_harness_engine_and_cloud_credential_names_are_reserved() {
         "PATH",
         "HOME",
         "TMPDIR",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "PYTHONSTARTUP",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+        "LUA_INIT_5_4",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
     ] {
         let passed = refused(parse(&tier(json!({"passthrough": [name]}))));
         assert!(passed.contains("reserved"), "{name}: {passed}");
@@ -519,8 +529,39 @@ fn the_item_comes_from_the_launchs_own_facts_before_an_inherited_one() {
 }
 
 #[test]
+fn only_targets_determine_scope_even_when_the_prompt_contains_other_numbers() {
+    let facts = LaunchFacts {
+        inherited_repo: Some("parent/repo"),
+        inherited_issue: Some("7"),
+        ..LaunchFacts::default()
+    };
+    for prompt in [
+        "/loom:sweep 42 --claim-owned 42 --depends-on 41",
+        "/loom:sweep --depends-on 41 --builders-per-wave 2 #42",
+        "/loom:sweep --prs 42 --builders-per-wave 2",
+        "/loom:doctor 42 --cycle-grant\n\nAuthorized scope\nCheck 3 cases",
+    ] {
+        let mut command = Command::new("agent");
+        plan_launch(
+            &SeatEnvConfig::default(),
+            &mut command,
+            "codex",
+            &args(&["-p", prompt]),
+            false,
+            &facts,
+            || Some("child/repo".into()),
+        )
+        .unwrap();
+        assert_eq!(child(&command, REPO_ENV), Some(Some("child/repo".into())), "{prompt}");
+        assert_eq!(child(&command, ISSUE_ENV), Some(Some("42".into())), "{prompt}");
+    }
+}
+
+#[test]
 fn a_launch_that_names_no_single_item_has_none() {
     for prompt in [
+        "/loom:watch --max-ticks 1",
+        "/loom:sweep --depends-on 41 --claim-owned 42",
         "/loom:sweep --prs 1 2 3",
         "/loom:guide",
         "/loom:builder",
@@ -543,6 +584,8 @@ fn explicit_sets_clear_parent_scope_before_host_and_container_launches() {
     };
     for prompt in [
         "/loom:sweep --prs 1 2",
+        "/loom:sweep --prs 1\n2",
+        "/loom:sweep --prs 42 --builders-per-wave 2 43",
         "/loom:sweep #1 #2",
         "/loom:sweep all",
     ] {

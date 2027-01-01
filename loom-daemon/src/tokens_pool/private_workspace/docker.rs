@@ -353,6 +353,35 @@ fn mirror_bind_valid(config: &Config, mount: &Value, destination: &str) -> bool 
         && mount["RW"] == false
 }
 
+/// The dedicated read-only file is the only bind allowed to overlap a
+/// secrets directory. Check every other source independently, including the
+/// control files: a symlink can resolve outside its profile.
+pub(super) fn check_bind_sources(config: &Config) -> Result<()> {
+    use super::super::session_mount_gate;
+
+    if let Some(bind) = &config.seat_secret {
+        bind.revalidate()?;
+    }
+    let mut sources = vec![config.profile.clone()];
+    sources.extend(
+        bundle::PROFILE_CONTROLS
+            .iter()
+            .map(|name| config.profile.join(name)),
+    );
+    sources.extend(config.gh_config.iter().chain(&config.gh_gateway).cloned());
+    sources.extend(config.extra_mounts.iter().map(|extra| extra.host.clone()));
+    if !config.mirror_binds.is_empty() {
+        let root = mirror::mirror_root()?;
+        for slug in authorized_mirror_binds(config)? {
+            sources.push(mirror::objects_dir(&root, slug));
+        }
+    }
+    for source in &sources {
+        session_mount_gate::check_mount_path(source)?;
+    }
+    session_mount_gate::check_seat_secret_sources(sources.iter().map(PathBuf::as_path))
+}
+
 /// The read-only control-file binds a private session is created with. One
 /// source of truth with `validate_settings` above, so a session can never be
 /// created in a shape its own validation would accept while unprotected.
@@ -806,7 +835,7 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
 /// A stopped container's bind sources are reopened even on an in-place
 /// restart, including a rollback that addresses the original by ID.
 pub(super) fn start(config: &Config, id: &str) -> Result<()> {
-    config.check_seat_secret()?;
+    check_bind_sources(config)?;
     command(&["start", id])?;
     Ok(())
 }
@@ -990,9 +1019,7 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
             format!("{}={GH_GATEWAY}", crate::forge_gateway::DIR_ENV),
         ]);
     }
-    // Recheck even a freshly planned bind at the engine boundary.
     if let Some(bind) = &config.seat_secret {
-        bind.revalidate()?;
         args.extend(seat_secret_args(bind));
     }
     if let Some(id) = retained {
@@ -1055,6 +1082,9 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
         "/bin/sleep".into(),
         "infinity".into(),
     ]);
+    // Provisioning and volume setup can take time. Resolve the host
+    // sources again immediately before handing them to the engine.
+    check_bind_sources(config)?;
     command(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     Ok(())
 }
@@ -1126,6 +1156,7 @@ pub(super) fn setup(config: &Config) -> Result<()> {
 /// profile Loom already owns. `auth.json` is never read, written or copied by
 /// any of it.
 pub(super) fn provision_controls(config: &Config, image: &str) -> Result<()> {
+    check_bind_sources(config)?;
     let output = command(&[
         "run",
         "--rm",

@@ -178,6 +178,10 @@ const RESERVED_PREFIXES: &[&str] = &[
     "GH_",
     "CARGO_",
     "XDG_",
+    "BASH_",
+    "LD_",
+    "DYLD_",
+    "LUA_INIT_",
 ];
 // Also cover credential names of providers without a reserved namespace.
 const CREDENTIAL_SUFFIXES: &[&str] = &[
@@ -190,7 +194,38 @@ const CREDENTIAL_SUFFIXES: &[&str] = &[
     "_PASSWORD",
     "_CREDENTIALS",
 ];
-const RESERVED_NAMES: &[&str] = &["PATH", "HOME", "USER", "SHELL", "TMPDIR", "PWD"];
+// A shell, loader or interpreter can consume these before the adapter gets
+// control. In particular, Bash sources the file named by BASH_ENV and can
+// echo its contents in a startup diagnostic.
+const RESERVED_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TMPDIR",
+    "PWD",
+    "ENV",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "CDPATH",
+    "ZDOTDIR",
+    "FPATH",
+    "KSH_ENV",
+    "INPUTRC",
+    "PROMPT_COMMAND",
+    "PS4",
+    "HISTFILE",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "LUA_INIT",
+];
 
 fn check_name(name: &str, what: &str) -> Result<()> {
     let mut chars = name.chars();
@@ -209,8 +244,8 @@ fn check_name(name: &str, what: &str) -> Result<()> {
             && !CREDENTIAL_SUFFIXES
                 .iter()
                 .any(|suffix| name.ends_with(suffix)),
-        "{CONFIG_KEY}.{what} {name:?} is reserved: Loom, harness, engine and cloud credential \
-         variables cannot be configured here"
+        "{CONFIG_KEY}.{what} {name:?} is reserved: Loom, harness, engine, interpreter startup \
+         and credential variables cannot be configured here"
     );
     Ok(())
 }
@@ -317,9 +352,38 @@ fn parse_secret(map: &serde_json::Map<String, Value>) -> Result<SecretFiles> {
 /// [`parse`] against the live machine-level defaults file.
 ///
 /// # Errors
-/// As [`parse`].
+/// A missing or disabled tier contributes nothing. An unreadable or invalid
+/// tier cannot be treated as an intentional removal of a seat's bind.
 pub fn read_host() -> Result<Option<SeatEnvConfig>> {
-    parse(&crate::forge_gateway::session::host_tier_config())
+    let Some(path) = crate::config_resolver::private_defaults_path() else {
+        return Ok(None);
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        // A dangling defaults symlink is a failed read, not an absent tier.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let tier: Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("cannot parse {}", path.display()))?;
+    ensure!(tier.is_object(), "{} must contain a JSON object", path.display());
+    for key in ["accounts", "accounts.session"] {
+        if let Some(value) = crate::config_resolver::get_path(&tier, key) {
+            ensure!(
+                value.is_object() || value.is_null(),
+                "{key} in {} must be an object",
+                path.display()
+            );
+        }
+    }
+    parse(&tier)
 }
 
 /// The one Loom-owned directory a secret file may live in: [`DIR_ENV`], else
@@ -589,7 +653,7 @@ enum LaunchItem {
 }
 
 /// The item a launch is working, from the facts the launch carries, the
-/// launch's own first: its role prompt when that names exactly one number
+/// launch's own first: its role prompt when that names exactly one target
 /// (`/loom:builder 42`, `/loom:champion --pr 7`), then the daemon's step id
 /// (`step-<role>-<item>-<ts>`), the sweep's claim marker, and last an
 /// inherited [`ISSUE_ENV`]. The prompt leads because a session working one
@@ -606,11 +670,31 @@ fn launch_item(
     let number = |text: &str| text.trim().parse::<u32>().ok().filter(|n| *n > 0);
     if let Some(rest) = prompt.and_then(|p| p.trim_start().strip_prefix("/loom:")) {
         let mut args = rest.split_whitespace();
-        let sweep = args.next() == Some("sweep");
+        let role = args.next()?;
+        let sweep = role == "sweep";
         let mut item = None;
         while let Some(token) = args.next() {
-            if sweep && token == "--builders-per-wave" {
+            // The daemon appends a grant description, which can mention
+            // other numbers, after the targeted Doctor invocation.
+            if role == "doctor" && token == "--cycle-grant" {
+                break;
+            }
+            // Strip option operands before counting positional issues/PRs.
+            // In particular the daemon appends both the claim and a stacked
+            // parent to an issue sweep. Neither is a second target.
+            if matches!(
+                token,
+                "--builders-per-wave"
+                    | "--claim-owned"
+                    | "--depends-on"
+                    | "--max-ticks"
+                    | "--interval"
+                    | "--until"
+            ) {
                 args.next();
+                continue;
+            }
+            if token.starts_with("--") {
                 continue;
             }
             if let Some(n) = number(token.trim_start_matches('#')) {
@@ -618,6 +702,8 @@ fn launch_item(
                     return None; // Explicit set: never fall back to the parent.
                 }
                 item = Some(n);
+            } else if sweep {
+                return None; // "all" or a search description, not an explicit target.
             }
         }
         if sweep || item.is_some() {

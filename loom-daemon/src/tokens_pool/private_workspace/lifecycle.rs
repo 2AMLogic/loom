@@ -723,8 +723,7 @@ fn start_batch(
         {
             config.gh_gateway = None;
         }
-        config.check_seat_secret()?;
-        check_extra_mounts(workspace, &config)?;
+        check_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
         }
@@ -780,11 +779,11 @@ fn start_batch(
         } else {
             Vec::new()
         };
+        // Only now is the full set of host sources known. Refuse before
+        // recording the config, lifting a hold or provisioning the profile.
+        docker::check_bind_sources(&config)?;
     } else {
-        if !reports_running(state.as_ref()) {
-            config.check_seat_secret()?;
-            check_extra_mounts(workspace, &config)?;
-        }
+        check_mounts(workspace, &config)?;
         if image.is_none() {
             warn_if_config_drifted(workspace, &config);
         }
@@ -1082,7 +1081,8 @@ pub fn recover(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held, None)?;
+    check_mounts(workspace, &config)?;
+    image_roll::recover_interrupted(workspace, &config, &held, None)?;
     let state = docker::inspect(&config.container)?;
     if let Some(state) = &state {
         docker::validate(&config, state)?;
@@ -1094,7 +1094,6 @@ pub fn recover(
     match &state {
         Some(state) if state["State"]["Running"] == true => {}
         Some(_) => {
-            check_extra_mounts(workspace, &config)?;
             held()?;
             docker::start(&config, &config.container)?;
         }
@@ -1123,8 +1122,6 @@ pub fn recover(
             if config.session_image.is_some() {
                 docker::verify_image(image)?;
             }
-            config.check_seat_secret()?;
-            check_extra_mounts(workspace, &config)?;
             held()?;
             if config
                 .gh_gateway
@@ -1391,7 +1388,7 @@ fn roll_under_lease(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(config, &held, Some(image))?;
+    image_roll::recover_interrupted(workspace, config, &held, Some(image))?;
     let state = docker::inspect(&config.container)?;
     let Some(state) = state.filter(|state| reports_running(Some(state))) else {
         // Stopped, restarting or missing: `recover` brings it back in place,
@@ -1484,14 +1481,15 @@ fn roll_under_lease(
     target_config.gh_gateway = resolve_gh_gateway(workspace);
     // The original must be safe to restart on rollback. Never substitute
     // a stale recorded bind for a refused replacement.
-    config.check_seat_secret()?;
+    docker::check_bind_sources(config)?;
     target_config.seat_secret = resolve_seat_secret()?;
+    docker::check_bind_sources(&target_config)?;
     if onto_pin {
         // From here the seat runs the pin: a later recovery recreates it
         // from the same image.
         target_config.session_image = Some(image.to_owned());
     }
-    let checks = image_roll::replace(config, &target_config, &now, image)?;
+    let checks = image_roll::replace(workspace, config, &target_config, &now, image)?;
     if target_config != *config {
         save(&dir.join("workspace.json"), &target_config)?;
     }
@@ -1504,6 +1502,25 @@ fn roll_under_lease(
     );
     notes.rolled(RollReason::ImageRoll, checks);
     Ok(Rolled::Recreated)
+}
+
+/// Docker reports the requested bind paths, even after an independent
+/// restart. Check their current host targets before admitting work. Keep
+/// plain inventory validation available for status and stop.
+pub(super) fn validate_for_work(
+    workspace: &Path,
+    config: &Config,
+    state: &serde_json::Value,
+) -> Result<()> {
+    check_mounts(workspace, config)?;
+    docker::validate(config, state)
+}
+
+/// Both the current host sources and the full extra-mount policy must
+/// still hold when a recorded seat is reused.
+pub(super) fn check_mounts(workspace: &Path, config: &Config) -> Result<()> {
+    docker::check_bind_sources(config)?;
+    check_extra_mounts(workspace, config)
 }
 
 /// Refuse the recorded extra read-only mounts a private session must never
@@ -2136,7 +2153,7 @@ pub(super) fn run_job_with(
     let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
-    docker::validate(&config, &state)?;
+    validate_for_work(workspace, &config, &state)?;
     lease.recover(&config, Some(&state))?;
     if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
         bail!("private session is not running and idle; refuse job admission");
@@ -2341,7 +2358,7 @@ fn seat_reclaim_one(
         .map_err(|e| SeatSkip::failed(SeatFailure::Inspect, e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
     *image = state["Config"]["Image"].as_str().map(str::to_owned);
-    docker::validate(config, &state)
+    validate_for_work(workspace, config, &state)
         .map_err(|e| SeatSkip::failed(SeatFailure::Containment, e.to_string()))?;
     lease
         .recover(config, Some(&state))

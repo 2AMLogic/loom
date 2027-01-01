@@ -167,6 +167,40 @@ fn a_seat_with_no_secret_file_is_created_exactly_as_before() {
 
 #[test]
 #[serial]
+fn every_other_bind_source_is_checked_even_without_a_codex_key() {
+    use std::os::unix::fs::symlink;
+
+    let (secrets, _guard, file) = secret_fixture();
+    let root = tempfile::tempdir().unwrap();
+    let _mirrors = EnvGuard::set(mirror::MIRROR_ROOT_ENV, root.path());
+    let alias = root.path().join("alias");
+    symlink(secrets.path(), &alias).unwrap();
+    let mut seat = config(None);
+    seat.profile = root.path().join("profile");
+    std::fs::create_dir(&seat.profile).unwrap();
+    docker::check_bind_sources(&seat).unwrap();
+    let mut forge = seat.clone();
+    forge.gh_config = Some(alias.clone());
+    let mut gateway = seat.clone();
+    gateway.gh_gateway = Some(alias.join("codex.key"));
+    let mut mirrored = seat.clone();
+    let slug = identify(&seat.repository).unwrap().slug;
+    let objects = mirror::objects_dir(root.path(), &slug);
+    std::fs::create_dir_all(objects.parent().unwrap()).unwrap();
+    symlink(secrets.path(), objects).unwrap();
+    mirrored.mirror_binds.push(slug);
+    for other in [forge, gateway, mirrored] {
+        let error = docker::check_bind_sources(&other).unwrap_err();
+        assert!(error.to_string().contains("protected host path"), "{error:#}");
+    }
+    // The parent profile is safe. Its separately bound control file is not.
+    symlink(file, seat.profile.join(bundle::PROFILE_CONTROLS[0])).unwrap();
+    let error = docker::check_bind_sources(&seat).unwrap_err();
+    assert!(error.to_string().contains("protected host path"), "{error:#}");
+}
+
+#[test]
+#[serial]
 fn a_source_that_is_no_longer_a_regular_file_refuses_the_creation() {
     let (dir, _guard, _file) = secret_fixture();
     // Missing: Docker would create the bind source as a directory.

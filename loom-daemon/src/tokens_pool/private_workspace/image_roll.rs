@@ -13,6 +13,7 @@ use crate::observability::ops::session_image_roll::{
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
+use std::path::Path;
 
 /// The roll reached the stop boundary. A failure here consumes the image pair.
 #[derive(Debug)]
@@ -82,6 +83,7 @@ fn target_or_named<'a>(target: Option<&'a str>, named: Option<&'a Value>) -> Opt
 }
 
 pub(super) fn replace(
+    workspace: &Path,
     original_config: &Config,
     target_config: &Config,
     original: &Value,
@@ -127,7 +129,7 @@ pub(super) fn replace(
             // The record of a failed replacement is written where its two
             // endings are told apart: the original restored and verified, or
             // the rollback itself failed (which verifies nothing).
-            let checks = match restore(original_config, id, image_id) {
+            let checks = match restore(workspace, original_config, id, image_id) {
                 Ok(checks) => checks,
                 Err(rollback) => {
                     note(
@@ -182,6 +184,7 @@ pub(crate) fn backup_id<'a>(name: &'a str, container: &str) -> Option<&'a str> {
 /// interrupted roll was moving to when the caller knows it, else the
 /// replacement's own image, else unknown.
 pub(super) fn recover_interrupted(
+    workspace: &Path,
     config: &Config,
     held: &dyn Fn() -> Result<()>,
     target: Option<&str>,
@@ -213,6 +216,9 @@ pub(super) fn recover_interrupted(
         .context("original image ID unavailable")?;
     let from = version(&original);
     held()?;
+    // Finishing a verified replacement can remove the backup just as
+    // restoring the backup can remove the replacement. Gate both outcomes.
+    super::lifecycle::check_mounts(workspace, config)?;
     let named = docker::inspect(&config.container)?;
     let expected = target_or_named(target, named.as_ref());
     if let Some(named) = named
@@ -249,7 +255,7 @@ pub(super) fn recover_interrupted(
              leaving the interrupted roll's original {id} untouched"
         );
     }
-    let restored = match restore(config, id, image_id) {
+    let restored = match restore(workspace, config, id, image_id) {
         Ok(checks) => checks,
         Err(error) => {
             note(
@@ -278,8 +284,8 @@ pub(super) fn recover_interrupted(
     Ok(())
 }
 
-fn restore(config: &Config, id: &str, image_id: &str) -> Result<RollChecks> {
-    config.check_seat_secret()?;
+fn restore(workspace: &Path, config: &Config, id: &str, image_id: &str) -> Result<RollChecks> {
+    super::lifecycle::check_mounts(workspace, config)?;
     // Never touch a name's new occupant unless it was created to replace this
     // exact original. A failed docker run can leave a named, stopped container.
     let original = docker::inspect_id(id)?.context("original container unavailable")?;

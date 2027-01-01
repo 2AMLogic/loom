@@ -11834,8 +11834,10 @@ class presents to it. One block configures it:
 (`~/.local/share/loom/config/defaults.json`, or `LOOM_CONFIG_DEFAULTS_FILE`).
 A repository's own configuration tiers are ignored for this key, so a
 repository cannot choose which host file a session is pointed at or which host
-variables reach it. Without the block, a session's environment and a seat's
-mounts are exactly what they were before the setting existed.
+variables reach it. A missing file or absent block adds no variables or mounts.
+If the file exists but cannot be read or parsed as a JSON object, Loom refuses
+worker launch, private-seat creation and image replacement. This prevents a
+partial edit from removing a running seat's key on the next image roll.
 
 | Key | Value |
 |---|---|
@@ -11865,7 +11867,9 @@ must be owned by that uid, as the seat's profile directory already is.
 it is empty (`{}`). A session that works one issue or pull request gets
 `LOOM_REPO` (`owner/name`) and `LOOM_ISSUE` (the issue or pull request number).
 A single target in the role prompt (`/loom:builder 42`, `/loom:champion --pr 7`)
-takes precedence. Loom pairs that number with the launch checkout's `origin`,
+takes precedence. Numeric option values do not count as targets. For example,
+`/loom:sweep 42 --claim-owned 42 --depends-on 41` works issue 42.
+Loom pairs that number with the launch checkout's `origin`,
 falling back to an inherited `LOOM_REPO` if it cannot resolve the remote.
 For an item inferred from the daemon's step ID, the sweep's claim marker or
 an inherited `LOOM_ISSUE`, in that order, Loom prefers the inherited repository.
@@ -11895,8 +11899,11 @@ variables only when Loom can identify both the repository and the issue.
 The shared `extraMounts` check protects both the default and overridden
 secrets directories. A mount cannot expose either directory, an ancestor
 or any file below it, even through a symlink or at another destination.
-Each extra mount path and secret bind source must fit in a single Docker
-field without commas, double quotes or line breaks.
+For a private clone this also applies to the writable profile, its control
+files, the forge configuration and gateway directories, and object mirrors.
+Keep both secrets directories separate from those trees even if the seat
+receives no key. Each extra mount path and private bind source must fit in
+a single Docker field without commas, double quotes or line breaks.
 
 `passthrough` names and `secretFile.variable` must match `[A-Z_][A-Z0-9_]*`
 and cannot be a name Loom, a harness, Git, `gh`, Cargo or the container engine
@@ -11904,7 +11911,10 @@ owns, nor a cloud or model-provider credential variable (`AWS_*`, `AZURE_*`,
 `GOOGLE_*`, `GCP_*`, `CLOUDSDK_*`, `ANTHROPIC_*`, `OPENAI_*`, `GEMINI_*` and
 `ZAI_*`). Loom also reserves names ending in `_API_KEY`, `_SECRET` (including
 `_CLIENT_SECRET`), `_SECRET_KEY`, `_ACCESS_KEY`, `_PRIVATE_KEY`, `_TOKEN`,
-`_PASSWORD` or `_CREDENTIALS`.
+`_PASSWORD` or `_CREDENTIALS`. Shell, interpreter and loader startup settings
+such as `BASH_ENV`, `ENV`, `PYTHONSTARTUP`, `NODE_OPTIONS`, `LD_*` and `DYLD_*`
+are reserved in both settings. A shell could otherwise read the file as a
+script and print its contents in a diagnostic.
 `passthrough` cannot list `secretFile.variable`. An unknown key or class name
 is an error.
 
@@ -11920,8 +11930,10 @@ A host-native session reads the block at each launch. A private-clone seat
 records its file in `workspace.json` (`seat_secret`) and keeps it until the
 container is recreated
 after `accounts session stop` and a new `start`, or at the next image roll.
-Loom checks the recorded file again before restarting or recovering a seat.
-It must still meet the requirements above and resolve to the recorded path.
+Loom rechecks the host bind sources before restart, recovery, rollback and
+job admission, even if Docker already reports the seat as running. The
+recorded file must still meet the requirements above and resolve to the
+recorded path. You can still inspect or stop a refused seat to repair it.
 An image roll checks both the original bind needed for rollback and the new
 configuration before stopping the running seat. A refusal leaves it running.
 An operator `start` over a running container logs a warning when the
