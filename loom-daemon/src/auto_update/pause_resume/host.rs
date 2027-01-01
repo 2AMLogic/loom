@@ -706,7 +706,8 @@ pub(crate) fn reap_residue(item: &ManifestItem) -> TeardownReport {
     if spec == TreeSpec::default() {
         return TeardownReport::default();
     }
-    teardown::teardown_tree(&spec, teardown::TERM_GRACE)
+    let dir = roll_pause::doctor_cli::state_dir(Path::new(&item.repo), &item.id, item.step);
+    teardown::teardown_tree_for_roll(&spec, teardown::TERM_GRACE, dir.as_deref())
 }
 
 /// A resumed role run's liveness. A run H5 no longer has a handle for is not

@@ -59,6 +59,7 @@
 //! predates it.
 
 pub mod claim_breadcrumb;
+pub(crate) mod doctor_cli;
 pub mod hold;
 pub mod live_runs;
 pub mod miss;

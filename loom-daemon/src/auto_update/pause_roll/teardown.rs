@@ -24,6 +24,9 @@
 //!    the survivors).
 //! 3. **Process-group `SIGKILL`** for anything still in the group.
 //!
+//! For a live observed Doctor, the scope stop runs during the tree's TERM
+//! grace so both scoped and unscoped launches have the same signal evidence.
+//!
 //! # Reach (Judge finding on #10974)
 //!
 //! The teardown signals nothing outside the agent's own tree:
@@ -59,16 +62,17 @@
 //! the invocation's tree and the session container keeps running. The grace
 //! between `SIGTERM` and `SIGKILL` is what gives that trap time to run.
 
+use crate::roll_pause::doctor_cli::Invocation;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
 use crate::orphan_process_reaper::{
-    ancestors_of, children_map, descendants_of, order_parent_first, parent_map, reap_tree,
-    OrphanTree, ProcEntry, ReapHooks,
+    ancestors_of, children_map, descendants_of, order_parent_first, parent_map,
+    reap_tree_with_grace, OrphanTree, ProcEntry, ReapHooks,
 };
 use crate::sweep_registry::reaper::pid_identity;
 use crate::sweep_registry::reaper::{group_has_members, send_group_signal, send_signal};
@@ -121,6 +125,9 @@ pub struct TeardownReport {
     pub scope_note: Option<String>,
     /// Pids the tree kill signalled.
     pub pids: Vec<u32>,
+    /// The dispatched CLI was live when signalled and its observer reaped it
+    /// with the roll's terminating signal.
+    pub cli_interrupted: bool,
     /// Pids still alive after the whole escalation.
     pub survivors: Vec<u32>,
     /// Why nothing, or less than the whole tree, was signalled: the recorded
@@ -136,6 +143,8 @@ pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
     pub pgid: u32,
+    /// Stopped by job control (the post-SIGSTOP observation).
+    pub stopped: bool,
     /// The controlling terminal, `None` when the process has none.
     pub tty: Option<String>,
     /// When the process started (the read time minus `etime`).
@@ -174,7 +183,8 @@ pub fn parse_ps(out: &str, now: DateTime<Utc>) -> Vec<Proc> {
             let pid = it.next()?.parse().ok()?;
             let ppid = it.next()?.parse().ok()?;
             let pgid = it.next()?.parse().ok()?;
-            if it.next()?.starts_with('Z') {
+            let stat = it.next()?;
+            if stat.starts_with('Z') {
                 return None;
             }
             let tty = it.next()?;
@@ -185,6 +195,7 @@ pub fn parse_ps(out: &str, now: DateTime<Utc>) -> Vec<Proc> {
                 pid,
                 ppid,
                 pgid,
+                stopped: stat.starts_with('T'),
                 // macOS prints `??`, Linux `?`, for "no controlling terminal".
                 tty: (!tty.starts_with('?') && tty != "-").then(|| tty.to_string()),
                 started_at,
@@ -229,13 +240,17 @@ impl ProcSource {
         }
     }
 
-    /// The live process table, or `None` when `ps` could not be run or did
-    /// not answer within the timeout.
+    /// The live process table, or `None` when `ps` could not be run, did not
+    /// answer within the timeout, or exited unsuccessfully: a partial listing
+    /// could omit a live process, so it confirms nothing.
     #[must_use]
     pub fn table(&self) -> Option<Vec<Proc>> {
         let mut cmd = Command::new(&self.ps);
         cmd.args(["-axo", "pid=,ppid=,pgid=,stat=,tty=,etime=,command="]);
-        let (_, out) = run_bounded(cmd, self.timeout)?;
+        let (ok, out) = run_bounded(cmd, self.timeout)?;
+        if !ok {
+            return None;
+        }
         let procs = parse_ps(&String::from_utf8_lossy(&out), Utc::now());
         // An empty table is a failed read: this process is always in it.
         (!procs.is_empty()).then_some(procs)
@@ -529,20 +544,44 @@ pub fn force_kill_group(spec: &TreeSpec) -> bool {
     group_has_members(pgid) && send_group_signal(pgid, libc::SIGKILL)
 }
 
+/// Match the launcher's record to the live dispatch tree. A reused or unrelated PID,
+/// a reparented child and an adapter winding down after the CLI exited
+/// provide no evidence. Only the paired wait status can confirm a signal.
+fn active_doctor_cli(spec: &TreeSpec, invocation: &Invocation, procs: &[Proc]) -> bool {
+    let Some(leader) = spec.pid else { return false };
+    if leader_state(spec, procs) != Leader::Verified {
+        return false;
+    }
+    let parents = parent_map(&as_entries(procs));
+    parents.get(&invocation.child) == Some(&invocation.observer)
+        && (invocation.observer == leader
+            || ancestors_of(invocation.observer, &parents).contains(&leader))
+}
+
 /// Stop `spec`'s whole tree. Never fails: every leg is best-effort and the
 /// report says what is left.
 #[must_use]
 pub fn teardown_tree(spec: &TreeSpec, grace: Duration) -> TeardownReport {
-    teardown_tree_with(spec, grace, &ProcSource::system())
+    teardown_tree_for_roll(spec, grace, None)
 }
 
+/// The Doctor launch record belongs to the specific pause item (H4 or H5).
+pub(crate) fn teardown_tree_for_roll(
+    spec: &TreeSpec,
+    grace: Duration,
+    doctor_dir: Option<&Path>,
+) -> TeardownReport {
+    teardown_tree_full(spec, grace, &ProcSource::system(), ScopeCtl::system().as_ref(), doctor_dir)
+}
+
+#[cfg(test)]
 /// [`teardown_tree`] with an explicit process-table source.
 #[must_use]
 pub fn teardown_tree_with(spec: &TreeSpec, grace: Duration, source: &ProcSource) -> TeardownReport {
-    teardown_tree_full(spec, grace, source, ScopeCtl::system().as_ref())
+    teardown_tree_full(spec, grace, source, ScopeCtl::system().as_ref(), None)
 }
 
-/// [`teardown_tree_with`] with an explicit scope controller (`None`: no
+/// Teardown with an explicit process source and scope controller (`None`: no
 /// systemd, so the scope leg does not apply).
 #[must_use]
 pub fn teardown_tree_full(
@@ -550,29 +589,51 @@ pub fn teardown_tree_full(
     grace: Duration,
     source: &ProcSource,
     scope: Option<&ScopeCtl>,
+    doctor_dir: Option<&Path>,
 ) -> TeardownReport {
     let started = Instant::now();
-    let mut report = TeardownReport::default();
-    let finish = |mut report: TeardownReport| {
-        report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        report
-    };
-
-    if let Some(unit) = spec.scope_unit.as_deref() {
-        let stopped = scope
-            .map_or_else(|| Err("no systemd on this platform".to_string()), |ctl| ctl.stop(unit));
-        match stopped {
-            Ok(()) => report.scope_stopped = true,
-            Err(why) => report.scope_note = Some(why),
+    // The scope stop can race a CLI exiting 143 on its own. For an observed
+    // launch, queue our TERM while its child is frozen, then stop the scope
+    // during the tree's grace period. All other launches keep scope-first
+    // teardown. A missing table or empty tree still gets its scope stop.
+    let mut pending_unit = spec.scope_unit.as_deref();
+    let mut scope_result = None;
+    let mut stop_scope = || {
+        if let Some(unit) = pending_unit.take() {
+            scope_result = Some(match scope {
+                Some(ctl) => ctl.stop(unit),
+                None => Err("no systemd on this platform".to_string()),
+            });
         }
-    }
-
-    let Some(procs) = source.table() else {
+    };
+    let observed = doctor_dir.and_then(|dir| {
+        let invocation = Invocation::read(dir)?;
+        if invocation.status.is_some() {
+            return None;
+        }
+        let procs = source.table()?;
+        active_doctor_cli(spec, &invocation, &procs).then_some((procs, (invocation, dir)))
+    });
+    let tree = match observed {
+        Some((procs, cli)) => Some((procs, Some(cli))),
+        None => {
+            stop_scope();
+            source.table().map(|procs| (procs, None))
+        }
+    };
+    let mut report = if let Some((procs, cli)) = tree {
+        teardown_processes(spec, source, &procs, cli, || {
+            let start = Instant::now();
+            stop_scope();
+            std::thread::sleep(grace.saturating_sub(start.elapsed()));
+        })
+    } else {
+        let mut report = TeardownReport::default();
         // No table, so no tree and no identity check: the group is all that
         // can still be reached.
         let killed = force_kill_group(spec);
         report.reach_note = Some(format!(
-            "the process table could not be read within {}s; {}",
+            "the process table could not be read (`ps` failed or exceeded {}s); {}",
             source.timeout.as_secs(),
             if killed {
                 "sent SIGKILL to the process group only"
@@ -580,15 +641,33 @@ pub fn teardown_tree_full(
                 "nothing was signalled"
             }
         ));
-        return finish(report);
+        report
     };
+    stop_scope();
+    match scope_result {
+        Some(Ok(())) => report.scope_stopped = true,
+        Some(Err(why)) => report.scope_note = Some(why),
+        None => {}
+    }
+    report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    report
+}
+
+fn teardown_processes(
+    spec: &TreeSpec,
+    source: &ProcSource,
+    procs: &[Proc],
+    tree_cli: Option<(Invocation, &Path)>,
+    wait_for_exit: impl FnOnce(),
+) -> TeardownReport {
+    let mut report = TeardownReport::default();
     let me = std::process::id();
-    let protected = protected_pids(&procs, me, spec.pid);
+    let protected = protected_pids(procs, me, spec.pid);
     let daemon_tty = procs
         .iter()
         .find(|p| p.pid == me)
         .and_then(|p| p.tty.clone());
-    let (pids, leader) = plan_tree(spec, &procs, &protected, daemon_tty.as_deref());
+    let (pids, leader) = plan_tree(spec, procs, &protected, daemon_tty.as_deref());
     if leader == Leader::Stranger {
         report.reach_note = Some(format!(
             "pid {:?} is no longer the recorded process (its start time differs or cannot be \
@@ -608,7 +687,25 @@ pub fn teardown_tree_full(
         // The post-freeze re-snapshot must come from the same table source, so
         // a child forked between the scan and the freeze is caught on macOS
         // too (the orphan reaper's own snapshot is `/proc`-only).
-        let snapshot = || as_entries(&source.table().unwrap_or_default());
+        // A failed re-snapshot leaves the tree incomplete: a late child may
+        // be running, so the report must not read as a full stop.
+        let rescan_failed = std::cell::Cell::new(false);
+        let cli_frozen = std::cell::Cell::new(false);
+        let snapshot = || {
+            let table = source.table();
+            rescan_failed.set(table.is_none());
+            let table = table.unwrap_or_default();
+            // kill(2) even succeeds on zombies. Require the same invocation's
+            // child stopped under its observer before accepting a handled TERM.
+            if let Some((cli, _)) = &tree_cli {
+                cli_frozen.set(
+                    table
+                        .iter()
+                        .any(|p| p.pid == cli.child && p.ppid == cli.observer && p.stopped),
+                );
+            }
+            as_entries(&table)
+        };
         let signal = |pid: u32, sig: i32| !protected.contains(&pid) && send_signal(pid, sig);
         let hooks = ReapHooks {
             signal: &signal,
@@ -616,24 +713,35 @@ pub fn teardown_tree_full(
             is_alive: &crate::sweep_registry::is_pid_alive,
             sleep: &std::thread::sleep,
         };
-        let outcome = reap_tree(&tree, grace, &hooks);
+        let outcome = reap_tree_with_grace(&tree, &hooks, wait_for_exit);
+        report.cli_interrupted = tree_cli.is_some_and(|(cli, dir)| {
+            outcome.terminated.contains(&cli.child)
+                && cli.stopped_by_term(dir, cli_frozen.get() && outcome.frozen.contains(&cli.child))
+        });
+        if rescan_failed.get() {
+            report.reach_note.get_or_insert_with(|| {
+                "could not re-read the process table after the freeze; a later child may \
+                 have been missed"
+                    .into()
+            });
+        }
         report.pids = pids;
         report.pids.extend(outcome.late_arrivals.iter().copied());
         // `kill(pid, 0)` still succeeds on a zombie, and the tree's leader is
         // this daemon's own unreaped child. Only a pid still in the (zombie-
         // free) table really survived.
         if !outcome.survivors.is_empty() {
-            let live: HashSet<u32> = source
-                .table()
-                .unwrap_or_default()
-                .iter()
-                .map(|p| p.pid)
-                .collect();
-            report.survivors = outcome
-                .survivors
-                .into_iter()
-                .filter(|pid| live.contains(pid))
-                .collect();
+            if let Some(table) = source.table() {
+                let live: HashSet<u32> = table.iter().map(|p| p.pid).collect();
+                report.survivors = outcome
+                    .survivors
+                    .into_iter()
+                    .filter(|pid| live.contains(pid))
+                    .collect();
+            } else {
+                report.reach_note =
+                    Some("could not verify whether the signalled processes exited".into());
+            }
         }
     }
 
@@ -649,7 +757,7 @@ pub fn teardown_tree_full(
             }
         }
     }
-    finish(report)
+    report
 }
 
 /// The start time of each of `pids` in one table read, for the identity a
@@ -669,4 +777,4 @@ pub fn observe_starts(pids: &[u32]) -> HashMap<u32, DateTime<Utc>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 #[path = "teardown_tests.rs"]
-mod tests;
+pub(crate) mod tests;

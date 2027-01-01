@@ -323,6 +323,9 @@ fi
 # A headless CLI gets EOF on stdin and a single non-terminal output pipe,
 # even when the caller is at a terminal. Stream both channels to the caller
 # so the launcher never holds the transcript outside the CLI's memory scope.
+if [[ -n "${LOOM_DOCTOR_CLI_OBSERVER:-}" ]]; then
+    LOOM_AGENT_SCOPE_WRAP+=("$LOOM_DOCTOR_CLI_OBSERVER" roll-pause observe-cli --)
+fi
 set +e
 echo "# LOOM_CLI_START runtime=$RUNTIME_NAME" >&2
 ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"} </dev/null 2>&1 | cat

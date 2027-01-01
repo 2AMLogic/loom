@@ -16,6 +16,7 @@ fn p(pid: u32, ppid: u32, pgid: u32, cmd: &str) -> Proc {
         pid,
         ppid,
         pgid,
+        stopped: false,
         tty: None,
         started_at: Some(t0()),
         cmdline: cmd.to_string(),
@@ -302,6 +303,172 @@ fn a_real_tree_with_a_setsid_child_is_fully_stopped() {
     assert!(!pid_running(tree.pid()));
 }
 
+/// Run in its own process so the real observer receives the process-group
+/// signals just as it would inside a launcher's scope.
+#[test]
+fn doctor_cli_observer_fixture() {
+    let Some(dir) = std::env::var_os("LOOM_TEST_DOCTOR_OBSERVER_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let cli = std::env::var("LOOM_TEST_DOCTOR_CLI").unwrap();
+    let code = r#"
+        my $claude = $ENV{LOOM_TEST_DOCTOR_CLI} eq "claude";
+        $SIG{TERM} = sub { exit 143 } if $claude;
+        open(my $f, ">", "ready") or die $!; print $f $$; close $f;
+        until (-e "finish") { select undef,undef,undef,0.01 };
+        exit($claude ? 143 : 1)
+    "#;
+    let status = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(crate::roll_pause::doctor_cli::observe(
+            &dir,
+            dir.join(cli).into_os_string(),
+            vec!["-e".into(), code.into()],
+        ))
+        .unwrap();
+    // The production launch adapters can outlive a failed CLI.
+    std::fs::write(dir.join("status"), status.code().unwrap_or(-1).to_string()).unwrap();
+    if status.code().is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+/// Exercise a real observer and a CLI with either the default TERM disposition
+/// (OpenCode fixture) or a TERM handler that exits 143 (Claude fixture).
+pub(crate) fn stop_observed_cli(
+    cli: &str,
+    scoped: bool,
+    fail_before_signal: bool,
+) -> TeardownReport {
+    stop_observed_cli_from(cli, scoped, |dir, observer| {
+        if !fail_before_signal {
+            return ProcSource::system();
+        }
+        // Return a real live snapshot, but let the CLI exit independently
+        // before the roll can signal it. Keep its parent stopped so the
+        // PID still accepts kill(2) and its invocation record looks live.
+        ProcSource {
+            ps: script(
+                dir,
+                "race-ps",
+                &format!(
+                    r#"
+cd '{}'
+ps "$@" || exit 1
+if [ ! -f finish ]; then
+    kill -STOP {observer} || exit 1
+    touch finish
+    while ! ps -o stat= -p "$(cat ready)" | grep -q Z; do sleep 0.01; done
+fi
+"#,
+                    dir.display()
+                ),
+            ),
+            timeout: Duration::from_secs(10),
+        }
+    })
+}
+
+fn stop_observed_cli_from(
+    cli: &str,
+    scoped: bool,
+    source: impl FnOnce(&std::path::Path, u32) -> ProcSource,
+) -> TeardownReport {
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/usr/bin/perl", dir.path().join(cli)).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "auto_update::pause_roll::teardown::tests::doctor_cli_observer_fixture",
+        ])
+        .env("LOOM_TEST_DOCTOR_OBSERVER_DIR", dir.path())
+        .env("LOOM_TEST_DOCTOR_CLI", cli)
+        .current_dir(dir.path())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(crate::sweep_registry::test_support::wait_for_condition(10_000, || {
+        dir.path().join("ready").exists() && Invocation::read(dir.path()).is_some()
+    }));
+    let spec = TreeSpec {
+        pid: Some(pid),
+        pgid: Some(pid),
+        pid_started_at: observe_starts(&[pid]).get(&pid).copied(),
+        scope_unit: scoped.then(|| "fixture.scope".into()),
+        ..TreeSpec::default()
+    };
+    let ctl = ScopeCtl {
+        systemctl: script(
+            dir.path(),
+            "scope",
+            &format!(
+                r#"
+cd '{}'
+case "$*" in
+    *LoadState*) echo loaded ;;
+    *'stop --no-block'*) kill -TERM -{pid} 2>/dev/null || true ;;
+    *ActiveState*) echo inactive ;;
+esac
+"#,
+                dir.path().display(),
+            ),
+        ),
+        timeout: Duration::from_secs(5),
+        grace: Duration::from_secs(1),
+        kill_wait: Duration::from_secs(1),
+        poll: Duration::from_millis(10),
+    };
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_secs(1),
+        &source(dir.path(), pid),
+        Some(&ctl),
+        Some(dir.path()),
+    );
+    child.wait().unwrap();
+    let expected = match (cli, dir.path().join("finish").exists()) {
+        ("claude", _) => "143",
+        (_, true) => "1",
+        (_, false) => "-1",
+    };
+    assert_eq!(std::fs::read_to_string(dir.path().join("status")).unwrap(), expected);
+    assert_eq!(report.scope_stopped, scoped);
+    report
+}
+
+/// The CLI's SIGTERM exit is not a confirmed stop when the post-freeze read
+/// fails: a child forked since the first scan could still be running. A `ps`
+/// that fails after printing some rows is as incomplete as a silent one.
+#[test]
+fn a_failed_post_freeze_read_is_reported_as_incomplete_reach() {
+    for partial in ["", "echo '1 0 1 S ?? 00:01 init'; "] {
+        failed_post_freeze_read(partial);
+    }
+}
+
+fn failed_post_freeze_read(partial: &str) {
+    let report = stop_observed_cli_from("opencode", false, |dir, _| ProcSource {
+        ps: script(
+            dir,
+            "flaky-ps",
+            &format!(
+                "echo x >> '{reads}'\n[ $(wc -l < '{reads}') -eq 2 ] && {{ {partial}exit 1; }}\n\
+                 exec ps \"$@\"",
+                reads = dir.join("reads").display()
+            ),
+        ),
+        timeout: Duration::from_secs(20),
+    });
+    assert!(report.cli_interrupted, "{report:?}");
+    assert!(report.survivors.is_empty(), "{report:?}");
+    let note = report.reach_note.expect("the missed read is reported");
+    assert!(note.contains("after the freeze"), "{note}");
+}
+
 /// Reach (c), for real: a record whose start time is not the live process's
 /// signals nothing. The process (this test's own child) keeps running.
 #[test]
@@ -428,8 +595,13 @@ fn a_scope_that_ignores_sigterm_is_killed_after_the_grace_without_a_blocking_sto
     };
 
     let started = Instant::now();
-    let report =
-        teardown_tree_full(&spec, Duration::from_millis(100), &ProcSource::system(), Some(&ctl));
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_millis(100),
+        &ProcSource::system(),
+        Some(&ctl),
+        None,
+    );
     let took = started.elapsed();
 
     assert!(report.scope_stopped, "{report:?}");
@@ -461,8 +633,13 @@ fn a_hanging_scope_stop_is_bounded_and_the_tree_kill_still_stops_the_tree() {
     };
 
     let started = Instant::now();
-    let report =
-        teardown_tree_full(&spec, Duration::from_millis(300), &ProcSource::system(), Some(&ctl));
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_millis(300),
+        &ProcSource::system(),
+        Some(&ctl),
+        None,
+    );
     let took = started.elapsed();
 
     // The bound is the production one (`3 * timeout + grace + kill_wait`),

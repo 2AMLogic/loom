@@ -81,6 +81,39 @@ fn sample() -> PauseManifest {
 }
 
 #[test]
+fn doctor_grant_stop_evidence_distinguishes_a_roll_from_an_already_exited_process() {
+    use super::super::pause_roll::teardown::TeardownReport;
+    let mut item = sample().items.remove(0);
+    item.step = Some(crate::step_role::StepRole::Doctor);
+    let mut report = TeardownReport::default();
+    item.record_doctor_stop(&report);
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
+    report.scope_stopped = true; // lingering children of an exited CLI
+    item.record_doctor_stop(&report);
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
+    report.cli_interrupted = true;
+    report.survivors.push(123);
+    item.record_doctor_stop(&report);
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
+    report.survivors.clear();
+    item.record_doctor_stop(&report);
+    item.record_doctor_stop(&TeardownReport::default()); // H5 finds an already empty tree.
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Confirmed);
+}
+
+#[test]
+fn an_empty_residue_scan_after_a_forced_doctor_stop_confirms_nothing() {
+    use super::super::pause_roll::teardown::TeardownReport;
+    let mut item = sample().items.remove(0);
+    item.step = Some(crate::step_role::StepRole::Doctor);
+    // A manifest saved by a build that recorded the group signal.
+    item.claim = Some(serde_json::json!({"roll_release": {"doctor_stop": "group_signalled",
+        "claim_removed": false, "queue_restored": false, "lease_released": false}}));
+    item.record_doctor_stop(&TeardownReport::default());
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
+}
+
+#[test]
 fn a_manifest_round_trips_through_save_and_load() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join(MANIFEST_FILE);

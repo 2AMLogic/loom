@@ -51,7 +51,7 @@ impl<'a> GhHandback<'a> {
             })
             .ok_or("no receipt on this PR for the dispatched grant")?;
         let sweep = pr_lease::resolve_sweep(None, self.watch_pid, |key| std::env::var(key).ok());
-        let dispatch = format!("<!-- loom:doctor-grant-dispatch sweep={sweep} -->");
+        let dispatch = crate::champion_hold::doctor_grant::dispatch_marker(&sweep);
         if !body.lines().any(|line| line == dispatch) {
             return Err("grant receipt belongs to a different Doctor dispatch".into());
         }

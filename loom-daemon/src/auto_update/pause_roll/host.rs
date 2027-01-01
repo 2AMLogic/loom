@@ -437,7 +437,8 @@ impl PauseHost for DaemonPauseHost {
     }
 
     fn teardown(&self, c: &Candidate) -> TeardownReport {
-        teardown::teardown_tree(&c.tree_spec(), teardown::TERM_GRACE)
+        let dir = roll_pause::doctor_cli::state_dir(&c.repo, &c.id, c.step);
+        teardown::teardown_tree_for_roll(&c.tree_spec(), teardown::TERM_GRACE, dir.as_deref())
     }
 
     fn force_kill(&self, c: &Candidate) -> bool {

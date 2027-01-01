@@ -661,7 +661,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::ReleaseExplain(args) => args.run(),
             ScriptPortCommand::CodexSandboxNoop(args) => args.run(),
             ScriptPortCommand::ClassifyError(args) => args.run(),
-            ScriptPortCommand::RollPause(cmd) => cmd.run(),
+            ScriptPortCommand::RollPause(cmd) => cmd.run().await,
             ScriptPortCommand::AgentResume(cmd) => cmd.run(),
             ScriptPortCommand::InstallCompat(cmd) => cmd.run(),
             ScriptPortCommand::MergePr(cmd) => cmd.run(),

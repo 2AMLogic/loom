@@ -227,6 +227,7 @@ impl Run<'_> {
     fn record_stop(&mut self, idx: usize, report: &TeardownReport) {
         let w = &mut self.work[idx];
         w.teardown_ms = Some(report.elapsed_ms);
+        w.item.record_doctor_stop(report);
         w.item.stopped_at = Some(Utc::now());
         let id = w.item.id.clone();
         if !report.survivors.is_empty() {
