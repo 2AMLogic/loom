@@ -946,6 +946,7 @@ fn load_gate_readmits_in_fallback_when_all_loaded() {
 #[test]
 #[serial]
 fn load_gate_unknown_util_is_never_gated() {
+    let _identity = super::super::repo_affinity::clear_overrides();
     std::env::remove_var("LOOM_TOKEN_5H_LOAD_GATE");
     std::env::remove_var("LOOM_TOKEN_SPREAD_TOP_N");
     let tmp = make_pool(&["a", "b", "c"]);
@@ -1405,6 +1406,64 @@ fn make_shared_pool(names: &[&str]) -> tempfile::TempDir {
         fs::write(shared.path().join(format!("{n}.token")), format!("key-{n}")).unwrap();
     }
     shared
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_registered_claude_seat_rotates_all_tiers_and_preserves_resume_pins() {
+    use crate::env_test_support::EnvGuard;
+
+    let ws = make_git_workspace("a/c");
+    let pool = make_shared_pool(&["alpha", "beta", "gamma"]);
+    let seats = tempfile::tempdir().unwrap();
+    let _identity = super::super::repo_affinity::clear_overrides();
+    let _env = EnvGuard::clear(&[
+        ACTIVE_WINDOW_SIZE_ENV,
+        ACTIVE_WINDOW_ROTATE_SECS_ENV,
+        "LOOM_TOKEN_SPREAD_TOP_N",
+    ])
+    .and_set(super::super::paths::SHARED_TOKENS_DIR_ENV, Some(pool.path().as_os_str()))
+    .and_set(claude_seat::SEAT_ROOT_ENV, Some(seats.path().as_os_str()));
+    let dir = pool.path();
+    let cursor = dir.join(".rotation_cursor");
+    let seat = seats.path().join("gamma");
+    fs::create_dir(&seat).unwrap();
+    fs::write(dir.join(".ranking"), "beta|available\nalpha|available\ngamma|exhausted\n").unwrap();
+    fs::write(&cursor, "0").unwrap();
+    let draw = || select_token_for_class_at(ws.path(), None, None, 0).unwrap();
+    // An empty seat directory alone must not disable repository affinity.
+    assert_eq!(draw().name, "alpha");
+    assert_eq!(draw().name, "alpha");
+    super::super::session_lifecycle::mark_session_managed(&seat, "loom-claude-session-gamma")
+        .unwrap();
+
+    let pin = |name| {
+        select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                pin_account: Some(name),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(draw().name, "alpha");
+    assert_eq!(pin("alpha").unwrap().name, "alpha");
+    assert!(pin("gamma").is_err());
+    assert_eq!(draw().name, "beta", "pins leave the next fresh dispatch alone");
+
+    // A missing ranking must not strand unpinned launches on the same
+    // account either. Gamma is now eligible and has its own seat.
+    fs::remove_file(dir.join(".ranking")).unwrap();
+    fs::write(dir.join(".allowlist"), "beta\nalpha\nbeta\n").unwrap();
+    for name in ["alpha", "beta"] {
+        let selected = draw();
+        assert_eq!((selected.mode, selected.name.as_str()), ("allowlist", name));
+    }
+    fs::remove_file(dir.join(".allowlist")).unwrap();
+    let visited: HashSet<_> = (0..3).map(|_| draw().name).collect();
+    assert_eq!(visited.len(), 3);
+    assert!(!dir.join(".bad_tokens").exists());
 }
 
 /// Cross-host determinism: two hosts holding the same 21 healthy accounts in

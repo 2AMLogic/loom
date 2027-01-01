@@ -169,6 +169,9 @@ echo "stub-claude success"
 exit 0
 STUB
 chmod +x "$AFF_STUB/claude"
+# The wrapper's reachability probe should never contact the live API.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$AFF_STUB/curl"
+chmod +x "$AFF_STUB/curl"
 
 # Arguments are the free account, window size, ranking cap, initial name
 # (empty for an unnamed launch), and session retry budget.
@@ -179,6 +182,8 @@ run_wrapper() {
     ATTEMPTS="$AFF_STUB/attempts" \
     FREE_ACCOUNT="$1" \
     LOOM_RUNTIME=claude \
+    LOOM_CLAUDE_SEAT_ROOT="" \
+    LOOM_CLAUDE_HOST_SELECTS_ACCOUNT="" \
     LOOM_SHARED_TOKENS_DIR="$AFF_POOL" \
     LOOM_TOKEN_ACTIVE_WINDOW_SIZE="$2" \
     LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS=4000000000 \
@@ -241,6 +246,39 @@ if [[ -n "$selector" ]]; then
     assert_not_contains "TOKEN_IN_ARGV" "$(cat "$AFF_ROLE_LOG")" "lookup keeps the token out of argv"
     assert_not_contains "tok-alpha" "$(cat "$AFF_STUB/output")" "the wrapper never logs the token"
     assert_not_contains "tail=…" "$(cat "$AFF_STUB/output")" "diagnostics omit even a token suffix"
+
+    # A single registered seat makes the host responsible for all rotation,
+    # even when that seat is exhausted and both eligible accounts run locally.
+    # Alpha must return the fault to the host. The next fresh launch must
+    # reach beta in the same epoch without poisoning alpha's health.
+    mkdir -p "$AFF_STUB/seats/gamma"
+    echo '{}' > "$AFF_STUB/seats/gamma/.session-managed.json"
+    printf 'tok-gamma\n' > "$AFF_POOL/gamma.token"
+    printf 'gamma|exhausted\n' >> "$AFF_POOL/.ranking"
+    printf '0' > "$AFF_POOL/.rotation_cursor"
+    ln -s "$SCRIPTS_DIR" "$AFF_WS/.loom/scripts"
+    echo '{"runtimes":{"containment":{"enabled":false}}}' > "$AFF_WS/.loom/config.json"
+    : > "$AFF_STUB/attempts"
+    run_mixed_host() {
+        env -i HOME="$AFF_STUB" TMPDIR="${TMPDIR:-/tmp}" PATH="$AFF_STUB:$PATH" \
+            LOOM_CLAUDE_SEAT_ROOT="$AFF_STUB/seats" LOOM_SHARED_TOKENS_DIR="$AFF_POOL" \
+            LOOM_WORKSPACE="$AFF_WS" LOOM_DAEMON_BIN="$selector" LOOM_DAEMON_SELF_BIN="$selector" \
+            LOOM_REPO_AFFINITY_SLUG=a/c LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS=4000000000 \
+            LOOM_TOKEN_ACTIVE_WINDOW_SIZE=4 LOOM_TOKEN_SPREAD_TOP_N=0 LOOM_RUNTIME=claude \
+            LOOM_SWEEP_INFLIGHT_SWEEPS=1 LOOM_SWEEP_CPU_QUOTA=0 LOOM_STARTUP_MONITOR_WINDOW=1 \
+            LOOM_MAX_RETRIES=1 LOOM_SESSION_LIMIT_BACKOFF=0 LOOM_SHEPHERD_TASK_ID=test-mixed-host \
+            ATTEMPTS="$AFF_STUB/attempts" FREE_ACCOUNT=beta \
+            "$SCRIPTS_DIR/spawn-claude.sh" --use-wrapper -p "ping" >"$AFF_STUB/output" 2>&1
+    }
+    first_status=0
+    run_mixed_host || first_status=$?
+    assert_eq "1" "$first_status" "a mixed host returns the capacity fault to dispatch"
+    assert_eq "alpha" "$(cat "$AFF_STUB/attempts")" "the wrapper cannot switch seats itself"
+    second_status=0
+    run_mixed_host || second_status=$?
+    assert_eq "alpha,beta" "$(paste -sd, "$AFF_STUB/attempts")" "the next dispatch advances to beta"
+    assert_eq "0" "$second_status" "beta succeeds without waiting for the epoch to change"
+    assert_eq "" "$(cat "$AFF_POOL/.bad_tokens" 2>/dev/null || true)" "capacity leaves both accounts healthy"
 fi
 assert_not_contains "MARK_BAD" "$(cat "$AFF_ROLE_LOG")" \
     "a concurrent-session limit never calls tokens mark-bad"

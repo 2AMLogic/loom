@@ -6222,10 +6222,14 @@ The shell pattern tables were deleted; the Rust suite and
 start another *simultaneous* session right now). This is a **capacity** signal,
 not quota exhaustion, so `classify-error.sh` classifies it distinctly as
 `SESSION_LIMIT` (checked *before* `TOKEN_EXHAUSTED` so the "session limit" wording
-is not swallowed by the exhaustion regex). `claude-wrapper.sh` responds by
-re-selecting a **different** account and retrying **without** appending the
-current token to `.bad_tokens` — a capacity fault must never poison the healthy
-pool. Each launch tries unvisited eligible accounts before revisiting a sibling.
+is not swallowed by the exhaustion regex). A capacity fault never adds a
+token to `.bad_tokens`. If any Claude seat is registered, `claude-wrapper.sh`
+returns the fault to the host even for accounts running outside a seat.
+The host rotates unpinned dispatches with the pool cursor so it can choose
+a sibling in the same epoch. Resume pins still require the named account.
+
+On other hosts, `claude-wrapper.sh` selects a different account and retries.
+Each launch tries unvisited eligible accounts before revisiting a sibling.
 This also applies when the active window is disabled. The egress proxy keeps
 this history on the host. After `LOOM_MAX_SESSION_LIMIT_RETRIES` retries
 (default 10), the wrapper returns to normal transient backoff without marking

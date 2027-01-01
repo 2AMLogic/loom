@@ -71,6 +71,14 @@ pub fn repo_affinity_slug(workspace: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
 }
 
+/// Let the fixture's own workspace determine affinity, including the cursor
+/// fallback for a plain directory. Hold the crate's default `#[serial]` lock
+/// like every other test that changes `LOOM_REPO` (#8496).
+#[cfg(test)]
+pub(crate) fn clear_overrides() -> crate::env_test_support::EnvGuard {
+    crate::env_test_support::EnvGuard::clear(&[REPO_AFFINITY_SLUG_ENV, "LOOM_REPO"])
+}
+
 #[cfg(test)]
 pub(crate) fn init_with_origin(workspace: &Path, slug: &str) {
     use crate::test_git_helpers::run;
@@ -89,7 +97,6 @@ pub(crate) fn init_with_origin(workspace: &Path, slug: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env_test_support::EnvGuard;
     use crate::test_git_helpers::run;
     use serial_test::serial;
     use std::fs;
@@ -116,7 +123,7 @@ mod tests {
     #[test]
     #[serial]
     fn only_a_checkout_falls_back_to_its_basename() {
-        let _env = EnvGuard::clear(&[REPO_AFFINITY_SLUG_ENV, "LOOM_REPO"]);
+        let _env = clear_overrides();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Local-Checkout");
         fs::create_dir(&root).unwrap();
@@ -137,7 +144,7 @@ mod tests {
     #[test]
     #[serial]
     fn linked_worktree_shares_included_origin_with_unicode_config() {
-        let _env = EnvGuard::clear(&[REPO_AFFINITY_SLUG_ENV, "LOOM_REPO"]);
+        let _env = clear_overrides();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         run(root, &["init", "-q"]);
@@ -168,7 +175,7 @@ mod tests {
     #[test]
     #[serial]
     fn explicit_identity_precedes_origin_and_affinity_override_can_disable_it() {
-        let _env = EnvGuard::clear(&[REPO_AFFINITY_SLUG_ENV, "LOOM_REPO"]);
+        let _env = clear_overrides();
         let tmp = tempfile::tempdir().unwrap();
         init_with_origin(tmp.path(), "a/b");
         assert_eq!(repo_affinity_slug(tmp.path()).as_deref(), Some("a/b"));

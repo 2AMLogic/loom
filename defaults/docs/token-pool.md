@@ -534,12 +534,18 @@ bogus env token.
 
 ## Selection algorithm (`loom-daemon tokens select`)
 
-Three tiers, falling through to the next when the current tier yields nothing.
-Native Rust (`loom-daemon/src/tokens_pool/select.rs`), invoked directly by
-`spawn-claude.sh` / `claude-wrapper.sh` as of issue #4228 (epic #4081 Phase 2) —
-byte-compatible with the historical `loom_tools.tokens.select` implementation,
-which stays in-tree as reference/conformance material (`loom-tools/tests/tokens/`)
-but is no longer on the runtime path:
+The launcher and `loom-daemon tokens select` use the same Rust selector
+(`loom-daemon/src/tokens_pool/select.rs`). It tries three tiers in order,
+moving to the next when the current tier yields nothing.
+
+**Hosts with registered Claude seats** use the persistent rotation cursor
+in all three tiers. A single `.session-managed.json` under a Claude seat
+directory enables this behavior for the whole host, even if that account
+is ineligible. The selector sorts eligible names within the chosen tier
+before advancing the cursor. Resume pins bypass the cursor.
+
+On hosts without registered Claude seats, the selector uses repository
+affinity when available.
 
 1. **Ranking** — `.loom/tokens/.ranking` (pipe-delimited
    `name|status|5h_util|limit_reset`, refreshed every <10 min). When a
@@ -668,7 +674,13 @@ every crew host without rotating load through the rest of the pool.
   acquires a `.bad_tokens` mark (including a model-class-scoped mark, #8058) or
   `.ranking` exclusion drops out of `eligible` immediately so the next draw
   spills over to a remaining healthy account.
-- **Retry after a concurrent-session limit**. The selector tries unvisited
+- **Dispatch after a concurrent-session limit on a host with Claude seats**.
+  Only the host can switch accounts, so the wrapper returns the capacity
+  fault even for an account running outside a seat. The next unpinned
+  dispatch advances to a sibling when the eligible pool is unchanged and
+  contains multiple accounts. No bad mark is written. Removing the last
+  registration restores normal active-window selection.
+- **Retry on hosts without Claude seats**. The selector tries unvisited
   eligible accounts first, even with the active window disabled. After a
   full pass it can revisit a sibling, always skipping the current account.
   A capacity fault never marks an account bad. If no sibling is eligible,

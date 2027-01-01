@@ -37,7 +37,9 @@ fn declare_config_limits(workspace: &std::path::Path, block: serde_json::Value) 
 }
 
 #[test]
+#[serial_test::serial]
 fn consecutive_selections_alternate_between_two_accounts() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["alpha", "beta"]);
     seed_cursor(tmp.path(), "0");
     let mut rng = Rng::seeded(7);
@@ -399,7 +401,9 @@ fn an_unreadable_operator_pin_fails_closed() {
 /// The acceptance criterion: an account already at its cap is **skipped in
 /// favour of another eligible account**, not merely recorded.
 #[test]
+#[serial_test::serial]
 fn an_account_at_its_cap_is_skipped_in_favour_of_another_eligible_account() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["alpha", "beta"]);
     let root = super::super::paths::per_repo_api_keys_dir(tmp.path());
     limits::set_max_concurrent(&root, "zai", "alpha", Some(1)).unwrap();
@@ -467,7 +471,9 @@ fn a_fully_capped_pool_fails_closed_naming_the_cap() {
 
 /// A selection registers exactly one lease, against the account it chose.
 #[test]
+#[serial_test::serial]
 fn selection_registers_one_lease_for_the_chosen_account() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["alpha", "beta"]);
     let root = super::super::paths::per_repo_api_keys_dir(tmp.path());
     seed_cursor(tmp.path(), "0");
@@ -657,6 +663,7 @@ fn an_unusable_model_degrades_to_the_account_wide_question() {
 #[test]
 #[serial_test::serial]
 fn repo_affinity_sticks_to_idle_key_and_spills_to_zero_inflight_when_busy() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["key-a", "key-b", "key-c", "key-d"]);
     crate::tokens_pool::repo_affinity::init_with_origin(tmp.path(), "2AMLogic/klayout-tools");
 
@@ -695,6 +702,7 @@ fn repo_affinity_sticks_to_idle_key_and_spills_to_zero_inflight_when_busy() {
 #[test]
 #[serial_test::serial]
 fn repo_affinity_picks_deterministically_when_all_keys_tie_at_nonzero_inflight() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = workspace_with(&["key-a", "key-b", "key-c"]);
     crate::tokens_pool::repo_affinity::init_with_origin(tmp.path(), "2AMLogic/kicad-tools");
     let root = super::super::paths::per_repo_api_keys_dir(tmp.path());

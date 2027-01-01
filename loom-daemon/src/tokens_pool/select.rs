@@ -1,8 +1,9 @@
 //! Token selection algorithm — 3-tier priority, ported from
 //! `loom_tools.tokens.select`.
 //!
-//! When a repository identity resolves and the active window is enabled,
-//! each tier uses the same deterministic, time-rotating choice (#18122).
+//! Hosts with registered Claude seats rotate across eligible accounts on
+//! every tier. Elsewhere, when a repository identity resolves and the active
+//! window is enabled, each tier uses the same time-rotating choice (#18122).
 //! In order of preference, with their legacy fallbacks:
 //!   1. Fresh ranking (< 10 min): prefer healthy accounts below the 5h load
 //!      gate (#4195), falling back to other eligible rows. `tokens.spreadTopN`
@@ -41,6 +42,7 @@ use super::bad_tokens::{
     EXHAUSTION_COOLDOWN_ENV,
 };
 use super::bootstrap::{read_manifest_rows, ManifestRow};
+use super::claude_seat;
 use super::paths::{has_token_files, resolve_tokens_dir, shared_tokens_dir};
 use super::repo_affinity::{repo_affinity_hash, repo_affinity_slug};
 use super::rng::Rng;
@@ -858,15 +860,76 @@ fn resolve_spread_top_n(workspace: &Path) -> Option<usize> {
     None
 }
 
-/// Active-window selection parameters (#18122): `(window_size, rotate_secs,
-/// repo_slug)`. Present only when `tokens.activeWindowSize > 0` **and** a
-/// repository affinity slug resolves for `workspace`.
-#[derive(Debug, Clone, Copy)]
-struct ActiveWindow<'a> {
-    window_size: usize,
-    rotate_secs: u64,
-    now_secs: u64,
-    repo_slug: &'a str,
+/// How to choose among the eligible accounts in each tier (#18122).
+enum SelectionOrder {
+    Legacy,
+    HostRotation,
+    ActiveWindow {
+        window_size: usize,
+        rotate_secs: u64,
+        now_secs: u64,
+        repo_slug: String,
+    },
+}
+
+impl SelectionOrder {
+    fn resolve(workspace: &Path, now_secs: u64) -> Self {
+        // With even one registered seat, spawn-claude delegates rotation to
+        // the host for *every* account. A capacity fault leaves no bad mark
+        // or retry history for the next dispatch, so advance the host cursor
+        // even when the registered seat itself is ineligible.
+        if claude_seat::seat_root().is_some_and(|root| claude_seat::has_seats(&root)) {
+            return Self::HostRotation;
+        }
+        let Some(repo_slug) = repo_affinity_slug(workspace) else {
+            return Self::Legacy;
+        };
+        let (window_size, rotate_secs) = resolve_active_window_knobs(workspace);
+        match window_size {
+            Some(window_size) => Self::ActiveWindow {
+                window_size,
+                rotate_secs,
+                now_secs,
+                repo_slug,
+            },
+            None => Self::Legacy,
+        }
+    }
+
+    fn pick(
+        &self,
+        tokens_dir: &Path,
+        mut eligible: Vec<SelectedToken>,
+        rng: &mut Rng,
+    ) -> Option<SelectedToken> {
+        if eligible.is_empty() {
+            return None;
+        }
+        // Keep legacy ranking order. The other strategies need a stable
+        // account order even if the ranking or allowlist is rewritten.
+        if !matches!(self, Self::Legacy) {
+            eligible.sort_by(|a, b| a.name.cmp(&b.name));
+            eligible.dedup_by(|a, b| a.name == b.name);
+        }
+        let index = match self {
+            Self::ActiveWindow {
+                window_size,
+                rotate_secs,
+                now_secs,
+                repo_slug,
+            } => pick_active_window_index(
+                eligible.len(),
+                *window_size,
+                *rotate_secs,
+                *now_secs,
+                repo_slug,
+            ),
+            Self::HostRotation | Self::Legacy => {
+                next_rotation_index(tokens_dir, eligible.len(), rng)
+            }
+        };
+        Some(eligible.swap_remove(index))
+    }
 }
 
 fn parse_env_i64(var: &str) -> Option<i64> {
@@ -1070,7 +1133,7 @@ fn try_ranking(
     draw: Draw<'_>,
     rng: &mut Rng,
     manifest: &HashMap<String, ManifestRow>,
-    active_window: Option<ActiveWindow<'_>>,
+    order: &SelectionOrder,
 ) -> Option<SelectedToken> {
     let age = file_age_seconds(ranking_file)?;
     if age >= RANKING_FRESH_SECONDS {
@@ -1093,22 +1156,7 @@ fn try_ranking(
             manifest,
         );
     }
-    if eligible.is_empty() {
-        return None;
-    }
-    if let Some(win) = active_window.filter(|_| eligible.len() > 1) {
-        eligible.sort_by(|a, b| a.name.cmp(&b.name));
-        let index = pick_active_window_index(
-            eligible.len(),
-            win.window_size,
-            win.rotate_secs,
-            win.now_secs,
-            win.repo_slug,
-        );
-        return Some(eligible.swap_remove(index));
-    }
-    let index = next_rotation_index(tokens_dir, eligible.len(), rng);
-    Some(eligible.swap_remove(index))
+    order.pick(tokens_dir, eligible, rng)
 }
 
 /// Hard exclusion set sourced from the `.ranking` file's status field,
@@ -1150,74 +1198,40 @@ fn stale_ranking_exclusions(ranking_file: &Path) -> HashSet<String> {
 }
 
 fn select_from_unranked_files(
-    files: Vec<PathBuf>,
+    tokens_dir: &Path,
+    mut files: Vec<PathBuf>,
     mode: &'static str,
     rng: &mut Rng,
-    active_window: Option<ActiveWindow<'_>>,
+    order: &SelectionOrder,
 ) -> Option<SelectedToken> {
-    if files.is_empty() {
-        return None;
+    if matches!(order, SelectionOrder::Legacy) {
+        rng.shuffle(&mut files);
     }
-    if let Some(win) = active_window {
-        let mut valid: Vec<SelectedToken> = files
-            .into_iter()
-            .filter_map(|token_file| {
-                let key = read_token_file(&token_file).ok()?;
-                (!key.is_empty()).then(|| SelectedToken {
-                    name: stem(&token_file),
-                    file: token_file,
-                    key,
-                    mode,
-                    upstream_id: None,
-                })
-            })
-            .collect();
-        if valid.is_empty() {
-            return None;
-        }
-        valid.sort_by(|a, b| a.name.cmp(&b.name));
-        valid.dedup_by(|a, b| a.name == b.name);
-        let index = pick_active_window_index(
-            valid.len(),
-            win.window_size,
-            win.rotate_secs,
-            win.now_secs,
-            win.repo_slug,
-        );
-        return Some(valid.swap_remove(index));
-    }
-    let mut shuffled = files;
-    rng.shuffle(&mut shuffled);
-    for token_file in shuffled {
-        let Ok(key) = read_token_file(&token_file) else {
-            continue;
-        };
-        if key.is_empty() {
-            continue;
-        }
-        return Some(SelectedToken {
+    let mut valid = files.into_iter().filter_map(|token_file| {
+        let key = read_token_file(&token_file).ok()?;
+        (!key.is_empty()).then(|| SelectedToken {
             name: stem(&token_file),
             file: token_file,
             key,
             mode,
-            // Patched by the caller (`select_token`) once the manifest is
-            // available — `exclude` already strips non-Claude names before
-            // this function ever sees them, so no filtering happens here.
+            // Filled by the caller from the manifest.
             upstream_id: None,
-        });
+        })
+    });
+    match order {
+        SelectionOrder::Legacy => valid.next(),
+        _ => order.pick(tokens_dir, valid.collect(), rng),
     }
-    None
 }
 
-/// Strategy 2: pick from the allowlist (active-window sticky when repo
-/// affinity resolves, else random).
+/// Strategy 2: pick from the allowlist.
 fn try_allowlist(
     tokens_dir: &Path,
     allowlist_file: &Path,
     draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
-    active_window: Option<ActiveWindow<'_>>,
+    order: &SelectionOrder,
 ) -> Option<SelectedToken> {
     if !allowlist_file.is_file() {
         return None;
@@ -1228,17 +1242,16 @@ fn try_allowlist(
         .map(|name| tokens_dir.join(format!("{name}.token")))
         .filter(|f| f.is_file() && !draw.skips(&stem(f)))
         .collect();
-    select_from_unranked_files(eligible, "allowlist", rng, active_window)
+    select_from_unranked_files(tokens_dir, eligible, "allowlist", rng, order)
 }
 
-/// Strategy 3: pick from all tokens (active-window sticky when repo affinity
-/// resolves, else random).
+/// Strategy 3: pick from all tokens.
 fn try_random(
     tokens_dir: &Path,
     draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
-    active_window: Option<ActiveWindow<'_>>,
+    order: &SelectionOrder,
 ) -> Option<SelectedToken> {
     let candidates: Vec<PathBuf> = list_token_files(tokens_dir)
         .into_iter()
@@ -1247,7 +1260,7 @@ fn try_random(
             !exclude.contains(&name) && !draw.skips(&name)
         })
         .collect();
-    select_from_unranked_files(candidates, "random", rng, active_window)
+    select_from_unranked_files(tokens_dir, candidates, "random", rng, order)
 }
 
 /// Select an OAuth token using the 3-tier algorithm.
@@ -1478,24 +1491,8 @@ fn select_inner(
     // the caller. A pool with no manifest is an empty map — fail-open, D6/D8.
     let manifest = read_manifest_index(tokens_dir);
 
-    let affinity_slug = repo_affinity_slug(workspace);
-    let (window_size, rotate_secs) = match affinity_slug.as_ref() {
-        Some(_) => resolve_active_window_knobs(workspace),
-        None => (None, DEFAULT_ACTIVE_WINDOW_ROTATE_SECS),
-    };
-    let active_window = match (window_size, affinity_slug.as_deref()) {
-        (Some(window_size), Some(repo_slug)) => Some(ActiveWindow {
-            window_size,
-            rotate_secs,
-            now_secs,
-            repo_slug,
-        }),
-        _ => None,
-    };
-
-    if let Some(selected) =
-        try_ranking(tokens_dir, &ranking_file, draw, rng, &manifest, active_window)
-    {
+    let order = SelectionOrder::resolve(workspace, now_secs);
+    if let Some(selected) = try_ranking(tokens_dir, &ranking_file, draw, rng, &manifest, &order) {
         return Ok(selected);
     }
 
@@ -1521,12 +1518,12 @@ fn select_inner(
     exclude.extend(hard.iter().cloned());
 
     if let Some(mut selected) =
-        try_allowlist(tokens_dir, &allowlist_file, draw, rng, &exclude, active_window)
+        try_allowlist(tokens_dir, &allowlist_file, draw, rng, &exclude, &order)
     {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
-    if let Some(mut selected) = try_random(tokens_dir, draw, rng, &exclude, active_window) {
+    if let Some(mut selected) = try_random(tokens_dir, draw, rng, &exclude, &order) {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
@@ -1538,12 +1535,12 @@ fn select_inner(
     // non-Claude provider, is still never handed out.
     if exclude.len() > hard.len() {
         if let Some(mut selected) =
-            try_allowlist(tokens_dir, &allowlist_file, draw, rng, &hard, active_window)
+            try_allowlist(tokens_dir, &allowlist_file, draw, rng, &hard, &order)
         {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }
-        if let Some(mut selected) = try_random(tokens_dir, draw, rng, &hard, active_window) {
+        if let Some(mut selected) = try_random(tokens_dir, draw, rng, &hard, &order) {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }

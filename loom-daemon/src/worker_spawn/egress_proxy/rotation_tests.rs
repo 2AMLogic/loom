@@ -355,15 +355,38 @@ fn concurrent_session_swaps_without_marking_or_evidence() {
     assert_eq!(current_credential(&registry), NEW);
 }
 
+/// Give only this checkout the a/c identity. Its fake tokens stay in the
+/// separate host pool, outside the checkout.
+fn affinity_workspace(
+    dir: &std::path::Path,
+    window_size: usize,
+) -> (tempfile::TempDir, crate::env_test_support::EnvGuard) {
+    use crate::tokens_pool::{claude_seat, paths, repo_affinity, select};
+
+    let ws = tempfile::tempdir().unwrap();
+    repo_affinity::init_with_origin(ws.path(), "a/c");
+    // Keep this fixture's window in epoch zero. Of two names a/c picks the first.
+    let config = serde_json::json!({
+        "tokens": {"activeWindowSize": window_size, "activeWindowRotateSecs": 4_000_000_000_u64}
+    });
+    std::fs::create_dir(ws.path().join(".loom")).unwrap();
+    std::fs::write(ws.path().join(".loom/config.json"), config.to_string()).unwrap();
+    let env = repo_affinity::clear_overrides()
+        .and_set(select::ACTIVE_WINDOW_SIZE_ENV, None)
+        .and_set(select::ACTIVE_WINDOW_ROTATE_SECS_ENV, None)
+        .and_set("LOOM_TOKEN_SPREAD_TOP_N", None)
+        .and_set(claude_seat::SEAT_ROOT_ENV, None)
+        .and_set(paths::SHARED_TOKENS_DIR_ENV, Some(dir.as_os_str()));
+    (ws, env)
+}
+
 #[test]
 #[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
 fn concurrent_session_can_revisit_a_sibling_without_spending_a_swap_on_failure() {
-    let _affinity = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::repo_affinity::REPO_AFFINITY_SLUG_ENV,
-        "a/c",
-    );
-    let ws = host_pool();
-    let dir = ws.path().join(".loom/tokens");
+    let pool = host_pool();
+    let dir = pool.path().join(".loom/tokens");
+    let (ws, _env) = affinity_workspace(&dir, 4);
     let (registry, placeholder) = armed(
         Arc::new(HostPool {
             workspace: ws.path().to_owned(),
@@ -389,17 +412,12 @@ fn concurrent_session_can_revisit_a_sibling_without_spending_a_swap_on_failure()
 
 #[test]
 #[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
 fn concurrent_session_visits_all_three_host_accounts_before_repeating() {
-    use crate::env_test_support::EnvGuard;
-
-    let _slug = EnvGuard::set("LOOM_REPO_AFFINITY_SLUG", "a/c");
-    // Keep the window in epoch zero. Of two remaining names a/c picks the first.
-    let _epoch = EnvGuard::set("LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS", "4000000000");
-    let _cap = EnvGuard::set("LOOM_TOKEN_SPREAD_TOP_N", "0");
-    for (window, expected) in [("4", ["beta", "gamma"]), ("0", ["gamma", "beta"])] {
-        let _window = EnvGuard::set("LOOM_TOKEN_ACTIVE_WINDOW_SIZE", window);
-        let ws = host_pool();
-        let dir = ws.path().join(".loom/tokens");
+    for (window, expected) in [(4, ["beta", "gamma"]), (0, ["gamma", "beta"])] {
+        let pool = host_pool();
+        let dir = pool.path().join(".loom/tokens");
+        let (ws, _env) = affinity_workspace(&dir, window);
         std::fs::write(dir.join("gamma.token"), "fake-gamma").unwrap();
         std::fs::write(dir.join(".ranking"), "alpha|available\nbeta|available\ngamma|available\n")
             .unwrap();
