@@ -93,6 +93,17 @@ source_audit_skip() {
     loom_test_skip "$AUDIT_SKIP, skipping $1 (Loom's defaults/, loom-daemon/src/ and scripts/ are not shipped into an installed repo, #18131)"
 }
 
+# This suite collects assertion failures without errexit. Never construct a
+# fixture path from an empty directory name or a failed mktemp's output.
+allocate_fixture() {
+    local dir
+    if ! dir="$(mktemp -d "/tmp/loom-cbn-$1.XXXXXX")" || [[ ! -d "$dir" ]]; then
+        echo "FATAL: could not allocate the $1 fixture directory" >&2
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
+
 # ───────────────────────────────────────────────────────────────────────────
 # AC1 — the predicate
 # ───────────────────────────────────────────────────────────────────────────
@@ -280,7 +291,7 @@ else
 fi
 
 # The scan must be able to FAIL — a pattern test that cannot fire is decoration.
-SELFTEST_DIR="$(mktemp -d /tmp/loom-cbn-selftest.XXXXXX)"
+SELFTEST_DIR="$(allocate_fixture selftest)" || exit 1
 mkdir -p "$SELFTEST_DIR/defaults/scripts"
 cat > "$SELFTEST_DIR/defaults/scripts/offender.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -444,7 +455,7 @@ done
 echo ""
 echo "AC3: path-origin + --upload-pack= payload"
 
-REPRO="$(mktemp -d /tmp/loom-cbn-repro.XXXXXX)"
+REPRO="$(allocate_fixture repro)" || exit 1
 MARKER="$REPRO/PAYLOAD-EXECUTED"
 cat > "$REPRO/payload.sh" <<EOF
 #!/bin/sh
@@ -523,7 +534,7 @@ rm -rf "$REPRO"
 echo ""
 echo "AC4: merge-pr.sh denies a PR whose headRefName fails validation"
 
-MP="$(mktemp -d /tmp/loom-cbn-mergepr.XXXXXX)"
+MP="$(allocate_fixture mergepr)" || exit 1
 MP_MARKER="$MP/PAYLOAD-EXECUTED"
 MP_EVIL="--upload-pack=$MP/payload.sh"
 cat > "$MP/payload.sh" <<EOF
@@ -629,19 +640,37 @@ run_layout_copy() {
     COPY_OUT="$(printf '%s' "$raw" | sed $'s/\x1b\\[[0-9;]*m//g')"
 }
 
+layout_setup_failed() {
+    echo "FATAL: layout fixture setup failed: $1" >&2
+    rm -rf "$LAYOUT"
+    exit 1
+}
+
+prepare_installed_copy() {
+    LAYOUT="$(allocate_fixture layout)" || exit 1
+    CONSUMER="$LAYOUT/consumer"
+    mkdir -p "$CONSUMER/.loom/scripts" || layout_setup_failed "create .loom/scripts"
+    cp -R "$SCRIPTS_DIR/." "$CONSUMER/.loom/scripts" || layout_setup_failed "copy installed scripts"
+    git init -q "$CONSUMER" || layout_setup_failed "initialize the consumer repo"
+}
+
+stage_consumer_script() {
+    mkdir -p "$CONSUMER/defaults/scripts" || layout_setup_failed "create defaults/scripts"
+    cat > "$CONSUMER/defaults/scripts/own.sh" <<'EOF' || layout_setup_failed "write own.sh"
+#!/usr/bin/env bash
+git fetch origin "$BRANCH"
+EOF
+    git -C "$CONSUMER" add defaults || layout_setup_failed "stage own.sh"
+}
+
 if [[ "$SOURCE_TREE" -eq 0 ]]; then
     loom_test_skip "the layout copies are source-tree-only (they are laid out from the defaults/ payload)"
 elif [[ -n "${LOOM_CBN_LAYOUT_COPY:-}" ]]; then
     loom_test_skip "the layout copies: this run is one of them (LOOM_CBN_LAYOUT_COPY is set)"
 else
-    LAYOUT="$(mktemp -d /tmp/loom-cbn-layout.XXXXXX)"
-
     # L1: the installed layout as the resync writes it — the scripts tree at
     # .loom/scripts/ of a git repo with no defaults/, loom-daemon/ or scripts/.
-    CONSUMER="$LAYOUT/consumer"
-    mkdir -p "$CONSUMER/.loom/scripts"
-    cp -R "$SCRIPTS_DIR/." "$CONSUMER/.loom/scripts"
-    git init -q "$CONSUMER"
+    prepare_installed_copy
     run_layout_copy "$CONSUMER" .loom/scripts
     assert_eq "0" "$COPY_RC" "an installed copy exits 0"
     assert_contains "$COPY_OUT" "SKIP: $AUDIT_SKIP" "…with a SKIP line for the source-tree audit"
@@ -664,12 +693,7 @@ else
     # installing repo's own defaults/scripts/ is not Loom's: its tracked
     # script, unguarded fetch and all, must be neither scanned nor taken as
     # the tree the named sinks are missing from.
-    mkdir -p "$CONSUMER/defaults/scripts"
-    cat > "$CONSUMER/defaults/scripts/own.sh" <<'EOF'
-#!/usr/bin/env bash
-git fetch origin "$BRANCH"
-EOF
-    git -C "$CONSUMER" add defaults
+    stage_consumer_script
     run_layout_copy "$CONSUMER" .loom/scripts
     assert_eq "0" "$COPY_RC" "an installed copy beside the repo's own defaults/scripts/ exits 0"
     assert_contains "$COPY_OUT" "SKIP: $AUDIT_SKIP" "…still skipping the source-tree audit"
@@ -681,9 +705,9 @@ EOF
     # source path the copy never had, and a scan that lists no tracked script
     # (this copy is not a git checkout) fails instead of passing over nothing.
     SRC_COPY="$LAYOUT/source"
-    mkdir -p "$SRC_COPY/defaults/scripts"
-    cp -R "$SCRIPTS_DIR/." "$SRC_COPY/defaults/scripts"
-    rm -f "$SRC_COPY/defaults/scripts/check-main-freshness.sh"
+    mkdir -p "$SRC_COPY/defaults/scripts" || layout_setup_failed "create the source tree"
+    cp -R "$SCRIPTS_DIR/." "$SRC_COPY/defaults/scripts" || layout_setup_failed "copy source scripts"
+    rm -f "$SRC_COPY/defaults/scripts/check-main-freshness.sh" || layout_setup_failed "withhold a source sink"
     run_layout_copy "$SRC_COPY" defaults/scripts
     assert_eq "1" "$COPY_RC" "a source-tree copy with a sink withheld exits 1"
     assert_not_contains "$COPY_OUT" "SKIP: $AUDIT_SKIP" "…without skipping any part of the audit"
@@ -691,6 +715,26 @@ EOF
     assert_contains "$COPY_OUT" "FAIL: loom-daemon/src/reconcile_stack.rs hands a forge-derived branch name to git" "…and a source path the copy never had"
     assert_contains "$COPY_OUT" "FAIL: the scan found no tracked script under defaults/scripts" "…and failing a scan that audited nothing"
     assert_contains "$COPY_OUT" "PASS: defaults/scripts/pr-worktree.sh takes its branch name from loom_default_branch" "…while the sinks that are present still pass"
+
+    # Exercise the fatal paths in subshells. A failed mktemp may still print
+    # a directory. Intercept the first write even if the guard regresses.
+    (
+        mktemp() { echo "$LAYOUT"; return 1; }
+        mkdir() { exit 2; }
+        prepare_installed_copy
+        exit 0
+    ) 2>/dev/null
+    assert_eq 1 "$?" "a failed layout allocation stops before the first write"
+
+    STAGE_ERROR="$(
+        LAYOUT="$LAYOUT/staging-failure"
+        CONSUMER="$LAYOUT/consumer"
+        git() { return 1; }
+        stage_consumer_script 2>&1
+        exit 0
+    )"
+    assert_eq 1 "$?" "a failed git add stops the layout tests"
+    assert_contains "$STAGE_ERROR" "stage own.sh" "…naming the failed staging step"
 
     rm -rf "$LAYOUT"
 fi
