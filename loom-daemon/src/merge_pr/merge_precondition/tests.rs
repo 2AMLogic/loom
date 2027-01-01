@@ -113,6 +113,15 @@ impl Host for FakeHost {
         Ok(MergeMode::Direct)
     }
 
+    fn blocked_release_at(
+        &self,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        None
+    }
+
     fn blocker_open(&self, _: &str, _: &crate::park_record::BlockerRef) -> bool {
         true
     }

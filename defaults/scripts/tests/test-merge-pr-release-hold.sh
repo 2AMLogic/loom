@@ -435,7 +435,13 @@ case "$PATHARG" in
     user) emit '{"login":"alice","type":"User"}' ;;
     "$R") emit '{"owner":{"type":"Organization","login":"loom-test-owner"},"default_branch":"main","archived":false,"allow_squash_merge":true,"full_name":"loom-test-owner/loom-test-repo","permissions":{"push":true}}' ;;
     "$R"/pulls/7) emit "$(pr_doc)" ;;
-    "$R"/issues/9) emit '{"state":"open"}' ;;
+    "$R"/issues/9)
+        if [[ -e "$S/move_on_lookup" ]]; then
+            echo "$FAKE_MOVED" >"$S/head"
+            emit '{"state":"closed"}'
+        else
+            emit '{"state":"open"}'
+        fi ;;
     "$R"/issues/7/labels*) emit "$(labels)" ;;
     "$R"/pulls/7/files*) emit '[{"filename":"defaults/credentials.md","status":"modified","patch":"+allow additional access"}]' ;;
     graphql)
@@ -581,7 +587,7 @@ queue_run() {
     [ "$path" = native ] || bin="$T/bin/daemon-shim"
     RC=0
     OUT="$(cd "$T/repo" && env -i HOME="$T/home" PATH="$T/bin:/usr/local/bin:/usr/bin:/bin" \
-        FAKE_STATE="$T/s" FAKE_NWO="$NWO" FAKE_BASE="$BASE" \
+        FAKE_STATE="$T/s" FAKE_NWO="$NWO" FAKE_BASE="$BASE" FAKE_MOVED="$MOVED" \
         LOOM_DAEMON_BIN="$bin" LOOM_DAEMON_SELF_BIN="$bin" LOOM_GH_BIN="$LOOM_GH_BIN" \
         LOOM_WRITE_SCOPE_CACHE_DIR="$LOOM_WRITE_SCOPE_CACHE_DIR" LOOM_INSTALLATION_SNAPSHOT=0 \
         LOOM_MERGE_MODE="$(cat "$T/s/mode")" \
@@ -639,8 +645,37 @@ for path in native retained; do
     assert_eq "" "$WRITES" "$path: direct mode writes nothing"
     assert_contains "$OUT" "was NOT released" "$path: direct mode says the hold stands"
 
-    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved" "retargeted" "frozen" "approval-withdrawn" "wrong-app" "missing-app" "status-only" "classic-app" "human-park" "dependency" "rest-wrong-app" "rest-unknown-app"; do
+    # A trusted acknowledgement ends an earlier park, even if Champion
+    # reuses the same body record when it holds a newly approved head.
+    for park in released newer forged; do
+        queue_reset
+        cat >"$T/s/body" <<'PARK'
+<!-- loom:park Blocked by: (unstated) by=champion at=2026-12-02T00:00:00Z reason="champion critical-file hold" -->
+<!-- loom:park Blocked by: (unstated) by=human at=2026-12-02T00:02:00Z reason="wait for release window" -->
+PARK
+        jq --arg park "$park" '
+            .[0].id = 4 | .[1].id = 5 |
+            .[0].created_at = "2026-12-02T00:04:00Z" |
+            .[1].created_at = "2026-12-02T00:05:00Z" |
+            [{id: 3, user: (if $park == "forged" then {login:"stranger",type:"User"} else .[0].user end),
+              author_association: "NONE", created_at: "2026-12-02T00:03:00Z",
+              body: "<!-- champion:critical-file-release-respected -->"}] + .' "$T/s/comments.json" >"$T/s/c"
+        mv "$T/s/c" "$T/s/comments.json"
+        if [[ "$park" == newer ]]; then
+            echo '<!-- loom:park Blocked by: (unstated) by=human at=2026-12-02T00:06:00Z reason="wait again" -->' >>"$T/s/body"
+        fi
+        queue_run "$path"
+        assert_eq 5 "$RC" "$path: $park park -> hold merge"
+        if [[ "$park" == released ]]; then
+            assert_eq "$RECORDED" "$WRITES" "$path: trusted release retires the old park"
+        else
+            assert_eq "" "$WRITES" "$path: $park park preserves the hold"
+        fi
+    done
+
+    for case in "extra-pending" "extra-missing" "authz-pending" "authz-failure" "extra-red" "unreadable" "no-queue-rule" "head-moved" "retargeted" "frozen" "approval-withdrawn" "wrong-app" "missing-app" "status-only" "classic-app" "human-park" "dependency" "dependency-moved" "bad-rule" "missing-checks" "missing-context" "rest-wrong-app" "rest-unknown-app"; do
         queue_reset; want=5
+        flags=()
         case "$case" in
             extra-pending) echo "{\"total_count\":1,\"check_runs\":[$(check_run ci "")]}" >"$T/s/checks.json" ;;
             extra-missing) echo '{"total_count":0,"check_runs":[]}' >"$T/s/checks.json" ;;
@@ -661,13 +696,25 @@ for path in native retained; do
                 echo '{"total_count":1,"statuses":[{"context":"ci","state":"success","creator":{"id":42}}]}' >"$T/s/status.json" ;;
             classic-app)
                 echo '{"data":{"repository":{"ref":{"branchProtectionRule":{"requiredStatusCheckContexts":["ci"],"requiredStatusChecks":[{"context":"ci","app":{"databaseId":99}}]}}}}}' >"$T/s/classic.json" ;;
-            human-park|dependency)
+            bad-rule|missing-checks|missing-context)
+                # Even when the operator overrides the earlier freshness
+                # guard the queue must independently prove every rule.
+                flags=(--allow-stale-checks)
+                case "$case" in
+                    bad-rule) rule='{}' ;;
+                    missing-checks) rule='{"parameters":{}}' ;;
+                    missing-context) rule='{"parameters":{"required_status_checks":[{}]}}' ;;
+                esac
+                jq --argjson rule "$rule" '. + [({type:"required_status_checks", ruleset_id: 2} + $rule)]' "$T/s/rules.json" >"$T/s/r"
+                mv "$T/s/r" "$T/s/rules.json" ;;
+            human-park|dependency|dependency-moved)
                 echo '<!-- loom:park Blocked by: (unstated) by=champion at=2026-12-02T00:00:00Z reason="champion critical-file hold" -->' >"$T/s/body"
                 cp "$T/s/body" "$T/s/body.after"
                 if [[ "$case" == human-park ]]; then
                     echo '<!-- loom:park Blocked by: (unstated) by=human at=2026-12-02T00:02:00Z reason="wait for release window" -->' >>"$T/s/body.after"
                 else
                     echo '<!-- loom:park Blocked by: #9 by=guide -->' >>"$T/s/body.after"
+                    if [[ "$case" == dependency-moved ]]; then touch "$T/s/move_on_lookup"; fi
                 fi ;;
             rest-wrong-app|rest-unknown-app)
                 touch "$T/s/classic.denied"
@@ -676,11 +723,12 @@ for path in native retained; do
                     jq 'del(.protection.required_status_checks.checks[0].app_id)' "$T/s/branch.json" >"$T/s/r" && mv "$T/s/r" "$T/s/branch.json"
                 fi ;;
         esac
-        queue_run "$path"
+        queue_run "$path" ${flags[@]+"${flags[@]}"}
         assert_eq "$want" "$RC" "$path: $case -> exit $want"
         assert_eq "" "$WRITES" "$path: $case -> no audit comment, hold label untouched"
         assert_eq present "$(label)" "$path: $case -> loom:blocked stays"
         case "$case" in
+            dependency-moved) assert_contains "$OUT" "during park checks" "$path: rechecks the PR after dependency lookup" ;;
             human-park|dependency) assert_contains "$OUT" "independent park" "$path: $case names the remaining park" ;;
             rest-wrong-app) assert_contains "$OUT" "GitHub App 99" "$path: REST binding requires the right App" ;;
             rest-unknown-app) assert_contains "$OUT" "unreadable App binding" "$path: missing REST binding is explicit" ;;
@@ -701,6 +749,21 @@ done
 # The retained path really was the retained path.
 assert_contains "$(cat "$T/s/gh.argv")" "issues/7/comments" "the fake forge was the one asked"
 
+# Present but truncated is distinct from absent. A legacy daemon actually
+# returns success and source=default here, even with green authorization.
+mkdir -p "$T/repo/.loom-project"
+echo '{"champion":{"mergeMode":"queue"' >"$T/repo/.loom-project/project.json"
+for path in native retained legacy-native legacy-retained; do
+    queue_reset
+    : >"$T/s/mode"
+    echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success"}]}' >"$T/s/status.json"
+    queue_run "$path"
+    assert_eq 5 "$RC" "$path: malformed config holds with green checks"
+    assert_eq "" "$WRITES" "$path: malformed config prevents release and merge"
+    assert_eq present "$(label)" "$path: malformed config keeps loom:blocked"
+done
+mv "$T/repo/.loom-project/project.json" "$T/truncated"
+
 # A daemon without queue-release must stop before the old gate can write,
 # even when authorization has already reported success.
 for path in legacy-native legacy-retained; do
@@ -720,6 +783,9 @@ done
 # --- direct mode still releases and merges when the gates pass ---------------------
 for path in native retained legacy-native legacy-retained; do
     queue_reset; echo direct >"$T/s/mode"
+    # Current binaries can distinguish a genuinely absent setting from
+    # a broken tier. Legacy binaries need an explicit override.
+    if [[ "$path" == native || "$path" == retained ]]; then : >"$T/s/mode"; fi
     echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success"}]}' >"$T/s/status.json"
     queue_run "$path"
     assert_contains "$WRITES" "$RECORDED" "$path: direct mode, gates green -> released"

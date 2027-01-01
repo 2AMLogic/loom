@@ -202,7 +202,7 @@ make_hold_stub() {
     {
         echo '#!/usr/bin/env bash'
         echo 'if [[ "$1 $2" == "merge-pr --help" ]]; then exit 0; fi'
-        echo 'if [[ "$1 $2 $3" == "forge merge-queue mode" ]]; then echo "merge-queue: mode=direct source=default"; exit 0; fi'
+        echo 'if [[ "$1 $2 $3" == "forge merge-queue mode" ]]; then echo "merge-queue: mode=direct source=env"; exit 0; fi'
         echo 'if [[ "$1 $2" == "merge-pr release-hold" ]]; then printf "LOOM-HOLD-RELEASE-OK\nAUDIT-BODY\n"; exit 0; fi'
         echo 'if [[ "$HOLD_REQUIRED" == "unreported" ]]; then echo "LOOM-REQUIRED-CHECKS-HOLD required status-check context(s) not concluded green on head deadbeef: \`loom/merge-authorization\` (not reported) (#10688)."; exit 3; fi'
         echo 'echo LOOM-REQUIRED-CHECKS-CLEAN'

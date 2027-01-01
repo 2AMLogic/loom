@@ -1145,14 +1145,15 @@ _check_tree_checks
 # protection stays the guard, no requires-daemon floor raise), and FAIL-CLOSED when --allow-missing-required
 # IS passed to an older daemon that rejects the flag (never skip the gate + audit comment).
 # A legacy precondition can release and merge on green checks. Only let it
-# handle a pending release when that same daemon proves direct mode (#18107).
+# handle a pending release on an explicit env override. Older config readers
+# can silently skip a broken tier and report direct from a lower tier (#18107).
 _require_direct_release_mode() {
   local mode
   if mode="$(cd "$REPO_ROOT" && "$1" forge merge-queue mode 2>/dev/null)" &&
-     [[ "$mode" == "merge-queue: mode=direct source="* ]]; then
+     [[ "$mode " == "merge-queue: mode=direct source=env "* ]]; then
     return 0
   fi
-  warning "Merge held: --release-hold requires a daemon with merge-pr queue-release unless direct mode is confirmed. Update loom-daemon and retry. No audit comment or label change was made. Exiting 5." >&2
+  warning "Merge held: --release-hold requires a daemon with merge-pr queue-release unless LOOM_MERGE_MODE explicitly selects direct mode. Update loom-daemon and retry. No audit comment or label change was made. Exiting 5." >&2
   exit 5
 }
 # Queue mode records an eligible release for Champion.

@@ -153,13 +153,21 @@ pub fn decide_live(
     }
     // Use the same comparison as the kept-set gate. A retarget or an
     // advancing base can change the diff while the head stays put.
-    let live = host.get_pr_nocache(at.repo, at.pr);
-    let Some(pull) = serde_json::from_str::<serde_json::Value>(&live)
-        .ok()
-        .as_ref()
-        .filter(|v| v.get("body").is_some_and(|b| b.is_null() || b.is_string()))
-        .and_then(Pull::from_rest)
-    else {
+    let read_pull = || {
+        let live = host.get_pr_nocache(at.repo, at.pr);
+        let value = serde_json::from_str::<serde_json::Value>(&live).ok()?;
+        let body = value.get("body")?;
+        if !body.is_null() && !body.is_string() {
+            return None;
+        }
+        let count = value
+            .get("comments")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let pull = Pull::from_rest(&value)?;
+        (pull.number == at.pr.parse::<u64>().ok()?).then_some((pull, count))
+    };
+    let Some((pull, count)) = read_pull() else {
         return Decision::Keep("the PR head, base, labels and body could not be re-read".into());
     };
     if pull.base_ref != at.base_ref || pull.base_sha != at.base_sha {
@@ -186,12 +194,25 @@ pub fn decide_live(
     let independent = records
         .iter()
         .filter(|r| !has_hold || r.blocker.is_some() || r.transient.is_some());
-    if champion_hold::superseding_park(&pull.body)
+    let superseded = champion_hold::superseding_park(&pull.body);
+    let released_at = if superseded {
+        count.and_then(|n| host.blocked_release_at(at.repo, pull.number, n))
+    } else {
+        None
+    };
+    if (superseded && champion_hold::superseding_park_since(&pull.body, released_at))
         || independent_park(independent, &chrono::Utc::now().to_rfc3339(), &|b| {
             host.blocker_open(at.repo, b)
         })
     {
         return Decision::Keep("an independent park still holds the PR".into());
+    }
+    // Comment and dependency reads can outlive the comparison above. Never
+    // apply their answers to a different head, base, label set or park history.
+    if (superseded || records.iter().any(|r| r.blocker.is_some()))
+        && read_pull() != Some((pull, count))
+    {
+        return Decision::Keep("the PR changed or became unreadable during park checks".into());
     }
     Decision::Record
 }

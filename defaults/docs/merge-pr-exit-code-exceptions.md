@@ -270,9 +270,10 @@ handoff, whose protected-file gate asks for the release first. Champion also
 handles the handoff if authorization is already green. An attended release
 requires all of the following:
 
-- `champion.mergeMode` resolves to `queue` (`forge merge-queue mode`);
-- the base branch has a `merge_queue` rule that requires
-  `loom/merge-authorization`;
+- all selected config tiers are readable and `champion.mergeMode` resolves
+  to `queue`;
+- the base branch has a `merge_queue` rule, every required-check rule
+  is readable in full and the rules require `loom/merge-authorization`;
 - every required context is green, with an exception for an unreported
   `loom/merge-authorization`. No `--allow-*-required` flag is in use.
   For a check bound to a GitHub App, the release needs a green check run
@@ -280,8 +281,11 @@ requires all of the following:
   A successful commit status alone leaves the hold in place because the
   status response cannot verify the publisher's App ID;
 - the final PR read confirms the accepted head, base branch and base commit
-  and the labels still permit an operator release. A newer human park, an
-  open or unreadable dependency, or an active transient park keeps the hold.
+  and the labels still permit an operator release. After any dependency or
+  release-history lookup, the PR comparison, labels and body must still match.
+  A human park newer than the hold keeps the label unless a later trusted
+  Champion acknowledgement confirms its removal. An open or unreadable
+  dependency or an active transient park also keeps the hold.
 
 | What happened | Written | Exit | Who acts next |
 |---|---|---|---|
@@ -293,9 +297,10 @@ requires all of the following:
 
 A dry run writes nothing. With an older daemon that lacks `merge-pr queue-release`,
 the wrapper asks `forge merge-queue mode` before passing the release to the
-ordinary #14101 gate. Only a successful direct-mode answer permits that path.
-Queue mode or an unreadable answer leaves the hold intact and exits 5, even
-with all checks green.
+ordinary #14101 gate. Only a successful direct-mode answer
+from an explicit `LOOM_MERGE_MODE` override permits that path. Older daemons
+can silently skip an unreadable config tier. For config or default answers
+the wrapper keeps the hold and exits 5 until the daemon is updated.
 
 ## Exit 7 — the merge-queue step withheld the direct merge (#10256, #10628)
 

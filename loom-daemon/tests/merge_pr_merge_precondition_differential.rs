@@ -873,7 +873,9 @@ fn the_rust_gate_matches_the_frozen_shell_and_the_fallback() {
             let (daemon, env): (PathBuf, Vec<(&str, &str)>) = if which == "fallback" {
                 let old = side.join("bin/old-daemon");
                 write_exec(&old, OLD_DAEMON);
-                (old, vec![("REAL", real.as_str())])
+                // A daemon without queue-release can prove direct mode
+                // only from the explicit environment tier.
+                (old, vec![("REAL", real.as_str()), ("LOOM_MERGE_MODE", "direct")])
             } else {
                 (PathBuf::from(&real), Vec::new())
             };

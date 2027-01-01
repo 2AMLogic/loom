@@ -34,7 +34,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
-use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
+use crate::forge_merge_queue::mode::{resolve_merge_mode_from, MergeMode, MERGE_MODE_ENV};
 use crate::forge_merge_queue::preflight::github_preflight;
 use crate::merge_pr::checks_failure::required::{self, Inputs as GateInputs};
 use crate::merge_pr::merge_exec::{Host as MergeExecHost, SystemHost as MergeExecHostImpl};
@@ -129,7 +129,11 @@ impl Host for SystemHost {
     }
 
     fn merge_mode(&self) -> Result<MergeMode, String> {
-        resolve_merge_mode(&self.repo_root)
+        // A malformed tier must not silently select the direct merge path.
+        let mode = std::env::var(MERGE_MODE_ENV).ok();
+        let config = crate::config_resolver::resolve_effective_config_checked(&self.repo_root)
+            .map_err(|e| format!("could not read merge mode configuration: {e}"))?;
+        resolve_merge_mode_from(mode.as_deref(), &config)
             .map(|resolved| resolved.mode)
             .map_err(|e| e.to_string())
     }
@@ -144,6 +148,22 @@ impl Host for SystemHost {
             rules: capability.required_sources,
             classic,
         })
+    }
+
+    fn blocked_release_at(
+        &self,
+        repo: &str,
+        number: u64,
+        comment_count: usize,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let trusted = crate::cli::forge_verdict_cmd::read_trusted_comments(
+            repo,
+            number,
+            &self.repo_root,
+            Some(comment_count),
+            || None,
+        )?;
+        crate::champion_hold::blocked_release_at(&trusted)
     }
 
     fn blocker_open(&self, repo: &str, blocker: &crate::park_record::BlockerRef) -> bool {

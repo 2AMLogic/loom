@@ -141,6 +141,15 @@ impl Host for FakeHost {
             classic: Vec::new(),
         })
     }
+    fn blocked_release_at(
+        &self,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        None
+    }
+
     fn blocker_open(&self, _: &str, _: &crate::park_record::BlockerRef) -> bool {
         self.blocker_open
     }
@@ -313,6 +322,20 @@ fn a_dependency_only_stops_the_release_while_it_is_open() {
     host.blocker_open = false;
     drive(&inputs(), &host);
     assert_eq!(*host.writes.borrow(), [comment(), LABEL.to_string()]);
+}
+
+#[test]
+fn a_closed_dependency_cannot_authorize_a_different_or_unreadable_head() {
+    for last in [MOVED, ""] {
+        let mut host = FakeHost::new();
+        host.body = "<!-- loom:park Blocked by: #9 by=guide -->";
+        host.blocker_open = false;
+        host.heads = vec![HEAD, HEAD, last];
+        let (outcome, records) = drive(&inputs(), &host);
+        assert_eq!(outcome, Outcome::Hold);
+        assert!(said(&records).contains("during park checks"));
+        assert!(host.writes.borrow().is_empty());
+    }
 }
 
 #[test]

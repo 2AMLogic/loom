@@ -314,6 +314,14 @@ pub trait Host {
         base_ref: &str,
     ) -> Result<queue_release::QueueChecks, String>;
 
+    /// Latest trusted acknowledgement that the shared label was removed.
+    fn blocked_release_at(
+        &self,
+        repo: &str,
+        number: u64,
+        comment_count: usize,
+    ) -> Option<chrono::DateTime<chrono::Utc>>;
+
     /// An unreadable dependency still holds the shared blocked label.
     fn blocker_open(&self, repo: &str, blocker: &crate::park_record::BlockerRef) -> bool;
 

@@ -211,7 +211,11 @@ pub(crate) fn evaluate_capability(
             branch: branch.to_string(),
         });
     }
-    let required_sources = required_sources(rules);
+    let required_sources =
+        required_sources(rules).ok_or_else(|| CapabilityError::ConfigInaccessible {
+            what: format!("required checks on {branch}"),
+            detail: "incomplete required_status_checks rule".into(),
+        })?;
     let mut required_checks: Vec<String> =
         required_sources.iter().map(|(c, _)| c.clone()).collect();
     required_checks.sort();
@@ -321,6 +325,29 @@ mod regime_tests {
 
     fn capability(rules: &[BranchRule]) -> Capability {
         evaluate_capability("main", &RepoFacts::default(), rules).unwrap()
+    }
+
+    #[test]
+    fn a_complete_rule_cannot_mask_an_unreadable_required_check() {
+        for parameters in [
+            None,
+            Some(json!({})),
+            Some(json!({"required_status_checks": "ci"})),
+            Some(json!({"required_status_checks": []})),
+            Some(json!({"required_status_checks": [{"context": "ci"}, {}]})),
+            Some(json!({"required_status_checks": [{"context": " "}]})),
+            Some(json!({"required_status_checks": [{"context": 1}]})),
+        ] {
+            let rules = [
+                rule("merge_queue", 1, None),
+                checks(),
+                rule("required_status_checks", 2, parameters),
+            ];
+            assert!(matches!(
+                evaluate_capability("main", &RepoFacts::default(), &rules),
+                Err(CapabilityError::ConfigInaccessible { .. })
+            ));
+        }
     }
 
     #[test]
