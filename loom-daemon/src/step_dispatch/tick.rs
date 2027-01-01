@@ -813,6 +813,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::AuthorGateHeld
                 | PassReason::Conflicting
                 | PassReason::Stacked
+                | PassReason::BatchCandidate
                 | PassReason::OrphanStackMarkersUnknown
                 | PassReason::OperatorLinkUnverified
                 | PassReason::QueueMembershipUnknown,

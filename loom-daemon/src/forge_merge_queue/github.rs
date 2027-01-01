@@ -40,7 +40,8 @@ const QUEUE_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      id state headRefOid
+      id state headRefOid headRefName
+      labels(first: 100) { totalCount nodes { name } }
       mergeQueueEntry { state position headCommit { oid } }
     }
   }
@@ -295,11 +296,27 @@ struct RawEntry {
 }
 
 #[derive(Deserialize)]
+struct RawLabels {
+    #[serde(rename = "totalCount")]
+    total_count: usize,
+    nodes: Vec<RawLabel>,
+}
+
+#[derive(Deserialize)]
+struct RawLabel {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct RawPr {
     id: String,
     state: String,
     #[serde(rename = "headRefOid")]
     head_ref_oid: String,
+    #[serde(default, rename = "headRefName")]
+    head_ref_name: Option<String>,
+    #[serde(default)]
+    labels: Option<RawLabels>,
     #[serde(default, rename = "mergeQueueEntry")]
     merge_queue_entry: Option<RawEntry>,
 }
@@ -333,6 +350,13 @@ pub fn parse_status(pr: u32, data: &serde_json::Value) -> Result<PrQueueStatus, 
         node_id: raw.id,
         state,
         head_oid: raw.head_ref_oid,
+        head_ref: raw.head_ref_name.filter(|name| !name.trim().is_empty()),
+        // A later page could contain the reservation. An incomplete set
+        // cannot authorize an enqueue, even if this page has no blockers.
+        labels: raw
+            .labels
+            .filter(|l| l.total_count == l.nodes.len())
+            .map(|l| l.nodes.into_iter().map(|n| n.name).collect()),
         entry: raw.merge_queue_entry.map(|e| QueueEntry {
             state: e.state.unwrap_or_default(),
             position: e.position,

@@ -224,13 +224,40 @@ fn warning(text: &str) -> Record {
 #[must_use]
 pub fn run(inputs: &Inputs, host: &dyn Host) -> RunResult {
     let mut records = Vec::new();
-    let refused = stacked_children(inputs, host, &mut records)
+    let refused = batch_candidate(inputs, &mut records)
+        .and_then(|()| stacked_children(inputs, host, &mut records))
         .and_then(|()| version_policy(inputs, host, &mut records))
         .and_then(|()| workflow_scope(inputs, host, &mut records));
     RunResult {
         records,
         outcome: refused.map_or_else(Outcome::Blocked, |()| Outcome::Proceed),
     }
+}
+
+/// The refusal for a merge-batch candidate (#17954, ADR-0029 §§1 and 7).
+#[must_use]
+pub fn batch_candidate_message(pr: &str, branch: &str) -> String {
+    format!(
+        "Merge blocked: PR #{pr} is a merge-batch candidate (head branch `{branch}`). A \
+         candidate never merges as an ordinary PR, approved and green or not: it lands only \
+         through the batch landing gate, which re-checks every member immediately before the \
+         merge (ADR-0029). There is no override flag."
+    )
+}
+
+/// A merge-batch candidate is not an ordinary PR (#17954). The answer comes
+/// from the head branch alone, so it is the same after any restart and costs
+/// no forge call. It runs first: no later guard may write for a candidate.
+fn batch_candidate(inputs: &Inputs, records: &mut Vec<Record>) -> Result<(), String> {
+    if !super::batch::is_candidate_branch(&inputs.branch) {
+        return Ok(());
+    }
+    let message = batch_candidate_message(&inputs.pr, &inputs.branch);
+    if inputs.dry_run {
+        records.push(Record::Warning(format!("[dry-run] Would BLOCK: {message}")));
+        return Ok(());
+    }
+    Err(message)
 }
 
 fn stacked_children(

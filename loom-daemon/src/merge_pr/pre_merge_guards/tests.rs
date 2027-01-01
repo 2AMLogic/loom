@@ -341,6 +341,39 @@ fn a_workflow_scope_refusal_blocks_and_dry_run_only_reports_it() {
 }
 
 #[test]
+fn a_merge_batch_candidate_is_refused_before_any_other_guard() {
+    // #17954 / ADR-0029 §8: an approved, green candidate still never lands
+    // through the ordinary direct path — only the batch lander may land it.
+    let host = FakeHost::new();
+    let mut candidate = inputs();
+    candidate.branch = "loom/batch/main".to_string();
+    let result = run(&candidate, &host);
+    let refusal = batch_candidate_message("42", "loom/batch/main");
+    assert_eq!(result.outcome, Outcome::Blocked(refusal.clone()));
+    assert_eq!(result.records, Vec::new());
+    assert_eq!(host.calls(), Vec::<String>::new(), "no forge query is spent on it");
+    assert!(refusal.contains("#42") && refusal.contains("loom/batch/main"), "{refusal}");
+
+    // A dry run reports the refusal and keeps going, like every other guard.
+    let dry_host = FakeHost::new();
+    candidate.dry_run = true;
+    let result = run(&candidate, &dry_host);
+    assert_eq!(result.outcome, Outcome::Proceed);
+    assert_eq!(
+        result.records.first(),
+        Some(&Record::Warning(format!("[dry-run] Would BLOCK: {refusal}")))
+    );
+
+    // A branch that merely resembles the namespace is an ordinary PR.
+    for ordinary in ["feature/loom/batch/main", "loom/batch", "loom/batches/main"] {
+        let host = FakeHost::new();
+        let mut inputs = inputs();
+        inputs.branch = ordinary.to_string();
+        assert_eq!(run(&inputs, &host).outcome, Outcome::Proceed, "{ordinary}");
+    }
+}
+
+#[test]
 fn the_wire_announces_the_line_count_of_a_multi_line_warning() {
     let result = RunResult {
         records: vec![

@@ -430,10 +430,41 @@ pub fn conflict_candidates(
 /// Comment first, then relabel — a failed comment aborts before any label is
 /// touched, so the transition never happens without its audit trail.
 fn flag(gh_bin: &Path, root: &Path, number: u32, head_sha: &str, removed: &[&str]) -> Result<()> {
-    let n = number.to_string();
     let body = flag_comment_body_removing(head_sha, removed);
+    flag_with(gh_bin, root, number, &body, removed)
+}
+
+/// The flag comment for an approved PR that merge-batch preparation found
+/// conflicting with the base on its own (#17954, ADR-0029 §5). It carries the
+/// same two markers as [`flag_comment_body`], so every reader of this route
+/// treats it as this route's flag, and it names the evidence: the PR, the head
+/// that was merged and the base it was merged into.
+#[must_use]
+pub fn batch_conflict_comment_body(number: u32, head_sha: &str, base_sha: &str) -> String {
+    format!(
+        "{BASE_CONFLICT_MARKER}\n\
+         {VERDICT_MARKER_PREFIX}{head_sha} verdict=changes-requested -->\n\
+         **Merge conflict with the base branch — moved out of the merge queue**\n\n\
+         Merge-batch preparation merged PR #{number}'s head `{head_sha}` into the default \
+         branch at `{base_sha}` on its own, with no other PR involved, and the merge conflicts. \
+         The rebase that must follow will move the head, so the earlier approval is set aside \
+         rather than merged on.\n\n\
+         - Removed: `{APPROVED}`\n\
+         - Added: `{CHANGES_REQUESTED}` + `{MERGE_CONFLICT}`\n\n\
+         Doctor can repair the conflict when the PR's holds and repair-cycle limit allow it. \
+         Resolve against the PR's base branch. This implies no judgment about the code. \
+         A head move re-queues it for review automatically, and if the conflict \
+         clears without one this pass returns it to `{REVIEW_REQUESTED}` itself.\n\n\
+         ---\n\
+         *Automated by loom-daemon merge-pr batch-publish (#17954), on the claim \
+         reconciliation base-conflict route (#8922)*"
+    )
+}
+
+fn flag_with(gh_bin: &Path, root: &Path, number: u32, body: &str, removed: &[&str]) -> Result<()> {
+    let n = number.to_string();
     // Each write is its own retry (#9247): one refresh, one re-run, each.
-    gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body])?;
+    gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", body])?;
     let mut args = vec!["edit", n.as_str()];
     for label in removed {
         args.extend(["--remove-label", label]);

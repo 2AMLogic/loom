@@ -48,6 +48,9 @@ unknowns = [
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/create-pr.sh"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/batch/gh_forge.rs"
 
 [[operation]]
 id = "pr.list-by-head"
@@ -95,6 +98,9 @@ path = "loom-daemon/src/forge_pull_listing.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/claim_reconciliation/stack_reconcile.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/batch/gh_forge.rs"
 
 [[operation]]
 id = "pr.edit-base"
@@ -252,6 +258,9 @@ kind = "rust"
 path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 # --- diff-commits-checkout ---------------------------------------------------
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/batch/gh_forge.rs"
 
 [[operation]]
 id = "pr.diff-and-files"
@@ -322,6 +331,9 @@ path = "loom-daemon/src/cli/merge_pr_workflow_scope.rs"
 [[operation.callers]]
 kind = "script"
 path = "scripts/ci-image-inputs.sh"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/batch/gh_forge.rs"
 
 [[operation]]
 id = "pr.commits-and-compare"

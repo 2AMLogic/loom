@@ -32,6 +32,8 @@ pub struct PrSnapshot {
     pub number: u32,
     pub state: PrState,
     pub head_sha: String,
+    /// The head branch's name; empty when the forge gave none.
+    pub head_ref: String,
     pub labels: Vec<String>,
     /// RFC 3339; `Some` only for a merged PR.
     pub merged_at: Option<String>,
@@ -210,6 +212,12 @@ pub fn facts_from(snap: &PrSnapshot, bodies: &[String]) -> AuthzFacts {
         human_hold: Fact::Known(has(&snap.labels, &VERDICT_HOLD_LABELS)),
         contradiction: Fact::Known(has(&snap.labels, &CONTRADICTION_LABELS)),
         kept_set_held: Fact::Unknown("not read".to_string()),
+        sequenced: Fact::Known(has(&snap.labels, &[crate::merge_pr::labels::SEQUENCED])),
+        batch_candidate: if snap.head_ref.is_empty() {
+            Fact::Unknown("head branch not read".to_string())
+        } else {
+            Fact::Known(crate::merge_pr::batch::is_candidate_branch(&snap.head_ref))
+        },
     }
 }
 

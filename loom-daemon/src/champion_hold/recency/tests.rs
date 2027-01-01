@@ -307,9 +307,11 @@ fn the_short_contract_states_merge_risk_and_gates_the_merge_on_recency() {
     let at = |text: &str| CONTRACT.find(text).expect(text);
     let classify = at("champion-hold classify --pr <PR>");
     let recency = at("champion-hold recency --pr <PR>");
+    let ratification = at("champion-hold ratification --pr <PR>");
+    let offer = at("merge-pr batch-publish --passed <PR>@<EVALUATED_SHA>");
     let merge = at("merge-pr.sh <PR> --expected-head");
     assert!(
-        classify < recency && recency < merge,
-        "the gates precede the only merge command"
+        classify < recency && recency < ratification && ratification < offer && offer < merge,
+        "only offer a head after the Champion gates and before individual merge"
     );
 }

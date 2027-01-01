@@ -109,6 +109,10 @@ pub struct PrFacts {
     pub files: Option<FileFacts>,
     pub checks: Option<CheckFacts>,
     pub criteria: Option<Criteria>,
+    /// A Champion step other than this one holds the PR's live merge claim
+    /// (`defaults/docs/lease-record.md`, `step=champion_merge`). It may be
+    /// past its label read already. `None` when not read.
+    pub merge_claimed: Option<bool>,
 }
 
 /// Why a PR may not be a member.
@@ -118,6 +122,25 @@ pub enum Ineligible {
     Excluded(String),
     /// A fact is missing, stale or unreadable.
     Unknown(String),
+}
+
+/// The required contexts a PR must already satisfy to be handed to the merge
+/// queue. The handoff itself posts `loom/merge-authorization`, so on an
+/// approved PR it is normally absent or pending, and that says nothing against
+/// the PR. A red one does: it is a refused or revoked authorization, and it
+/// stays required, as does every other context.
+#[must_use]
+pub fn before_handoff(
+    mut required: Vec<String>,
+    runs: &[CheckRun],
+    statuses: &[Status],
+) -> Vec<String> {
+    let context = crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+    let only = [context.to_string()];
+    if matches!(required::assess(&only, runs, statuses, &[], &[]), Verdict::Hold { .. }) {
+        required.retain(|c| c != context);
+    }
+    required
 }
 
 /// Whether `path` is a workflow file, which no batch may change.
@@ -182,6 +205,8 @@ pub fn check(
     let mut f = Findings::default();
     check_pull(&mut f, pull, default_branch);
     check_labels(&mut f, pull, trusted.as_deref(), own_batch);
+    // A competing claim is a §6 withdrawal even on a standing reservation.
+    f.refuse_if(facts.merge_claimed, "another merge step holds its claim");
     match &trusted {
         Some(bodies) => check_approval(&mut f, bodies, head),
         None => f.unknown("the comments were not read"),

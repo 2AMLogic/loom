@@ -6,10 +6,12 @@
 //! members and builds the chain ([`prepare`]), and checks a recorded chain
 //! against git objects and current member evidence ([`verify::verify`]).
 //!
-//! It publishes nothing, writes no label, ref or comment, and grants **no
-//! authority to land**: the candidate needs its own Judge verdict on its exact
-//! head and its own CI (ADR-0029 §1). Publication and reservation are #17954,
-//! landing is #17955. It has no caller yet, and batching stays off (§7).
+//! Neither of those publishes anything, writes a label, ref or comment, or
+//! grants **authority to land**: the candidate needs its own Judge verdict on
+//! its exact head and its own CI (ADR-0029 §1). Publication, reservation,
+//! recovery and abort are [`publish`] (#17954), behind the
+//! `champion.mergeBatch` settings in [`config`]. Landing is #17955, and
+//! batching stays off until an operator rules otherwise (§7).
 //!
 //! It is separate from [`super::consolidate`] (ADR-0023), which combines a
 //! related group on purpose and aborts it on any conflict. A batch needs no
@@ -24,8 +26,14 @@ use sha2::{Digest, Sha256};
 
 use crate::priority_pick::Level;
 
+pub mod config;
 pub mod eligibility;
+pub mod gh_forge;
 mod git;
+pub mod ledger;
+pub mod live_criteria;
+pub mod publish;
+pub mod remote;
 pub mod verify;
 
 pub use eligibility::{Ineligible, PrFacts};
@@ -34,6 +42,24 @@ use git::{Isolated, Merge};
 /// The candidate branch namespace; the one candidate per repository is
 /// `loom/batch/<default-branch>` (§8).
 pub const BRANCH_NAMESPACE: &str = "loom/batch";
+
+/// The one candidate branch of a repository whose default branch is
+/// `default_branch` (§8). Its atomic creation is the cross-host claim.
+#[must_use]
+pub fn candidate_branch(default_branch: &str) -> String {
+    format!("{BRANCH_NAMESPACE}/{default_branch}")
+}
+
+/// Whether `head_ref` is a batch candidate branch. Every merge path and every
+/// pass that must leave candidates alone asks this, so the answer is durable:
+/// it comes from the PR's head branch, not from anything a daemon remembers.
+#[must_use]
+pub fn is_candidate_branch(head_ref: &str) -> bool {
+    head_ref
+        .strip_prefix(BRANCH_NAMESPACE)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|branch| !branch.is_empty())
+}
 
 /// The most members any configuration may ask for (§3).
 pub const MAX_MEMBERS_CEILING: usize = 50;

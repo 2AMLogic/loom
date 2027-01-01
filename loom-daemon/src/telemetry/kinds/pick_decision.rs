@@ -229,6 +229,7 @@ impl PickSkipReason {
                 | P::AuthorGateHeld
                 | P::Conflicting
                 | P::Stacked
+                | P::BatchCandidate
                 | P::OrphanStackMarkersUnknown
                 | P::OperatorLinkUnverified
                 | P::QueueMembershipUnknown => Self::Backoff,

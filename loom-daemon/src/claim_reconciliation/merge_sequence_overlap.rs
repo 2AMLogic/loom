@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::conflict::Conflicts;
-use super::stall::{hold_action_with_stall, stall_cause, CONSOLIDATION_PLAN_PREFIX};
+use super::stall::{hold_action_with_stall, is_reservation_plan, stall_cause};
 use super::{
     evaluate, HoldAction, KeepReason, PredecessorState, SequenceMarker, SequencePr, Verdict,
     SEQUENCE_LABEL, SOURCE_PASS,
@@ -88,7 +88,7 @@ pub fn release_candidate(
         return false;
     };
     marker.source.as_deref() == Some(SOURCE_PASS)
-        && !marker.plan.starts_with(CONSOLIDATION_PLAN_PREFIX)
+        && !is_reservation_plan(&marker.plan)
         && pred.number == marker.after
         && pred.number != follower.number
         && !pred.head_ref.is_empty()

@@ -142,6 +142,7 @@ pub use legacy_script_cmds::{
 pub(crate) mod ci_docs_only;
 mod main_ci_watch_cmd;
 pub(crate) mod merge_group_ci_cmd;
+pub(crate) mod merge_pr_batch;
 mod merge_pr_cleanup_paths;
 mod merge_pr_closed_building;
 mod merge_pr_consolidate;

@@ -56,6 +56,10 @@ fn drafts_holds_and_in_flight_prs_are_ineligible() {
     }
     assert!(!base.clone().held("loom:reviewing").eligible_for_ordering());
     assert!(!base.clone().held("loom:treating").eligible_for_ordering());
+    // A merge-batch candidate is never ordered against ordinary PRs (#17954).
+    let mut candidate = base.clone();
+    candidate.head_ref = "loom/batch/main".to_string();
+    assert!(!candidate.eligible_for_ordering());
 }
 
 /// `pr(number)` stacked on `parent`: its base branch is the parent's head.
@@ -443,6 +447,8 @@ fn only_positively_generated_holds_are_retired() {
     );
     // Consolidation reservation.
     assert!(!retired_generated_hold(&soft_marker(1, "cons-abc"), follower, &open));
+    // Merge-batch reservation (#17954): only its own batch releases it.
+    assert!(!retired_generated_hold(&soft_marker(1, "batch-ab12cd34"), follower, &open));
     // Predecessor outside the listing: provenance cannot be confirmed.
     assert!(!retired_generated_hold(&soft_marker(99, "seq-abc"), follower, &open));
     // A marker naming the follower itself.

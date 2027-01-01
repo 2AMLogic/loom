@@ -1285,6 +1285,10 @@ fn daemon_write_paths_are_scoped() {
             "fleet_store/propose/mod.rs",
             OperatorOnly("`fleet-config propose`: a PR against the configured store"),
         ),
+        // #17954: the merge-batch publisher. Every `gh` write and every push
+        // of the candidate branch asks `gate_repo_with` for the repository it
+        // is about to write to.
+        ("merge_pr/batch/gh_forge.rs", Gated),
         (
             "cli/merge_pr_consolidate.rs",
             OperatorOnly("`merge-pr consolidate-prepare|abort|reconcile`: run by hand against an explicit candidate PR; #9839 is the automated caller"),

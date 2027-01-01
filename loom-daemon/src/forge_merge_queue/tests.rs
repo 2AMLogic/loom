@@ -22,6 +22,34 @@ const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
 // --- config ---------------------------------------------------------------
 
 #[test]
+fn a_candidate_or_a_reserved_pr_is_refused_before_anything_is_sent() {
+    let sha = "a".repeat(40);
+    let status = |branch: &str, label: &str| {
+        st(PrState::Open, &sha, None).map(|mut s| {
+            s.head_ref = Some(branch.into());
+            s.labels = Some(vec!["loom:pr".into(), label.into()]);
+            s
+        })
+    };
+    for status in [
+        status("loom/batch/main", "loom:important"),
+        status("feature/issue-7", "loom:sequenced"),
+    ] {
+        let api = FakeApi::with(vec![status]);
+        assert_eq!(enqueue(&api, 7, &sha).unwrap_err().code(), "RESERVED");
+        assert_eq!(api.calls(), ["status 7"]);
+    }
+    // Unread is not permission either.
+    let unread = st(PrState::Open, &sha, None).map(|mut s| {
+        s.labels = None;
+        s
+    });
+    let api = FakeApi::with(vec![unread]);
+    assert!(enqueue(&api, 7, &sha).is_err());
+    assert_eq!(api.calls(), ["status 7"]);
+}
+
+#[test]
 fn mode_defaults_to_direct() {
     let r = resolve_merge_mode_from(None, &json!({})).unwrap();
     assert_eq!(r.mode, MergeMode::Direct);
@@ -124,6 +152,8 @@ fn st(state: PrState, head: &str, queued_at: Option<&str>) -> Result<PrQueueStat
         node_id: "PR_node".into(),
         state,
         head_oid: head.into(),
+        head_ref: Some("feature/issue-7".into()),
+        labels: Some(vec!["loom:pr".into()]),
         entry: queued_at.map(|h| QueueEntry {
             state: "QUEUED".into(),
             position: Some(2),
@@ -310,14 +340,13 @@ fn calls_log(dir: &Path) -> String {
 }
 
 fn status_json(head: &str, queued: bool) -> String {
-    let entry = if queued {
-        format!(r#"{{"state":"QUEUED","position":1,"headCommit":{{"oid":"{head}"}}}}"#)
-    } else {
-        "null".to_string()
-    };
-    format!(
-        r#"{{"data":{{"repository":{{"pullRequest":{{"id":"PR_kw","state":"OPEN","headRefOid":"{head}","mergeQueueEntry":{entry}}}}}}}}}"#
-    )
+    let entry = queued.then(|| json!({"state":"QUEUED", "position":1, "headCommit":{"oid":head}}));
+    json!({"data":{"repository":{"pullRequest":{
+        "id":"PR_kw", "state":"OPEN", "headRefOid":head, "headRefName":"feature/issue-7",
+        "labels":{"totalCount":1, "nodes":[{"name":"loom:pr"}]},
+        "mergeQueueEntry":entry
+    }}}})
+    .to_string()
 }
 
 #[test]
@@ -342,10 +371,36 @@ fn github_enqueue_sends_expected_head_oid_and_never_jump() {
         EnqueueOutcome::Enqueued { position: Some(3) }
     );
     let log = calls_log(dir.path());
+    assert!(log.contains("headRefName"), "{log}");
+    assert!(log.contains("labels(first: 100) { totalCount nodes { name } }"), "{log}");
     assert!(log.contains(&format!("expectedHeadOid={APPROVED}")), "{log}");
     assert!(log.contains("pullRequestId=PR_kw"), "{log}");
     assert!(log.contains("$expectedHeadOid: GitObjectID!"), "{log}");
     assert!(!log.contains("jump"), "{log}");
+}
+
+#[test]
+fn github_enqueue_requires_a_complete_unreserved_status() {
+    for (field, value, code) in [
+        ("headRefName", json!("loom/batch/main"), "RESERVED"),
+        ("headRefName", json!(""), "FORGE_ERROR"),
+        (
+            "labels",
+            json!({"totalCount":1, "nodes":[{"name":"loom:sequenced"}]}),
+            "RESERVED",
+        ),
+        ("labels", json!({"totalCount":2, "nodes":[{"name":"loom:pr"}]}), "FORGE_ERROR"),
+        ("labels", json!(null), "FORGE_ERROR"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut status: serde_json::Value =
+            serde_json::from_str(&status_json(APPROVED, false)).unwrap();
+        status["data"]["repository"]["pullRequest"][field] = value;
+        let gh = fake_gh(dir.path(), &[("pullRequest(number", 0, &status.to_string(), "")]);
+        let api = GhQueueApi::new(&gh, "acme/widgets").unwrap();
+        assert_eq!(enqueue(&api, 7, APPROVED).unwrap_err().code(), code);
+        assert!(!calls_log(dir.path()).contains("enqueuePullRequest"));
+    }
 }
 
 #[test]

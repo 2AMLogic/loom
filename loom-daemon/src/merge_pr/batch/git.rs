@@ -34,6 +34,11 @@ pub(super) enum Merge {
 pub(super) struct Commit {
     pub tree: String,
     pub parents: Vec<String>,
+    /// The committer timestamp, seconds since the epoch; `None` when the
+    /// header could not be read.
+    pub committed_at: Option<i64>,
+    /// Everything after the header's blank line.
+    pub message: String,
 }
 
 /// A 40-digit lower-case object name. Anything else never reaches git.
@@ -215,17 +220,26 @@ impl Isolated {
     pub(super) fn read_commit(&self, sha: &str) -> Result<Commit, String> {
         self.require_commit(sha)?;
         let raw = self.read(&["cat-file", "commit", sha])?;
-        let (mut tree, mut parents) = (None, Vec::new());
+        let (mut tree, mut parents, mut committed_at) = (None, Vec::new(), None);
         for line in raw.lines().take_while(|l| !l.is_empty()) {
             if let Some(t) = line.strip_prefix("tree ") {
                 tree = Some(t.to_string());
             } else if let Some(p) = line.strip_prefix("parent ") {
                 parents.push(p.to_string());
+            } else if let Some(c) = line.strip_prefix("committer ") {
+                // `<name> <email> <seconds> <zone>`: the time is second to last.
+                committed_at = c.rsplit(' ').nth(1).and_then(|t| t.parse::<i64>().ok());
             }
         }
+        let message = raw
+            .split_once("\n\n")
+            .map(|(_, m)| m.to_string())
+            .unwrap_or_default();
         Ok(Commit {
             tree: tree.ok_or_else(|| format!("commit {sha} names no tree"))?,
             parents,
+            committed_at,
+            message,
         })
     }
 

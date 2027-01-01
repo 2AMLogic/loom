@@ -136,7 +136,7 @@ case "$which" in
            on { print }
            on && /^unset _MP_RC _MP_WRITE_CLAIMED$/ { ok=1; exit }
            END { if (!ok) exit 99 }' "$mp" >> "$D/wrapper.sh"
-      awk '/^_check_expected_head\(\) \{/ || /^_check_required_checks\(\) \{/ || /^_apply_champion_hold_release\(\) \{/ { print }' "$mp" > "$D/retained.sh"
+      awk '/^_check_expected_head\(\) \{/ || /^_check_required_checks\(\) \{/ || /^_check_verdict_label_contradiction\(\) \{/ || /^_apply_champion_hold_release\(\) \{/ { print }' "$mp" > "$D/retained.sh"
       # shellcheck source=/dev/null
       source "$D/retained.sh"
     fi
@@ -1337,4 +1337,80 @@ fn the_wrapper_dispatches_the_pending_release_with_its_body_on_stdin() {
     assert_eq!(code, 0, "{}", observed.everything());
     let dispatch = fs::read_to_string(dir.path().join("dispatch.trace")).unwrap();
     assert!(!dispatch.contains("release-hold-pending"), "{dispatch}");
+}
+
+/// #17954: the label guards ran on the labels the script read first, and a
+/// reservation written since moves no SHA. Only the last PR read shows it, on
+/// the daemon's gate and on the retained shell steps alike.
+#[test]
+fn a_reservation_that_arrives_mid_run_stops_the_merge() {
+    // Run the whole installed script. The initial guards see only approval.
+    // A second worker then adds the reservation without changing the head.
+    const INITIAL: &str = r#"{"state":"open","merged":false,"head":{"sha":"__FRESH__","ref":"feature/issue-42"},"base":{"ref":"main"},"labels":[{"name":"loom:pr"}]}"#;
+    const DAEMON: &str = r#"#!/usr/bin/env bash
+case "$1 $2" in
+  "merge-pr --help")
+    printf '  pre-merge-guards\n  review-signal-guards\n'
+    if [[ "$SIDE" == live ]]; then echo '  merge-precondition'; fi ;;
+  "merge-pr pre-merge-guards") echo 'LOOM-PRE-MERGE-GUARDS DONE' ;;
+  "merge-pr review-signal-guards")
+    [[ "$(cat)" == loom:pr ]] || exit 99
+    jq '.labels += [{"name":"loom:sequenced"}]' "$D/pr.json" > "$D/held.json"
+    mv "$D/held.json" "$D/pr.json"
+    echo 'LOOM-REVIEW-SIGNAL-GUARDS DONE' ;;
+  "merge-pr merge-exec") echo merge >> "$D/write.trace"; exit 99 ;;
+  "merge-pr merge-precondition"|"merge-pr verdict-contradiction")
+    echo "$2" >> "$D/dispatch.trace"; exec "$REAL" "$@" ;;
+  "merge-pr pr-state"|"merge-pr-refs "*) exec "$REAL" "$@" ;;
+  *) exit 99 ;;
+esac
+"#;
+    const LIB: &str = r#"
+_LOOM_FORGE_HELPERS_LIB_DIR="$D/lib"
+forge_detect() { FORGE_TYPE=github; }
+loom_write_repo() { echo owner/repo; }
+forge_detect_merge_method() { echo merge; }
+check_branch_name() { [[ "$1" == feature/issue-42 ]]; }
+forge_merge_pr() { echo merge >> "$D/write.trace"; exit 99; }
+"#;
+    let (first, head) = corpus_shas();
+    let mut sc = Scenario::base("reserved-mid-run");
+    sc.pr_doc = Some(INITIAL);
+    for which in ["live", "fallback"] {
+        let dir = tmp("reserved");
+        let d = dir.path();
+        stage(d, &sc, &first, &head);
+        fs::copy(merge_pr_path(), d.join("merge-pr.sh")).unwrap();
+        fs::create_dir(d.join("lib")).unwrap();
+        fs::write(d.join("lib/forge-helpers.sh"), format!("{HELPERS_STUB}{LIB}")).unwrap();
+        fs::write(d.join("lib/branch-landed.sh"), "").unwrap();
+        fs::write(d.join("lib/default-branch.sh"), "loom_default_branch() { echo main; }").unwrap();
+        write_exec(&d.join("bin/daemon"), DAEMON);
+        let out = clean_env(&mut Command::new("bash"))
+            .current_dir(d.join("repo"))
+            .env("D", d)
+            .env("SIDE", which)
+            .env("REAL", real_daemon())
+            .env("LOOM_DAEMON_BIN", d.join("bin/daemon"))
+            .env("LOOM_GH_BIN", d.join("bin/gh"))
+            .env(
+                "PATH",
+                format!("{}:{}", d.join("bin").display(), std::env::var("PATH").unwrap()),
+            )
+            .arg(d.join("merge-pr.sh"))
+            .args(["42", "--expected-head", &head])
+            .output()
+            .unwrap();
+        let seen = observe(d, &out);
+        assert_eq!(seen.rc, 7, "{which}: {}", seen.everything());
+        let gate = if which == "live" {
+            "merge-precondition"
+        } else {
+            "verdict-contradiction"
+        };
+        assert_eq!(fs::read_to_string(d.join("dispatch.trace")).unwrap().trim(), gate);
+        assert_eq!(seen.reads.lines().count(), 2, "{which}");
+        assert!(seen.everything().contains("LOOM-SEQUENCED-HOLD pr=42"), "{which}");
+        assert_eq!(seen.writes, "", "{which}: a forge write was sent");
+    }
 }

@@ -110,8 +110,31 @@ fn render(level: &str, msg: &str) -> String {
     s
 }
 
+/// A merge-batch candidate (#17954, ADR-0029 §8) is refused here as well as
+/// in `pre-merge-guards`: the shell's retained guard sequence, which runs
+/// when that verb gave no result, calls this one first. The level and text of
+/// the one record to print, or `None` for an ordinary branch.
+fn candidate_refusal(pr: &str, branch: &str, dry_run: bool) -> Option<(&'static str, String)> {
+    if !crate::merge_pr::batch::is_candidate_branch(branch) {
+        return None;
+    }
+    let message = crate::merge_pr::pre_merge_guards::batch_candidate_message(pr, branch);
+    Some(if dry_run {
+        ("WARNING", format!("[dry-run] Would BLOCK: {message}"))
+    } else {
+        ("BLOCK", message)
+    })
+}
+
 impl StackedChildrenArgs {
     pub(crate) fn run(self) -> Result<()> {
+        if let Some((level, text)) = candidate_refusal(&self.pr, &self.branch, self.dry_run) {
+            print!("{}", render(level, &text));
+            if level == "BLOCK" {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         let children = self.children();
         let inputs = Inputs {
             pr_number: &self.pr,
@@ -189,7 +212,22 @@ impl StackedChildrenArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::render;
+    use super::{candidate_refusal, render};
+
+    #[test]
+    fn a_merge_batch_candidate_is_blocked_on_the_retained_guard_path_too() {
+        let (level, text) = candidate_refusal("42", "loom/batch/main", false).unwrap();
+        assert_eq!(level, "BLOCK");
+        assert!(text.starts_with("Merge blocked: PR #42 is a merge-batch candidate"), "{text}");
+        // One line, so the shell's `BLOCK<TAB>text` reader gets it whole.
+        assert_eq!(render(level, &text).lines().count(), 1);
+        let (level, text) = candidate_refusal("42", "loom/batch/main", true).unwrap();
+        assert_eq!(level, "WARNING");
+        assert!(text.starts_with("[dry-run] Would BLOCK: Merge blocked"), "{text}");
+        for ordinary in ["feature/issue-42", "feature/loom/batch/main", "loom/batch"] {
+            assert_eq!(candidate_refusal("42", ordinary, false), None, "{ordinary}");
+        }
+    }
 
     #[test]
     fn every_line_carries_its_level_including_blank_ones() {
