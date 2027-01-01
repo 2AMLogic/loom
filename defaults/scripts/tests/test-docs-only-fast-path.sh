@@ -1176,8 +1176,8 @@ printf '%s\n' 'WORK_PLAN check' > "$PP_GUIDE"
 assert_eq "$PP_NO_RECEIPT" "$(pp_review_without_receipt)" \
     "a receipt-capable Guide keeps the generic missing-receipt reason"
 printf '%s\n' '# Guide' > "$PP_GUIDE"
-assert_eq "NOT ELIGIBLE: installed Guide (.loom/roles/guide.md) lacks the #14204 receipt emitter — resync installed surfaces with ./.loom/scripts/resync-installed.sh; do NOT hand-type the receipt (#15220)" \
-    "$(pp_review_without_receipt)" "a stale primary Guide names the resync even from a receipt-capable worktree"
+assert_eq "NOT ELIGIBLE: installed Guide (.loom/roles/guide.md) has no WORK_PLAN receipt emitter (retired in #18124), so a changed plan-body region takes the full review; do NOT hand-type the receipt (#15220)" \
+    "$(pp_review_without_receipt)" "a primary Guide without the retired emitter routes to full review even from a receipt-capable worktree"
 
 # A read error must not be mistaken for grep's successful search with no match.
 chmod 000 "$PP_GUIDE"

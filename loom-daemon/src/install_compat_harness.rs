@@ -48,9 +48,10 @@
 //!
 //! Direction B also covers the shipped Markdown prompts (#15644,
 //! `prompt_calls`): the role and command prompts under
-//! `defaults/.claude/commands/loom/` call `loom-daemon <verb>` directly, in
-//! prose examples as much as in pasted shell, and the shell detector cannot
-//! see them. Every call they make is resolved against the NEW daemon's
+//! `defaults/.claude/commands/loom/` and the minimal role contracts under
+//! `defaults/roles/minimal/` call `loom-daemon <verb>` directly, in prose
+//! examples as much as in pasted shell, and the shell detector cannot see
+//! them. Every call they make is resolved against the NEW daemon's
 //! command tree and the resolved path is probed on the floor binary through
 //! the same cache, so a prompt that adopts a verb newer than
 //! `REQUIRES_DAEMON` fails direction B and names the prompt.
@@ -898,19 +899,19 @@ pub fn installed_shell_files(tree: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The shipped Markdown prompts under `tree` (a `defaults/` directory): the
-/// command prompts, which `defaults/roles/*.md` symlink to and which call the
-/// daemon directly (#15644). Sorted; symlinks are not followed. Empty where
-/// none ship.
+/// command prompts, which `defaults/roles/*.md` symlink to, and the minimal
+/// role contracts. Both call the daemon directly (#15644, #18124). Sorted;
+/// symlinks are not followed. Empty where none ship.
 ///
 /// # Errors
-/// A directory under the prompt directory could not be read.
+/// A directory under a prompt directory could not be read.
 pub fn shipped_prompts(tree: &Path) -> Result<Vec<PathBuf>> {
-    let root = tree.join(prompt_calls::PROMPT_DIR);
     let mut out = Vec::new();
-    if !root.is_dir() {
-        return Ok(out);
-    }
-    let mut stack = vec![root];
+    let mut stack: Vec<PathBuf> = prompt_calls::PROMPT_DIRS
+        .iter()
+        .map(|dir| tree.join(dir))
+        .filter(|dir| dir.is_dir())
+        .collect();
     while let Some(dir) = stack.pop() {
         for entry in
             std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?

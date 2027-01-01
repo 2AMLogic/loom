@@ -396,9 +396,10 @@ it, never at release time:
 - Raise `REQUIRES_DAEMON` when shipped shell starts needing something an older
   daemon lacks: a new `loom-daemon` subcommand, or a hard
   `# requires-daemon: <sub> >= <version>` floor above the current value. The
-  same goes for a shipped prompt (`defaults/.claude/commands/loom/*.md`) that
-  starts calling a verb an older daemon lacks (#15644), and for one that
-  starts depending on a verb's new output, a new `action=` value or column:
+  same goes for a shipped prompt (`defaults/.claude/commands/loom/*.md` or
+  `defaults/roles/minimal/*.md`) that starts calling a verb an older daemon
+  lacks (#15644), and for one that starts depending on a verb's new output, a
+  new `action=` value or column:
   the compat step proves a verb exists in the floor release, not what it
   prints. That is how `champion-hold ratification`'s `doctor` answer (#16715)
   shipped in v0.20.93 through v0.20.98 with `requires_daemon` 0.20.92, and a

@@ -1178,6 +1178,8 @@ fn the_shipped_prompts_resolve_against_this_daemon() {
         "forge pr",
         "lease pr claim",
         "park-record decision",
+        // Only the minimal Champion contract calls this one.
+        "champion-hold recency",
     ] {
         assert!(found.contains(path), "{path} not probed; found {found:#?}");
     }
@@ -1442,6 +1444,40 @@ fn retired_guide_docs_pr_invoked_files_are_only_required_when_called() {
         std::fs::write(&prompt, format!("# Guide\n\n```bash\n{call}\n```\n")).unwrap();
         assert_missing_guide_helpers(&o, &call);
     }
+}
+
+/// `auto`, the default prompt profile, runs the minimal contract and not the
+/// command prompt, so a call in just that file reaches the old daemon too.
+#[test]
+fn a_minimal_guide_prompt_alone_can_reach_the_old_helpers() {
+    let (dir, o) = guide_docs_repo();
+    let root = dir.path();
+    let minimal = root.join("defaults/roles/minimal/guide.md");
+    std::fs::create_dir_all(minimal.parent().unwrap()).unwrap();
+    std::fs::write(
+        root.join("defaults/.claude/commands/loom/guide.md"),
+        "# Guide\n\nBacklog health only.\n",
+    )
+    .unwrap();
+
+    for (verb, reaches) in [
+        ("create-docs-pr", true),
+        ("\"$verb\"", true),
+        ("work-plan-region", false),
+    ] {
+        let call = format!("loom-daemon guide {verb} --docs-worktree .");
+        std::fs::write(&minimal, format!("# Guide\n\n```bash\n{call}\n```\n")).unwrap();
+        if reaches {
+            assert_missing_guide_helpers(&o, &call);
+        } else {
+            let report = run(&o).unwrap();
+            assert!(report.violations.is_empty(), "{call}: {:?}", report.violations);
+        }
+    }
+
+    std::fs::write(&minimal, "# Guide\n\nBacklog health only.\n").unwrap();
+    let report = run(&o).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
 }
 
 #[test]

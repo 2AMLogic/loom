@@ -57,7 +57,8 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// a seat (`accounts session start --provider claude`), and on such a daemon
 /// it refuses the step with exit 78 instead of degrading.
 /// No hard floor covers a verb a shipped role prompt calls directly
-/// (`defaults/.claude/commands/loom/*.md`), so those are dated here instead:
+/// (`defaults/.claude/commands/loom/*.md`, `defaults/roles/minimal/*.md`), so
+/// those are dated here instead:
 /// 0.20.30 is the first release with `guide work-plan-splice` and
 /// `guide work-plan-receipt`, which the Guide role runs (#14204, #14259), and
 /// 0.20.34 the first with `forge workflow-secrets-check`, which the Champion
