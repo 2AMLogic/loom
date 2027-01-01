@@ -293,14 +293,8 @@ pub enum UpdateBranchError {
 
 /// External side effects performed by [`execute`].
 pub trait Host {
-    /// Issue the forge merge request (`forge_merge_pr`).
-    fn merge_pr(
-        &self,
-        repo: &str,
-        pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult;
+    /// Issue the forge merge request and enforce the tree-check requirement on credential retries.
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult;
 
     /// Fresh uncached PR read (`forge_get_pr_nocache ... 2>/dev/null || echo '{}'`).
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String;
@@ -528,12 +522,7 @@ fn merge_and_verify_loop(
                 });
             }
         }
-        let call = host.merge_pr(
-            &inputs.repo,
-            &inputs.pr_number,
-            &inputs.precondition_sha,
-            &inputs.merge_method,
-        );
+        let call = host.merge_pr(inputs);
         if call.success {
             break;
         }
@@ -705,18 +694,39 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
-    fn merge_pr(
-        &self,
-        repo: &str,
-        pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult {
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult {
         // Unset FORGE_TYPE before sourcing so forge_detect runs _load_gitea_config
         // when LOOM_FORGE_TYPE=gitea (forge_detect short-circuits if FORGE_TYPE is set).
-        let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_merge_pr "$@" 2>&1"#;
+        let script = r#"
+unset FORGE_TYPE
+source "$1" || exit 127
+forge_detect || exit 127
+if [[ "$2" == true && "$FORGE_TYPE" != gitea ]]; then
+    # An older helper can retry the PUT without consulting the guard.
+    if ! declare -F _forge_cmd_retry >/dev/null; then
+        echo "Base branch was modified or could not be re-verified; the forge helper lacks a credential retry guard."
+        exit 1
+    fi
+    # merge-pr.sh provides the guard with the settings and base it checked.
+    # A direct executor call without that context must hold on a retry.
+    LOOM_MERGE_RETRY_GUARD="${LOOM_MERGE_RETRY_GUARD:-false}"
+fi
+shift 2
+forge_merge_pr "$@" 2>&1
+"#;
+        let args = [
+            if inputs.tree_checks_declared {
+                "true"
+            } else {
+                "false"
+            },
+            &inputs.repo,
+            &inputs.pr_number,
+            &inputs.precondition_sha,
+            &inputs.merge_method,
+        ];
         match self
-            .helper_cmd(script, &[repo, pr_number, expected_head_sha, merge_method])
+            .helper_cmd(script, &args)
             .env(crate::gh_invocation::BOOKED_ENV, "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -205,17 +205,11 @@ impl<'a> RecordingHost<'a> {
 }
 
 impl Host for RecordingHost<'_> {
-    fn merge_pr(
-        &self,
-        _repo: &str,
-        _pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult {
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult {
         let mut idx = self.merge_idx.borrow_mut();
         *idx += 1;
         let n = *idx;
-        self.push_op(&format!("MERGE {n} {expected_head_sha} {merge_method}"));
+        self.push_op(&format!("MERGE {n} {} {}", inputs.precondition_sha, inputs.merge_method));
         match self.sc.merges.get(n - 1) {
             Some(step) if !step.success => {
                 // Match bash `$(cat ...)` trailing-newline stripping.
@@ -674,6 +668,8 @@ fn write_stub_forge_helpers(dir: &Path) -> PathBuf {
     let path = dir.join("forge-helpers.sh");
     let script = r#"
 forge_detect() { FORGE_TYPE="${LOOM_FORGE_TYPE:-github}"; }
+# This helper records a single PUT without credential retries.
+_forge_cmd_retry() { return 1; }
 forge_merge_pr() {
   echo merge >> "$REPO_ROOT/writes"
   echo "${LOOM_GH_BOOKED:-}" > "$REPO_ROOT/merge-booked"
@@ -1051,7 +1047,11 @@ forge_get_pr_nocache() {
   local merged=false base=main sha
   [[ ! -e "$REPO_ROOT/merged" ]] || merged=true
   [[ ! -e "$REPO_ROOT/retargeted" ]] || base=release
-  sha="$(printf '%040d' "$(cat "$REPO_ROOT/base")")"
+  if [[ -e "$REPO_ROOT/base" ]]; then
+    sha="$(printf '%040d' "$(cat "$REPO_ROOT/base")")"
+  else
+    sha="$(git rev-parse refs/heads/main)" || return 1
+  fi
   [[ "$MUTATION" != missing_sha ]] || sha=""
   # A successful but body-less read, once: the guard's read after the recheck.
   if [[ "$MUTATION" == *_read && ! -e "$REPO_ROOT/blanked" && "$(wc -l < "$REPO_ROOT/checks")" == 2 ]]; then
@@ -1218,6 +1218,134 @@ fn credential_retry_rechecks_the_current_base_before_another_put() {
             }
         }
     }
+}
+
+#[test]
+fn direct_executor_holds_a_credential_retry_when_tree_checks_are_declared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-qb", "main"]);
+    git(&["remote", "add", "origin", "."]);
+    git(&["commit", "--allow-empty", "-qm", "base A"]);
+    let base_a = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-qb", "pr"]);
+    git(&["commit", "--allow-empty", "-qm", "PR head"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/pull/42/head", &head]);
+    git(&["checkout", "-qb", "next-base", "main"]);
+    fs::write(root.join("red-tree"), "").unwrap();
+    git(&["add", "red-tree"]);
+    git(&["commit", "-qm", "base B fails tree checks"]);
+    let base_b = git(&["rev-parse", "HEAD"]);
+
+    fs::create_dir(root.join(".loom")).unwrap();
+    fs::write(
+        root.join(".loom/config.json"),
+        r#"{"merge":{"treeChecks":["test ! -e red-tree"]}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("forge-helpers.sh"), CREDENTIAL_HELPERS).unwrap();
+    let gh = root.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/usr/bin/env bash
+set -eu
+[[ "$1" == api && "$2" == repos/owner/repo/pulls/42/merge && "$3" == -X && "$4" == PUT ]]
+git rev-parse refs/heads/main >> writes
+if [[ "$(wc -l < writes)" == 1 ]]; then
+  git update-ref refs/heads/main refs/heads/next-base
+  echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+  exit 1
+fi
+touch merged
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let daemon = |subcommand| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
+        cmd.current_dir(root)
+            .env_remove("LOOM_MERGE_RETRY_GUARD")
+            .args(["merge-pr", subcommand, "--repo", "owner/repo", "--pr", "42"]);
+        cmd
+    };
+    let check = || {
+        daemon("tree-checks")
+            .args([
+                "--head-sha",
+                &head,
+                "--base-ref",
+                "main",
+                "--dry-run",
+                "--report-base-sha",
+            ])
+            .output()
+            .unwrap()
+    };
+    let checked = check();
+    assert!(checked.status.success(), "{checked:?}");
+    assert_eq!(
+        String::from_utf8(checked.stdout).unwrap(),
+        format!("LOOM-TREE-CHECKS-BASE {base_a}\nLOOM-TREE-CHECKS-CLEAN\n")
+    );
+
+    let execute = |helpers: &Path| {
+        daemon("merge-exec")
+            .env("PATH", &path)
+            .env("REPO_ROOT", root)
+            .env("MUTATION", "")
+            .env("REAL_HELPERS", merge_pr_path().with_file_name("lib/forge-helpers.sh"))
+            .args([
+                "--precondition-sha",
+                &head,
+                "--tree-checks-declared",
+                "--max-retries",
+                "1",
+            ])
+            .arg("--forge-helpers")
+            .arg(helpers)
+            .output()
+            .unwrap()
+    };
+    let out = execute(&root.join("forge-helpers.sh"));
+    let puts = fs::read_to_string(root.join("writes")).unwrap();
+    assert_eq!(git(&["rev-parse", "main"]), base_b);
+    let rejected = check();
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    assert_eq!(out.status.code(), Some(5), "{out:?}, PUT bases: {puts}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("LOOM-MERGE-EXEC HOLD"));
+    assert_eq!(puts, format!("{base_a}\n"));
+
+    // A helper without the retry guard cannot safely make even the first call.
+    let old_helpers = root.join("old-forge-helpers.sh");
+    fs::write(&old_helpers, format!("{CREDENTIAL_HELPERS}\nunset -f _forge_cmd_retry\n")).unwrap();
+    let out = execute(&old_helpers);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(fs::read_to_string(root.join("writes")).unwrap(), puts);
 }
 
 #[test]
