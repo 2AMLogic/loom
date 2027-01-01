@@ -1078,6 +1078,182 @@ fn stacked_orphan_flags_do_not_dispatch_doctor_without_queue_labels() {
 }
 
 #[test]
+fn confirmed_held_conflicts_go_to_doctor_before_champion_or_a_second_judge() {
+    use crate::champion_hold::{self as hold, ratification, HoldKind};
+    use serde_json::json;
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let record = |id: u32, body: &str| {
+        json!({
+            "id": id, "body": body, "author_association": "MEMBER",
+            "user": {"login": "maintainer", "type": "User"}
+        })
+    };
+    let policy = crate::comment_trust::TrustPolicy::default();
+    let markers = |records| {
+        PullMarkers::from_trusted_bounded(&TrustedComments::filtered(&policy, records), "o/r", 7, 1)
+    };
+    let run = |pr: &PullInput| {
+        classify(&Inputs {
+            pulls: vec![pr.clone()],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+    for (kind, notice, ends) in [
+        (
+            HoldKind::MergeRisk,
+            MERGE_RISK_HOLD_MARKER,
+            vec![hold::MERGE_RISK_CLEARED_MARKER],
+        ),
+        (
+            HoldKind::CriticalFile,
+            CRITICAL_FILE_HOLD_MARKER,
+            vec![
+                hold::CRITICAL_FILE_CLEARED_MARKER,
+                hold::CRITICAL_FILE_RELEASED_MARKER,
+            ],
+        ),
+        (
+            HoldKind::Ratification,
+            ratification::HOLD_MARKER,
+            vec![ratification::CLEARED_MARKER, ratification::RELEASED_MARKER],
+        ),
+    ] {
+        let approval = record(1, &format!("<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"));
+        let held = record(2, &format!("{notice}\n<!-- champion:hold-state head={HEAD} -->"));
+        let park = crate::park_record::render_park(
+            &[],
+            Some("champion"),
+            Some("2026-12-01T00:00:00Z"),
+            Some(kind.reason()),
+        );
+        let pr = PullInput {
+            number: 7,
+            labels: labels(&[APPROVED, "loom:blocked"]),
+            markers: markers(vec![approval.clone(), held.clone()]),
+            body: Some(park.clone()),
+            conflicting_head: Some(HEAD.into()),
+            ..PullInput::default()
+        };
+        for second in [false, true] {
+            let mut candidate = pr.clone();
+            candidate.markers.second_review = second.then(|| SecondReview {
+                head: HEAD.into(),
+                exclude_runtimes: vec!["claude".into()],
+            });
+            let repair = run(&candidate);
+            assert_eq!(repair.step(), Some(Step::Doctor), "{kind:?}");
+            assert_eq!(repair.state, ItemState::Held);
+            assert!(repair.second_review.is_none());
+            assert!(repair.cycle_grant.is_none());
+            candidate.labels.push(MERGE_CONFLICT.into());
+            let usual = if second {
+                Step::Judge
+            } else {
+                Step::ChampionHoldReevaluate
+            };
+            for head in [None, Some("b".repeat(40)), Some(HEAD[..7].into())] {
+                candidate.conflicting_head = head;
+                assert_eq!(run(&candidate).step(), Some(usual), "{kind:?}");
+            }
+        }
+        let refused = |candidate: &PullInput| {
+            assert_ne!(run(candidate).step(), Some(Step::Doctor), "{kind:?} {candidate:?}");
+            assert_eq!(candidate.held_repair_head(), None);
+        };
+        // A second approval of the held head reopens Champion's recheck. The
+        // hold still stands, so a conflict there still needs Doctor.
+        let mut second = approval.clone();
+        second["id"] = json!(3);
+        let mut twice = PullInput {
+            markers: markers(vec![approval.clone(), held.clone(), second]),
+            ..pr.clone()
+        };
+        assert_eq!(twice.markers.hold_head, None);
+        assert_eq!(run(&twice).step(), Some(Step::Doctor), "{kind:?}");
+        twice.conflicting_head = None;
+        assert_eq!(run(&twice).step(), Some(Step::ChampionHoldReevaluate), "{kind:?}");
+        let moved = format!("<!-- loom:verdict-sha sha={} verdict=approved -->", "b".repeat(40));
+        refused(&PullInput {
+            markers: markers(vec![approval.clone(), held.clone(), record(3, &moved)]),
+            ..pr.clone()
+        });
+        for label in [
+            "loom:operator",
+            FROZEN,
+            "loom:treating",
+            "loom:reviewing",
+            "loom:evaluating",
+            SEQUENCED,
+            REVIEW_REQUESTED,
+        ] {
+            let mut candidate = pr.clone();
+            candidate.labels.push(label.into());
+            refused(&candidate);
+        }
+        let mut stale = pr.clone();
+        stale.markers.hold_thread_stale = true;
+        refused(&stale);
+        let human = crate::park_record::render_park(
+            &[],
+            Some("human"),
+            Some("2026-12-02T00:00:00Z"),
+            Some("wait"),
+        );
+        let parked = PullInput {
+            body: Some(format!("{park}\n{human}")),
+            ..pr.clone()
+        };
+        refused(&parked);
+        assert_eq!(run(&parked).verdict, Verdict::Pass(PassReason::Blocked));
+
+        let mut outsider = held.clone();
+        outsider["author_association"] = json!("NONE");
+        for records in [
+            vec![held.clone()],
+            vec![approval.clone()],
+            vec![approval.clone(), outsider],
+        ] {
+            refused(&PullInput {
+                markers: markers(records),
+                ..pr.clone()
+            });
+        }
+        // A release Champion has yet to record counts by this hold's own rule.
+        // A phrase that leaves the hold in force leaves the repair due.
+        let releases: &[&str] = match kind {
+            HoldKind::MergeRisk => &["clear the hold", "lift this hold: fine", "ok to merge"],
+            HoldKind::Ratification => &["clear the hold", "lift this hold: fine"],
+            HoldKind::CriticalFile => &[],
+        };
+        for phrase in ["clear the hold", "lift this hold: fine", "ok to merge"] {
+            let spoken = PullInput {
+                markers: markers(vec![approval.clone(), held.clone(), record(3, phrase)]),
+                ..pr.clone()
+            };
+            if releases.contains(&phrase) {
+                refused(&spoken);
+                assert_eq!(run(&spoken).step(), Some(Step::ChampionHoldReevaluate), "{kind:?}");
+            } else {
+                assert_eq!(run(&spoken).step(), Some(Step::Doctor), "{kind:?} {phrase}");
+            }
+        }
+        let thrash = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=o/r#7 sha={HEAD} reviewer=ee date=2026-12-06T00:00:00Z -->");
+        for end in ends.into_iter().chain([DOCTOR_CYCLE_CAP_MARKER, &thrash]) {
+            let updated = markers(vec![approval.clone(), held.clone(), record(3, end)]);
+            if end == thrash || end == DOCTOR_CYCLE_CAP_MARKER {
+                assert!(updated.doctor_cycle_capped);
+            }
+            refused(&PullInput {
+                markers: updated,
+                ..pr.clone()
+            });
+        }
+    }
+}
+
+#[test]
 fn a_doctor_cycle_capped_held_pr_skips_the_second_review_judge() {
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
     let record = |id: u64, body: String| {

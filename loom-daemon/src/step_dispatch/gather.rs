@@ -21,6 +21,11 @@
 //! - **hold and replacement markers** on blocked PRs and stacked conflict
 //!   repairs: their trusted comments, cached
 //!   per `(repo, PR, updated_at, comment count)`, at most [`MAX_MARKER_READS`] per tick;
+//! - **conflicts under a Champion hold** (#18136): conditional single-PR
+//!   reads only for approvals eligible for held hand-back, at most
+//!   [`MAX_HELD_CONFLICT_READS`] per tick, rotating through larger queues.
+//!   Base moves need not change the listing, so a cached marker alone never
+//!   decides mergeability;
 //! - **landed** `loom:issue` items: the landed pre-filter's batched,
 //!   cached verdicts (`work_finder::landed_prefilter`);
 //! - **stage entry**: the provider (`super::stage_entry`), for stepped
@@ -116,6 +121,8 @@ use crate::worktree_ops::linked_pr_listing::linked_issues;
 /// At most this many PRs' comments are read for hold markers per repo per
 /// tick.
 pub const MAX_MARKER_READS: usize = 8;
+/// Bound the conditional mergeability reads per repo per tick (#18136).
+const MAX_HELD_CONFLICT_READS: usize = 8;
 /// Pages of the open-PR listing read per tick.
 pub const PULL_PAGES: usize = 10;
 /// At most this many Judge-step heads without a cached CI answer are read
@@ -394,6 +401,7 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
         linkage_unverified: true,
         queued: false,
         draft: row.draft,
+        conflicting_head: None,
         markers,
     }
 }
@@ -1550,6 +1558,67 @@ pub fn gather(
         .map(|l| finish(l, root, provider, now)))
 }
 
+/// Restrict single-PR reads to fresh, held approvals that can be handed
+/// back. Rotate the read order only, keeping the classifier's item order.
+fn held_conflict_candidates<'a>(
+    repo: &ForgeRepo,
+    heads: &HashMap<u32, String>,
+    pulls: &'a mut [PullInput],
+) -> Vec<&'a mut PullInput> {
+    let mut candidates: Vec<_> = pulls
+        .iter_mut()
+        .filter(|pr| {
+            pr.held_repair_head()
+                .zip(heads.get(&pr.number))
+                .is_some_and(|(held, listed)| held.eq_ignore_ascii_case(listed))
+        })
+        .collect();
+    if candidates.len() > MAX_HELD_CONFLICT_READS {
+        static NEXT: OnceLock<Mutex<HashMap<ForgeRepo, usize>>> = OnceLock::new();
+        let mut offsets = NEXT
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = offsets.entry(repo.clone()).or_default();
+        let start = *next % candidates.len();
+        candidates.rotate_left(start);
+        *next = start + MAX_HELD_CONFLICT_READS;
+        candidates.truncate(MAX_HELD_CONFLICT_READS);
+    }
+    candidates
+}
+
+/// A base move need not change the PR listing. Only a positive conflict
+/// from this tick can displace Judge or Champion. The classifier checks
+/// the returned head against the approval before choosing Doctor.
+fn read_held_conflicts(
+    repo: &ForgeRepo,
+    gh: &Path,
+    root: &Path,
+    heads: &HashMap<u32, String>,
+    pulls: &mut [PullInput],
+) -> u64 {
+    use crate::claim_reconciliation::{open_pr_listing, review_conflict::Mergeable};
+    use crate::rate_limit_breaker::report::{BreakerHandle, ProbeMode};
+
+    let candidates = held_conflict_candidates(repo, heads, pulls);
+    let breaker = BreakerHandle::global(ProbeMode::Background);
+    let _discovery = crate::gh_invocation::purpose::discovery();
+    let mut reads = 0;
+    for pr in candidates {
+        if breaker.as_ref().is_some_and(BreakerHandle::is_suppressed) {
+            break;
+        }
+        reads += 1;
+        if let (Mergeable::Conflicting, head) =
+            open_pr_listing::mergeable_of(gh, root, pr.number, breaker.as_ref())
+        {
+            pr.conflicting_head = head;
+        }
+    }
+    reads
+}
+
 /// Update the approved PRs from one tick's live queue entries, after the
 /// full-pull / issue-row join so both sources use the same lookup. Return
 /// the PRs still unknown: only a Champion merge needs to wait for proof of
@@ -1707,6 +1776,12 @@ pub fn list(
     let mode = resolve_merge_mode(root).map(|m| m.mode);
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
     let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
+    // mergeable_of is a GitHub REST read. Never send a Gitea PR through gh.
+    let conflict_reads = if stale_listing || !repo.is_github() {
+        0
+    } else {
+        read_held_conflicts(&repo, &gh_bin, root, &heads, &mut pulls)
+    };
     let github_issue_urls = crate::verdict_gate::github_issue_urls(root);
     let linked_by_pr: Vec<u32> = pulls
         .iter()
@@ -2055,6 +2130,7 @@ pub fn list(
         landed_reads + lift_reads,
         marker_reads
             + blocker_reads
+            + conflict_reads
             + (MAX_MARKER_READS - backstop_budget.get()) as u64
             + u64::try_from(hold_reads).unwrap_or(u64::MAX)
             + u64::try_from(MAX_INPUT_READS - input_budget.get()).unwrap_or(u64::MAX),

@@ -205,12 +205,9 @@ genuinely moved — but it must never erase the *record* that a hold existed.
 ### Hold-only Stale PR — suspend the route, report once (#6852)
 
 Reached only when `MERGE_BLOCKED_BY_HOLD=true` and `HELD_CI_FAILING` is not
-`true` (see the Held-PR Health Pass's `recency` section, above): this PR's *only*
-blocker is the standing hold itself — it went stale because `main` moved faster
-than the pending human merge decision, not because of any problem the PR has.
-Routing it to Doctor would resolve nothing the hold is not already the
-resolution for, and `main` would keep moving in the meantime — the "rebase
-treadmill" (#6848/#6852). So **this block changes no label at all**: `loom:pr`
+`true` (see the Held-PR Health Pass's `recency` section, above). Rebasing every
+time `main` moves would repeat work while a merge decision is pending
+(#6848/#6852). So **this block changes no label at all**. `loom:pr`
 stays, `loom:blocked` stays, and the `champion:merge-risk-hold` marker stays.
 The PR remains fully visible — it is still counted by the Held-PR Census.
 
@@ -226,15 +223,20 @@ if [ "$("$GH_READ" pr view "$PR_NUMBER" --json comments --jq "[.comments[].body]
   echo "Hold-only stale suspension notice already posted for #$PR_NUMBER — skipping"
 else
   ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$SUSPEND_MARKER
-**Champion: Held PR Is Stale, But the Rebase Cycle Is Suspended**
+**Champion: Held PR Is Past the Recency Window**
 
-This PR is on a merge-risk hold and \`main\` has moved past the recency window (24h) — but this PR carries no other blocker: CI is passing (or has no checks configured) and no other safety criterion is red. Its only outstanding blocker is the standing hold itself.
+This PR has passed the recency window (24h) on a merge-risk hold without a
+confirmed CI failure. Staleness alone does not trigger a rebase (#6852).
+Champion keeps \`loom:pr\` and \`loom:blocked\` in place.
 
-Routing a hold-only PR to Doctor for a rebase would not resolve anything the hold isn't already the resolution for: the human merge decision is still outstanding, and \`main\` will keep moving in the meantime, producing the same conflict/stale cycle again next round (the \"rebase treadmill\", #6852). So this PR is **not** being routed to Doctor this tick. It stays on \`loom:pr\`, still held, and is still counted in every Held-PR Census (\`loom:blocked\` is unaffected).
-
-**What happens next:**
-- If \`main\`'s drift ever produces a real problem on this PR — a failing required check — the next Champion pass routes it to Doctor exactly as before (#6720's hold-plus-feedback path, unchanged).
-- A human can rebase it directly at any time, or clear the hold (start a comment with \`clear the hold — <why>\`) to have the axes re-judged.
+- If the forge confirms a merge conflict, Doctor can repair it under the hold
+  (#13505). The verified hand-back replaces \`loom:pr\` with
+  \`loom:review-requested\` so Judge reviews the repaired head. The merge
+  remains blocked throughout.
+- If a required check fails, Champion can also route the stale PR to Doctor
+  for fixes while preserving the hold.
+- A human can rebase directly or request a fresh assessment by starting a
+  comment with \`clear the hold — <why>\`.
 
 ---
 *Automated by Champion role*"
@@ -243,11 +245,11 @@ Routing a hold-only PR to Doctor for a rebase would not resolve anything the hol
 fi
 ```
 
-**Never swap labels or touch the hold marker on this path.** The whole point of
-this block is that nothing routes — a hold-only PR's next state change comes
-from a human (a rebase, a hold-clearing comment) or from `main`'s drift finally
-producing a genuine, unrelated problem (`HELD_CI_FAILING` flips `true`), never
-from this block itself.
+**Never swap labels or touch the hold marker on this path.** This suspension
+applies only to the recency check. A confirmed conflict remains Doctor work.
+If the same PR also needs a conflict notice, post it under the health pass
+above. Do not wait for a failing CI check or ask someone to release the hold
+to get the conflict repaired.
 
 ---
 

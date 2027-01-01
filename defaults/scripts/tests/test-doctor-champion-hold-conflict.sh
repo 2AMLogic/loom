@@ -40,6 +40,7 @@ PROG=$(awk "/^CHAMPION_HELD_CONFLICT='/{f=1; sub(/^CHAMPION_HELD_CONFLICT='/,\"\
 
 RH='<!-- champion:ratification-hold -->'
 MR='<!-- champion:merge-risk-hold -->'
+CF='<!-- champion:critical-file-hold -->'
 
 # pr <mergeable> <labels,csv> <comment>...
 pr() {
@@ -55,7 +56,14 @@ check 7 "$(sel "$(pr CONFLICTING loom:pr,loom:blocked "$MR")")" "merge-risk hold
 check 7 "$(sel "$(pr CONFLICTING loom:pr,loom:blocked "$RH" "<!-- champion:ratification-hold-cleared -->" "$RH")")" "re-armed hold after a cleared marker"
 check 7 "$(sel "$(pr CONFLICTING loom:pr,loom:blocked "$MR" "$RH")")" "both holds present"
 
+check 7 "$(sel "$(pr CONFLICTING loom:pr,loom:blocked "$CF")")" "critical-file hold + CONFLICTING"
+check 7 "$(sel "$(pr CONFLICTING loom:pr,loom:blocked "$CF" "<!-- champion:critical-file-release-respected -->" "$CF")")" "re-armed critical-file hold"
+
 echo "selector excludes"
+check "" "$(sel "$(pr CONFLICTING loom:pr,loom:blocked "$CF" "<!-- champion:critical-file-hold-cleared -->")")" "cleared critical-file hold"
+check "" "$(sel "$(pr CONFLICTING loom:pr,loom:blocked "$CF" "<!-- champion:critical-file-release-respected -->")")" "released critical-file hold"
+check "" "$(sel "$(pr CONFLICTING loom:pr,loom:blocked,loom:reviewing "$CF")")" "active Judge"
+check "" "$(sel "$(pr UNKNOWN loom:pr,loom:blocked,loom:merge-conflict "$CF")")" "label without confirmed conflict"
 check "" "$(sel "$(pr MERGEABLE loom:pr,loom:blocked "$RH")")" "MERGEABLE"
 check "" "$(sel "$(pr CONFLICTING loom:pr,loom:blocked)")" "blocked without any marker (untrusted markers are filtered upstream)"
 check "" "$(sel "$(pr CONFLICTING loom:pr,loom:blocked,loom:operator "$RH")")" "loom:operator"

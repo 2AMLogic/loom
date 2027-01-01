@@ -4872,6 +4872,32 @@ open `loom:review-requested` and `loom:merge-conflict` PRs.
 | `loom:blocked` / `loom:operator` / `loom:frozen` | Never touched. |
 | `loom:reviewing` / `loom:treating` | Left to the agent in flight. |
 
+**Approved PRs under a Champion hold (#18136).** The step dispatcher checks
+these separately on GitHub. It makes up to eight conditional single-PR reads
+per repository per tick, rotating through larger sets. When the trusted
+merge-risk, ratification or critical-file hold and the latest approval cover
+the live head, a confirmed conflict takes priority over a second Judge or
+Champion re-evaluation. A missing or inconclusive read leaves the usual
+decision in place. A conflict label alone cannot trigger this repair.
+
+Doctor keeps `loom:pr` and `loom:blocked` during repair. The verified hand-back
+replaces `loom:pr` with `loom:review-requested` and leaves the hold in force.
+A second approval of the same head does not end the hold's coverage, even when
+Champion's recheck posts no new notice. A later conflict after re-approval needs
+a hold notice covering that new head.
+
+Champion's reason-only park records can remain in the PR body after a head
+change or release. Each must have a trusted notice of the same kind somewhere
+in the thread. A human park, a named blocker or any other independent park
+stops the repair. An older or ended hold can explain a park record, but only a
+standing notice at the approved head can authorize repair.
+
+Doctor checks standing holds in order of priority (ratification, critical-file,
+then merge-risk) until it finds one covering the approved head. If a release
+is pending along the way, Champion records it first. Ratification needs an
+explicit hold clear from a person. Merge-risk accepts the "Sticky holds"
+phrases. A critical-file hold ends when `loom:blocked` is removed.
+
 #### Orphaned stacked children (parent closed unmerged, #12760)
 
 `merge-pr.sh` reconciles stacked children when a parent **merges**. A parent

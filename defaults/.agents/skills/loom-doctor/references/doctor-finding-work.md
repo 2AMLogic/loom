@@ -26,12 +26,9 @@ row; keep a per-pass visited set. Preserve PR origin during repairs.
 
 ### Priority 1: Approved PRs with Merge Conflicts (URGENT)
 
-**Find approved PRs with merge conflicts that aren't already claimed and are
-not parked (`loom:blocked`, Champion's merge-risk / critical-file hold
-included; `loom:operator`; `loom:frozen`).
-**Exception (#13505):** a Champion ratification / merge-risk hold with a
-standing trusted marker on a CONFLICTING PR is Doctor work, hold intact: see
-"Find Champion-held PRs with merge conflicts" under Other PRs Needing Attention.**
+Find unclaimed approved PRs with merge conflicts. Skip parks except for a
+standing, trusted Champion hold on a CONFLICTING PR (#13505). See
+"Find Champion-held PRs with merge conflicts" under Other PRs Needing Attention.
 
 **Why earlier in the baseline?** They are approved but blocked, and conflicts only get
 harder over time.
@@ -57,12 +54,10 @@ explicit hold (`loom:blocked` / `loom:operator` / `loom:frozen`).**
 > `loom:blocked` on: only a human removes it. An explicit user instruction naming a PR is a human decision, but
 > never overrides `loom:frozen` or `loom:operator`.
 >
-> **Held and CONFLICTING (#13505).** A second exception: a `loom:pr` +
-> `loom:blocked` PR with a standing trusted Champion ratification / merge-risk
-> hold marker that is CONFLICTING is Doctor work (separate selector under
-> "Other PRs Needing Attention"). Resolve and push; never remove `loom:blocked`
-> or `loom:pr`, never add `loom:changes-requested`. `loom:operator`,
-> `loom:frozen` and an unmarked `loom:blocked` stay excluded.
+> **Held and CONFLICTING (#13505).** A second exception covers approved
+> PRs under a trusted ratification, merge-risk or critical-file hold. Use the
+> selector below. Keep both labels through repair and use Step 11 for review.
+> Never add `loom:changes-requested` or remove `loom:blocked`.
 
 ### Routing to a human
 
@@ -145,25 +140,23 @@ excluding a replaced original and defers a stacked conflict if that read fails.
 For a queued PR with a current orphan flag, follow
 [`orphan-stack-replacement.md`](./orphan-stack-replacement.md).
 
-**Find Champion-held PRs with merge conflicts (#13505):** a `loom:pr` +
-`loom:blocked` PR under Champion's ratification or merge-risk hold goes
-CONFLICTING when siblings merge, and the shared queue hides it (hold exclusion),
-so nothing else would fix it. It is Doctor work: resolve the conflict, push, and
+**Find Champion-held PRs with merge conflicts (#13505):** The daemon draws
+Doctor directly for a confirmed conflict under a standing ratification,
+merge-risk or critical-file hold (#18136). In an untargeted session use this
+selector for the PRs the shared queue skips. Resolve the conflict, push, and
 **leave the hold alone**. Keep both labels during repair and use the ordinary
 native handback with the pushed SHA and the same Doctor lease identity. The
 native handback can replace a verified stale approval with a fresh review
 request while preserving `loom:blocked` (#14714). Do not change either label
-by hand or add `loom:changes-requested`. Admit a PR only when it carries
-`loom:pr` and `loom:blocked`, no `loom:operator` / `loom:frozen` /
-`loom:treating`, is CONFLICTING, and the **latest trusted** marker comment is a
-hold (`<!-- champion:ratification-hold -->` or
-`<!-- champion:merge-risk-hold -->`), not a released / cleared one. Label alone
-is not enough, and neither is a marker from an untrusted author.
+by hand or add `loom:changes-requested`. Require `CONFLICTING` and a standing
+**trusted** hold. Before claiming, check that its recorded head and the latest
+approval both name the live head. Skip a newer park, an active claim, a
+Doctor-cycle cap or review thrash, and defer if the thread is unreadable.
 ```bash
 CHAMPION_HELD_CONFLICT='def stands($h; $ends): ([.comments[].body] | (map(startswith($h)) | rindex(true)) as $a | (map(. as $b | any($ends[]; . as $e | $b | contains($e))) | rindex(true)) as $z | $a != null and ($z == null or $a > $z));
   select(.mergeable == "CONFLICTING")
-  | select((.labels | map(.name)) as $l | ($l | index("loom:pr")) and ($l | index("loom:blocked")) and ($l | index("loom:operator") | not) and ($l | index("loom:frozen") | not) and ($l | index("loom:treating") | not))
-  | select(stands("<!-- champion:ratification-hold -->"; ["<!-- champion:ratification-hold-cleared -->", "<!-- champion:ratification-release-respected -->"]) or stands("<!-- champion:merge-risk-hold -->"; ["<!-- champion:merge-risk-hold-cleared -->"]))
+  | select((.labels | map(.name)) as $l | ($l | index("loom:pr")) and ($l | index("loom:blocked")) and ($l | index("loom:operator") | not) and ($l | index("loom:frozen") | not) and ($l | any(.[]; IN("loom:treating","loom:reviewing","loom:evaluating","loom:curating","loom:review-requested","loom:changes-requested","loom:sequenced")) | not))
+  | select(stands("<!-- champion:ratification-hold -->"; ["<!-- champion:ratification-hold-cleared -->", "<!-- champion:ratification-release-respected -->"]) or stands("<!-- champion:merge-risk-hold -->"; ["<!-- champion:merge-risk-hold-cleared -->"]) or stands("<!-- champion:critical-file-hold -->"; ["<!-- champion:critical-file-hold-cleared -->", "<!-- champion:critical-file-release-respected -->"]))
   | .number'
 for PR in $(gh pr list --state=open --label=loom:pr --label=loom:blocked --search '-label:loom:frozen' --json number,mergeable --jq '.[] | select(.mergeable == "CONFLICTING") | .number'); do
   # Trusted comments only (#9548): an untrusted author's marker is prose, not state.

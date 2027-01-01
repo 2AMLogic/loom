@@ -1036,6 +1036,42 @@
       ]
     },
     {
+      "name": "confirmed conflict under a trusted hold at the approved head: Doctor keeps the hold (#18136)",
+      "inputs": {
+        "pulls": [
+          {
+            "number": 504,
+            "labels": [
+              "loom:pr",
+              "loom:blocked"
+            ],
+            "conflicting_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "markers": {
+              "champion_hold": true,
+              "approved_hold": {
+                "kinds": [
+                  "critical_file"
+                ],
+                "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "hold_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "orphan_stack_replaced": false
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "issue": null,
+          "pr": 504,
+          "state": "held",
+          "verdict": {
+            "step": "doctor"
+          }
+        }
+      ]
+    },
+    {
       "name": "held PR: loom:pr + loom:blocked + trusted Champion hold marker: hold re-evaluation",
       "inputs": {
         "issues": [

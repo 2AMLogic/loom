@@ -1200,6 +1200,229 @@ fn weigh_gathered(
 }
 
 #[test]
+fn held_conflict_reads_rotate_and_require_a_current_listing_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = ForgeRepo::github(tmp.path(), "example/held");
+    let head = "a".repeat(40);
+    let count = MAX_HELD_CONFLICT_READS as u32 + 1;
+    let mut pulls: Vec<_> = (1..=count)
+        .map(|number| PullInput {
+            number,
+            labels: vec!["loom:pr".into(), "loom:blocked".into()],
+            markers: PullMarkers {
+                champion_hold: true,
+                approved_hold: Some(crate::doctor_handback::held_review::ApprovedHold {
+                    kinds: vec![crate::champion_hold::HoldKind::MergeRisk],
+                    head: head.clone(),
+                }),
+                orphan_stack_replaced: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let mut heads: HashMap<_, _> = (1..=count).map(|n| (n, head.clone())).collect();
+    let mut targets = |heads: &HashMap<_, _>| {
+        held_conflict_candidates(&repo, heads, &mut pulls)
+            .iter()
+            .map(|pr| pr.number)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets(&heads), (1..count).collect::<Vec<_>>());
+    assert_eq!(targets(&heads)[0], count);
+    heads.remove(&1);
+    heads.insert(2, "b".repeat(40));
+    assert_eq!(targets(&heads), (3..=count).collect::<Vec<_>>());
+}
+
+/// #18136: a base move changes mergeability without changing the PR listing
+/// or the hold thread. Exercise the actual single-PR read and weighted draw.
+#[test]
+#[serial_test::serial]
+fn held_conflict_draw_tracks_the_live_approved_head() {
+    use crate::discovery::{Chain, Discovery};
+    use crate::sweep_registry::test_support::{forge_probing_registry, write_config};
+    use serde_json::{json, Value};
+    use std::fs;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let slug = format!("acme/held-{}", root.file_name().unwrap().to_string_lossy());
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_REPO", &slug)
+        .and_set("LOOM_GH_BIN", Some(root.join("fake-gh-forge-probing.sh").as_os_str()))
+        .and_set("LOOM_MERGE_MODE", None);
+    write_config(root, r#"{"champion":{"mergeMode":"direct"}}"#);
+    let registry = Arc::new(Mutex::new(forge_probing_registry(
+        root,
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *'/issues?state=open'*|*'/pulls?state=open'*) file=listing ;;
+  *'/issues/7/comments?'*) file=comments ;;
+  *'/pulls/7'|*'/pulls/7 '*) file=state; echo read >> probes ;;
+  *) exit 1 ;;
+esac
+printf 'HTTP/2.0 200 OK\r\n\r\n'
+cat "$file"
+"#,
+    )));
+    let comment = |id, body: String| {
+        json!({
+            "id":id, "body":body, "user":{"login":"maintainer","type":"User"},
+            "author_association":"MEMBER", "created_at":format!("2026-12-01T00:00:0{id}Z")
+        })
+    };
+    let approval =
+        |id, head| comment(id, format!("<!-- loom:verdict-sha sha={head} verdict=approved -->"));
+    let hold = |id, kind: &str, head| {
+        comment(
+            id,
+            format!("<!-- champion:{kind}-hold -->\n<!-- champion:hold-state head={head} -->"),
+        )
+    };
+    let notice = |id, head| hold(id, "critical-file", head);
+    let parks = std::cell::RefCell::new(String::new());
+    let list = |head: &str, label: &str, comments: &[Value]| {
+        let listing = json!([{
+            "number":7, "state":"open", "pull_request":{}, "body":*parks.borrow(),
+            "head":{"ref":"fix","sha":head}, "base":{"ref":"main"},
+            "labels":[{"name":label},{"name":"loom:blocked"}], "comments":comments.len()
+        }]);
+        fs::write(root.join("listing"), listing.to_string()).unwrap();
+        fs::write(root.join("comments"), json!(comments).to_string()).unwrap();
+    };
+    let draw = |state: Value| {
+        fs::write(root.join("state"), state.to_string()).unwrap();
+        let now = Utc::now();
+        let snapshot = Discovery::default().begin_tick(Chain::standalone(), now);
+        let result = gather(
+            root,
+            &registry,
+            &snapshot,
+            |_| false,
+            &Default::default(),
+            &mut StageEntryProvider::load(None, 0),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        let pool = weigh_gathered(&result, &Default::default(), now).pool;
+        assert_eq!(pool.len(), 1, "{:?}", result.inputs);
+        assert_eq!(pool[0].target(), 7);
+        pool[0].step
+    };
+    let conflict = |head: &str| json!({"mergeable":false,"head":{"sha":head}});
+    let mut comments = vec![approval(1, A), notice(2, A)];
+    list(A, "loom:pr", &comments);
+    assert_eq!(draw(conflict(A)), Step::Doctor);
+    for state in [
+        json!({"mergeable":null,"head":{"sha":A}}),
+        json!({"mergeable":true,"head":{"sha":A}}),
+        json!("unreadable"),
+        json!({"mergeable":false}),
+        conflict(B),
+    ] {
+        assert_eq!(draw(state), Step::ChampionHoldReevaluate);
+    }
+    // A second runtime approves the same head. Champion's recheck keeps the
+    // hold and writes nothing, and then the base moves.
+    comments.push(approval(3, A));
+    list(A, "loom:pr", &comments);
+    for _ in 0..2 {
+        assert_eq!(draw(json!({"mergeable":true,"head":{"sha":A}})), Step::ChampionHoldReevaluate);
+    }
+    assert_eq!(draw(conflict(A)), Step::Doctor);
+    // Hand-back and re-approval leave the original hold standing. A second
+    // repair needs the new approval covered by a fresh hold notice.
+    list(B, "loom:review-requested", &comments);
+    assert_eq!(draw(conflict(B)), Step::Judge);
+    comments.push(approval(4, B));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+    assert_eq!(
+        fs::read_to_string(root.join("probes"))
+            .unwrap()
+            .lines()
+            .count(),
+        9
+    );
+    comments.push(notice(5, B));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(json!({"mergeable":true,"head":{"sha":B}})), Step::ChampionHoldReevaluate);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    // Two more holds at the same head, each with its own park record.
+    use crate::champion_hold::HoldKind::{CriticalFile, MergeRisk, Ratification};
+    let set_parks = |kinds: &[crate::champion_hold::HoldKind]| {
+        *parks.borrow_mut() = kinds
+            .iter()
+            .map(|kind| {
+                crate::park_record::render_park(&[], Some("champion"), None, Some(kind.reason()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    };
+    set_parks(&[CriticalFile, MergeRisk, Ratification]);
+    comments.extend([hold(6, "merge-risk", B), hold(7, "ratification", B)]);
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    // `ok to merge` does not release a ratification. An explicit hold clear
+    // does, so Champion records it before anyone moves the head.
+    comments.push(comment(8, "ok to merge".into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    let probes = || fs::read_to_string(root.join("probes")).unwrap();
+    let before = probes();
+    comments.push(comment(9, "lift this hold: fine".into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+    assert_eq!(probes(), before, "a released hold spends no mergeability read");
+
+    // Champion appends park records. The merge-risk notice at A still
+    // accounts for its record after ratification holds the new approval at B.
+    set_parks(&[MergeRisk, Ratification]);
+    let mut comments = vec![
+        approval(1, A),
+        hold(2, "merge-risk", A),
+        approval(3, B),
+        hold(4, "ratification", B),
+    ];
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    // A recorded release leaves the ratification record behind too.
+    comments.push(comment(5, crate::champion_hold::ratification::RELEASED_MARKER.into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+    comments.push(hold(6, "merge-risk", B));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+
+    // A stricter hold at A cannot mask the binding notice or its release at B.
+    set_parks(&[CriticalFile, MergeRisk]);
+    let mut comments = vec![
+        approval(1, A),
+        notice(2, A),
+        approval(3, B),
+        hold(4, "merge-risk", B),
+    ];
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::Doctor);
+    comments.push(comment(5, "ok to merge".into()));
+    list(B, "loom:pr", &comments);
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+
+    // A notice from an outsider cannot explain even a historical park.
+    comments.pop();
+    comments[1]["author_association"] = json!("NONE");
+    comments[1]["user"]["login"] = json!("outsider");
+    list(B, "loom:pr", &comments);
+    let before = probes();
+    assert_eq!(draw(conflict(B)), Step::ChampionHoldReevaluate);
+    assert_eq!(probes(), before);
+}
+
+#[test]
 fn an_upgrade_draws_a_worker_caused_hold_on_its_worker_and_a_caching_peer() {
     use crate::fleet_dispatch::worker::DAEMON_VERSION;
     use crate::install_compat::Version;
