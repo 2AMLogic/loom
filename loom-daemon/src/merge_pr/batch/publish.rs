@@ -24,8 +24,8 @@
 //!
 //! # Who vouches for the Champion criteria
 //!
-//! Merge-risk, critical-file, ratification and the other Champion criteria
-//! are judged by a Champion pass, not read from the forge. A PR is offered as
+//! Merge-risk and critical-file judgements come from a Champion pass.
+//! Ratification and the other live criteria are checked again. A PR is offered as
 //! a member only by a pass that found every criterion passing at a named head
 //! ([`Pass::passed`]). The candidate's trusted record then carries that
 //! finding for the pinned head, and later steps re-read everything the forge
@@ -157,6 +157,17 @@ pub trait Forge {
     /// One PR's facts, each read now. A fact that could not be read is `None`.
     /// `criteria` carries only what the forge can answer by itself.
     fn facts(&self, pr: u32) -> PrFacts;
+    /// Hold the individual Champion merge lease across both reservation
+    /// writes. A lease already held by this session stays with its caller.
+    ///
+    /// # Errors
+    ///
+    /// The claim could not be verified or the reservation failed.
+    fn with_merge_claim(
+        &self,
+        member: &Member,
+        reserve: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String>;
     /// Make the default-branch tip, the candidate branch's head and these PRs'
     /// heads readable in the local object store.
     ///
@@ -892,7 +903,7 @@ fn maintain(
     }
 
     let numbers: Vec<u32> = record.members.iter().map(|m| m.number).collect();
-    let mut reserved: Vec<u32> = Vec::new();
+    let mut reserved = 0;
     // Round one verifies and reserves. If it reserved anything, round two
     // re-reads every member: a push or a claim that landed between the read
     // and the reservation must end the attempt (ADR-0023 §3, same here).
@@ -926,31 +937,6 @@ fn maintain(
                 continue;
             };
             let expected = ledger::reservation(candidate.number, &record, member);
-            // An individual merge claims the PR first and reads its labels
-            // last, and this writes the reservation first and reads the claim
-            // last. So whichever came second sees the other: the merge gate
-            // refuses a reserved member, and a claim seen here, before or
-            // right after the write, ends the attempt. A claim taken later on
-            // a standing member is the merge gate's to refuse.
-            let unprotected = reserved.contains(&member.number)
-                || !pull.labels.iter().any(|l| l.trim() == labels::SEQUENCED);
-            if unprotected {
-                match facts.merge_claimed {
-                    Some(false) => {}
-                    Some(true) => {
-                        return end(Cause::Member(format!(
-                            "another merge step holds #{}'s claim",
-                            member.number
-                        )))
-                    }
-                    None => {
-                        unknown.get_or_insert(format!(
-                            "#{}'s merge claim could not be read",
-                            member.number
-                        ));
-                    }
-                }
-            }
             match ledger::reservation_state(&pull.labels, &trusted, &expected) {
                 ledger::Reservation::Live => {}
                 ledger::Reservation::Missing => {
@@ -1000,19 +986,21 @@ fn maintain(
             ));
         }
         for member in missing {
-            if let Err(e) = reserve(forge, candidate.number, &record, member) {
+            if let Err(e) = forge
+                .with_merge_claim(member, &mut || reserve(forge, candidate.number, &record, member))
+            {
                 return Report::Waiting(format!(
                     "candidate #{}: reserving #{} failed ({e}); the next step continues",
                     candidate.number, member.number
                 ));
             }
-            reserved.push(member.number);
+            reserved += 1;
         }
     }
     Report::InFlight {
         candidate: candidate.number,
         id: record.id.clone(),
-        reserved: reserved.len(),
+        reserved,
     }
 }
 

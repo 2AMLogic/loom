@@ -767,22 +767,49 @@ pub(super) fn owns_judge_lease(comments: &[serde_json::Value]) -> bool {
     )
 }
 
-/// Does a Champion session other than this one hold a live merge claim in an
-/// already trusted thread? Merge batches ask before and after they reserve a
-/// member (#17954). A process with no session of its own owns no claim, so any
-/// live one is another's.
-pub(crate) fn champion_claimed_elsewhere(comments: &[serde_json::Value]) -> bool {
+fn champion_session() -> Option<Identity> {
     let sweep = resolve_sweep(None, session_watch_pid(None, None), |k| std::env::var(k).ok());
-    let me = (sweep != UNKNOWN_SWEEP)
+    (sweep != UNKNOWN_SWEEP)
         .then(|| Identity::new(Role::Champion, published_host(), sweep, None).ok())
-        .flatten();
+        .flatten()
+}
+
+const RESERVATION_SWEEP: &str = "batch-reserve-";
+
+/// A competing individual merge excludes the member. A second publisher
+/// observing a reservation in progress must wait for its result instead of
+/// aborting the candidate out from under the first publisher.
+pub(crate) fn champion_claimed_elsewhere(comments: &[serde_json::Value]) -> Option<bool> {
+    let me = champion_session();
     let rows: Vec<_> = comments
         .iter()
         .filter_map(RoleLeaseRow::from_comment)
         .collect();
-    live_leases(&rows, Role::Champion, Utc::now(), lease_ttl())
-        .iter()
-        .any(|lease| me.as_ref() != Some(&lease.holder))
+    let mut claimed = Some(false);
+    for lease in live_leases(&rows, Role::Champion, Utc::now(), lease_ttl()) {
+        if me.as_ref() == Some(&lease.holder) {
+            continue;
+        }
+        if !lease.holder.sweep.starts_with(RESERVATION_SWEEP) {
+            return Some(true);
+        }
+        claimed = None;
+    }
+    claimed
+}
+
+/// Serialize a batch reservation with individual Champion merges (#17954).
+/// A targeted Champion already owns its own PR. Borrow that claim without
+/// releasing it. For every other member use a distinct, short-lived lease.
+pub(crate) fn with_batch_reservation_lease<T>(
+    gh: &Gh,
+    pr: u32,
+    policy: &TrustPolicy,
+    reserve: impl FnOnce() -> T,
+) -> Option<T> {
+    let sweep = format!("{RESERVATION_SWEEP}{}", uuid::Uuid::new_v4());
+    let me = Identity::new(Role::Champion, published_host(), sweep, None).ok()?;
+    with_temporary_lease(gh, pr, policy, me, champion_session(), reserve)
 }
 
 /// The dispatcher requires positive lease evidence before it reserves or
@@ -806,17 +833,29 @@ pub(crate) fn with_doctor_reconciliation_lease<T>(
     policy: &TrustPolicy,
     reconcile: impl FnOnce() -> T,
 ) -> Option<T> {
-    gh.write_repo.as_ref().ok()?;
     let sweep = format!("doctor-grant-reconcile-{}", uuid::Uuid::new_v4());
-    let step = Some(StepRole::Doctor);
-    let me = Identity::new(Role::Doctor, published_host(), sweep.clone(), step).ok()?;
+    let me = Identity::new(Role::Doctor, published_host(), sweep, Some(StepRole::Doctor)).ok()?;
+    with_temporary_lease(gh, pr, policy, me, None, reconcile)
+}
+
+/// Verify the same comment ordering as a dispatched step. Release only the
+/// comment created here, including on a lost race or a failed operation.
+fn with_temporary_lease<T>(
+    gh: &Gh,
+    pr: u32,
+    policy: &TrustPolicy,
+    me: Identity,
+    caller: Option<Identity>,
+    operation: impl FnOnce() -> T,
+) -> Option<T> {
+    gh.write_repo.as_ref().ok()?;
     let ctx = Ctx {
         common: Common {
             pr: u64::from(pr),
-            role: Role::Doctor,
-            step,
+            role: me.role,
+            step: me.step,
             watch_pid: None,
-            sweep_id: Some(sweep),
+            sweep_id: Some(me.sweep.clone()),
             runtime: None,
             workspace: gh.root.clone(),
             lease_deferred: false,
@@ -832,19 +871,23 @@ pub(crate) fn with_doctor_reconciliation_lease<T>(
         step_verify_backoff: STEP_VERIFY_BACKOFF,
     };
     let rows = gh.read_rows(u64::from(pr), policy)?;
-    if !matches!(ctx.state_of(Some(&rows)), ClaimState::Free) {
-        return None;
+    match ctx.state_of(Some(&rows)) {
+        ClaimState::Free => {}
+        ClaimState::HeldByPeer { holder, .. } if caller.as_ref() == Some(&holder) => {
+            return Some(operation());
+        }
+        _ => return None,
     }
     let body = lease_body(&ctx.me, u64::from(pr), None, None);
     let id = gh.post_detail(u64::from(pr), &body).ok()?;
-    let result = (ctx.verify_claim_order() == Ordering::Won).then(reconcile);
+    let result = (ctx.verify_claim_order() == Ordering::Won).then(operation);
     let released = format!(
         "{}\n{}",
         ctx.me.released_marker_with(""),
         released_body(&ctx.me, u64::from(pr), None, None),
     );
     if gh.patch(id, &released).is_err() {
-        log::warn!("doctor_grant: reconciliation lease on PR #{pr} could not be released");
+        log::warn!("temporary {} lease on PR #{pr} could not be released", ctx.me.role.as_str());
     }
     result
 }

@@ -144,11 +144,11 @@ fn step(
         .map(|resolved| resolved.mode)
         .map_err(|e| e.to_string());
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
-    let default_branch = match gh_forge::default_branch(gh, root, &nwo) {
-        Ok(branch) => branch,
-        Err(e) => return Report::Waiting(format!("the default branch is unreadable: {e}")),
+    let (host, default_branch) = match gh_forge::repository_target(gh, root, &nwo) {
+        Ok(target) => target,
+        Err(e) => return Report::Waiting(format!("the repository target is unreadable: {e}")),
     };
-    let forge = GhForge::new(gh, "git", root, &nwo, &default_branch, queue_mode);
+    let forge = GhForge::new(gh, "git", root, &nwo, &host, &default_branch, queue_mode);
     // Before the remote is read: another repository's ref is not this slot.
     if let Err(e) = forge.verify_target() {
         return Report::Refused(e);

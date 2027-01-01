@@ -522,8 +522,15 @@ therefore cleaned up with no Champion work to trigger them, including after the
 key is removed. An attempt that was never given a PR is finished by another
 step after 5 minutes, within the bounds in force then, or deleted after 30.
 
-The checkout's `origin` must fetch from and push to the repository the step is
-about, or the step is refused.
+The fetch and push URLs for `origin` must match the host, owner and repository
+that GitHub reports for the target. A mismatch stops the step before any write.
+
+For each member the publisher uses the same `champion_merge` PR lease as an
+individual merge. It reuses the calling Champion's claim when present.
+Otherwise it takes a temporary claim, checks the PR again, writes the
+reservation marker and label, then releases the temporary claim. A competing
+individual claim excludes that PR. A second publisher waits for an in-progress
+reservation to finish.
 
 Publication is refused, with the reason on the line, unless the default
 branch is on GitHub, its rules were read, they allow merge commits, and they

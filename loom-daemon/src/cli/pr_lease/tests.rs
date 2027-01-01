@@ -823,6 +823,59 @@ fn posted(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn a_batch_holds_the_champion_claim_until_the_reservation_returns() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let peer = ctx(dir.path(), who(Role::Champion, "ordinary-merge"));
+    let result = with_batch_reservation_lease(&peer.gh, 77, &peer.policy, || {
+        assert_eq!(peer.claim(), EXIT_PEER);
+        let posted = posted(dir.path());
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].contains("step=champion_merge"));
+        let rows = fs::read_to_string(dir.path().join("rows")).unwrap();
+        let comment = serde_json::from_str(rows.trim()).unwrap();
+        assert_eq!(champion_claimed_elsewhere(&[comment]), None);
+        Err::<(), _>("reservation write failed")
+    });
+    assert_eq!(result, Some(Err("reservation write failed")));
+    assert_eq!(peer.claim(), EXIT_HELD, "a failed reservation must release its lease");
+    assert_eq!(with_batch_reservation_lease(&peer.gh, 77, &peer.policy, || ()), None);
+    assert_eq!(posted(dir.path()).len(), 2);
+}
+
+#[test]
+fn a_batch_losing_the_champion_lease_race_never_reserves_or_releases_the_peer() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let peer = ctx(dir.path(), who(Role::Champion, "ordinary-merge"));
+    fs::write(dir.path().join("late"), live_row(100, &peer.me)).unwrap();
+    assert_eq!(with_batch_reservation_lease(&peer.gh, 77, &peer.policy, || ()), None);
+    let rows = peer.gh.read_rows(77, &peer.policy);
+    assert_eq!(peer.state_of(rows.as_deref()), ClaimState::HeldBySelf { id: 100 });
+    assert_eq!(live_leases(&rows.unwrap(), Role::Champion, Utc::now(), ttl()).len(), 1);
+}
+
+#[test]
+fn a_batch_borrows_the_dispatching_champions_lease_without_releasing_it() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let caller = ctx(dir.path(), who(Role::Champion, "this-step"));
+    fs::write(dir.path().join("rows"), live_row(100, &caller.me)).unwrap();
+    let reservation = who(Role::Champion, "batch-reserve-temp");
+    let result = with_temporary_lease(
+        &caller.gh,
+        77,
+        &caller.policy,
+        reservation,
+        Some(caller.me.clone()),
+        || (),
+    );
+    assert_eq!(result, Some(()));
+    assert!(posted(dir.path()).is_empty());
+    assert!(!dir.path().join("patched").exists());
+}
+
+#[test]
 fn claim_first_claimant_wins_and_a_second_stands_down_without_writing() {
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());

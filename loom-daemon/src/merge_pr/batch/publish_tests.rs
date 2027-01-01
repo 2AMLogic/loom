@@ -366,6 +366,26 @@ impl Forge for Worker {
         }
     }
 
+    fn with_merge_claim(
+        &self,
+        member: &Member,
+        reserve: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let pr = member.number;
+        self.enter(&format!("claim:{pr}"))?;
+        {
+            let mut world = self.world.lock().unwrap();
+            let state = world.prs.get_mut(&pr).unwrap();
+            if state.claimed || state.has(SEQUENCED) || !state.open || state.queued {
+                return Err(format!("cannot claim #{pr}"));
+            }
+            state.claimed = true;
+        }
+        let result = reserve();
+        self.world.lock().unwrap().prs.get_mut(&pr).unwrap().claimed = false;
+        result
+    }
+
     fn fetch(&self, prs: &[u32]) -> Result<(), String> {
         self.enter("fetch")?;
         let mut refs = vec!["refs/heads/main".to_string()];
@@ -778,6 +798,23 @@ fn nothing_in_flight(fx: &Fixture, members: &[u32]) {
     }
 }
 
+/// A below-minimum pass remembers the accepted pins for later passes.
+/// No other PR, label, reservation or ref should have been touched.
+#[track_caller]
+fn only_offers(fx: &Fixture, accepted: &[(u32, String)]) {
+    let expected: Vec<_> = accepted
+        .iter()
+        .map(|(n, _)| format!("comment #{n}"))
+        .collect();
+    assert_eq!(fx.writes(), expected);
+    for (number, head) in accepted {
+        assert_eq!(fx.trusted(*number).last(), Some(&ledger::offer_comment(head)));
+        assert_eq!(fx.labels(*number), [APPROVED]);
+    }
+    assert!(fx.candidate_prs().is_empty());
+    assert_eq!(fx.candidate_ref(), None);
+}
+
 // --- Configuration --------------------------------------------------------
 
 #[test]
@@ -826,7 +863,7 @@ fn refused_batching_creates_nothing_and_leaves_ordinary_merging_alone() {
 }
 
 #[test]
-fn too_few_accepted_members_publish_nothing() {
+fn too_few_accepted_members_record_only_their_offers_once() {
     let fx = Fixture::new();
     let worker = fx.worker("a");
     let passed = fx.three();
@@ -840,11 +877,12 @@ fn too_few_accepted_members_publish_nothing() {
             conflicts: Vec::new()
         }
     );
-    // Fewer offered than `minMembers`: not even a read of the PRs.
-    let two = &passed[..2];
-    assert!(matches!(Step::new(two).run(&worker), Report::NoBatch { .. }));
-    assert_eq!(fx.candidate_ref(), None);
-    assert!(fx.writes().is_empty());
+    let two = [passed[0].clone(), passed[2].clone()];
+    only_offers(&fx, &two);
+    assert!(fx.labels(2).is_empty());
+    // Replaying just the accepted pins writes no duplicate offers.
+    assert!(matches!(Step::new(&two).run(&worker), Report::NoBatch { .. }));
+    only_offers(&fx, &two);
 }
 
 #[test]
@@ -1158,20 +1196,30 @@ fn a_member_another_merge_step_has_claimed_is_never_reserved() {
     };
     assert_eq!(members, vec![1, 3, 4]);
 
-    // Claimed while the reservation is being written: the attempt ends.
+    // A claim between selection and the first write prevents both writes.
     let fx = Fixture::new();
     let passed = fx.three();
-    fx.hook("labels:2", 1, |w| w.prs.get_mut(&2).unwrap().claimed = true);
-    aborted(&Step::new(&passed).run(&fx.worker("a")), "member-changed");
+    fx.hook("claim:2", 1, |w| w.prs.get_mut(&2).unwrap().claimed = true);
+    let worker = fx.worker("a");
+    assert!(matches!(Step::new(&passed).run(&worker), Report::Waiting(_)));
+    assert_eq!(fx.trusted(2).len(), 1);
+    assert!(!fx.has(2, SEQUENCED));
+    assert!(fx.world(|w| w.prs[&2].claimed));
+    aborted(&Step::new(&[]).run(&worker), "member-changed");
     nothing_in_flight(&fx, &[1, 2, 3]);
 
-    // Claimed later, when the merge gate already refuses it: the batch stands.
+    // Both writes are inside the lease. An individual claim confirmed later
+    // withdraws the member even after publication (ADR-0029 §6).
     let fx = Fixture::new();
     let worker = fx.worker("a");
+    for point in ["comment:2", "labels:2"] {
+        fx.hook(point, 1, |w| assert!(w.prs[&2].claimed));
+    }
     published(&fx, &worker);
+    assert!(!fx.world(|w| w.prs[&2].claimed));
     fx.world(|w| w.prs.get_mut(&2).unwrap().claimed = true);
-    let report = Step::new(&[]).run(&worker);
-    assert!(matches!(report, Report::InFlight { .. }), "{report:?}");
+    aborted(&Step::new(&[]).run(&worker), "member-changed");
+    nothing_in_flight(&fx, &[1, 2, 3]);
 }
 
 #[test]
@@ -1316,10 +1364,14 @@ fn a_remote_that_is_another_repository_is_refused() {
         ],
     );
     let same = worker.remote().urls().unwrap();
-    assert_eq!(check_target(&same, "Acme/A"), Ok(()));
-    assert!(check_target(&same, "acme/b")
+    assert_eq!(check_target(&same, "github.com", "Acme/A"), Ok(()));
+    assert!(check_target(&same, "github.com", "acme/b")
         .unwrap_err()
         .contains("acme/a"));
+    assert!(check_target(&same, "other.example", "Acme/A").is_err());
+    let mut hosts = same.clone();
+    hosts.push("git@other.example:acme/a.git".into());
+    assert!(check_target(&hosts, "github.com", "acme/a").is_err());
     // Fetch from one repository, push to another.
     git(
         &worker.root,
@@ -1332,9 +1384,9 @@ fn a_remote_that_is_another_repository_is_refused() {
         ],
     );
     let split = worker.remote().urls().unwrap();
-    assert!(check_target(&split, "acme/a").is_err());
-    assert!(check_target(&split, "acme/b").is_err());
-    assert!(check_target(&[], "acme/a").is_err());
+    assert!(check_target(&split, "github.com", "acme/a").is_err());
+    assert!(check_target(&split, "github.com", "acme/b").is_err());
+    assert!(check_target(&[], "github.com", "acme/a").is_err());
 }
 
 #[test]
@@ -2113,7 +2165,7 @@ fn a_stale_head_keeps_its_approval() {
     );
     assert_eq!(fx.labels(1), vec![APPROVED.to_string()]);
     assert_eq!(fx.trusted(1).len(), 1);
-    assert!(fx.writes().is_empty());
+    only_offers(&fx, &passed[1..]);
 
     // The same when the approval was withdrawn in that window.
     let fx = Fixture::new();
@@ -2131,7 +2183,7 @@ fn a_stale_head_keeps_its_approval() {
         Report::NoBatch { conflicts, .. } if conflicts.is_empty()
     ));
     assert_eq!(fx.labels(1), vec!["loom:review-requested".to_string()]);
-    assert!(fx.writes().is_empty());
+    only_offers(&fx, &passed[1..]);
 }
 
 #[test]

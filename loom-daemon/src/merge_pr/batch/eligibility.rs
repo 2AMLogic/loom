@@ -205,11 +205,8 @@ pub fn check(
     let mut f = Findings::default();
     check_pull(&mut f, pull, default_branch);
     check_labels(&mut f, pull, trusted.as_deref(), own_batch);
-    // A member already reserved is refused by the merge gate itself, so a
-    // later claim on it takes nothing. Selection has no such protection.
-    if own_batch.is_none() {
-        f.refuse_if(facts.merge_claimed, "another merge step holds its claim");
-    }
+    // A competing claim is a §6 withdrawal even on a standing reservation.
+    f.refuse_if(facts.merge_claimed, "another merge step holds its claim");
     match &trusted {
         Some(bodies) => check_approval(&mut f, bodies, head),
         None => f.unknown("the comments were not read"),

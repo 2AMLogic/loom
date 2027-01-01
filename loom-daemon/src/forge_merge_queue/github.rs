@@ -41,7 +41,7 @@ pub const STATUS_QUERY: &str = "query($owner: String!, $name: String!, $number: 
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id state headRefOid headRefName
-      labels(first: 100) { nodes { name } }
+      labels(first: 100) { totalCount nodes { name } }
       mergeQueueEntry { state position headCommit { oid } }
     }
   }
@@ -297,6 +297,8 @@ struct RawEntry {
 
 #[derive(Deserialize)]
 struct RawLabels {
+    #[serde(rename = "totalCount")]
+    total_count: usize,
     nodes: Vec<RawLabel>,
 }
 
@@ -348,9 +350,12 @@ pub fn parse_status(pr: u32, data: &serde_json::Value) -> Result<PrQueueStatus, 
         node_id: raw.id,
         state,
         head_oid: raw.head_ref_oid,
-        head_ref: raw.head_ref_name,
+        head_ref: raw.head_ref_name.filter(|name| !name.trim().is_empty()),
+        // A later page could contain the reservation. An incomplete set
+        // cannot authorize an enqueue, even if this page has no blockers.
         labels: raw
             .labels
+            .filter(|l| l.total_count == l.nodes.len())
             .map(|l| l.nodes.into_iter().map(|n| n.name).collect()),
         entry: raw.merge_queue_entry.map(|e| QueueEntry {
             state: e.state.unwrap_or_default(),

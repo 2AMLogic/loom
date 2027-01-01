@@ -41,7 +41,7 @@ What is still ordered, and still held by `merge-pr.sh`:
 **Holds recorded before #12775.** A recorded hold is released, once, with a
 comment saying the automatic ordering was retired, **only on positive
 evidence** that this pass generated it between independent PRs: a trusted
-`source=pass` marker, a plan id that does not start with `cons-`, a
+`source=pass` marker, a plan id that starts with neither `cons-` nor `batch-`, a
 predecessor present in this tick's open listing, and a follower that is not
 stacked on that predecessor or on any other open PR (an empty branch name
 never proves "not stacked"). Everything else stays held for a human to look at:

@@ -38,14 +38,19 @@ pub enum Claim {
 /// # Errors
 ///
 /// A URL that names another repository, or none that can be read.
-pub fn check_target(urls: &[String], nwo: &str) -> Result<(), String> {
+pub fn check_target(urls: &[String], host: &str, nwo: &str) -> Result<(), String> {
     if urls.is_empty() {
         return Err("the checkout's remote has no URL".to_string());
     }
     for url in urls {
-        match crate::forge_cmd::parse_nwo_from_remote_url(url) {
-            Some(found) if found.eq_ignore_ascii_case(nwo) => {}
-            Some(found) => {
+        match crate::forge_cmd::parse_remote_url(url) {
+            Some((remote, _)) if !remote.eq_ignore_ascii_case(host) => {
+                return Err(
+                    "the checkout's remote and the forge are on different hosts".to_string()
+                );
+            }
+            Some((_, found)) if found.eq_ignore_ascii_case(nwo) => {}
+            Some((_, found)) => {
                 return Err(format!("the checkout's remote is `{found}`, not `{nwo}`"));
             }
             // The URL itself may carry a credential, so it is not printed.

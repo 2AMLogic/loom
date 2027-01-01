@@ -1344,25 +1344,72 @@ fn the_wrapper_dispatches_the_pending_release_with_its_body_on_stdin() {
 /// the daemon's gate and on the retained shell steps alike.
 #[test]
 fn a_reservation_that_arrives_mid_run_stops_the_merge() {
-    const RESERVED_PR_DOC: &str = r#"{"head":{"sha":"__FRESH__","ref":"feature/issue-42"},"labels":[{"name":"loom:pr"},{"name":"loom:sequenced"}]}"#;
-    let (first, fresh) = corpus_shas();
+    // Run the whole installed script. The initial guards see only approval.
+    // A second worker then adds the reservation without changing the head.
+    const INITIAL: &str = r#"{"state":"open","merged":false,"head":{"sha":"__FRESH__","ref":"feature/issue-42"},"base":{"ref":"main"},"labels":[{"name":"loom:pr"}]}"#;
+    const DAEMON: &str = r#"#!/usr/bin/env bash
+case "$1 $2" in
+  "merge-pr --help")
+    printf '  pre-merge-guards\n  review-signal-guards\n'
+    if [[ "$SIDE" == live ]]; then echo '  merge-precondition'; fi ;;
+  "merge-pr pre-merge-guards") echo 'LOOM-PRE-MERGE-GUARDS DONE' ;;
+  "merge-pr review-signal-guards")
+    [[ "$(cat)" == loom:pr ]] || exit 99
+    jq '.labels += [{"name":"loom:sequenced"}]' "$D/pr.json" > "$D/held.json"
+    mv "$D/held.json" "$D/pr.json"
+    echo 'LOOM-REVIEW-SIGNAL-GUARDS DONE' ;;
+  "merge-pr merge-exec") echo merge >> "$D/write.trace"; exit 99 ;;
+  "merge-pr merge-precondition"|"merge-pr verdict-contradiction")
+    echo "$2" >> "$D/dispatch.trace"; exec "$REAL" "$@" ;;
+  "merge-pr pr-state"|"merge-pr-refs "*) exec "$REAL" "$@" ;;
+  *) exit 99 ;;
+esac
+"#;
+    const LIB: &str = r#"
+_LOOM_FORGE_HELPERS_LIB_DIR="$D/lib"
+forge_detect() { FORGE_TYPE=github; }
+loom_write_repo() { echo owner/repo; }
+forge_detect_merge_method() { echo merge; }
+check_branch_name() { [[ "$1" == feature/issue-42 ]]; }
+forge_merge_pr() { echo merge >> "$D/write.trace"; exit 99; }
+"#;
+    let (first, head) = corpus_shas();
     let mut sc = Scenario::base("reserved-mid-run");
-    sc.pr_doc = Some(RESERVED_PR_DOC);
+    sc.pr_doc = Some(INITIAL);
     for which in ["live", "fallback"] {
         let dir = tmp("reserved");
-        stage(dir.path(), &sc, &first, &fresh);
-        let daemon = if which == "fallback" {
-            let old = dir.path().join("bin/old-daemon");
-            write_exec(&old, OLD_DAEMON);
-            old
-        } else {
-            real_daemon()
-        };
-        let real = real_daemon();
-        let out = run_driver(dir.path(), which, &daemon, &[("REAL", real.to_str().unwrap())]);
-        let seen = observe(dir.path(), &out);
+        let d = dir.path();
+        stage(d, &sc, &first, &head);
+        fs::copy(merge_pr_path(), d.join("merge-pr.sh")).unwrap();
+        fs::create_dir(d.join("lib")).unwrap();
+        fs::write(d.join("lib/forge-helpers.sh"), format!("{HELPERS_STUB}{LIB}")).unwrap();
+        fs::write(d.join("lib/branch-landed.sh"), "").unwrap();
+        fs::write(d.join("lib/default-branch.sh"), "loom_default_branch() { echo main; }").unwrap();
+        write_exec(&d.join("bin/daemon"), DAEMON);
+        let out = clean_env(&mut Command::new("bash"))
+            .current_dir(d.join("repo"))
+            .env("D", d)
+            .env("SIDE", which)
+            .env("REAL", real_daemon())
+            .env("LOOM_DAEMON_BIN", d.join("bin/daemon"))
+            .env("LOOM_GH_BIN", d.join("bin/gh"))
+            .env(
+                "PATH",
+                format!("{}:{}", d.join("bin").display(), std::env::var("PATH").unwrap()),
+            )
+            .arg(d.join("merge-pr.sh"))
+            .args(["42", "--expected-head", &head])
+            .output()
+            .unwrap();
+        let seen = observe(d, &out);
         assert_eq!(seen.rc, 7, "{which}: {}", seen.everything());
-        assert!(!seen.trace.contains("RETURNED"), "{which}: the run went on to merge");
+        let gate = if which == "live" {
+            "merge-precondition"
+        } else {
+            "verdict-contradiction"
+        };
+        assert_eq!(fs::read_to_string(d.join("dispatch.trace")).unwrap().trim(), gate);
+        assert_eq!(seen.reads.lines().count(), 2, "{which}");
         assert!(seen.everything().contains("LOOM-SEQUENCED-HOLD pr=42"), "{which}");
         assert_eq!(seen.writes, "", "{which}: a forge write was sent");
     }

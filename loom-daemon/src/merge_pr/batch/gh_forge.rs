@@ -21,7 +21,8 @@ use super::eligibility::{
 };
 use super::publish::{Candidate, CandidateState, Forge};
 use super::remote::{check_target, Claim, Remote};
-use super::{candidate_branch, ledger, live_criteria, MAX_MEMBERS_CEILING};
+use super::{candidate_branch, ledger, live_criteria, Member, MAX_MEMBERS_CEILING};
+use crate::cli::pr_lease;
 use crate::cmd_out::{run_command, CmdOutcome};
 use crate::comment_trust::{parse_listing, TrustPolicy};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
@@ -40,6 +41,7 @@ pub struct GhForge {
     git_bin: String,
     root: PathBuf,
     nwo: String,
+    host: String,
     default_branch: String,
     /// `champion.mergeMode` is `queue`: whether a PR is queued must be read.
     queue_mode: bool,
@@ -48,13 +50,11 @@ pub struct GhForge {
     target: OnceCell<Result<(), String>>,
 }
 
-fn labels_of(v: &Value) -> Vec<String> {
+fn labels_of(v: &Value) -> Option<Vec<String>> {
     v.get("labels")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l.get("name").and_then(Value::as_str))
-        .map(str::to_string)
+        .and_then(Value::as_array)?
+        .iter()
+        .map(|l| l.get("name")?.as_str().map(str::to_string))
         .collect()
 }
 
@@ -70,6 +70,7 @@ impl GhForge {
         git_bin: &str,
         root: &Path,
         nwo: &str,
+        host: &str,
         default_branch: &str,
         queue_mode: bool,
     ) -> Self {
@@ -78,6 +79,7 @@ impl GhForge {
             git_bin: git_bin.to_string(),
             root: root.to_path_buf(),
             nwo: nwo.to_string(),
+            host: host.to_string(),
             default_branch: default_branch.to_string(),
             queue_mode,
             policy: TrustPolicy::for_root(root),
@@ -110,7 +112,7 @@ impl GhForge {
             .get_or_init(|| {
                 self.remote()
                     .urls()
-                    .and_then(|urls| check_target(&urls, &self.nwo))
+                    .and_then(|urls| check_target(&urls, &self.host, &self.nwo))
             })
             .clone()
     }
@@ -181,7 +183,8 @@ impl GhForge {
             same_repository: text("/head/repo/full_name")
                 .is_some_and(|r| r.eq_ignore_ascii_case(&self.nwo)),
             base_ref: text("/base/ref").unwrap_or_default().to_string(),
-            labels: labels_of(v),
+            labels: labels_of(v)
+                .ok_or_else(|| format!("candidate #{number} has unreadable labels"))?,
             body: text("/body").unwrap_or_default().to_string(),
             created_at: time(v, "/created_at"),
             closed_at: time(v, "/closed_at"),
@@ -234,7 +237,7 @@ impl GhForge {
             queued: self.queued(pr),
             stacked: Some(base_ref != self.default_branch),
             base_ref,
-            labels: labels_of(v),
+            labels: labels_of(v)?,
             body: text("/body").unwrap_or_default().to_string(),
         })
     }
@@ -247,13 +250,13 @@ impl GhForge {
 
     /// Whether another Champion step holds the PR's live merge claim. The
     /// claim is a comment, so it comes from the thread already read.
-    fn merge_claimed(&self, thread: &[Value]) -> bool {
+    fn merge_claimed(&self, thread: &[Value]) -> Option<bool> {
         let trusted: Vec<Value> = thread
             .iter()
             .filter(|c| self.policy.trusts_json(c))
             .cloned()
             .collect();
-        crate::cli::pr_lease::champion_claimed_elsewhere(&trusted)
+        pr_lease::champion_claimed_elsewhere(&trusted)
     }
 
     /// One `champion-hold` verb's line, from this same binary. `None`: it
@@ -466,12 +469,45 @@ impl Forge for GhForge {
         PrFacts {
             number: pr,
             comments: thread.as_deref().and_then(|t| self.comments(t)),
-            merge_claimed: thread.as_deref().map(|t| self.merge_claimed(t)),
+            merge_claimed: thread.as_deref().and_then(|t| self.merge_claimed(t)),
             files: head.as_ref().and_then(|h| self.files(pr, h, changed_files)),
             checks: head.as_ref().and_then(|h| self.checks(h)),
             criteria,
             pull,
         }
+    }
+
+    fn with_merge_claim(
+        &self,
+        member: &Member,
+        reserve: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.gate()?;
+        let gh = pr_lease::Gh {
+            bin: self.gh.clone(),
+            root: self.root.clone(),
+            write_repo: Ok(self.nwo.clone()),
+        };
+        let pr = member.number;
+        pr_lease::with_batch_reservation_lease(&gh, pr, &self.policy, || {
+            // The previous owner may have merged or reserved it while we
+            // were claiming. Do not write over a newer hold or a changed PR.
+            let raw = self.read("merge_batch.pull", &format!("repos/{}/pulls/{pr}", self.nwo))?;
+            let pull = serde_json::from_slice(&raw)
+                .ok()
+                .and_then(|v| self.pull(pr, &v))
+                .ok_or_else(|| format!("could not re-read #{pr} under its merge lease"))?;
+            if !pull.open
+                || pull.head != member.head
+                || pull.queued != Some(false)
+                || !pull.labels.iter().any(|l| l == "loom:pr")
+                || crate::merge_pr::labels::contradiction(&pull.labels.join("\n")).is_some()
+            {
+                return Err(format!("#{pr} changed while acquiring its merge lease"));
+            }
+            reserve()
+        })
+        .ok_or_else(|| format!("could not acquire #{pr}'s Champion merge lease"))?
     }
 
     fn fetch(&self, prs: &[u32]) -> Result<(), String> {
@@ -537,7 +573,7 @@ impl Forge for GhForge {
         );
         let mut offers = Vec::new();
         for v in self.listing("merge_batch.open_pulls", &path)? {
-            let labels = labels_of(&v);
+            let labels = labels_of(&v).ok_or("an open PR has unreadable labels")?;
             let number = v
                 .get("number")
                 .and_then(Value::as_u64)
@@ -584,18 +620,29 @@ fn repository(gh: &Path, root: &Path, nwo: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The default branch of `nwo` itself, not of whichever repository the
-/// checkout at `root` resolves to.
+/// The forge host and default branch must come from the same repository
+/// document. An identical owner/name on a different host is a different repo.
 ///
 /// # Errors
 ///
-/// It could not be read.
-pub fn default_branch(gh: &Path, root: &Path, nwo: &str) -> Result<String, String> {
-    serde_json::from_slice::<Value>(&repository(gh, root, nwo)?)
-        .ok()
-        .and_then(|v| v.get("default_branch")?.as_str().map(str::to_string))
+/// The repository, host or default branch is unreadable or does not match.
+pub fn repository_target(gh: &Path, root: &Path, nwo: &str) -> Result<(String, String), String> {
+    let repo: Value = serde_json::from_slice(&repository(gh, root, nwo)?)
+        .map_err(|_| "the repository settings are unreadable")?;
+    let (host, found) = repo
+        .get("clone_url")
+        .and_then(Value::as_str)
+        .and_then(crate::forge_cmd::parse_remote_url)
+        .ok_or("the repository has no readable clone target")?;
+    if !found.eq_ignore_ascii_case(nwo) {
+        return Err("the forge returned a different repository".into());
+    }
+    let branch = repo
+        .get("default_branch")
+        .and_then(Value::as_str)
         .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| "the repository names no default branch".to_string())
+        .ok_or("the repository names no default branch")?;
+    Ok((host, branch.to_string()))
 }
 
 /// Read what the §3 route matrix needs about the default branch: its
