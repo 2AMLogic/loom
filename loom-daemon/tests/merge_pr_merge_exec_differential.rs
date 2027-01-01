@@ -638,8 +638,6 @@ else
 fi
 export TEST_MODE="$mode"
 
-# The shell loop uses the shared comparison predicate with the stubbed PR read.
-source "$(dirname "$mp")/lib/forge-helpers.sh"
 _LOOM_FORGE_HELPERS_LIB_DIR="$(dirname "$helpers")"
 source "$helpers"
 forge_detect
@@ -670,7 +668,7 @@ forge_merge_pr() {
       echo "gh: Head branch was modified. (HTTP 409)"
       return 1
       ;;
-    bad_state|retarget) echo "Base branch was modified"; return 1 ;;
+    bad_state) echo "Base branch was modified"; return 1 ;;
     req_check)
       echo "Required status check \"ci/unit\" is pending"
       return 1
@@ -703,7 +701,6 @@ forge_get_pr_nocache() {
   case "${TEST_MODE:-ok}" in
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
     bad_state) echo "upstream temporarily unavailable" ;;
-    retarget) echo '{"merged":false,"base":{"ref":"other","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
     strict_behind|strict_update_race|strict_old_helper)
       # 1st read: the recheck after the refusal — BEHIND a strict base. 2nd: the re-read after the update.
@@ -813,36 +810,6 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
 }
 
-#[test]
-fn both_live_merge_loops_defer_a_retarget_after_the_first_attempt() {
-    let real = env!("CARGO_BIN_EXE_loom-daemon");
-    for shell in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let helpers = write_stub_forge_helpers(tmp.path());
-        let fallback = tmp.path().join("fallback");
-        fs::write(&fallback, format!("#!/bin/sh\nif [ \"$*\" = 'merge-pr --help' ]; then exit 2; fi\nexec '{real}' \"$@\"\n")).unwrap();
-        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
-        let bin = if shell {
-            fallback.as_path()
-        } else {
-            Path::new(real)
-        };
-        let out = Command::new("bash")
-            .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
-            .arg(merge_pr_path())
-            .arg(&helpers)
-            .arg(tmp.path())
-            .arg("retarget")
-            .arg(bin)
-            .arg("-")
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(5), "{out:?}");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("checked base changed"), "{out:?}");
-        assert_eq!(fs::read_to_string(tmp.path().join("writes")).unwrap(), "merge\n");
-    }
-}
-
 /// Run the actual gate, both merge loops and the shared permission fallback.
 /// A successful retry must still record the decision, so a blanket refusal
 /// cannot pass these cases. One extra executor models an older daemon that
@@ -885,7 +852,12 @@ case "$*" in
   "api repos/owner/repo/pulls/42/merge "*)
     [[ "$*" == *"-X PUT"* && "$*" == *"sha=$MERGE_PRECONDITION_SHA"* ]] || exit 2
     echo PUT >>trace
-    if [[ "$SCENARIO" != park && "$SCENARIO" != released ]] &&
+    if [[ "$SCENARIO" == backoff || "$SCENARIO" == redirect ]]; then
+      touch first
+      echo 'HTTP 409: Base branch was modified' >&2
+      exit 1
+    fi
+    if [[ "$SCENARIO" != released ]] &&
        [[ ! -e first || ( "$SCENARIO" == advance && ! -e second ) ]]; then
       if [[ -e first ]]; then touch second; else touch first; fi
       echo 'HTTP 403: Resource not accessible by integration' >&2
@@ -895,35 +867,54 @@ case "$*" in
     echo '{"merged":true}' ;;
   "api repos/owner/repo/pulls/42")
     ref=main; sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-    blocked=false; merged=false
+    merged=false; labels='["loom:pr"]'; body=""
+    human='<!-- loom:park Blocked by: (unstated) by=human at=2026-12-02T00:00:00Z reason="wait" -->'
+    if [[ "$SCENARIO" == own* ]]; then
+      labels='["loom:pr","loom:blocked"]'
+      body='<!-- loom:park Blocked by: (unstated) by=champion at=2026-12-01T00:00:00Z reason="champion merge-risk hold" -->'
+    fi
     if [[ -e first ]]; then
       echo GET >>trace
       case "$SCENARIO" in
-        retarget) ref=other ;;
+        retarget|backoff) ref=other ;;
+        redirect) ref=other; sha=cccccccccccccccccccccccccccccccccccccccc; merged=true ;;
+        reject) labels='["loom:changes-requested"]' ;;
+        own-repark) body+=$'\n'"$human" ;;
         unreadable) exit 1 ;;
         malformed) echo '{'; exit 0 ;;
         concurrent) ref=other; merged=true ;;
         advance) [[ ! -e second ]] || sha=cccccccccccccccccccccccccccccccccccccccc ;;
       esac
     fi
-    [[ "$SCENARIO" != park || ! -e initial ]] || blocked=true
-    [[ ! -e merged ]] || merged=true
+    if [[ -e initial ]]; then
+      case "$SCENARIO" in
+        park) labels='["loom:pr","loom:blocked"]'; body="$human" ;;
+        loom:changes-requested) labels='["loom:changes-requested"]' ;;
+        loom:*) labels="[\"loom:pr\",\"$SCENARIO\"]" ;;
+      esac
+    fi
+    if [[ -e merged ]]; then
+      merged=true
+      [[ "$SCENARIO" != own-latepark ]] || body+=$'\n'"$human"
+    fi
     jq -n --arg head "$MERGE_PRECONDITION_SHA" --arg ref "$ref" --arg sha "$sha" \
-      --argjson blocked "$blocked" --argjson merged "$merged" '
-      {number:42,head:{sha:$head},base:{$ref,$sha},merged:$merged,changed_files:1,comments:1,
-       labels:[{name:"loom:pr"}],body:""} |
-      if $blocked then .labels += [{name:"loom:blocked"}] |
-        .body="<!-- loom:park Blocked by: (unstated) by=human at=2026-12-02T00:00:00Z reason=\"wait\" -->"
-      else . end' ;;
+      --argjson labels "$labels" --argjson merged "$merged" --arg body "$body" '
+      {number:42,head:{sha:$head},base:{$ref,$sha},$merged,changed_files:1,comments:2,
+       labels:($labels | map({name:.})),$body}' ;;
   "api repos/owner/repo/pulls/42/files?"*)
     case "$SCENARIO" in
-      park|released) echo '[{"filename":".loom/hooks/guard-1.sh"}]' ;;
+      park|released|reject|own*) echo '[{"filename":".loom/hooks/guard-1.sh"}]' ;;
       *) echo '[{"filename":"README.md"}]' ;;
     esac ;;
   "api repos/owner/repo/issues/42/comments --paginate")
-    jq -n --arg head "$MERGE_PRECONDITION_SHA" '
-      [{id:1,user:{login:"operator",type:"User"},author_association:"OWNER",
-        body:("<!-- champion:hold-released-by-operator head="+$head+" -->")}]' ;;
+    jq -n --arg head "$MERGE_PRECONDITION_SHA" --arg scenario "$SCENARIO" '
+      def says(id; body): {id:id,user:{login:"operator",type:"User"},author_association:"OWNER",body:body};
+      [if $scenario | startswith("own") then says(1; "<!-- champion:merge-risk-hold -->\n"
+         + "<!-- champion:hold-state head=\($head) -->\n"
+         + "<!-- champion:protected-merge state=waiting head=\($head) -->\n"
+         + "<!-- champion:kept-set-gate -->\nheld")
+       else says(1; "hello") end,
+       says(2; "<!-- champion:hold-released-by-operator head=\($head) -->")]' ;;
   *) echo "unexpected fixture call: $*" >&2; exit 1 ;;
 esac
 GH
@@ -938,6 +929,7 @@ error() { echo "$*" >&2; exit 1; }
 info() { echo "$*"; }; success() { echo "$*"; }; warning() { echo "$*"; }
 _mp_daemon_roll_hint() { :; }
 forge_gh_comment_rl_safe() { echo "decision $3" >>trace; }
+forge_gh_remove_label_rl_safe() { echo "unlabel $3" >>trace; }
 eval "$(grep '^_classify_merge_response()' "$mp")"
 eval "$(grep '^_mr_say()' "$mp")"
 awk '/^_KEPT_SET_DECISION=/ { on=1 }
@@ -945,7 +937,8 @@ awk '/^_KEPT_SET_DECISION=/ { on=1 }
      /^_record_merge_decision\(\)/ { last=1 }
      last && /^}$/ { exit }' "$mp" >gate
 source gate
-PR_LABELS="$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER" | jq -r '.labels[].name')"
+PR_JSON="$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER")"
+PR_LABELS="$(jq -r '.labels[].name' <<<"$PR_JSON")"
 _admit_kept_set_hold
 touch initial trace
 awk '/^_check_kept_set$/ { on=1 }
@@ -954,7 +947,8 @@ awk '/^_check_kept_set$/ { on=1 }
 source merge
 "#;
 
-fn direct_merge_case(route: &str, scenario: &str, exit: i32, puts: usize) {
+/// Runs one scenario and returns its trace and stdout.
+fn direct_merge_case(route: &str, scenario: &str, exit: i32, puts: usize) -> (String, String) {
     let tmp = tempfile::tempdir().unwrap();
     let out = Command::new("bash")
         .current_dir(tmp.path())
@@ -968,37 +962,65 @@ fn direct_merge_case(route: &str, scenario: &str, exit: i32, puts: usize) {
         .output()
         .unwrap();
     let trace = fs::read_to_string(tmp.path().join("trace")).unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let msg = format!("{route}/{scenario}: {out:?}, trace: {trace}");
     assert_eq!(out.status.code(), Some(exit), "{msg}");
     assert_eq!(trace.lines().filter(|l| *l == "PUT").count(), puts, "{msg}");
-    assert_eq!(trace.contains("decision "), exit == 0, "{msg}");
+    assert_eq!(trace.contains("decision "), exit == 0 && scenario != "redirect", "{msg}");
     if exit == 5 {
-        assert!(trace.contains("mint\nGET"), "{msg}");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("checked base"), "{msg}");
+        assert!(!trace.contains("mint") || trace.contains("mint\nGET"), "{msg}");
+        assert!(stdout.contains("changed during its protected-file check"), "{msg}");
     } else if exit == 10 {
-        assert!(String::from_utf8_lossy(&out.stdout).contains("loom:blocked"), "{msg}");
+        assert!(stdout.contains("loom:blocked"), "{msg}");
     }
+    (trace, stdout)
 }
 
 #[test]
-fn each_credential_retry_rechecks_the_comparison_on_both_routes() {
+fn each_merge_request_rechecks_the_admitted_state_on_both_routes() {
     for route in ["exec", "shell"] {
         direct_merge_case(route, "stable", 0, 2);
-        direct_merge_case(route, "retarget", 5, 1);
         direct_merge_case(route, "unreadable", 5, 1);
         direct_merge_case(route, "malformed", 5, 1);
         direct_merge_case(route, "advance", 5, 2);
+        direct_merge_case(route, "backoff", 5, 1);
     }
     for route in ["exec", "shell", "legacy"] {
+        direct_merge_case(route, "retarget", 5, 1);
         direct_merge_case(route, "concurrent", 5, 1);
+        direct_merge_case(route, "reject", 5, 1);
     }
 }
 
 #[test]
-fn a_new_independent_park_stops_even_a_released_head_on_both_routes() {
+fn a_hold_added_before_the_first_request_stops_it_on_both_routes() {
     for route in ["exec", "shell"] {
         direct_merge_case(route, "released", 0, 1);
         direct_merge_case(route, "park", 10, 0);
+        for label in ["loom:frozen", "loom:operator", "loom:changes-requested"] {
+            direct_merge_case(route, label, 5, 0);
+        }
+    }
+}
+
+#[test]
+fn the_gates_hold_ends_only_while_nothing_was_added_to_it() {
+    for route in ["exec", "shell"] {
+        let (trace, _) = direct_merge_case(route, "own", 0, 2);
+        assert!(trace.contains("unlabel loom:blocked"), "{route}: {trace}");
+        direct_merge_case(route, "own-repark", 5, 1);
+        let (trace, stdout) = direct_merge_case(route, "own-latepark", 0, 2);
+        assert!(!trace.contains("unlabel"), "{route}: {trace}");
+        assert!(stdout.contains("Keeping loom:blocked"), "{route}: {stdout}");
+    }
+}
+
+/// Another actor retargets and merges the same head after a refused request.
+#[test]
+fn a_merge_into_another_base_is_not_recorded_as_the_decided_one() {
+    for route in ["exec", "shell"] {
+        let (_, stdout) = direct_merge_case(route, "redirect", 0, 1);
+        assert!(stdout.contains("merge decision was NOT recorded"), "{route}: {stdout}");
     }
 }
 

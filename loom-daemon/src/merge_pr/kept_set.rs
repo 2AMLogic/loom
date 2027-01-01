@@ -304,6 +304,19 @@ fn evaluate_comparison(src: &dyn Source, pull: &Pull) -> (Decision, Option<Vec<S
             );
             return (Decision::Unreadable(why), None);
         }
+        // Without its source, a rename out of a protected path looks ordinary.
+        Some(list)
+            if list.iter().any(|f| {
+                f.status == "renamed"
+                    && f.previous_filename
+                        .as_deref()
+                        .unwrap_or_default()
+                        .is_empty()
+            }) =>
+        {
+            let why = "the PR's file list has a rename without its previous name";
+            return (Decision::Unreadable(why.into()), None);
+        }
         Some(list) => kept_files(list),
         None => Vec::new(),
     };

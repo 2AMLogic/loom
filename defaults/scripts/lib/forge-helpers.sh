@@ -372,13 +372,33 @@ forge_split_nwo() {
 # shellcheck source=./forge-merge-method.sh
 source "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-merge-method.sh"
 
-# The merge API pins only the head. Compare the base used for protected-file
-# review against one fresh PR object, including on each permission retry.
-forge_merge_base_matches() {
+# The merge API pins only the head. This digests the rest of what admitted a
+# merge, from one PR object on stdin: the base, and the labels and body that
+# carry approvals, holds and parks. Fails on an incomplete or malformed object.
+forge_merge_state() {
+  local state
+  state="$(jq -ces 'if length == 1 then .[0] else error("not one object") end
+    | [.base.ref, .base.sha, (.labels | map(.name) | sort), .body]')" &&
+    git hash-object --stdin <<<"$state"
+}
+
+# Whether a fresh read of the PR still has the state merge-pr.sh admitted
+# ($_KEPT_SET_STATE). Callers that admitted none are unaffected.
+forge_merge_state_holds() {
+  [[ -n "${_KEPT_SET_STATE:-}" ]] || return 0
   local live
-  live="$(forge_get_pr_nocache "$1" "$2" "${5:-gh}")" &&
-    jq -se --arg ref "$3" --arg sha "$4" \
-      'length == 1 and .[0].base.ref == $ref and .[0].base.sha == $sha' <<<"$live" >/dev/null
+  live="$(forge_get_pr_nocache "$1" "$2" 2>/dev/null)" &&
+    [[ "$(forge_merge_state <<<"$live" 2>/dev/null)" == "$_KEPT_SET_STATE" ]]
+}
+
+# Called right before every merge request. Exits 5 with the sentinel on stderr
+# when the request must not be sent.
+_forge_merge_stop_if_changed() {
+  forge_merge_state_holds "$1" "$2" && return 0
+  # Legacy merge-exec loses the helper status in its recovery read.
+  [[ "${_LOOM_MERGE_RETRY_FD:-}" != 3 ]] || echo LOOM-MERGE-BASE-CHANGED >&3
+  echo LOOM-MERGE-BASE-CHANGED >&2
+  return 5
 }
 
 # Merge a PR via the forge API.
@@ -420,6 +440,7 @@ forge_merge_pr() {
   local expected_head_sha="${3:-}" merge_method="${4:-merge}"; nwo="$(loom_write_repo "$nwo")" || return 1
 
   if [[ "$FORGE_TYPE" == "gitea" ]]; then
+    _forge_merge_stop_if_changed "$nwo" "$pr_number" || return 5
     forge_split_nwo "$nwo"
     if [[ -n "$expected_head_sha" ]]; then
       gitea_api POST "repos/$FORGE_OWNER/$FORGE_REPO/pulls/$pr_number/merge" \
@@ -430,12 +451,9 @@ forge_merge_pr() {
         -d "$(jq -nc --arg method "$merge_method" '{"Do":$method,"delete_branch_after_merge":false}')"
     fi
   else
-    # Scope the retry check to this write. Other permission-ladder callers
-    # and legacy callers without a checked comparison are unaffected.
-    local _forge_merge_retry=()
-    if [[ -n "${_KEPT_SET_BASE_REF:-}${_KEPT_SET_BASE_SHA:-}" ]]; then
-      _forge_merge_retry=("$nwo" "$pr_number" "${_KEPT_SET_BASE_REF:-}" "${_KEPT_SET_BASE_SHA:-}")
-    fi
+    # Scope the admission check to this write. Other permission-ladder callers
+    # are unaffected.
+    local _forge_merge_target=("$nwo" "$pr_number")
     # Routed through the #6074 permission ladder (#6752): a stale/scope-limited
     # App installation token 403s this PUT with "Resource not accessible by
     # integration", which is recoverable with a stronger credential -- the
@@ -1288,15 +1306,12 @@ _forge_cmd_attempt() {
   local mode="$1" token="$2" out_file="$3" err_file="$4"
   shift 4
   local rc=0
-  # forge_merge_pr's local comparison applies after the credential change
-  # is prepared, just before the next PUT. Replace both files so the prior
-  # 403 cannot trigger another rung after the comparison failed.
-  if [[ "$mode" != ambient && -n "${_forge_merge_retry[*]:-}" ]] &&
-      ! forge_merge_base_matches "${_forge_merge_retry[@]}" 2>/dev/null; then
+  # forge_merge_pr's check applies after the credential change is prepared,
+  # just before each PUT. Replace both files so the prior 403 cannot trigger
+  # another rung after the check failed.
+  if [[ -n "${_forge_merge_target[*]:-}" ]] &&
+      ! _forge_merge_stop_if_changed "${_forge_merge_target[@]}" 2>"$err_file"; then
     : >"$out_file"
-    echo LOOM-MERGE-BASE-CHANGED >"$err_file"
-    # Legacy merge-exec loses the helper status in its recovery read.
-    [[ "${_LOOM_MERGE_RETRY_FD:-}" != 3 ]] || echo LOOM-MERGE-BASE-CHANGED >&3
     return 5
   fi
   case "$mode" in

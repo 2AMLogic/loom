@@ -360,7 +360,17 @@ fn an_unreadable_answer_refuses_and_writes_nothing() {
     short.changed.set(5);
     let silent = Fake::guard();
     silent.comments_down.set(true);
-    for f in [lost, short, silent] {
+    // A rename that does not name its source cannot show what it moved.
+    let rename = json!({"filename": "README.md", "status": "renamed"});
+    let mut unnamed = rename.clone();
+    unnamed["previous_filename"] = json!("");
+    for f in [
+        lost,
+        short,
+        silent,
+        Fake::new(vec![rename]),
+        Fake::new(vec![unnamed]),
+    ] {
         let before = f.comments.borrow().len();
         assert!(matches!(f.run().queue_decision(&f, 7, HEAD), Err(KeptSetStop::Unavailable(_))));
         assert_eq!(f.comments.borrow().len(), before);

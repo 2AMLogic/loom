@@ -121,7 +121,7 @@ pub type Record = (String, String);
 pub enum MergeCallResult {
     Success,
     Failed(Vec<u8>),
-    /// The helper stopped before a credential retry, without another PUT.
+    /// The helper found the PR changed since its admission and sent nothing.
     ComparisonChanged,
 }
 
@@ -504,7 +504,8 @@ fn merge_and_verify(
 fn comparison_changed(pr: &str) -> Outcome {
     Outcome::ComparisonChanged {
         warning: format!(
-            "PR #{pr}'s checked base changed or could not be read. Recheck protected files next pass."
+            "PR #{pr} changed during its protected-file check (base, labels or description), or \
+             could not be read. Check it again next pass."
         )
         .into_bytes(),
     }
@@ -696,11 +697,6 @@ impl Host for SystemHost {
                 &inputs.merge_method,
             ],
         );
-        // The permission fallback can send additional PUTs inside one call.
-        if let Some((base_ref, base_sha)) = &inputs.checked_base {
-            cmd.env("_KEPT_SET_BASE_REF", base_ref)
-                .env("_KEPT_SET_BASE_SHA", base_sha);
-        }
         match cmd
             // We return a typed hold directly. Only older executors need the
             // script's separate notification on a refused credential retry.

@@ -17,13 +17,6 @@
 //! retired CONTROL FLOW exactly — same merges, sleeps, backoff durations
 //! and exit code — with only the wording allowed to differ.
 //!
-//! The one deliberate difference (#17672): the live loop re-reads the
-//! protected-file comparison (`_check_merge_comparison`) before every merge
-//! attempt, as `merge-exec` does. The driver stubs it to record the call,
-//! [`strip_comparison_checks`] requires exactly one right before each merge,
-//! and the rest of the trace is compared unchanged. What the check itself
-//! reads and refuses is `test-merge-pr-kept-set-gate.sh`'s.
-//!
 //! One once-generated corpus (verification-recipes §6) feeds both sides.
 
 use std::fs;
@@ -58,7 +51,6 @@ forge_merge_pr() { local n; n="$(_next merge)"; printf 'MERGE %s %s\n' "$n" "$3"
 forge_get_pr_nocache() { local n; n="$(_next get)"; if [[ -f "$D/get.$n" ]]; then echo '{"merged":true}'; else echo '{}'; fi; }
 error_head_moved() { echo HEAD-MISMATCH >>"$T"; exit 3; }
 _mp_daemon_roll_hint() { :; }
-_check_merge_comparison() { echo COMPARISON-CHECK >>"$T"; }
 eval "$(grep '^_classify_merge_response()' "$mp")"
 eval "$(grep '^_mr_say()' "$mp")"
 LOOM_DAEMON_BIN="$D/bin"
@@ -117,36 +109,8 @@ fn run_side(mode: &str, sc: &Scenario, no_route: bool, root: &Path, tag: &str) -
         "driver could not extract the live loop: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut trace = fs::read(d.join("trace")).unwrap_or_default();
-    if mode == "live" {
-        trace = strip_comparison_checks(&trace);
-    }
+    let trace = fs::read(d.join("trace")).unwrap_or_default();
     (out.status.code().unwrap_or(-1), trace)
-}
-
-/// Remove the live loop's per-attempt comparison checks from a trace,
-/// asserting that each merge call has exactly one immediately before it and
-/// that no check stands alone. Works on raw bytes: responses need not be UTF-8.
-fn strip_comparison_checks(trace: &[u8]) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let mut checked = false;
-    for line in trace.split_inclusive(|b| *b == b'\n') {
-        if line == b"COMPARISON-CHECK\n" {
-            assert!(!checked, "two comparison checks without a merge between them");
-            checked = true;
-            continue;
-        }
-        assert_eq!(
-            checked,
-            line.starts_with(b"MERGE "),
-            "each merge attempt needs its own comparison check right before it: {}",
-            String::from_utf8_lossy(trace)
-        );
-        checked = false;
-        kept.extend_from_slice(line);
-    }
-    assert!(!checked, "a comparison check was not followed by a merge");
-    kept
 }
 
 /// The degraded (no `merge-route`) comparison keeps every side effect and

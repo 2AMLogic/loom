@@ -6,10 +6,11 @@ different runtimes, or an operator's release, at the head being merged. Since
 
 - `merge-pr.sh` calls `loom-daemon merge-pr kept-set` after its other gates and
   checks the head, base ref and base commit around the evidence reads. It
-  checks the base again before every direct merge request, including retries
-  with another credential after a GitHub permission error. A changed or
-  unreadable base returns exit `5` for a fresh evaluation. The forge pins
-  only the head, so the base can still move after the last read.
+  compares the base, labels and description with that state before every
+  direct merge request, including retries with another credential after a
+  GitHub permission error. A change or an unreadable PR returns exit `5` for
+  a fresh evaluation. The forge pins only the head, so the rest can still
+  change after the last read.
 - `loom-daemon forge merge-queue step` asks the same function before it
   enqueues a PR. It reports `reason=kept_set` for a recorded hold,
   `reason=kept_set_unavailable` when it needs to retry a read or write, and
@@ -77,9 +78,10 @@ could not be recorded on the PR:" and reports `UNRECORDED`, so Champion
 re-queues. One case is missed on daemons without that line for it: a truncated
 file list together with a permission widening still exits `10`.
 
-After a merge, the shell records the decision, and ends the hold, only if a
-fresh read shows the decided head merged. Otherwise it reports that nothing was
-recorded.
+After a merge, the shell records the decision only if a fresh read shows the
+decided head merged into the decided base. Otherwise it reports that nothing was
+recorded. It ends the hold only if the labels and description are still the
+admitted ones, so a park added meanwhile keeps `loom:blocked`.
 
 The hold is the ordinary Champion hold: `loom:blocked` beside `loom:pr`, a
 reason-only park record, and a notice with a `champion:protected-merge` marker.
