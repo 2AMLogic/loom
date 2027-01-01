@@ -79,7 +79,7 @@
 
 use super::registry::{Refusal, Registry};
 use super::PLACEHOLDER_PREFIX;
-use crate::tokens_pool::select::RotationHistory;
+use crate::tokens_pool::select::{RotateFrom, RotationHistory};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -297,7 +297,8 @@ impl AuthProbe {
 pub trait AccountPool: Send + Sync {
     /// Append a `.bad_tokens` entry for `account`.
     fn mark_bad(&self, account: &str, reason: &str, model_scoped: bool) -> Result<(), String>;
-    /// Prefer untried eligible accounts and always skip the current one.
+    /// Prefer untried eligible accounts and always skip the current one. An
+    /// operator allowlist bounds the choice.
     fn select(&self, history: &RotationHistory) -> Result<Selected, String>;
     /// Independently probe `credential` (the launch's CURRENT credential, held
     /// host-side) with a request the host builds itself. Gates every
@@ -327,11 +328,11 @@ impl AccountPool for HostPool {
     }
 
     fn select(&self, history: &RotationHistory) -> Result<Selected, String> {
-        crate::tokens_pool::select::select_token_for_model_excluding(
+        crate::tokens_pool::select::select_token_for_model_rotating(
             &self.workspace,
             None,
             self.model.as_deref(),
-            Some(history),
+            RotateFrom::Tried(history),
         )
         .map(|sel| Selected::new(sel.name, sel.key))
         .map_err(|e| e.to_string())

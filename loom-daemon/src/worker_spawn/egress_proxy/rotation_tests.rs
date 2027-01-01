@@ -443,6 +443,44 @@ fn concurrent_session_visits_all_three_host_accounts_before_repeating() {
 }
 
 #[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
+fn concurrent_session_stays_inside_the_operator_allowlist() {
+    for window in [4, 0] {
+        let pool = host_pool();
+        let dir = pool.path().join(".loom/tokens");
+        let (ws, _env) = affinity_workspace(&dir, window);
+        std::fs::write(dir.join("gamma.token"), "fake-gamma").unwrap();
+        let (registry, placeholder) = armed(
+            Arc::new(HostPool {
+                workspace: ws.path().to_owned(),
+                model: Some("opus".into()),
+            }),
+            "https://api.anthropic.com",
+            2,
+        );
+        let rotate = || ask(&registry, &placeholder, Reason::ConcurrentSession);
+
+        // Alpha is the only account allowed. Refusing costs no swap.
+        std::fs::write(dir.join(".allowlist"), "alpha\n").unwrap();
+        for _ in 0..3 {
+            assert_eq!(rotate(), Err(ControlRefusal::PoolExhausted), "window={window}");
+        }
+        assert_eq!(current_credential(&registry), OLD);
+
+        // Both swaps are still available and never reach gamma.
+        std::fs::write(dir.join(".allowlist"), "alpha\nbeta\n").unwrap();
+        for name in ["beta", "alpha"] {
+            let swap = rotate().unwrap();
+            assert_eq!(swap.account, name, "window={window}");
+            assert!(!swap.marked);
+        }
+        assert_eq!(rotate(), Err(ControlRefusal::RotationLimit));
+        assert!(!dir.join(".bad_tokens").exists());
+    }
+}
+
+#[test]
 fn model_scope_is_honored_for_exhaustion_and_ignored_for_auth_death() {
     let pool = FakePool::offering("beta", NEW);
     let (registry, placeholder) = armed(pool.clone(), "https://api.anthropic.com", 8);

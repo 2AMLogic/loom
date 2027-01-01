@@ -685,6 +685,10 @@ every crew host without rotating load through the rest of the pool.
   full pass it can revisit a sibling, always skipping the current account.
   A capacity fault never marks an account bad. If no sibling is eligible,
   selection fails and the proxy keeps its swap budget.
+  - An `.allowlist` that governs the draw also governs its retries. They move
+    among the allowed accounts only. If the current account is the only one
+    allowed and usable, selection fails and the wrapper falls back to its
+    normal backoff.
   - `claude-wrapper.sh` passes the current account and the names it has
     already tried to `tokens select` via `LOOM_TOKEN_ROTATE_FROM` and
     `LOOM_TOKEN_ROTATE_HISTORY`. If `LOOM_TOKEN_NAME` is missing,
@@ -693,6 +697,12 @@ every crew host without rotating load through the rest of the pool.
     account name. It ignores retired in-worktree credentials.
   - The egress proxy keeps the history on the host in the launch record.
     Each new launch starts with an empty history and its usual affinity.
+  - Wrappers released before #18122 send no history, and a repository keeps
+    its installed copy until the workspace resync lands. The daemon treats
+    `tokens select --export` without `--auto-unpin` as such a retry when the
+    caller already runs on a pool account. It steps the rotation cursor past
+    that account instead of applying affinity. Launches pass `--auto-unpin`
+    and stay sticky.
 
 The same deterministic `repo_affinity_hash` breaks ties in the other two
 credential pools when a workspace repository identity resolves:

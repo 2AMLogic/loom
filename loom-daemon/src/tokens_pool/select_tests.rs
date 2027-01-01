@@ -1726,6 +1726,7 @@ fn rotation_visits_all_siblings_before_repeating_in_every_tier() {
         workspace: ws.path(),
         model_class: Some("opus"),
         tried: &[],
+        unreported_from: None,
     };
     for mode in ["random", "allowlist", "ranked"] {
         match mode {
@@ -1777,7 +1778,7 @@ fn rotation_does_not_readmit_the_current_account_on_stale_ranking_fallback() {
     history.record("beta");
     history.record("alpha");
     let request = LaunchSeatRequest {
-        rotate_from: Some(&history),
+        rotate_from: RotateFrom::Tried(&history),
         ..Default::default()
     };
     let err = select_launch_seat(ws.path(), request).unwrap_err();
@@ -1813,4 +1814,145 @@ fn unnamed_account_lookup_matches_only_the_effective_pool() {
     assert_eq!(account_for_token(ws.path(), "key-alpha").as_deref(), Some("alpha"));
     assert_eq!(account_for_token(ws.path(), "key-local"), None);
     assert_eq!(account_for_token(ws.path(), ""), None);
+}
+
+/// A git checkout of `a/c` over a shared pool, with every knob that could move
+/// a draw cleared. Of two names at epoch zero `a/c` picks the first.
+fn rotation_fixture(
+    names: &[&str],
+    window_size: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, crate::env_test_support::EnvGuard) {
+    let ws = make_git_workspace("a/c");
+    let pool = make_shared_pool(names);
+    let env = super::super::repo_affinity::clear_overrides()
+        .and_set("LOOM_TOKEN_SPREAD_TOP_N", None)
+        .and_set(claude_seat::SEAT_ROOT_ENV, None)
+        .and_set(ACTIVE_WINDOW_SIZE_ENV, Some(window_size.as_ref()))
+        .and_set(ACTIVE_WINDOW_ROTATE_SECS_ENV, Some("4000000000".as_ref()))
+        .and_set(super::super::paths::SHARED_TOKENS_DIR_ENV, Some(pool.path().as_os_str()));
+    (ws, pool, env)
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_retry_never_leaves_the_operator_allowlist() {
+    for window in ["4", "0"] {
+        let (ws, pool, _env) = rotation_fixture(&["alpha", "beta", "gamma"], window);
+        let allowlist = pool.path().join(".allowlist");
+        let retry = |history: &RotationHistory| {
+            select_launch_seat(
+                ws.path(),
+                LaunchSeatRequest {
+                    rotate_from: RotateFrom::Tried(history),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // Only the current account is allowed, so there is no alternative.
+        fs::write(&allowlist, "alpha\n").unwrap();
+        let mut history = RotationHistory::default();
+        history.record("alpha");
+        let err = retry(&history).unwrap_err();
+        for reason in [
+            "alpha: current account skipped for this rotation",
+            "gamma: outside the operator allowlist",
+        ] {
+            assert!(err.0.contains(reason), "window={window}: {err}");
+        }
+
+        // A full pass over the allowed pair revisits the other member.
+        fs::write(&allowlist, "alpha\nbeta\n").unwrap();
+        let mut history = RotationHistory::default();
+        let mut current = "beta".to_string();
+        for expected in ["alpha", "beta", "alpha", "beta"] {
+            history.record(&current);
+            let next = retry(&history).unwrap();
+            assert_eq!((next.mode, next.name.as_str()), ("allowlist", expected), "window={window}");
+            current = next.name;
+        }
+
+        // Stale advice about the one untried allowed account yields before
+        // the pin does.
+        let ranking = pool.path().join(".ranking");
+        fs::write(&ranking, "alpha|rate_limited\nbeta|available\ngamma|available\n").unwrap();
+        fs::File::open(&ranking)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(700))
+            .unwrap();
+        let mut history = RotationHistory::default();
+        history.record("beta");
+        assert_eq!(retry(&history).unwrap().name, "alpha", "window={window}");
+        assert!(!pool.path().join(".bad_tokens").exists());
+
+        // Nor does a fresh ranking's fallback pass open the pool once history
+        // has used up the healthy rows.
+        fs::write(&ranking, "alpha|available\nbeta|rate_limited\ngamma|rate_limited\n").unwrap();
+        let mut history = RotationHistory::default();
+        for (current, expected) in [("alpha", "beta"), ("beta", "alpha")] {
+            history.record(current);
+            assert_eq!(retry(&history).unwrap().name, expected, "window={window}");
+        }
+        fs::write(&allowlist, "alpha\n").unwrap();
+        let mut history = RotationHistory::default();
+        history.record("alpha");
+        assert!(retry(&history).is_err(), "window={window}");
+        fs::write(&allowlist, "alpha\nbeta\n").unwrap();
+
+        // A pin with no usable account still yields to the pool, as it does
+        // for a fresh launch. History alone must not trigger that.
+        fs::remove_file(&ranking).unwrap();
+        for name in ["alpha", "beta"] {
+            super::super::bad_tokens::mark_bad(ws.path(), name, "exhausted: test").unwrap();
+        }
+        assert_eq!(retry(&history).unwrap().name, "gamma", "window={window}");
+    }
+}
+
+/// A wrapper released before #18122 reports no history. Its retries must
+/// walk the pool in every tier while fresh launches stay on their account.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn an_unreported_retry_walks_the_pool_and_leaves_launches_sticky() {
+    let (ws, pool, _env) = rotation_fixture(&["alpha", "beta", "gamma"], "4");
+    let draw = |rotate_from: RotateFrom<'_>| {
+        select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                rotate_from,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    for (file, rows, mode) in [
+        (".unused", "", "random"),
+        (".allowlist", "gamma\nbeta\nalpha\n", "allowlist"),
+        (".ranking", "gamma|available\nbeta|available\nalpha|available\n", "ranked"),
+    ] {
+        fs::write(pool.path().join(file), rows).unwrap();
+        // The sticky launch leaves the cursor wherever other work put it.
+        for cursor in ["0", "1", "2"] {
+            fs::write(pool.path().join(".rotation_cursor"), cursor).unwrap();
+            let launched = draw(RotateFrom::Launch).name;
+            let mut current = launched.clone();
+            let mut visited = HashSet::from([current.clone()]);
+            for _ in 0..3 {
+                let next = draw(RotateFrom::Unreported(&current));
+                assert_eq!(next.mode, mode);
+                assert_ne!(next.name, current, "{mode} from cursor {cursor}");
+                current = next.name;
+                visited.insert(current.clone());
+            }
+            assert_eq!(visited.len(), 3, "{mode} from cursor {cursor}");
+            assert_eq!(draw(RotateFrom::Launch).name, launched);
+        }
+    }
+    // With nowhere to go it returns the account it has, as its release did.
+    fs::remove_file(pool.path().join(".ranking")).unwrap();
+    fs::write(pool.path().join(".allowlist"), "alpha\n").unwrap();
+    assert_eq!(draw(RotateFrom::Unreported("alpha")).name, "alpha");
+    assert!(!pool.path().join(".bad_tokens").exists());
 }

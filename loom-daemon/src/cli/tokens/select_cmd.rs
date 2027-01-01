@@ -23,6 +23,16 @@ fn record_launch_seat(workspace: &Path, account: &str) {
     }
 }
 
+/// The pool account the calling process runs on: the one its credential
+/// matches, else the one its launcher named.
+fn current_account(workspace: &Path) -> Option<String> {
+    std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        .ok()
+        .and_then(|token| crate::tokens_pool::select::account_for_token(workspace, &token))
+        .or_else(|| std::env::var("LOOM_TOKEN_NAME").ok())
+        .filter(|name| !name.is_empty())
+}
+
 /// Parsed `tokens select` arguments. A struct rather than six positional
 /// parameters so the call site stays readable and a future flag cannot be
 /// silently transposed with a neighbour of the same type.
@@ -124,25 +134,36 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
     // #15975: the launcher draws an unpinned Claude launch's seat itself, through
     // this same function, so the adapter's `tokens select` and that draw ask
     // the pool for exactly the same thing.
-    // Only claude-wrapper's post-failure draw sets this. LOOM_TOKEN_NAME
-    // alone is inherited by normal launches and must not defeat affinity.
-    let rotation = std::env::var("LOOM_TOKEN_ROTATE_FROM")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .map(|name| {
-            let mut history = std::env::var("LOOM_TOKEN_ROTATE_HISTORY")
-                .ok()
-                .and_then(|raw| serde_json::from_str::<select::RotationHistory>(&raw).ok())
-                .unwrap_or_default();
-            history.record(&name);
-            history
-        });
+    // Only claude-wrapper's post-failure draw sets LOOM_TOKEN_ROTATE_FROM.
+    // LOOM_TOKEN_NAME alone is inherited by normal launches and must not
+    // defeat affinity.
+    let rotate_from = std::env::var("LOOM_TOKEN_ROTATE_FROM").ok();
+    // Wrappers released before #18122 send nothing on a retry. They are still
+    // within SUPPORTS_INSTALLED, and a repo runs its installed copy until the
+    // workspace resync lands.
+    // Every spawn-claude.sh launch passes --auto-unpin, so an exported draw
+    // without it that already runs on a pool account is such a retry.
+    let unreported = (rotate_from.is_none() && export && !auto_unpin)
+        .then(|| current_account(&ws))
+        .flatten();
+    let rotation = rotate_from.filter(|name| !name.is_empty()).map(|name| {
+        let mut history = std::env::var("LOOM_TOKEN_ROTATE_HISTORY")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<select::RotationHistory>(&raw).ok())
+            .unwrap_or_default();
+        history.record(&name);
+        history
+    });
     let selection = select::select_launch_seat(
         &ws,
         select::LaunchSeatRequest {
             model: model.as_deref(),
             pin_account: pin_account.as_deref(),
-            rotate_from: rotation.as_ref(),
+            rotate_from: match (&rotation, &unreported) {
+                (Some(history), _) => select::RotateFrom::Tried(history),
+                (None, Some(current)) => select::RotateFrom::Unreported(current),
+                (None, None) => select::RotateFrom::Launch,
+            },
             auto_unpin,
         },
     );

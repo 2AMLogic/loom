@@ -136,6 +136,10 @@ if [[ "\$1" == "tokens" && "\$2" == "select" && "\$3" != "--help" ]]; then
         printf 'LOOM_ROLE_ABSENT\n' >> "$AFF_ROLE_LOG"
     fi
     printf 'ROTATE_FROM=%s\n' "\${LOOM_TOKEN_ROTATE_FROM:-}" >> "$AFF_ROLE_LOG"
+    # A wrapper released before #18122 makes this call without the history.
+    if [[ -n "\${LEGACY_WRAPPER:-}" ]]; then
+        unset LOOM_TOKEN_ROTATE_FROM LOOM_TOKEN_ROTATE_HISTORY
+    fi
     if [[ -n "\${TEST_SELECTOR:-}" ]]; then exec "\$TEST_SELECTOR" "\$@"; fi
     [[ "\${LOOM_TOKEN_ROTATE_FROM:-}" == alpha ]] || exit 78
     printf "export CLAUDE_CODE_OAUTH_TOKEN='tok-beta'\n"
@@ -232,6 +236,30 @@ if [[ -n "$selector" ]]; then
     run_wrapper beta 0 0 alpha 2
     assert_eq "alpha,gamma,beta" "$attempts" "cursor rotation also visits every account"
     assert_eq "0" "$wrapper_status" "the third account succeeds with the window disabled"
+
+    # An older installed wrapper must still leave a saturated account when
+    # the daemon is upgraded first, wherever the host cursor stands.
+    for cursor in 0 1 2; do
+        printf '%s' "$cursor" > "$AFF_WS/.loom/tokens/.rotation_cursor"
+        LEGACY_WRAPPER=1 run_wrapper gamma 4 0 alpha 3
+        assert_eq "0" "$wrapper_status" "an older wrapper reaches gamma from cursor $cursor ($attempts)"
+        assert_not_contains "alpha,alpha" "$attempts" "an older wrapper leaves alpha from cursor $cursor"
+    done
+
+    # Retries stay on the operator's accounts, with or without the window.
+    # Gamma is free but not allowed, and no ranking is in play.
+    mv "$AFF_WS/.loom/tokens/.ranking" "$AFF_STUB/ranking"
+    for window in 4 0; do
+        printf 'alpha\n' > "$AFF_WS/.loom/tokens/.allowlist"
+        run_wrapper gamma "$window" 0 alpha 2
+        assert_eq "1" "$wrapper_status" "a saturated pin fails (window $window)"
+        assert_eq "alpha" "$attempts" "a one-account pin has no alternative (window $window)"
+        printf 'alpha\nbeta\n' > "$AFF_WS/.loom/tokens/.allowlist"
+        run_wrapper gamma "$window" 0 alpha 2
+        assert_eq "alpha,beta,alpha" "$attempts" "a two-account pin revisits only its own (window $window)"
+    done
+    rm "$AFF_WS/.loom/tokens/.allowlist"
+    mv "$AFF_STUB/ranking" "$AFF_WS/.loom/tokens/.ranking"
 
     # A Git checkout must ignore the obsolete name in its retired pool.
     git init -q "$AFF_WS"

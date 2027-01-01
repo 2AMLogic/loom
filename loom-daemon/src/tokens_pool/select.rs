@@ -863,7 +863,11 @@ fn resolve_spread_top_n(workspace: &Path) -> Option<usize> {
 /// How to choose among the eligible accounts in each tier (#18122).
 enum SelectionOrder {
     Legacy,
-    HostRotation,
+    /// Step the host cursor through the sorted accounts, passing over `leaving`
+    /// when there is a sibling to take instead.
+    HostRotation {
+        leaving: Option<String>,
+    },
     ActiveWindow {
         window_size: usize,
         rotate_secs: u64,
@@ -873,18 +877,26 @@ enum SelectionOrder {
 }
 
 impl SelectionOrder {
-    fn resolve(workspace: &Path, now_secs: u64) -> Self {
+    fn resolve(draw: Draw<'_>, now_secs: u64) -> Self {
+        // An older wrapper doesn't report which accounts it has tried.
+        // Affinity would hand it the saturated account on every retry, so let
+        // the cursor carry it through the pool as its own release did.
+        if let Some(current) = draw.unreported_from {
+            return Self::HostRotation {
+                leaving: Some(current.to_owned()),
+            };
+        }
         // With even one registered seat, spawn-claude delegates rotation to
         // the host for *every* account. A capacity fault leaves no bad mark
         // or retry history for the next dispatch, so advance the host cursor
         // even when the registered seat itself is ineligible.
         if claude_seat::seat_root().is_some_and(|root| claude_seat::has_seats(&root)) {
-            return Self::HostRotation;
+            return Self::HostRotation { leaving: None };
         }
-        let Some(repo_slug) = repo_affinity_slug(workspace) else {
+        let Some(repo_slug) = repo_affinity_slug(draw.workspace) else {
             return Self::Legacy;
         };
-        let (window_size, rotate_secs) = resolve_active_window_knobs(workspace);
+        let (window_size, rotate_secs) = resolve_active_window_knobs(draw.workspace);
         match window_size {
             Some(window_size) => Self::ActiveWindow {
                 window_size,
@@ -924,9 +936,15 @@ impl SelectionOrder {
                 *now_secs,
                 repo_slug,
             ),
-            Self::HostRotation | Self::Legacy => {
-                next_rotation_index(tokens_dir, eligible.len(), rng)
+            Self::HostRotation { leaving } => {
+                let index = next_rotation_index(tokens_dir, eligible.len(), rng);
+                if leaving.as_ref() == Some(&eligible[index].name) {
+                    (index + 1) % eligible.len()
+                } else {
+                    index
+                }
             }
+            Self::Legacy => next_rotation_index(tokens_dir, eligible.len(), rng),
         };
         Some(eligible.swap_remove(index))
     }
@@ -1046,12 +1064,27 @@ impl RotationHistory {
     }
 }
 
+/// The account an unpinned draw is moving off, if any (#18122).
+#[derive(Clone, Copy, Debug, Default)]
+pub enum RotateFrom<'a> {
+    /// A fresh launch. Repository affinity applies.
+    #[default]
+    Launch,
+    /// A retry that reports every account its launch has tried.
+    Tried(&'a RotationHistory),
+    /// A retry from an installed wrapper that predates the history protocol.
+    /// Only the account it is running on is known.
+    Unreported(&'a str),
+}
+
 /// Eligibility shared by every tier, including fallback passes.
 #[derive(Clone, Copy)]
 struct Draw<'a> {
     workspace: &'a Path,
     model_class: Option<&'a str>,
     tried: &'a [String],
+    /// See [`RotateFrom::Unreported`].
+    unreported_from: Option<&'a str>,
 }
 
 impl Draw<'_> {
@@ -1132,6 +1165,7 @@ fn try_ranking(
     ranking_file: &Path,
     draw: Draw<'_>,
     rng: &mut Rng,
+    hard: &HashSet<String>,
     manifest: &HashMap<String, ManifestRow>,
     order: &SelectionOrder,
 ) -> Option<SelectedToken> {
@@ -1143,18 +1177,29 @@ fn try_ranking(
     let cap = resolve_spread_top_n(draw.workspace);
     let load_gate = resolve_load_gate();
 
-    let mut eligible =
-        collect_ranked_candidates(tokens_dir, ranking_file, draw, cap, true, load_gate, manifest);
-    if eligible.is_empty() {
-        eligible = collect_ranked_candidates(
+    let collect = |draw, healthy_only| {
+        collect_ranked_candidates(
             tokens_dir,
             ranking_file,
             draw,
             cap,
-            false,
+            healthy_only,
             load_gate,
             manifest,
-        );
+        )
+    };
+    let mut eligible = collect(draw, true);
+    if eligible.is_empty() {
+        // If only retry history emptied the healthy rows, a launch would not
+        // have looked past them. Let a usable allowlist say where to go next
+        // instead of drawing an unhealthy account the operator left out.
+        if !draw.tried.is_empty()
+            && allowlist_governs(tokens_dir, draw, hard)
+            && !collect(Draw { tried: &[], ..draw }, true).is_empty()
+        {
+            return None;
+        }
+        eligible = collect(draw, false);
     }
     order.pick(tokens_dir, eligible, rng)
 }
@@ -1224,25 +1269,49 @@ fn select_from_unranked_files(
     }
 }
 
-/// Strategy 2: pick from the allowlist.
-fn try_allowlist(
+/// Token files the allowlist offers this draw.
+fn allowlist_candidates(
     tokens_dir: &Path,
-    allowlist_file: &Path,
     draw: Draw<'_>,
-    rng: &mut Rng,
     exclude: &HashSet<String>,
-    order: &SelectionOrder,
-) -> Option<SelectedToken> {
-    if !allowlist_file.is_file() {
-        return None;
-    }
-    let eligible: Vec<PathBuf> = read_allowlist_lines(allowlist_file)
+) -> Vec<PathBuf> {
+    read_allowlist_lines(&tokens_dir.join(".allowlist"))
         .into_iter()
         .filter(|name| !exclude.contains(name))
         .map(|name| tokens_dir.join(format!("{name}.token")))
         .filter(|f| f.is_file() && !draw.skips(&stem(f)))
-        .collect();
-    select_from_unranked_files(tokens_dir, eligible, "allowlist", rng, order)
+        .collect()
+}
+
+/// True when the allowlist holds an account this launch could run on, whether
+/// or not it has tried it. Retry history chooses among the operator's accounts.
+/// It must never open the rest of the pool the way a pin whose accounts are
+/// all unusable does.
+fn allowlist_governs(tokens_dir: &Path, draw: Draw<'_>, exclude: &HashSet<String>) -> bool {
+    allowlist_candidates(tokens_dir, Draw { tried: &[], ..draw }, exclude)
+        .iter()
+        .any(|file| read_token_file(file).is_ok_and(|key| !key.is_empty()))
+}
+
+/// Strategies 2 and 3: the allowlist, then the whole pool unless the
+/// allowlist governs this draw.
+fn try_unranked(
+    tokens_dir: &Path,
+    draw: Draw<'_>,
+    rng: &mut Rng,
+    exclude: &HashSet<String>,
+    manifest: &HashMap<String, ManifestRow>,
+    order: &SelectionOrder,
+) -> Option<SelectedToken> {
+    let allowed = allowlist_candidates(tokens_dir, draw, exclude);
+    let mut selected = select_from_unranked_files(tokens_dir, allowed, "allowlist", rng, order);
+    if selected.is_none() && !allowlist_governs(tokens_dir, draw, exclude) {
+        selected = try_random(tokens_dir, draw, rng, exclude, order);
+    }
+    selected.map(|mut token| {
+        token.upstream_id = upstream_id_for(manifest, &token.name);
+        token
+    })
 }
 
 /// Strategy 3: pick from all tokens.
@@ -1309,15 +1378,15 @@ pub fn select_token_for_model(
     rng: Option<&mut Rng>,
     model: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
-    select_token_for_model_excluding(workspace, rng, model, None)
+    select_token_for_model_rotating(workspace, rng, model, RotateFrom::Launch)
 }
 
 /// A rotation can move off a saturated account without writing a bad mark.
-pub(crate) fn select_token_for_model_excluding(
+pub(crate) fn select_token_for_model_rotating(
     workspace: &Path,
     rng: Option<&mut Rng>,
     model: Option<&str>,
-    rotate_from: Option<&RotationHistory>,
+    rotate_from: RotateFrom<'_>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
     let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
         Some(raw) => match super::bad_tokens::model_class_of(raw) {
@@ -1332,11 +1401,17 @@ pub(crate) fn select_token_for_model_excluding(
         },
         None => None,
     };
+    let (tried, unreported_from): (&[String], _) = match rotate_from {
+        RotateFrom::Launch => (&[], None),
+        RotateFrom::Tried(history) => (&history.0, None),
+        RotateFrom::Unreported(current) => (&[], Some(current)),
+    };
     select_inner(
         Draw {
             workspace,
             model_class: model_class.as_deref(),
-            tried: rotate_from.map_or(&[], |history| history.0.as_slice()),
+            tried,
+            unreported_from,
         },
         rng,
         current_unix_secs(),
@@ -1371,6 +1446,7 @@ pub fn select_token_for_class_at(
             workspace,
             model_class,
             tried: &[],
+            unreported_from: None,
         },
         rng,
         now_secs,
@@ -1388,8 +1464,8 @@ pub struct LaunchSeatRequest<'a> {
     /// `--pin-account` (issue #14981): the one Claude account a session
     /// resume may run in; `None` selects as usual.
     pub pin_account: Option<&'a str>,
-    /// Launch-local exclusions for an unpinned retry. Never persists a mark.
-    pub rotate_from: Option<&'a RotationHistory>,
+    /// What an unpinned retry is moving off. Never persists a mark.
+    pub rotate_from: RotateFrom<'a>,
     /// `--auto-unpin`: clear a pinned allowlist first when every pinned
     /// account has hit the failure-count threshold.
     pub auto_unpin: bool,
@@ -1440,7 +1516,7 @@ pub fn select_launch_seat(
             select_pinned_token(workspace, pin, class.as_deref())
         }
         None => {
-            select_token_for_model_excluding(workspace, None, request.model, request.rotate_from)
+            select_token_for_model_rotating(workspace, None, request.model, request.rotate_from)
         }
     }
 }
@@ -1484,17 +1560,11 @@ fn select_inner(
     };
 
     let ranking_file = tokens_dir.join(".ranking");
-    let allowlist_file = tokens_dir.join(".allowlist");
 
     // #5609 (design D8/D9): `index.json` rows keyed by name, consulted below
     // both to skip a non-Claude account and to carry `upstream_id` through to
     // the caller. A pool with no manifest is an empty map — fail-open, D6/D8.
     let manifest = read_manifest_index(tokens_dir);
-
-    let order = SelectionOrder::resolve(workspace, now_secs);
-    if let Some(selected) = try_ranking(tokens_dir, &ranking_file, draw, rng, &manifest, &order) {
-        return Ok(selected);
-    }
 
     // Three exclusion sets, folded into one `hard`/`exclude` pair (#5629,
     // #5609):
@@ -1514,17 +1584,18 @@ fn select_inner(
         .map(|(name, _)| name.clone())
         .collect();
     hard.extend(non_claude.iter().cloned());
+
+    let order = SelectionOrder::resolve(draw, now_secs);
+    if let Some(selected) =
+        try_ranking(tokens_dir, &ranking_file, draw, rng, &hard, &manifest, &order)
+    {
+        return Ok(selected);
+    }
+
     let mut exclude = stale_ranking_exclusions(&ranking_file);
     exclude.extend(hard.iter().cloned());
 
-    if let Some(mut selected) =
-        try_allowlist(tokens_dir, &allowlist_file, draw, rng, &exclude, &order)
-    {
-        selected.upstream_id = upstream_id_for(&manifest, &selected.name);
-        return Ok(selected);
-    }
-    if let Some(mut selected) = try_random(tokens_dir, draw, rng, &exclude, &order) {
-        selected.upstream_id = upstream_id_for(&manifest, &selected.name);
+    if let Some(selected) = try_unranked(tokens_dir, draw, rng, &exclude, &manifest, &order) {
         return Ok(selected);
     }
 
@@ -1534,14 +1605,7 @@ fn select_inner(
     // exhausted/blocked, or that the manifest positively reports as a
     // non-Claude provider, is still never handed out.
     if exclude.len() > hard.len() {
-        if let Some(mut selected) =
-            try_allowlist(tokens_dir, &allowlist_file, draw, rng, &hard, &order)
-        {
-            selected.upstream_id = upstream_id_for(&manifest, &selected.name);
-            return Ok(selected);
-        }
-        if let Some(mut selected) = try_random(tokens_dir, draw, rng, &hard, &order) {
-            selected.upstream_id = upstream_id_for(&manifest, &selected.name);
+        if let Some(selected) = try_unranked(tokens_dir, draw, rng, &hard, &manifest, &order) {
             return Ok(selected);
         }
     }
@@ -1563,12 +1627,19 @@ fn select_inner(
     // Per-token exclusion detail (#4643): say WHY each account was excluded and
     // WHICH binary decided, so a recurrence is diagnosable from the sweep log
     // alone instead of by reading this source file.
+    let allowlist: Option<Vec<String>> = allowlist_governs(tokens_dir, draw, &hard)
+        .then(|| read_allowlist_lines(&tokens_dir.join(".allowlist")));
     let detail: String = all_tokens
         .iter()
         .map(|f| {
             let name = stem(f);
             if draw.tried.contains(&name) {
                 format!("\n  - {name}: current account skipped for this rotation")
+            } else if allowlist
+                .as_ref()
+                .is_some_and(|names| !names.contains(&name))
+            {
+                format!("\n  - {name}: outside the operator allowlist (`tokens pin status`)")
             } else {
                 format!("\n  - {}", describe_exclusion(workspace, f, &hard_map, &manifest))
             }
