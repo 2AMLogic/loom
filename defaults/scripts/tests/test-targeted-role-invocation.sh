@@ -58,7 +58,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 present=0
 first_missing=""
 for f in "$CMDS/judge.md" "$CMDS/curator.md" "$CMDS/builder.md" "$CMDS/doctor.md" "$DOC" "$MINIMAL/curator.md" \
-    "$MINIMAL/champion.md" \
+    "$MINIMAL/champion.md" "$MINIMAL/doctor.md" \
     "$SKILLS/loom-judge/SKILL.md" "$SKILLS/loom-curator/SKILL.md" \
     "$SKILLS/loom-builder/SKILL.md" "$SKILLS/loom-doctor/SKILL.md" \
     "$doctor_wrapper" "$judge_wrapper" "$sweep_lifecycle" "${judge_prompts[@]}"; do
@@ -237,6 +237,12 @@ check_judge   "$(args "$SKILLS/loom-judge/SKILL.md")"   "skill"
 check_curator "$(args "$SKILLS/loom-curator/SKILL.md")" "skill" "$(<"$SKILLS/loom-curator/SKILL.md")"
 check_builder "$(args "$SKILLS/loom-builder/SKILL.md")"  "skill"
 check_doctor  "$(args "$SKILLS/loom-doctor/SKILL.md")"   "skill"
+
+minimal_doctor="$(<"$MINIMAL/doctor.md")"
+before "minimal doctor: a resolved held conflict needs no claim" "$minimal_doctor" \
+    "\`MERGEABLE\` -> \`noop\` / \`no_fix_needed\`" 'loom-daemon lease pr claim <PR> --role doctor'
+before "minimal doctor: verify the trusted hold before claiming" "$minimal_doctor" \
+    'loom-daemon forge trusted-comments --fetch <PR>' 'loom-daemon lease pr claim <PR> --role doctor'
 
 echo ""
 echo "Curator claim quota probe (full prompt, generated skill, and minimal contract)"
