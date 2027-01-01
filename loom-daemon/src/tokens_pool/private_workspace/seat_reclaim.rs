@@ -606,10 +606,9 @@ fn seat_reclaim_in(
     // Read before any removal: scratch can sit on the way to a store a bare
     // repository borrows (#17997).
     let checkouts = volume.scratch_protected_paths();
-    let borrowed = volume.borrowed.clone();
     let protected = scratch::Protected {
         checkouts: &checkouts,
-        borrowed: &borrowed,
+        borrowed: &volume.borrowed,
     };
     let can_sweep_scratch = !volume.has_unresolved_locked_checkout;
     if can_sweep_scratch {
@@ -663,6 +662,10 @@ fn seat_reclaim_in(
                 &mut outcome,
             );
             if can_sweep_scratch && !budget.stops(&mut outcome) {
+                let protected = scratch::Protected {
+                    checkouts: &checkouts,
+                    borrowed: &volume.borrowed,
+                };
                 scratch::prune_uv_cache(&root, uv, &protected, budget, &mut outcome);
             }
         }
@@ -874,7 +877,7 @@ impl VolumeInventory {
 /// Every path a bare repository under `work/` looks up to reach its object
 /// storage, borrowed stores included (#17997), each with the repository that
 /// needs it: no removal deletes one of them.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct BorrowedStores(BTreeMap<PathBuf, PathBuf>);
 
 impl BorrowedStores {
@@ -10808,6 +10811,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bare_borrower_keeps_loose_objects_behind_a_linked_fanout() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (checkout, record, _) = volume.additional_clone("checkout");
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let store = volume._temp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let alternates = format!("{}\n{}\n", store.display(), repo.join(".git/objects").display());
+        let bare = bare_borrower(&volume, "borrower.git", &alternates, &tip);
+        let fixture = checkout.join("fixture");
+        let oid = raw_git(&bare, &["hash-object", "-w", fixture.to_str().unwrap()]);
+        let (fanout, filename) = oid.split_at(2);
+        std::fs::write(checkout.join(".git/info/exclude"), format!("/{filename}\n")).unwrap();
+        std::fs::rename(bare.join("objects").join(fanout).join(filename), checkout.join(filename))
+            .unwrap();
+        std::os::unix::fs::symlink(&checkout, store.join(fanout)).unwrap();
+        raw_git(&bare, &["update-ref", "refs/tags/saved", &oid]);
+        set_mtime(&record, now - Duration::days(31));
+        assert_eq!(raw_git(&bare, &["cat-file", "-p", "refs/tags/saved"]), "payload-checkout");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(raw_git(&bare, &["cat-file", "-p", "refs/tags/saved"]), "payload-checkout");
+        assert_eq!(
+            outcome.trees_preserved,
+            ["object store borrowed by a bare repository (work/borrower.git) (work/checkout)"]
+        );
+    }
+
+    #[test]
+    fn bare_borrower_keeps_alternates_behind_a_linked_info_directory() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, _) = volume.additional_clone("donor");
+        let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+        let alternates = format!("{}\n", donor.join(".git/objects").display());
+        let bare = bare_borrower(&volume, "borrower.git", &alternates, &tip);
+        let info = bare.join("objects/info");
+        std::fs::write(donor.join(".git/info/exclude"), "/alternates\n").unwrap();
+        std::fs::rename(info.join("alternates"), donor.join("alternates")).unwrap();
+        std::fs::remove_dir(&info).unwrap();
+        std::os::unix::fs::symlink(&donor, &info).unwrap();
+        set_mtime(&record, now - Duration::days(31));
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+        assert_eq!(
+            outcome.trees_preserved,
+            ["object store borrowed by a bare repository (work/borrower.git) (work/donor)"]
+        );
+    }
+
     /// Git removes `.git/worktrees` with its last registration, so the last
     /// checkout stays when a borrower's path runs through that directory. An
     /// earlier one, which leaves the directory in place, is still reaped.
@@ -11077,11 +11140,12 @@ mod tests {
     /// #17997: a bare repository that borrows nothing from a recorded clone
     /// costs the seat nothing — an unrelated eligible clone is still removed
     /// whole and a finished checkout reaped — with no `alternates` at all,
-    /// one naming a store outside the seat, or a dangling one.
+    /// one naming a store outside the seat, a dangling one, or a backup link
+    /// that Git never reads.
     #[test]
     fn bare_repository_borrowing_nothing_from_the_seat_keeps_the_pass_reclaiming() {
         let _fork = super::super::tests::fork_guard();
-        for form in ["none", "outside", "dangling"] {
+        for form in ["none", "outside", "dangling", "backup"] {
             let volume = Volume::new();
             let now = Utc::now();
             let (idle, record, _) = evicted_clone(&volume, "idle", now);
@@ -11112,6 +11176,13 @@ mod tests {
                     std::fs::write(
                         bare.join("objects/info/alternates"),
                         "# a store that is gone\r\n/nonexistent/objects\n\n",
+                    )
+                    .unwrap();
+                }
+                "backup" => {
+                    std::os::unix::fs::symlink(
+                        idle.join(".git/objects"),
+                        bare.join("objects/info/alternates.bak"),
                     )
                     .unwrap();
                 }

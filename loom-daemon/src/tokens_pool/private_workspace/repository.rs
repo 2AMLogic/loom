@@ -3215,40 +3215,79 @@ pub(super) fn record_lookups(path: &Path, reached: &mut BTreeSet<PathBuf>) -> st
     Ok(())
 }
 
-/// Record the directories Git reads inside the store at `objects` — the store
-/// itself, `pack`, `info` (which holds the `alternates` file) and each
-/// loose-object fanout directory — and where the links among their entries
-/// lead. A link there keeps objects, or the `alternates` file itself,
-/// somewhere else. A dangling link reaches nothing.
-fn record_storage(objects: &Path, reached: &mut BTreeSet<PathBuf>) -> Result<()> {
+/// Record the storage directories Git looks up and the object data and
+/// alternates it can read there, including their paths behind symlinks.
+fn record_storage(objects: &Path, depth: usize, reached: &mut BTreeSet<PathBuf>) -> Result<()> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
-    let fanout = (0..=u8::MAX).map(|byte| objects.join(format!("{byte:02x}")));
-    let named = [
-        objects.to_path_buf(),
-        objects.join("pack"),
-        objects.join("info"),
-    ];
-    for directory in named.into_iter().chain(fanout) {
-        let entries = match std::fs::read_dir(&directory) {
+    let fanout = (0..=u8::MAX).map(|byte| format!("{byte:02x}"));
+    let named = ["", "pack", "info"].map(str::to_owned);
+    for subdir in named.into_iter().chain(fanout) {
+        let directory = objects.join(&subdir);
+        let physical = match directory.symlink_metadata() {
+            Ok(kind) if kind.is_symlink() => match directory.canonicalize() {
+                Ok(physical) => physical,
+                Err(error) if error.kind() == NotFound => continue,
+                Err(error) => {
+                    return Err(error).context("object storage directory link cannot be resolved")
+                }
+            },
+            Ok(kind) if kind.is_dir() => directory.clone(),
+            Ok(_) => continue,
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
+            Err(error) => {
+                return Err(error).context("object storage directory cannot be inspected")
+            }
+        };
+        let entries = match std::fs::read_dir(&physical) {
             Ok(entries) => entries,
             Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
             Err(error) => return Err(error).context("object store cannot be listed"),
         };
-        reached.insert(directory);
+        if physical != directory {
+            record_lookups(&directory, reached)?;
+        } else {
+            reached.insert(directory);
+        }
         for entry in entries {
             let entry = entry?;
-            if !entry.file_type()?.is_symlink() {
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
+            let used = match subdir.as_str() {
+                "" => false,
+                "info" => depth <= ALTERNATES_DEPTH && bytes == b"alternates",
+                "pack" => {
+                    matches!(bytes, b"multi-pack-index" | b"multi-pack-index.d")
+                        || [
+                            ".pack",
+                            ".idx",
+                            ".bitmap",
+                            ".rev",
+                            ".keep",
+                            ".promisor",
+                            ".mtimes",
+                        ]
+                        .iter()
+                        .any(|suffix| bytes.ends_with(suffix.as_bytes()))
+                }
+                _ => matches!(bytes.len(), 38 | 62) && bytes.iter().all(u8::is_ascii_hexdigit),
+            };
+            if !used {
                 continue;
             }
-            let link = entry.path();
-            match link.canonicalize() {
-                Ok(_) => record_lookups(&link, reached)?,
-                Err(error) if error.kind() == NotFound => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("object store link {} cannot be resolved", link.display())
-                    });
+            let kind = entry.file_type()?;
+            let path = physical.join(name);
+            if kind.is_file() {
+                reached.insert(path);
+            } else if kind.is_symlink() {
+                match path.canonicalize() {
+                    Ok(_) => record_lookups(&path, reached)?,
+                    Err(error) if error.kind() == NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("object store link {} cannot be resolved", path.display())
+                        });
+                    }
                 }
             }
         }
@@ -3263,7 +3302,7 @@ fn read_alternates(
     stores: &mut Vec<PathBuf>,
     reached: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
-    record_storage(objects, reached)?;
+    record_storage(objects, depth, reached)?;
     if depth > ALTERNATES_DEPTH {
         return Ok(());
     }
