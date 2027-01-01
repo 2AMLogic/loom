@@ -542,13 +542,23 @@ which stays in-tree as reference/conformance material (`loom-tools/tests/tokens/
 but is no longer on the runtime path:
 
 1. **Ranking** — `.loom/tokens/.ranking` (pipe-delimited
-   `name|status|5h_util|limit_reset`, refreshed every <10 min). A persistent
-   rotation cursor spreads consecutive
-   dispatches one-per-account across the eligible accounts (#3909;
-   `LOOM_TOKEN_SPREAD_TOP_N` / `tokens.spreadTopN` optionally caps the window).
-2. **Allowlist** — `.loom/tokens/.allowlist` (one name per line). Random pick from
-   allowed accounts.
-3. **Random** — uniform pick from all `*.token` files.
+   `name|status|5h_util|limit_reset`, refreshed every <10 min). When a
+   repository identity resolves for the workspace (`origin` remote `owner/repo`
+   or `$LOOM_REPO`), selection sorts the eligible healthy accounts by name,
+   slices a rotating active window of `tokens.activeWindowSize` accounts
+   (default `4`, advancing one slot every `tokens.activeWindowRotateSecs` =
+   `1800`s), and maps the repository deterministically into that window via
+   64-bit FNV-1a (`repo_affinity_hash`, #18122 — see below). Setting
+   `tokens.activeWindowSize` / `LOOM_TOKEN_ACTIVE_WINDOW_SIZE` to `0` (or
+   selecting from a directory with no repo identity) falls back to the
+   persistent rotation cursor, spreading consecutive dispatches one-per-account
+   across all eligible accounts (#3909; `LOOM_TOKEN_SPREAD_TOP_N` /
+   `tokens.spreadTopN` optionally caps the candidate set).
+2. **Allowlist** — `.loom/tokens/.allowlist` (one name per line). Active-window
+   repo-sticky pick when repo affinity resolves (and `activeWindowSize > 0`),
+   else random pick from allowed accounts.
+3. **Random** — active-window repo-sticky pick when repo affinity resolves (and
+   `activeWindowSize > 0`), else uniform random pick from all `*.token` files.
 
 Tokens marked bad in `.loom/tokens/.bad_tokens` are skipped at every tier.
 `loom-daemon tokens select --export` emits shell-evalable `export
@@ -622,6 +632,55 @@ still narrows guarded Codex roles to hook-ready seats), and
 and can be deleted. `claude-wrapper.sh`'s post-failure rotation still runs its
 `tokens select` under `env -u LOOM_ROLE`; that unset is now hygiene, and
 `test-token-cache-affinity.sh` still guards it.
+
+### Rotating active window and repo-sticky selection (#18122)
+
+Round-robin rotation across a large healthy pool (e.g. 21 Claude OAuth
+accounts) stretches a repository's per-account return gap past Claude's
+5-minute headless prompt-cache TTL (#17172), while a static
+`tokens.spreadTopN` would hammer the first `N` accounts in `.ranking` across
+every crew host without rotating load through the rest of the pool.
+
+`tokens_pool::select` instead combines a **time-rotating active window** with
+**stateless repository affinity** (`tokens_pool::repo_affinity`):
+
+- **Canonical repository key (`repo_affinity_slug`)**: resolved from the
+  workspace's git `origin` remote (`owner/repo`, lowercased — following linked
+  worktree `gitdir:` + `commondir` pointers so a primary checkout and all of
+  its `.loom/worktrees/issue-<N>` worktrees share one key), else `$LOOM_REPO`
+  / git checkout basename, overridable via `LOOM_REPO_AFFINITY_SLUG` (`""`
+  disables repo affinity). Hashed with deterministic 64-bit FNV-1a
+  (`repo_affinity_hash`).
+- **Active window (`tokens.activeWindowSize` / `tokens.activeWindowRotateSecs`)**:
+  over the filtered healthy, load-eligible, model-class-eligible candidate set,
+  candidates are sorted by account name so every host with the same healthy
+  pool computes the identical ring without shared state. At Unix timestamp `t`,
+  the window of width `W = min(activeWindowSize, eligible.len())` starts at
+  `((t / activeWindowRotateSecs) % eligible.len())` and selects
+  `window[repo_hash % W]`:
+  - `LOOM_TOKEN_ACTIVE_WINDOW_SIZE` > `tokens.activeWindowSize` > `4` (`<= 0`
+    disables windowing and restores legacy `next_rotation_index` full-pool
+    rotation).
+  - `LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS` > `tokens.activeWindowRotateSecs` >
+    `1800` (clamped `>= 60`).
+- **Uniform duty cycle & immediate spillover**: across `M` epochs each of the
+  `M` healthy accounts serves an identical `W / M` duty cycle. Any account that
+  acquires a `.bad_tokens` mark (including a model-class-scoped mark, #8058) or
+  `.ranking` exclusion drops out of `eligible` immediately so the next draw
+  spills over to a remaining healthy account.
+
+The same deterministic `repo_affinity_hash` breaks ties in the other two
+credential pools when a workspace repository identity resolves:
+
+- **Codex seats (`tokens_pool::health::select_healthy_for_class_at`)**: after
+  narrowing to the fewest transient failures and lowest measured weekly
+  utilization (#14585), multiple tied seats are sorted by name and selected via
+  `repo_hash % candidates.len()` so consecutive runs of a repository reuse the
+  same `loom-codex-session-<seat>` container checkout and caches.
+- **API-key pool (`api_keys_pool::select`)**: after tier-0 `maxConcurrent`
+  filtering and tier-2 `.allowlist` pinning, tier 3 narrows eligible accounts
+  to those tied for the **lowest current live in-flight lease count** (`0` =
+  idle keys preferred first) and selects `best[repo_hash % best.len()]`.
 
 ### `.ranking` status exclusions reach every tier (issue #5629)
 
@@ -2017,8 +2076,10 @@ For managed headless runs, `spawn-codex.sh` asks the native selector for an
 eligible profile and exports that profile as `CODEX_HOME`. Selection excludes
 disabled profiles, persistent `reauth_required` holds, and unexpired cooldowns;
 then prefers fewer recent transient failures. Within that group it prefers the
-seat(s) with the **lowest weekly (7d) utilization** (#14585) and round-robins
-among seats tied for the lowest. Ranking reads the provider's weekly window
+seat(s) with the **lowest weekly (7d) utilization** (#14585); when multiple
+seats remain tied and a repository identity resolves for the workspace, it
+selects deterministically by `repo_affinity_hash % candidates.len()` (#18122,
+falling back to round-robin when no repo identity resolves). Ranking reads the provider's weekly window
 from the seat's own rollout logs because provisioned profiles can share session
 history. A reading expires at its reported reset or after one known window
 from the observation when a reset is unavailable.

@@ -73,6 +73,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::tokens_pool::locking::MkdirLock;
+use crate::tokens_pool::repo_affinity::{repo_affinity_hash, repo_affinity_slug};
 use crate::tokens_pool::{rng::Rng, rotation::next_rotation_index};
 
 use super::inflight::{self, Lease};
@@ -249,12 +250,15 @@ pub fn select_api_key_in(
         }
     };
 
-    // Tier 0: per-account concurrency cap (#8424 item 4). Held across the
+    // Tier 0: per-account concurrency cap (#8424 item 4), and lowest-inflight
+    // tie serialization when repo affinity is active (#18122). Held across the
     // count *and* the lease registration below, so two concurrent spawns
-    // cannot both read `in_flight == cap - 1` and both admit themselves.
-    // `None` means "no cap is declared, or the lock store is unusable" — in
-    // both cases selection proceeds exactly as it did before #8424.
-    let _cap_lock = capacity_lock(root, provider, &accounts);
+    // cannot both read `in_flight == cap - 1` (or `in_flight == 0` on the same
+    // repo-sticky key) and both admit themselves.
+    // `None` means "nothing to serialise, or the lock store is unusable" — in
+    // both cases selection degrades open rather than failing.
+    let affinity_slug = repo_affinity_slug(&site.workspace);
+    let _cap_lock = capacity_lock(root, provider, &accounts, affinity_slug.is_some());
     mark_accounts_at_capacity(root, provider, &mut accounts);
 
     let eligible: Vec<&ApiKeyAccount> = accounts.iter().filter(|a| a.selectable()).collect();
@@ -285,11 +289,33 @@ pub fn select_api_key_in(
     };
     candidates.sort_by(|a, b| a.name.cmp(&b.name));
 
-    // Tier 3: one-per-account round-robin across concurrent dispatches, reusing
-    // the Claude pool's cursor implementation so both pools spread the same way.
-    let dir = provider_dir(root, provider);
-    let index = next_rotation_index(&dir, candidates.len(), rng);
-    let chosen = candidates[index.min(candidates.len() - 1)];
+    // Tier 3 (#18122): when workspace repo identity resolves, prefer accounts
+    // tied for the lowest live in-flight lease count (`0` = idle first) and
+    // select deterministically by `repo_affinity_hash(slug) % best.len()`, so
+    // consecutive launches of the same repo reuse the same idle key without
+    // stacking concurrent launches onto a busy key. Falls back to the
+    // round-robin cursor when no repo identity resolves.
+    let chosen = match affinity_slug.as_deref() {
+        Some(_) if candidates.len() <= 1 => candidates[0],
+        Some(slug) => {
+            let counts: Vec<(&ApiKeyAccount, u32)> = candidates
+                .iter()
+                .map(|&a| (a, inflight::live_count(root, provider, &a.name)))
+                .collect();
+            let min_inflight = counts.iter().map(|(_, c)| *c).min().unwrap_or(0);
+            let best: Vec<&ApiKeyAccount> = counts
+                .into_iter()
+                .filter_map(|(a, c)| (c == min_inflight).then_some(a))
+                .collect();
+            let index = (repo_affinity_hash(slug) % (best.len() as u64)) as usize;
+            best[index]
+        }
+        None => {
+            let dir = provider_dir(root, provider);
+            let index = next_rotation_index(&dir, candidates.len(), rng);
+            candidates[index.min(candidates.len() - 1)]
+        }
+    };
 
     let credential = read_credential(root, provider, &chosen.name)
         .map_err(|e| EmptyApiKeyPoolError(format!("selected account became unreadable: {e}")))?;
@@ -381,11 +407,19 @@ fn hold_for_fleet(
     }
 }
 
-/// Serialise the count-then-register window of tier 0, or `None` when there is
-/// nothing to serialise (no account declares a cap) or the lock store is
-/// unusable (degrade open — see [`super::inflight`]).
-fn capacity_lock(root: &Path, provider: &str, accounts: &[ApiKeyAccount]) -> Option<MkdirLock> {
-    if !accounts.iter().any(|a| a.max_concurrent.is_some()) {
+/// Serialise the count-then-register window of tier 0 (and lowest-inflight
+/// repo-affinity selection, #18122), or `None` when there is nothing to
+/// serialise or the lock store is unusable (degrade open — see
+/// [`super::inflight`]).
+fn capacity_lock(
+    root: &Path,
+    provider: &str,
+    accounts: &[ApiKeyAccount],
+    has_repo_affinity: bool,
+) -> Option<MkdirLock> {
+    if !accounts.iter().any(|a| a.max_concurrent.is_some())
+        && !(has_repo_affinity && accounts.len() > 1)
+    {
         return None;
     }
     MkdirLock::acquire(&provider_dir(root, provider).join(".inflight.lock")).ok()

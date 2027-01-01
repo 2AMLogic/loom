@@ -648,3 +648,79 @@ fn an_unusable_model_degrades_to_the_account_wide_question() {
         );
     }
 }
+
+// ---- Lowest-inflight repo affinity in tier 3 (#18122) ----
+
+fn attach_git_origin(workspace: &std::path::Path, slug: &str) {
+    let git_dir = workspace.join(".git");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(
+        git_dir.join("config"),
+        format!("[remote \"origin\"]\n\turl = https://github.com/{slug}.git\n"),
+    )
+    .unwrap();
+}
+
+/// Sequential runs of a repository stick to the same idle (`0`-inflight) key,
+/// while a concurrent launch while that key is busy spills over to an idle key
+/// instead of stacking onto the in-flight one.
+#[test]
+fn repo_affinity_sticks_to_idle_key_and_spills_to_zero_inflight_when_busy() {
+    let tmp = workspace_with(&["key-a", "key-b", "key-c", "key-d"]);
+    attach_git_origin(tmp.path(), "2AMLogic/klayout-tools");
+
+    // Sequential runs (each releasing its lease on completion) pick the exact
+    // same idle key every time.
+    let first = select_api_key(tmp.path(), "zai", None).unwrap();
+    let sticky_name = first.name.clone();
+    first.lease.unwrap().release();
+
+    for _ in 0..5 {
+        let next = select_api_key(tmp.path(), "zai", None).unwrap();
+        assert_eq!(next.name, sticky_name);
+        next.lease.unwrap().release();
+    }
+
+    // Hold a live lease on `sticky_name`: a concurrent launch of the same repo
+    // sees `sticky_name` at 1 in-flight vs 0 on the remaining three keys, so
+    // it deterministically picks an idle key.
+    let held = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_eq!(held.name, sticky_name);
+
+    let concurrent = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_ne!(concurrent.name, sticky_name);
+    concurrent.lease.unwrap().release();
+
+    // Once the first run finishes, the repo sticks back to `sticky_name`.
+    held.lease.unwrap().release();
+    let returned = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_eq!(returned.name, sticky_name);
+    returned.lease.unwrap().release();
+}
+
+/// When every eligible key already holds 1 live spawn (all tied at
+/// `min_inflight == 1`), repo affinity still selects deterministically among
+/// the tied minimum-inflight keys.
+#[test]
+fn repo_affinity_picks_deterministically_when_all_keys_tie_at_nonzero_inflight() {
+    let tmp = workspace_with(&["key-a", "key-b", "key-c"]);
+    attach_git_origin(tmp.path(), "2AMLogic/kicad-tools");
+    let root = super::super::paths::per_repo_api_keys_dir(tmp.path());
+
+    let mut held = Vec::new();
+    for name in ["key-a", "key-b", "key-c"] {
+        held.push(inflight::register(&root, "zai", name).unwrap());
+    }
+
+    let first = select_api_key(tmp.path(), "zai", None).unwrap();
+    let chosen = first.name.clone();
+    first.lease.unwrap().release();
+
+    let second = select_api_key(tmp.path(), "zai", None).unwrap();
+    assert_eq!(second.name, chosen);
+    second.lease.unwrap().release();
+
+    for lease in held {
+        lease.release();
+    }
+}

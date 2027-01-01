@@ -1388,3 +1388,267 @@ fn empty_pool_errors_identically_with_a_class() {
     assert!(err.0.contains("No .token files"), "{}", err.0);
     std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
 }
+
+// =======================================================================
+// #18122 — rotating active window and repo-sticky selection
+// =======================================================================
+
+fn make_git_workspace(slug: &str) -> tempfile::TempDir {
+    let ws = tempfile::tempdir().unwrap();
+    let git_dir = ws.path().join(".git");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(
+        git_dir.join("config"),
+        format!("[remote \"origin\"]\n\turl = https://github.com/{slug}.git\n"),
+    )
+    .unwrap();
+    ws
+}
+
+fn make_shared_pool(names: &[&str]) -> tempfile::TempDir {
+    let shared = tempfile::tempdir().unwrap();
+    for n in names {
+        fs::write(shared.path().join(format!("{n}.token")), format!("key-{n}")).unwrap();
+    }
+    shared
+}
+
+/// Cross-host determinism: two hosts holding the same 21 healthy accounts in
+/// different local `.ranking` row orders (with 2-field `name|available` rows,
+/// matching `loom-crew-*`) pick the exact same account for a repository in a
+/// given epoch, and multiple repos map within the `W`-wide active window.
+#[test]
+#[serial]
+fn active_window_is_deterministic_across_hosts_with_different_ranking_order() {
+    let names: Vec<String> = (1..=21).map(|i| format!("acct-{i:02}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    let ws_a = make_git_workspace("2AMLogic/klayout-tools");
+    let pool_a = make_shared_pool(&name_refs);
+    let forward_ranking: String = names.iter().map(|n| format!("{n}|available\n")).collect();
+    fs::write(pool_a.path().join(".ranking"), forward_ranking).unwrap();
+
+    let ws_b = make_git_workspace("2amlogic/klayout-tools");
+    let pool_b = make_shared_pool(&name_refs);
+    let reverse_ranking: String = names
+        .iter()
+        .rev()
+        .map(|n| format!("{n}|available\n"))
+        .collect();
+    fs::write(pool_b.path().join(".ranking"), reverse_ranking).unwrap();
+
+    let now_secs = 1_798_761_600; // deterministic epoch
+    let mut rng_a = Rng::seeded(1);
+    let mut rng_b = Rng::seeded(999);
+
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool_a.path());
+    let pick_a =
+        select_token_for_class_at(ws_a.path(), Some(&mut rng_a), Some("opus"), now_secs).unwrap();
+    // Repeated draws within the same 30-minute epoch stick to the same account
+    // even as `.rotation_cursor` would otherwise advance.
+    for _ in 0..5 {
+        let again =
+            select_token_for_class_at(ws_a.path(), Some(&mut rng_a), Some("opus"), now_secs + 60)
+                .unwrap();
+        assert_eq!(again.name, pick_a.name);
+    }
+
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool_b.path());
+    let pick_b =
+        select_token_for_class_at(ws_b.path(), Some(&mut rng_b), Some("opus"), now_secs).unwrap();
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+
+    assert_eq!(pick_a.name, pick_b.name);
+    assert_eq!(pick_a.mode, "ranked");
+
+    // Across many repos in the same epoch, at most `DEFAULT_ACTIVE_WINDOW_SIZE`
+    // (4) distinct accounts are active at once.
+    let mut active_in_epoch = HashSet::new();
+    for i in 0..40 {
+        let idx = pick_active_window_index(
+            names.len(),
+            DEFAULT_ACTIVE_WINDOW_SIZE,
+            DEFAULT_ACTIVE_WINDOW_ROTATE_SECS,
+            now_secs,
+            &format!("2amlogic/repo-{i}"),
+        );
+        active_in_epoch.insert(names[idx].clone());
+    }
+    assert_eq!(active_in_epoch.len(), DEFAULT_ACTIVE_WINDOW_SIZE);
+}
+
+/// Uniform duty cycle: over `M` rotation epochs (`M = 21`, `W = 4`), every one
+/// of the `M` healthy accounts is visited once by any fixed repository and
+/// appears in exactly `W` active windows across the cycle (no front-of-list
+/// hammering like static `spreadTopN`).
+#[test]
+fn active_window_gives_every_account_a_uniform_duty_cycle() {
+    let m = 21usize;
+    let w = 4usize;
+    let rotate = 1800u64;
+    let mut repo_visits = vec![0usize; m];
+    let mut window_membership = vec![0usize; m];
+
+    for epoch in 0..m {
+        let now = (epoch as u64) * rotate;
+        let idx = pick_active_window_index(m, w, rotate, now, "2amlogic/loom");
+        repo_visits[idx] += 1;
+
+        let offset = epoch % m;
+        for slot in 0..w {
+            window_membership[(offset + slot) % m] += 1;
+        }
+    }
+
+    assert!(
+        repo_visits.iter().all(|&count| count == 1),
+        "fixed repo must visit each of the {m} accounts once per full cycle: {repo_visits:?}"
+    );
+    assert!(
+        window_membership.iter().all(|&count| count == w),
+        "every account must spend {w}/{m} epochs in the active window: {window_membership:?}"
+    );
+}
+
+/// Immediate spillover: when a repo's sticky account acquires a class-scoped
+/// `.bad_tokens` mark (or a `.ranking` hard exclusion), selection for that
+/// class immediately spills over to a healthy account while leaving other
+/// classes unaffected.
+#[test]
+#[serial]
+fn active_window_spills_over_immediately_on_class_bad_mark_or_ranking_exclusion() {
+    let names = ["acct-a", "acct-b", "acct-c", "acct-d", "acct-e", "acct-f"];
+    let ws = make_git_workspace("2AMLogic/kicad-tools");
+    let pool = make_shared_pool(&names);
+    let ranking: String = names.iter().map(|n| format!("{n}|available\n")).collect();
+    fs::write(pool.path().join(".ranking"), ranking).unwrap();
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+
+    let now_secs = 1_798_761_600;
+    let primary = select_token_for_class_at(ws.path(), None, Some("opus"), now_secs)
+        .unwrap()
+        .name;
+
+    // Mark the sticky account bad for `opus` only: `opus` spills over at once,
+    // while `sonnet` stays sticky on `primary`.
+    super::super::bad_tokens::mark_bad_for_model(
+        ws.path(),
+        &primary,
+        "exhausted: out of usage credits",
+        Some("opus"),
+    )
+    .unwrap();
+    let opus_spill = select_token_for_class_at(ws.path(), None, Some("opus"), now_secs)
+        .unwrap()
+        .name;
+    let sonnet_keep = select_token_for_class_at(ws.path(), None, Some("sonnet"), now_secs)
+        .unwrap()
+        .name;
+
+    // If `.ranking` marks `primary` exhausted, `sonnet` spills over too.
+    let updated_ranking: String = names
+        .iter()
+        .map(|&n| {
+            if n == primary {
+                format!("{n}|exhausted\n")
+            } else {
+                format!("{n}|available\n")
+            }
+        })
+        .collect();
+    fs::write(pool.path().join(".ranking"), updated_ranking).unwrap();
+    let sonnet_spill = select_token_for_class_at(ws.path(), None, Some("sonnet"), now_secs)
+        .unwrap()
+        .name;
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+
+    assert_ne!(opus_spill, primary);
+    assert_eq!(sonnet_keep, primary);
+    assert_ne!(sonnet_spill, primary);
+}
+
+/// Config & env precedence: `LOOM_TOKEN_ACTIVE_WINDOW_SIZE` > config
+/// `tokens.activeWindowSize` > default 4 (`0` restores legacy round-robin), and
+/// `LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS` > config
+/// `tokens.activeWindowRotateSecs` > default 1800 (clamped `>= 60`).
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn active_window_honors_config_and_env_knobs_and_zero_restores_round_robin() {
+    std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    std::env::remove_var(ACTIVE_WINDOW_SIZE_ENV);
+    std::env::remove_var(ACTIVE_WINDOW_ROTATE_SECS_ENV);
+
+    let ws = make_git_workspace("2AMLogic/klayout-tools");
+    let pool = make_shared_pool(&["a", "b", "c"]);
+    fs::write(pool.path().join(".ranking"), "a|available\nb|available\nc|available\n").unwrap();
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+
+    // Defaults: (Some(4), 1800).
+    assert_eq!(
+        resolve_active_window_knobs(ws.path()),
+        (Some(DEFAULT_ACTIVE_WINDOW_SIZE), DEFAULT_ACTIVE_WINDOW_ROTATE_SECS)
+    );
+
+    // Config overrides defaults, and rotateSecs < 60 clamps to 60.
+    write_legacy_config(
+        ws.path(),
+        r#"{"tokens": {"activeWindowSize": 2, "activeWindowRotateSecs": 15}}"#,
+    );
+    assert_eq!(resolve_active_window_knobs(ws.path()), (Some(2), MIN_ACTIVE_WINDOW_ROTATE_SECS));
+
+    // Env overrides config.
+    std::env::set_var(ACTIVE_WINDOW_SIZE_ENV, "3");
+    std::env::set_var(ACTIVE_WINDOW_ROTATE_SECS_ENV, "900");
+    assert_eq!(resolve_active_window_knobs(ws.path()), (Some(3), 900));
+
+    // Setting window size to 0 restores legacy full-pool cursor rotation even
+    // when the workspace has a git origin slug.
+    std::env::set_var(ACTIVE_WINDOW_SIZE_ENV, "0");
+    fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+    let mut rng = Rng::seeded(7);
+    let picks: Vec<String> = (0..3)
+        .map(|_| {
+            select_token_for_class_at(ws.path(), Some(&mut rng), None, 1_798_761_600)
+                .unwrap()
+                .name
+        })
+        .collect();
+
+    std::env::remove_var(ACTIVE_WINDOW_SIZE_ENV);
+    std::env::remove_var(ACTIVE_WINDOW_ROTATE_SECS_ENV);
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+    std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
+
+    assert_eq!(picks, vec!["a", "b", "c"]);
+}
+
+/// Tiers 2 (`.allowlist`) and 3 (no `.ranking`) also select deterministically
+/// from the rotating active window when repo affinity resolves.
+#[test]
+#[serial]
+fn unranked_tiers_use_active_window_when_repo_affinity_resolves() {
+    let ws = make_git_workspace("2AMLogic/saleae-tools");
+    let pool = make_shared_pool(&["acct-1", "acct-2", "acct-3", "acct-4", "acct-5"]);
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+    let now_secs = 1_798_761_600;
+
+    // Tier 3 (no .ranking): repeated selections with distinct RNG seeds stay
+    // sticky on the same windowed account.
+    let mut rng1 = Rng::seeded(1);
+    let mut rng2 = Rng::seeded(42);
+    let first = select_token_for_class_at(ws.path(), Some(&mut rng1), None, now_secs).unwrap();
+    let second = select_token_for_class_at(ws.path(), Some(&mut rng2), None, now_secs).unwrap();
+    assert_eq!(first.mode, "random");
+    assert_eq!(first.name, second.name);
+
+    // Tier 2 (.allowlist): restricted to pinned subset, still deterministic.
+    fs::write(pool.path().join(".allowlist"), "acct-2\nacct-4\n").unwrap();
+    let pin1 = select_token_for_class_at(ws.path(), Some(&mut rng1), None, now_secs).unwrap();
+    let pin2 = select_token_for_class_at(ws.path(), Some(&mut rng2), None, now_secs).unwrap();
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+
+    assert_eq!(pin1.mode, "allowlist");
+    assert_eq!(pin1.name, pin2.name);
+    assert!(pin1.name == "acct-2" || pin1.name == "acct-4");
+}

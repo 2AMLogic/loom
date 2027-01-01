@@ -2423,3 +2423,63 @@ fn no_healthy_account_error_names_reasons_only_when_there_are_any() {
         "no healthy Codex account is available (no eligible accounts)"
     );
 }
+
+// ============================================================================
+// Repo-sticky tie breaking among equally healthy/loaded Codex seats (#18122)
+// ============================================================================
+
+#[test]
+fn tied_codex_seats_stick_to_repo_and_worktree_while_respecting_health_and_headroom() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("klayout-tools");
+    let wt_a = repo_a.join(".loom").join("worktrees").join("issue-101");
+    let wt_git = repo_a.join(".git").join("worktrees").join("issue-101");
+    fs::create_dir_all(&wt_git).unwrap();
+    fs::create_dir_all(&wt_a).unwrap();
+    fs::write(
+        repo_a.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/2AMLogic/klayout-tools.git\n",
+    )
+    .unwrap();
+    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+    fs::write(wt_a.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+
+    // Three seats tied at 5% weekly usage plus one heavier 49% seat.
+    let accounts = vec![
+        seat_with_usage(tmp.path(), "seat-c", None, Some(5.0)),
+        seat_with_usage(tmp.path(), "seat-a", None, Some(5.0)),
+        seat_with_usage(tmp.path(), "seat-d", None, Some(49.0)),
+        seat_with_usage(tmp.path(), "seat-b", None, Some(5.0)),
+    ];
+
+    // Consecutive draws on the repo — and on a linked worktree of the same
+    // repo, even with shuffled inventory order — stick to one tied seat.
+    let first = pick(&repo_a, &accounts);
+    assert!(first == "seat-a" || first == "seat-b" || first == "seat-c");
+    for _ in 0..6 {
+        assert_eq!(pick(&repo_a, &accounts), first);
+        assert_eq!(pick(&wt_a, &accounts), first);
+    }
+
+    // Putting the sticky seat on cooldown immediately spills over to one of
+    // the remaining 5%-tied seats (still never the 49% seat).
+    let now = now_epoch_secs();
+    let held_id = AccountId {
+        provider: AccountProvider::Codex,
+        name: first.clone(),
+    };
+    record_terminal_at(
+        &repo_a,
+        &held_id,
+        TerminalClassification::TokenExhausted,
+        "adapter_v1",
+        now,
+    )
+    .unwrap();
+    let spilled = select_healthy_at(&repo_a, AccountProvider::Codex, &accounts, now + 1)
+        .unwrap()
+        .id
+        .name;
+    assert_ne!(spilled, first);
+    assert_ne!(spilled, "seat-d");
+}

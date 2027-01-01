@@ -48,11 +48,31 @@ use super::bad_tokens::{
 };
 use super::bootstrap::{read_manifest_rows, ManifestRow};
 use super::paths::{has_token_files, resolve_tokens_dir, shared_tokens_dir};
+use super::repo_affinity::{repo_affinity_hash, repo_affinity_slug};
 use super::rng::Rng;
 use super::rotation::next_rotation_index;
 
 /// Ranking file is considered fresh for this many seconds.
 const RANKING_FRESH_SECONDS: u64 = 600; // 10 min
+
+/// Env override for `tokens.activeWindowSize` (#18122). `<= 0` disables
+/// rotating window selection and restores full-pool round-robin rotation.
+pub const ACTIVE_WINDOW_SIZE_ENV: &str = "LOOM_TOKEN_ACTIVE_WINDOW_SIZE";
+
+/// Env override for `tokens.activeWindowRotateSecs` (#18122). Clamped to at
+/// least [`MIN_ACTIVE_WINDOW_ROTATE_SECS`].
+pub const ACTIVE_WINDOW_ROTATE_SECS_ENV: &str = "LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS";
+
+/// Default active-window width (`tokens.activeWindowSize`, #18122).
+pub const DEFAULT_ACTIVE_WINDOW_SIZE: usize = 4;
+
+/// Default active-window rotation period in seconds
+/// (`tokens.activeWindowRotateSecs`, #18122: 30 minutes).
+pub const DEFAULT_ACTIVE_WINDOW_ROTATE_SECS: u64 = 1800;
+
+/// Floor on `tokens.activeWindowRotateSecs` so misconfiguration cannot divide
+/// by zero or thrash the window sub-minute (#18122).
+pub const MIN_ACTIVE_WINDOW_ROTATE_SECS: u64 = 60;
 
 /// Exit code when no token is available (matches sysexits.h EX_CONFIG).
 pub const EX_CONFIG: i32 = 78;
@@ -827,6 +847,97 @@ fn resolve_spread_top_n(workspace: &Path) -> Option<usize> {
     None
 }
 
+/// Active-window selection parameters (#18122): `(window_size, rotate_secs,
+/// repo_slug)`. Present only when `tokens.activeWindowSize > 0` **and** a
+/// repository affinity slug resolves for `workspace`.
+#[derive(Debug, Clone, Copy)]
+struct ActiveWindow<'a> {
+    window_size: usize,
+    rotate_secs: u64,
+    now_secs: u64,
+    repo_slug: &'a str,
+}
+
+fn parse_env_i64(var: &str) -> Option<i64> {
+    std::env::var(var)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+}
+
+/// Resolve `(active_window_size, active_window_rotate_secs)` for `workspace`
+/// (#18122).
+///
+/// Precedence:
+/// - `LOOM_TOKEN_ACTIVE_WINDOW_SIZE` > `tokens.activeWindowSize` > `4`
+///   (`<= 0` returns `None` for window size, restoring full-pool rotation).
+/// - `LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS` > `tokens.activeWindowRotateSecs` >
+///   `1800` (positive integers only, clamped `>= 60`).
+fn resolve_active_window_knobs(workspace: &Path) -> (Option<usize>, u64) {
+    let env_size = parse_env_i64(ACTIVE_WINDOW_SIZE_ENV);
+    let env_rotate = parse_env_i64(ACTIVE_WINDOW_ROTATE_SECS_ENV).filter(|&n| n > 0);
+
+    let effective = (env_size.is_none() || env_rotate.is_none())
+        .then(|| crate::config_resolver::resolve_effective_config(workspace));
+
+    let raw_size = env_size.or_else(|| {
+        effective
+            .as_ref()
+            .and_then(|cfg| crate::config_resolver::get_path(cfg, "tokens.activeWindowSize"))
+            .and_then(serde_json::Value::as_i64)
+    });
+    let window_size = match raw_size {
+        Some(n) if n <= 0 => None,
+        Some(n) => Some(n as usize),
+        None => Some(DEFAULT_ACTIVE_WINDOW_SIZE),
+    };
+
+    let raw_rotate = env_rotate.or_else(|| {
+        effective
+            .as_ref()
+            .and_then(|cfg| crate::config_resolver::get_path(cfg, "tokens.activeWindowRotateSecs"))
+            .and_then(serde_json::Value::as_i64)
+            .filter(|&n| n > 0)
+    });
+    let rotate_secs = raw_rotate.map_or(DEFAULT_ACTIVE_WINDOW_ROTATE_SECS, |n| {
+        (n as u64).max(MIN_ACTIVE_WINDOW_ROTATE_SECS)
+    });
+
+    (window_size, rotate_secs)
+}
+
+/// Deterministic index into a name-sorted `len`-account ring using a rotating
+/// active window of width `min(window_size, len)` and repository affinity hash
+/// (#18122).
+///
+/// Every host sharing the same healthy account set sorts `eligible` by account
+/// name, slices the same `W`-wide window at epoch `now_secs / rotate_secs`, and
+/// maps `repo_slug` to the same slot inside that window without shared state.
+/// Over `len` epochs, the window advances one slot per epoch so every account
+/// serves an identical `W / len` duty cycle.
+#[must_use]
+pub fn pick_active_window_index(
+    len: usize,
+    window_size: usize,
+    rotate_secs: u64,
+    now_secs: u64,
+    repo_slug: &str,
+) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let rotate_secs = rotate_secs.max(MIN_ACTIVE_WINDOW_ROTATE_SECS);
+    let w = window_size.clamp(1, len);
+    let offset = ((now_secs / rotate_secs) % (len as u64)) as usize;
+    let pick_within = (repo_affinity_hash(repo_slug) % (w as u64)) as usize;
+    (offset + pick_within) % len
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Resolve the tier-1 5h-load threshold (issue #4195): `LOOM_TOKEN_5H_LOAD_GATE`
 /// env var (parsed as a float) → the constant default [`DEFAULT_5H_LOAD_GATE`].
 /// An unset or unparseable env value falls back to the default. Mirrors
@@ -915,8 +1026,9 @@ fn collect_ranked_candidates(
     out
 }
 
-/// Strategy 1: read `.ranking`, rotate one-per-account across eligible
-/// entries.
+/// Strategy 1: read `.ranking`, select from the rotating active window when
+/// repo affinity is active (#18122), else rotate one-per-account across
+/// eligible entries.
 fn try_ranking(
     tokens_dir: &Path,
     ranking_file: &Path,
@@ -924,6 +1036,7 @@ fn try_ranking(
     rng: &mut Rng,
     manifest: &HashMap<String, ManifestRow>,
     model_class: Option<&str>,
+    active_window: Option<ActiveWindow<'_>>,
 ) -> Option<SelectedToken> {
     let age = file_age_seconds(ranking_file)?;
     if age >= RANKING_FRESH_SECONDS {
@@ -957,6 +1070,17 @@ fn try_ranking(
     }
     if eligible.is_empty() {
         return None;
+    }
+    if let Some(win) = active_window.filter(|_| eligible.len() > 1) {
+        eligible.sort_by(|a, b| a.name.cmp(&b.name));
+        let index = pick_active_window_index(
+            eligible.len(),
+            win.window_size,
+            win.rotate_secs,
+            win.now_secs,
+            win.repo_slug,
+        );
+        return Some(eligible.swap_remove(index));
     }
     let index = next_rotation_index(tokens_dir, eligible.len(), rng);
     Some(eligible.swap_remove(index))
@@ -1000,29 +1124,46 @@ fn stale_ranking_exclusions(ranking_file: &Path) -> HashSet<String> {
     }
 }
 
-/// Strategy 2: random pick from the allowlist.
-fn try_allowlist(
-    tokens_dir: &Path,
-    allowlist_file: &Path,
-    workspace: &Path,
+fn select_from_unranked_files(
+    files: Vec<PathBuf>,
+    mode: &'static str,
     rng: &mut Rng,
-    exclude: &HashSet<String>,
-    model_class: Option<&str>,
+    active_window: Option<ActiveWindow<'_>>,
 ) -> Option<SelectedToken> {
-    if !allowlist_file.is_file() {
+    if files.is_empty() {
         return None;
     }
-    let mut eligible: Vec<PathBuf> = read_allowlist_lines(allowlist_file)
-        .into_iter()
-        .filter(|name| !exclude.contains(name))
-        .map(|name| tokens_dir.join(format!("{name}.token")))
-        .filter(|f| f.is_file() && !is_bad_for_class(workspace, &stem(f), model_class))
-        .collect();
-    if eligible.is_empty() {
-        return None;
+    if let Some(win) = active_window {
+        let mut valid: Vec<SelectedToken> = files
+            .into_iter()
+            .filter_map(|token_file| {
+                let key = read_token_file(&token_file).ok()?;
+                (!key.is_empty()).then(|| SelectedToken {
+                    name: stem(&token_file),
+                    file: token_file,
+                    key,
+                    mode,
+                    upstream_id: None,
+                })
+            })
+            .collect();
+        if valid.is_empty() {
+            return None;
+        }
+        valid.sort_by(|a, b| a.name.cmp(&b.name));
+        valid.dedup_by(|a, b| a.name == b.name);
+        let index = pick_active_window_index(
+            valid.len(),
+            win.window_size,
+            win.rotate_secs,
+            win.now_secs,
+            win.repo_slug,
+        );
+        return Some(valid.swap_remove(index));
     }
-    rng.shuffle(&mut eligible);
-    for token_file in eligible {
+    let mut shuffled = files;
+    rng.shuffle(&mut shuffled);
+    for token_file in shuffled {
         let Ok(key) = read_token_file(&token_file) else {
             continue;
         };
@@ -1033,7 +1174,7 @@ fn try_allowlist(
             name: stem(&token_file),
             file: token_file,
             key,
-            mode: "allowlist",
+            mode,
             // Patched by the caller (`select_token`) once the manifest is
             // available — `exclude` already strips non-Claude names before
             // this function ever sees them, so no filtering happens here.
@@ -1043,41 +1184,46 @@ fn try_allowlist(
     None
 }
 
-/// Strategy 3: random pick from all tokens.
+/// Strategy 2: pick from the allowlist (active-window sticky when repo
+/// affinity resolves, else random).
+fn try_allowlist(
+    tokens_dir: &Path,
+    allowlist_file: &Path,
+    workspace: &Path,
+    rng: &mut Rng,
+    exclude: &HashSet<String>,
+    model_class: Option<&str>,
+    active_window: Option<ActiveWindow<'_>>,
+) -> Option<SelectedToken> {
+    if !allowlist_file.is_file() {
+        return None;
+    }
+    let eligible: Vec<PathBuf> = read_allowlist_lines(allowlist_file)
+        .into_iter()
+        .filter(|name| !exclude.contains(name))
+        .map(|name| tokens_dir.join(format!("{name}.token")))
+        .filter(|f| f.is_file() && !is_bad_for_class(workspace, &stem(f), model_class))
+        .collect();
+    select_from_unranked_files(eligible, "allowlist", rng, active_window)
+}
+
+/// Strategy 3: pick from all tokens (active-window sticky when repo affinity
+/// resolves, else random).
 fn try_random(
     tokens_dir: &Path,
     workspace: &Path,
     rng: &mut Rng,
     exclude: &HashSet<String>,
     model_class: Option<&str>,
+    active_window: Option<ActiveWindow<'_>>,
 ) -> Option<SelectedToken> {
-    let mut candidates: Vec<PathBuf> = list_token_files(tokens_dir)
+    let candidates: Vec<PathBuf> = list_token_files(tokens_dir)
         .into_iter()
         .filter(|p| {
             !is_bad_for_class(workspace, &stem(p), model_class) && !exclude.contains(&stem(p))
         })
         .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    rng.shuffle(&mut candidates);
-    for token_file in candidates {
-        let Ok(key) = read_token_file(&token_file) else {
-            continue;
-        };
-        if key.is_empty() {
-            continue;
-        }
-        return Some(SelectedToken {
-            name: stem(&token_file),
-            file: token_file,
-            key,
-            mode: "random",
-            // Patched by the caller (`select_token`) — see `try_allowlist`.
-            upstream_id: None,
-        });
-    }
-    None
+    select_from_unranked_files(candidates, "random", rng, active_window)
 }
 
 /// Select an OAuth token using the 3-tier algorithm.
@@ -1154,8 +1300,19 @@ pub fn select_token_for_class(
     rng: Option<&mut Rng>,
     model_class: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_token_for_class_at(workspace, rng, model_class, current_unix_secs())
+}
+
+/// Clock-injected [`select_token_for_class`] seam so active-window epoch
+/// rotation is deterministically testable without sleeping (#18122).
+pub fn select_token_for_class_at(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model_class: Option<&str>,
+    now_secs: u64,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
     let tokens_dir = resolve_tokens_dir(workspace);
-    select_inner(workspace, &tokens_dir, rng, model_class)
+    select_inner(workspace, &tokens_dir, rng, model_class, now_secs)
 }
 
 /// The inputs of the one `tokens select` that draws a Claude launch's seat
@@ -1228,6 +1385,7 @@ fn select_inner(
     tokens_dir: &Path,
     rng: Option<&mut Rng>,
     model_class: Option<&str>,
+    now_secs: u64,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
     if !tokens_dir.is_dir() {
         return Err(EmptyTokenPoolError(format!(
@@ -1267,9 +1425,30 @@ fn select_inner(
     // the caller. A pool with no manifest is an empty map — fail-open, D6/D8.
     let manifest = read_manifest_index(tokens_dir);
 
-    if let Some(selected) =
-        try_ranking(tokens_dir, &ranking_file, workspace, rng, &manifest, model_class)
-    {
+    let affinity_slug = repo_affinity_slug(workspace);
+    let (window_size, rotate_secs) = match affinity_slug.as_ref() {
+        Some(_) => resolve_active_window_knobs(workspace),
+        None => (None, DEFAULT_ACTIVE_WINDOW_ROTATE_SECS),
+    };
+    let active_window = match (window_size, affinity_slug.as_deref()) {
+        (Some(window_size), Some(repo_slug)) => Some(ActiveWindow {
+            window_size,
+            rotate_secs,
+            now_secs,
+            repo_slug,
+        }),
+        _ => None,
+    };
+
+    if let Some(selected) = try_ranking(
+        tokens_dir,
+        &ranking_file,
+        workspace,
+        rng,
+        &manifest,
+        model_class,
+        active_window,
+    ) {
         return Ok(selected);
     }
 
@@ -1294,13 +1473,21 @@ fn select_inner(
     let mut exclude = stale_ranking_exclusions(&ranking_file);
     exclude.extend(hard.iter().cloned());
 
-    if let Some(mut selected) =
-        try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &exclude, model_class)
-    {
+    if let Some(mut selected) = try_allowlist(
+        tokens_dir,
+        &allowlist_file,
+        workspace,
+        rng,
+        &exclude,
+        model_class,
+        active_window,
+    ) {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
-    if let Some(mut selected) = try_random(tokens_dir, workspace, rng, &exclude, model_class) {
+    if let Some(mut selected) =
+        try_random(tokens_dir, workspace, rng, &exclude, model_class, active_window)
+    {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
@@ -1311,13 +1498,21 @@ fn select_inner(
     // exhausted/blocked, or that the manifest positively reports as a
     // non-Claude provider, is still never handed out.
     if exclude.len() > hard.len() {
-        if let Some(mut selected) =
-            try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &hard, model_class)
-        {
+        if let Some(mut selected) = try_allowlist(
+            tokens_dir,
+            &allowlist_file,
+            workspace,
+            rng,
+            &hard,
+            model_class,
+            active_window,
+        ) {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }
-        if let Some(mut selected) = try_random(tokens_dir, workspace, rng, &hard, model_class) {
+        if let Some(mut selected) =
+            try_random(tokens_dir, workspace, rng, &hard, model_class, active_window)
+        {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }
