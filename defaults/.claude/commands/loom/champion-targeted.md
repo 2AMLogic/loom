@@ -183,9 +183,8 @@ add `loom:pr`.
    `loom:curated` — the same turn-based exclusion Priority 3 applies
    (#13906, #13902). For `loom:blocked` (#11860, #12078), the work finder
    can schedule an earlier review when the last dependency clears (#18137).
-   Always recheck every blocker that `loom-daemon park-record parse` finds
-   in the body. Remove `loom:blocked` and go on only when each one is a
-   closed issue or a merged PR.
+   Recheck the blockers now. If every blocker `loom-daemon park-record parse`
+   reads from the body is a closed issue or a merged PR, remove `loom:blocked` and go on.
    Otherwise leave the issue exactly as it is (no comment, no label change,
    no park-record edit) and end with outcome `blocked`; the daemon spaces the
    next draw.
