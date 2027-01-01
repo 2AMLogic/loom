@@ -32,25 +32,16 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
-    fn merge_pr(
-        &self,
-        repo: &str,
-        pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult {
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult {
         self.merge_calls.borrow_mut().push((
-            repo.to_string(),
-            pr_number.to_string(),
-            expected_head_sha.to_string(),
-            merge_method.to_string(),
+            inputs.repo.clone(),
+            inputs.pr_number.clone(),
+            inputs.precondition_sha.clone(),
+            inputs.merge_method.clone(),
         ));
         let mut q = self.merges.borrow_mut();
         if q.is_empty() {
-            MergeCallResult {
-                success: true,
-                response: Vec::new(),
-            }
+            MergeCallResult::Success
         } else {
             q.remove(0)
         }
@@ -92,17 +83,11 @@ impl Host for FakeHost {
 }
 
 fn ok_call() -> MergeCallResult {
-    MergeCallResult {
-        success: true,
-        response: Vec::new(),
-    }
+    MergeCallResult::Success
 }
 
 fn err_call(body: &[u8]) -> MergeCallResult {
-    MergeCallResult {
-        success: false,
-        response: body.to_vec(),
-    }
+    MergeCallResult::Failed(body.to_vec())
 }
 
 fn default_inputs() -> Inputs {
@@ -541,15 +526,8 @@ mod write_permit {
     use std::cell::Cell;
 
     impl Host for Gated<'_> {
-        fn merge_pr(
-            &self,
-            repo: &str,
-            pr_number: &str,
-            expected_head_sha: &str,
-            merge_method: &str,
-        ) -> MergeCallResult {
-            self.inner
-                .merge_pr(repo, pr_number, expected_head_sha, merge_method)
+        fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult {
+            self.inner.merge_pr(inputs)
         }
 
         fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String {
@@ -596,10 +574,7 @@ mod write_permit {
 
     fn merged() -> FakeHost {
         FakeHost::new(
-            vec![MergeCallResult {
-                success: true,
-                response: Vec::new(),
-            }],
+            vec![MergeCallResult::Success],
             vec![r#"{"merged":true,"merged_at":"2026-12-22T03:00:00Z"}"#],
         )
     }
@@ -647,10 +622,7 @@ mod write_permit {
                      again. (HTTP 403; retry-after: 90)";
         let refused = |response: &str| {
             FakeHost::new(
-                vec![MergeCallResult {
-                    success: false,
-                    response: response.as_bytes().to_vec(),
-                }],
+                vec![MergeCallResult::Failed(response.as_bytes().to_vec())],
                 vec![
                     r#"{"merged":false,"state":"open"}"#,
                     r#"{"head":{"sha":"abc"}}"#,

@@ -345,8 +345,8 @@ impl Outcome {
         Ok(super::decision_comment(&basis, head, false, true))
     }
 
-    /// For a caller that already let the gate's own `loom:blocked` past its
-    /// label guards: refuse when the block on the PR now has another owner.
+    /// A direct merge must respect any independent block at decision time,
+    /// including one added after the caller's initial label read.
     pub(crate) fn still_own_hold(self) -> Self {
         match self {
             Self::Admitted {
@@ -357,7 +357,7 @@ impl Outcome {
                 held: Held {
                     wait: super::Wait::Operator,
                     files: Vec::new(),
-                    why: "`loom:blocked` is no longer only the protected-file hold".into(),
+                    why: "`loom:blocked` includes a hold outside the protected-file gate".into(),
                 },
                 recorded: Ok(()),
             },

@@ -54,8 +54,8 @@ pub(crate) struct KeptSetArgs {
     /// Write nothing.
     #[arg(long)]
     dry_run: bool,
-    /// The caller let the gate's own `loom:blocked` past its guards: merge
-    /// only if that hold is still the only one.
+    /// Admit a blocked PR only if the gate owns its only hold. Direct merges
+    /// always request this check, including when the PR started unblocked.
     #[arg(long)]
     own_hold_admitted: bool,
     /// An operator release of this head was just posted: wait for it to be

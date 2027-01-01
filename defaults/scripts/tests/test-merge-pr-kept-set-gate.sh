@@ -24,6 +24,9 @@ set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MERGE_PR_SRC="$(cd "$TEST_DIR/.." && pwd)/merge-pr.sh"
 
+# shellcheck source=../lib/forge-helpers.sh
+source "$TEST_DIR/../lib/forge-helpers.sh"
+
 TESTS_RUN=0; TESTS_PASSED=0; TESTS_FAILED=0
 ok()   { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); echo "  PASS: $1"; }
 fail() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); echo "  FAIL: $1"; [[ -z "${2:-}" ]] || echo "    $2"; }
@@ -35,7 +38,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-merge-pr-kept-set.XXXXXX")"
 trap 'rm -rf "$WORK" 2>/dev/null || true' EXIT
 
 FUNCS="$WORK/funcs.sh"
-for fn in _admit_kept_set_hold _check_kept_set _record_merge_decision _check_merge_comparison; do
+for fn in _admit_kept_set_hold _check_kept_set _record_merge_decision _check_merge_comparison _defer_changed_base; do
     awk -v fn="$fn" '$0 == fn "() {" { on=1 } on { print } on && /^}$/ { exit }' "$MERGE_PR_SRC" > "$WORK/$fn"
     [[ -s "$WORK/$fn" ]] || { echo "FATAL: could not extract $fn" >&2; exit 2; }
     cat "$WORK/$fn" >> "$FUNCS"
@@ -155,6 +158,7 @@ LOOM_DAEMON_BIN="$(make_stub ok)" run_gate
 assert_eq 0 "$LAST_RC" "admitted -> passes"
 assert_merged "admitted"
 assert_contains "$(written argv)" "merge-pr kept-set --pr 7 --repo o/r --head-sha deadbeef --repo-root /repo" "the daemon is asked about the SHA being merged"
+assert_contains "$(written argv)" "--own-hold-admitted" "an initially clear PR still checks for an independent park"
 assert_not_contains "$(written argv)" "--dry-run" "a real run lets the daemon record a hold"
 assert_contains "$(written comments)" "<!-- loom:merge-decision head=deadbeef kept-set=none -->" "every merge records its decision"
 assert_not_contains "$(written comments)" "LOOM-KEPT-SET-OK" "the sentinel stays off the PR"
@@ -256,6 +260,7 @@ assert_eq "" "$(written argv)" "dry-run release: the release is not posted, so t
 DRY_RUN=false
 LOOM_DAEMON_BIN="$(make_stub ok)" run_gate
 assert_contains "$(written argv)" "--expect-release" "a real release makes the gate wait for it"
+assert_contains "$(written argv)" "--own-hold-admitted" "a release does not override a new independent park"
 assert_merged "released"
 RELEASE_HOLD=false
 
@@ -284,7 +289,7 @@ assert_eq "" "$(written argv)" "a different label that starts the same is not as
 RELEASE_HOLD=true
 assert_eq "loom:pr loom:blocked " "$(labels_after own $'loom:pr\nloom:blocked')" "--release-hold owns the release"
 RELEASE_HOLD=false
-PR_LABELS=$'loom:pr\nloom:blocked'; _KEPT_SET_OWN_HOLD=false
+PR_LABELS=$'loom:pr\nloom:blocked'
 LOOM_DAEMON_BIN="$(make_stub own)" _admit_kept_set_hold
 LOOM_DAEMON_BIN="$(make_stub ok)" run_gate
 assert_contains "$(written argv)" "--own-hold-admitted" "the final decision is told the gate's block was let past"

@@ -230,7 +230,8 @@
 #       Also: evidence the protected-file gate needs could not be read
 #       (#17672, `LOOM-KEPT-SET-UNREADABLE`); nothing written. Or that gate
 #       refused but could not record its hold (`LOOM-KEPT-SET-UNRECORDED`);
-#       the next attempt finishes the writes.
+#       the next attempt finishes the writes. A changed or unreadable base
+#       before a merge request also returns 5, including on credential retries.
 #   7 = held by a sequencing order (#11330): the PR carries loom:pr +
 #       loom:sequenced and no other blocker. Prints `LOOM-SEQUENCED-HOLD
 #       pr=<N> after=<M>`; the predecessor landing clears it (#9378). Re-queue
@@ -242,8 +243,9 @@
 #  10 = held by the protected-file gate (#17672): the PR changes a kept-set
 #       file and this head has neither two Judge approvals from different
 #       runtimes nor an operator release. Prints `LOOM-KEPT-SET-HELD pr=<N>`
-#       and records the hold on the PR, once per head. See
-#       defaults/docs/kept-set-gate.md.
+#       and records the hold on the PR, once per head. The same exit and
+#       sentinel preserve an independent park found at the final gate.
+#       See defaults/docs/kept-set-gate.md.
 
 set -euo pipefail; export LOOM_GH_SANCTIONED_SCRIPT=1
 
@@ -1040,7 +1042,7 @@ _release_champion_hold() { [[ "$RELEASE_HOLD" == "true" ]] || return 0; local op
 # Neither --allow-unapproved nor loom:auto-merge-ok is an exception, and a
 # daemon without the verb refuses the merge.
 # ---------------------------------------------------------------------------
-_KEPT_SET_DECISION=""; _KEPT_SET_SETTLES=false; _KEPT_SET_OWN_HOLD=false; _KEPT_SET_BASE_SHA=""; _KEPT_SET_BASE_REF=""
+_KEPT_SET_DECISION=""; _KEPT_SET_SETTLES=false; _KEPT_SET_BASE_SHA=""; _KEPT_SET_BASE_REF=""
 # The gate's own hold (loom:pr + loom:blocked) is the gate's to end, so it is
 # not a contradiction here; _check_kept_set still decides before the merge.
 # The label stays on the forge until then. Any other hold is refused below.
@@ -1056,7 +1058,6 @@ _admit_kept_set_hold() {
       return 0 ;;
   esac
   PR_LABELS="$(grep -vx 'loom:blocked' <<<"$PR_LABELS" || true)"
-  _KEPT_SET_OWN_HOLD=true
 }
 # Called once, after every other gate and before the first merge call of
 # either route, which both merge exactly $MERGE_PRECONDITION_SHA.
@@ -1068,8 +1069,9 @@ _check_kept_set() {
   elif [[ "$RELEASE_HOLD" == "true" ]]; then
     flags=(--expect-release)
   fi
-  [[ "${_KEPT_SET_OWN_HOLD:-false}" != "true" ]] || flags+=(--own-hold-admitted)
-  out="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr kept-set --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "$MERGE_PRECONDITION_SHA" --repo-root "$REPO_ROOT" ${flags[@]+"${flags[@]}"})" || rc=$?
+  # A new independent park can appear after the initial label read, even
+  # on a released head. Only the gate's own block may pass this final read.
+  out="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr kept-set --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "$MERGE_PRECONDITION_SHA" --repo-root "$REPO_ROOT" --own-hold-admitted ${flags[@]+"${flags[@]}"})" || rc=$?
   first="${out%%"$newline"*}"; rest=""
   [[ "$out" != *"$newline"* ]] || rest="${out#*"$newline"}"  # one line alone is the sentinel, never the text
   local admission='^LOOM-KEPT-SET-OK settles=(true|false) base=([a-fA-F0-9]{40}) ref=([^[:space:]]+)$'
@@ -1902,7 +1904,15 @@ _execute_merge_and_verify() {
     warning "PR #$PR_NUMBER: 'merge-pr merge-exec' unavailable on '$bin'; falling back to the shell merge loop. $(_mp_daemon_roll_hint merge-pr "$(command -v "$bin" 2>/dev/null || true)")"
     return 0
   fi
-  out="$("$bin" "${base[@]}" 2>/dev/null)" || rc=$?
+  # 0.20.202 checks only the outer attempt and can turn a refused retry
+  # into DONE if another actor merged. Give its helper the comparison and
+  # a direct way to report a stop before the daemon emits its result. The
+  # forge response is captured separately by merge-exec and never goes to fd 3.
+  out="$(
+    export _KEPT_SET_BASE_SHA _KEPT_SET_BASE_REF
+    _LOOM_MERGE_RETRY_FD=3 "$bin" "${base[@]}" 3>&1 2>/dev/null
+  )" || rc=$?
+  [[ "${out%%"$nl"*}" != LOOM-MERGE-BASE-CHANGED ]] || _defer_changed_base
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$seen" == "true" ]]; then
       if [[ "$payload_started" == "true" ]]; then
@@ -1968,10 +1978,9 @@ _execute_merge_and_verify() {
 # The merge API accepts a head precondition only. Re-read the protected-file
 # comparison immediately before each attempt, including after retry backoff.
 _check_merge_comparison() {
-  local live
-  live=$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER" "$GH") &&
-    jq -e --arg sha "$_KEPT_SET_BASE_SHA" --arg ref "$_KEPT_SET_BASE_REF" \
-      '.base.sha == $sha and .base.ref == $ref' <<<"$live" >/dev/null && return 0
+  forge_merge_base_matches "$REPO_NWO" "$PR_NUMBER" "$_KEPT_SET_BASE_REF" "$_KEPT_SET_BASE_SHA" "$GH" || _defer_changed_base
+}
+_defer_changed_base() {
   warning "PR #$PR_NUMBER's checked base changed or could not be read. Recheck protected files next pass."
   exit 5
 }
@@ -1987,6 +1996,9 @@ MAX_MERGE_RETRIES=3; MERGE_RETRY_DELAY=5
 for MERGE_ATTEMPT in $(seq 1 $MAX_MERGE_RETRIES); do
   _check_merge_comparison
   MERGE_RESPONSE=$(forge_merge_pr "$REPO_NWO" "$PR_NUMBER" "$MERGE_PRECONDITION_SHA" "$REPO_MERGE_METHOD" 2>&1) && break  # Success, exit loop
+  if [[ $? == 5 && "${MERGE_RESPONSE##*$'\n'}" == LOOM-MERGE-BASE-CHANGED ]]; then
+    _defer_changed_base
+  fi
 
   # Check if it merged despite error (race condition)
   RECHECK_JSON=$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER" "$GH" 2>/dev/null || echo '{}')

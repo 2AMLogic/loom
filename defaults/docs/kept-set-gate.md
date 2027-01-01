@@ -5,9 +5,11 @@ different runtimes, or an operator's release, at the head being merged. Since
 #17672 that rule is code on the merge path itself, asked for every merge:
 
 - `merge-pr.sh` calls `loom-daemon merge-pr kept-set` after its other gates and
-  checks the head, base ref and base commit around the evidence reads. Before
-  each direct merge attempt it checks the base again. A changed comparison
-  returns control to Champion for a fresh evaluation.
+  checks the head, base ref and base commit around the evidence reads. It
+  checks the base again before every direct merge request, including retries
+  with another credential after a GitHub permission error. A changed or
+  unreadable base returns exit `5` for a fresh evaluation. The forge pins
+  only the head, so the base can still move after the last read.
 - `loom-daemon forge merge-queue step` asks the same function before it
   enqueues a PR. It reports `reason=kept_set` for a recorded hold,
   `reason=kept_set_unavailable` when it needs to retry a read or write, and
@@ -61,6 +63,7 @@ own admission.
 | Outcome | `merge-pr.sh` | Written on the PR |
 |---|---|---|
 | Held: the evidence is not there, or the forge truncated the file list | exit `10`, `LOOM-KEPT-SET-HELD pr=N` | The hold, once per head |
+| An independent park is present at the final gate | exit `10`, `LOOM-KEPT-SET-HELD pr=N` | The existing park stays in place |
 | Held, but a hold write failed | exit `5`, `LOOM-KEPT-SET-UNRECORDED pr=N` | Whatever landed; the next attempt finishes it |
 | Unreadable: a read failed | exit `5`, `LOOM-KEPT-SET-UNREADABLE pr=N` | Nothing |
 | The head moved | exit `3` | Nothing |
@@ -89,7 +92,9 @@ when the evidence arrives, the next merge attempt admits the PR and clears it.
 `loom-daemon champion-hold classify` prints `detail=kept-set` for one, which
 tells Champion the merge is worth attempting. On a hold Champion opened itself,
 the gate only records the new head and Champion's release rules still apply.
-A PR already parked for a dependency or by an operator keeps its existing park.
+The final gate checks who owns any `loom:blocked` label even when the PR
+started unblocked. An independent park still stops the merge if the head
+already has an operator release.
 The queue removes the gate's label before posting the clearance, so a retry
 can finish either write without clearing an independent hold.
 

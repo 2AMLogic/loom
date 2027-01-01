@@ -372,6 +372,15 @@ forge_split_nwo() {
 # shellcheck source=./forge-merge-method.sh
 source "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-merge-method.sh"
 
+# The merge API pins only the head. Compare the base used for protected-file
+# review against one fresh PR object, including on each permission retry.
+forge_merge_base_matches() {
+  local live
+  live="$(forge_get_pr_nocache "$1" "$2" "${5:-gh}")" &&
+    jq -se --arg ref "$3" --arg sha "$4" \
+      'length == 1 and .[0].base.ref == $ref and .[0].base.sha == $sha' <<<"$live" >/dev/null
+}
+
 # Merge a PR via the forge API.
 # Usage: forge_merge_pr NWO PR_NUMBER [EXPECTED_HEAD_SHA] [MERGE_METHOD]
 # GitHub: PUT /repos/{nwo}/pulls/{n}/merge with merge_method=<MERGE_METHOD>
@@ -421,6 +430,12 @@ forge_merge_pr() {
         -d "$(jq -nc --arg method "$merge_method" '{"Do":$method,"delete_branch_after_merge":false}')"
     fi
   else
+    # Scope the retry check to this write. Other permission-ladder callers
+    # and legacy callers without a checked comparison are unaffected.
+    local _forge_merge_retry=()
+    if [[ -n "${_KEPT_SET_BASE_REF:-}${_KEPT_SET_BASE_SHA:-}" ]]; then
+      _forge_merge_retry=("$nwo" "$pr_number" "${_KEPT_SET_BASE_REF:-}" "${_KEPT_SET_BASE_SHA:-}")
+    fi
     # Routed through the #6074 permission ladder (#6752): a stale/scope-limited
     # App installation token 403s this PUT with "Resource not accessible by
     # integration", which is recoverable with a stronger credential -- the
@@ -1273,6 +1288,17 @@ _forge_cmd_attempt() {
   local mode="$1" token="$2" out_file="$3" err_file="$4"
   shift 4
   local rc=0
+  # forge_merge_pr's local comparison applies after the credential change
+  # is prepared, just before the next PUT. Replace both files so the prior
+  # 403 cannot trigger another rung after the comparison failed.
+  if [[ "$mode" != ambient && -n "${_forge_merge_retry[*]:-}" ]] &&
+      ! forge_merge_base_matches "${_forge_merge_retry[@]}" 2>/dev/null; then
+    : >"$out_file"
+    echo LOOM-MERGE-BASE-CHANGED >"$err_file"
+    # Legacy merge-exec loses the helper status in its recovery read.
+    [[ "${_LOOM_MERGE_RETRY_FD:-}" != 3 ]] || echo LOOM-MERGE-BASE-CHANGED >&3
+    return 5
+  fi
   case "$mode" in
     ambient)
       "$@" >"$out_file" 2>"$err_file" || rc=$?

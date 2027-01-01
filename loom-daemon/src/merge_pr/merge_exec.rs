@@ -31,6 +31,7 @@
 //! | terminal refusal or verify failure | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC FAIL\n` followed by verbatim failure bytes | `1` |
 //! | head moved (#5579/#5714) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HEAD-MOVED\|<stale>\|<current>\n` followed by verbatim `PR #<N>: <response>` bytes | `3` |
 //! | required status check hold (#12063) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HOLD\n` followed by verbatim hold warning | `5` |
+//! | comparison changed or unreadable before a request, including a credential retry (#17672) | same hold with a warning to recheck protected files | `5` |
 //! | strict-base update (#17231) | same wire shape as the hold above; the payload is the recovery warning | `5` |
 //! | helper error | prior records, then `LOOM-MERGE-EXEC HELPER-ERROR\|<code>\n` and the diagnostic | helper exit |
 //!
@@ -117,9 +118,11 @@ pub type Record = (String, String);
 /// Result of one `forge_merge_pr` call (`2>&1`, trailing `\n` stripped as in
 /// bash command substitution `$(...)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeCallResult {
-    pub success: bool,
-    pub response: Vec<u8>,
+pub enum MergeCallResult {
+    Success,
+    Failed(Vec<u8>),
+    /// The helper stopped before a credential retry, without another PUT.
+    ComparisonChanged,
 }
 
 /// Inputs to [`execute`].
@@ -290,13 +293,7 @@ pub enum UpdateBranchError {
 /// External side effects performed by [`execute`].
 pub trait Host {
     /// Issue the forge merge request (`forge_merge_pr`).
-    fn merge_pr(
-        &self,
-        repo: &str,
-        pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult;
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult;
 
     /// Fresh uncached PR read (`forge_get_pr_nocache ... 2>/dev/null || echo '{}'`).
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String;
@@ -504,6 +501,15 @@ fn merge_and_verify(
     outcome
 }
 
+fn comparison_changed(pr: &str) -> Outcome {
+    Outcome::ComparisonChanged {
+        warning: format!(
+            "PR #{pr}'s checked base changed or could not be read. Recheck protected files next pass."
+        )
+        .into_bytes(),
+    }
+}
+
 fn merge_and_verify_loop(
     inputs: &Inputs,
     host: &dyn Host,
@@ -519,25 +525,19 @@ fn merge_and_verify_loop(
             if pr.pointer("/base/ref").and_then(Value::as_str) != Some(base_ref)
                 || pr.pointer("/base/sha").and_then(Value::as_str) != Some(base_sha)
             {
-                return Ok(Outcome::ComparisonChanged {
-                    warning: format!("PR #{}'s checked base changed or could not be read. Recheck protected files next pass.", inputs.pr_number).into_bytes(),
-                });
+                return Ok(comparison_changed(&inputs.pr_number));
             }
         }
-        let call = host.merge_pr(
-            &inputs.repo,
-            &inputs.pr_number,
-            &inputs.precondition_sha,
-            &inputs.merge_method,
-        );
-        if call.success {
-            break;
-        }
+        let refusal = match host.merge_pr(inputs) {
+            MergeCallResult::Success => break,
+            MergeCallResult::ComparisonChanged => return Ok(comparison_changed(&inputs.pr_number)),
+            MergeCallResult::Failed(body) => body,
+        };
         // #17575: GitHub's content-creation block on a granted merge is
         // reported to the captain (the fleet hold arms), with its Retry-After.
         if let Some(block) = crate::writer_limit::ContentBlock::classify(
             crate::writer_limit::WriterStage::LeasePost,
-            &String::from_utf8_lossy(&call.response),
+            &String::from_utf8_lossy(&refusal),
         ) {
             *blocked = Some(block.retry_after_s);
         }
@@ -552,23 +552,22 @@ fn merge_and_verify_loop(
         // Classify in-process (ordered match: MergeInProgress > HeadMismatch > BaseModified > Other),
         // plus the live merge state from the read above for the one route that needs it (#17231).
         let pr: Value = serde_json::from_str(&recheck_json).unwrap_or_default();
-        let kind =
-            response::classify_with_state(&call.response, response::MergeState::from_pr(&pr));
+        let kind = response::classify_with_state(&refusal, response::MergeState::from_pr(&pr));
 
         // Head-SHA mismatch (#5579/#5714): never retry; re-read current head SHA and exit 3.
         if kind == response::MergeResponseKind::HeadMismatch {
             let current_sha = json_head_sha(&host.get_pr_nocache(&inputs.repo, &inputs.pr_number));
-            return Ok(head_moved(inputs, current_sha, &call.response));
+            return Ok(head_moved(inputs, current_sha, &refusal));
         }
 
         if kind == response::MergeResponseKind::StrictBaseStale {
-            return Ok(strict_base::recover(inputs, host, &pr, &call.response));
+            return Ok(strict_base::recover(inputs, host, &pr, &refusal));
         }
 
         // Required status check hold (#12063 slice 2): exit 5, re-queue later.
-        if is_required_status_check_response(&call.response) {
+        if is_required_status_check_response(&refusal) {
             return Ok(Outcome::HeldRequiredCheck {
-                warning: hold_warning(&inputs.pr_number, &call.response)?,
+                warning: hold_warning(&inputs.pr_number, &refusal)?,
             });
         }
 
@@ -579,7 +578,7 @@ fn merge_and_verify_loop(
             attempt,
             max: inputs.max_retries,
             delay,
-            response: &call.response,
+            response: &refusal,
         });
         match route {
             Route::Await {
@@ -684,18 +683,28 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
-    fn merge_pr(
-        &self,
-        repo: &str,
-        pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult {
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult {
         // Unset FORGE_TYPE before sourcing so forge_detect runs _load_gitea_config
         // when LOOM_FORGE_TYPE=gitea (forge_detect short-circuits if FORGE_TYPE is set).
         let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_merge_pr "$@" 2>&1"#;
-        match self
-            .helper_cmd(script, &[repo, pr_number, expected_head_sha, merge_method])
+        let mut cmd = self.helper_cmd(
+            script,
+            &[
+                &inputs.repo,
+                &inputs.pr_number,
+                &inputs.precondition_sha,
+                &inputs.merge_method,
+            ],
+        );
+        // The permission fallback can send additional PUTs inside one call.
+        if let Some((base_ref, base_sha)) = &inputs.checked_base {
+            cmd.env("_KEPT_SET_BASE_REF", base_ref)
+                .env("_KEPT_SET_BASE_SHA", base_sha);
+        }
+        match cmd
+            // We return a typed hold directly. Only older executors need the
+            // script's separate notification on a refused credential retry.
+            .env_remove("_LOOM_MERGE_RETRY_FD")
             .env(crate::gh_invocation::BOOKED_ENV, "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -709,15 +718,20 @@ impl Host for SystemHost {
                 while response.last() == Some(&b'\n') {
                     response.pop();
                 }
-                MergeCallResult {
-                    success: out.status.success(),
-                    response,
+                if out.status.success() {
+                    MergeCallResult::Success
+                } else if out.status.code() == Some(5)
+                    && inputs.checked_base.is_some()
+                    && response.rsplit(|&b| b == b'\n').next() == Some(b"LOOM-MERGE-BASE-CHANGED")
+                {
+                    MergeCallResult::ComparisonChanged
+                } else {
+                    MergeCallResult::Failed(response)
                 }
             }
-            Err(e) => MergeCallResult {
-                success: false,
-                response: format!("failed to invoke forge_merge_pr helper: {e}").into_bytes(),
-            },
+            Err(e) => MergeCallResult::Failed(
+                format!("failed to invoke forge_merge_pr helper: {e}").into_bytes(),
+            ),
         }
     }
 
