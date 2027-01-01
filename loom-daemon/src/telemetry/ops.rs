@@ -118,6 +118,14 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
 /// The gateway collector's span `keep_keys` must include every key
 /// (contract-tested).
 pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
+    // #18081: the `doctor_grant.<transition>` spans' own keys
+    // (`step_dispatch::doctor_grant`); the scope's text is never one.
+    "loom.doctor_grant.id",
+    "loom.doctor_grant.transition",
+    "loom.doctor_grant.cap",
+    "loom.doctor_grant.scope_chars",
+    "loom.doctor_grant.refusal",
+    "loom.doctor_grant.expiry",
     "loom.dispatch.result",
     "loom.dispatch.seen",
     "loom.dispatch.dispatched",
@@ -564,6 +572,8 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.removal.branch",
     "loom.reaper.removal.tip",
     "loom.reaper.removal.bytes",
+    "loom.reaper.removal.age_secs",
+    "loom.reaper.removal.pr_state",
     // #17557: `loom.burst` spans — one per edge of a captain-managed burst
     // (`fleet_burst::telemetry::KEYS`): the event (`started` / `extended` /
     // `stopped` / `expired` / `refused`), the interval id, who asked, through

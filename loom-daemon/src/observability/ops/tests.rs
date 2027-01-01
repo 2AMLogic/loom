@@ -1123,6 +1123,7 @@ fn gateway_collector_keeps_every_ops_label_and_span_attribute() {
         assert!(datapoint.contains(*key), "collector datapoint keep_keys lacks {key}");
     }
     let span = keep_keys("span");
+    assert!(!span.contains("loom.doctor_grant.scope"), "collector must drop raw grant scope");
     for key in OPS_SPAN_ATTRIBUTE_KEYS {
         assert!(span.contains(*key), "collector span keep_keys lacks {key}");
     }

@@ -765,7 +765,8 @@ struct AttemptsView<'a> {
 
 /// This host's attempt bound for the head (#15315), from the same
 /// [`key_attempts`] the lane gates on: per key, its counted attempts in the
-/// window (one line each) and, when capped, the release time. A key a
+/// window (one line each, with the cause and session wall time the record
+/// carries, #18106) and, when capped, the release time. A key a
 /// `no_verdict` review holds (#17687) says so, with what releases it, and a
 /// key with a review kept on this host (#17855) says so too: the lane posts
 /// it with no new session once its reads are served. An unreadable ledger is
@@ -811,6 +812,12 @@ fn attempts_block(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> String
                 a.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 a.class
             ));
+            if let Some(cause) = &a.cause {
+                out.push_str(&format!(" cause={cause}"));
+            }
+            if let Some(ms) = a.wall_ms {
+                out.push_str(&format!(" wall={}.{}s", ms / 1000, ms % 1000 / 100));
+            }
         }
         if let Some(kept) = v
             .kept
@@ -835,6 +842,28 @@ fn attempts_block(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> String
          loom.ratification.<key>.pre_launch_failed. Delete the file to reset.)",
     );
     out
+}
+
+/// [`attempts_block`] over a ledger file a lane test wrote, so the lane's
+/// accounting and this report are checked against each other (#18106).
+#[cfg(test)]
+pub(crate) fn attempts_block_of(
+    path: &Path,
+    nwo: &str,
+    pr: u64,
+    head: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let ledger = crate::role_runner::ratification_attempts::load(path);
+    let view = AttemptsView {
+        path,
+        nwo,
+        pr,
+        head,
+        now,
+        kept: Ok(Default::default()),
+    };
+    attempts_block(ledger.as_ref().map_err(String::as_str), &view)
 }
 
 /// One key's block: the effective link (or the explicit missing-key line)
@@ -1056,6 +1085,8 @@ mod tests {
             key: key.wire().into(),
             class: "verdict_placeholder".into(),
             at: at(stamp),
+            cause: None,
+            wall_ms: None,
         }
     }
 
@@ -1151,6 +1182,32 @@ mod tests {
         let block = attempts_block(Ok(&ledger), &view("2026-11-23T13:00:00Z"));
         assert!(block.contains("\n  ee: 0/3 counted"), "{block}");
         assert!(!block.contains("CAPPED"), "{block}");
+    }
+
+    /// #18106: a record's line carries its cause and session wall time, and
+    /// one written without them prints as it did.
+    #[test]
+    fn an_attempt_line_shows_the_cause_and_wall_time_the_record_carries() {
+        let ledger = Ledger {
+            attempts: vec![
+                crate::role_runner::ratification_attempts::AttemptRecord {
+                    class: "invocation_failed".into(),
+                    cause: Some("exit-1".into()),
+                    wall_ms: Some(42_350),
+                    ..attempt(Key::Ee, "2026-11-22T10:00:00Z")
+                },
+                attempt(Key::Ee, "2026-11-22T11:00:00Z"),
+            ],
+            ..Ledger::default()
+        };
+        let block = attempts_block(Ok(&ledger), &view("2026-11-22T13:00:00Z"));
+        assert!(
+            block.contains(
+                "\n    2026-11-22T10:00:00Z invocation_failed cause=exit-1 wall=42.3s\n    \
+                 2026-11-22T11:00:00Z verdict_placeholder\n"
+            ),
+            "{block}"
+        );
     }
 
     #[test]

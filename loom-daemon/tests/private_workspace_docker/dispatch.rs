@@ -487,20 +487,25 @@ fn adapter_chain_pushes_private_branch_and_preserves_host_logs_and_work() {
 
 impl Fixture {
     /// Dispatch vets that this installation may write to the workspace's repo
-    /// (#9548). The disposable forge serves Git, not the REST API, so the
-    /// host's permission probe runs through a fake `gh` that reports push on
-    /// the fixture's `github/repo` (with or without `--include` /
-    /// `--hostname`), reports no App installation, and fails every other call
-    /// loudly instead of reaching the real `gh` (#10138, #12456).
+    /// (#9548) and reads the issue body for declared capabilities (#17963).
+    /// The disposable forge serves Git, not the REST API, so the host's reads
+    /// run through a fake `gh` that reports push on the fixture's
+    /// `github/repo` (with or without `--include` / `--hostname`), names that
+    /// repo, serves an empty trusted body for the two dispatched issues,
+    /// reports no App installation, and fails every other call loudly instead
+    /// of reaching the real `gh` (#10138, #12456).
     pub(super) fn write_scope_env(&self) -> [(&'static str, Option<std::ffi::OsString>); 2] {
         let gh = self.root.path().join("write-scope-gh");
         std::fs::write(
             &gh,
             "#!/bin/sh\n\
+             [ \"$1 $2 $3 $4\" = 'repo view --json owner,name' ] && { echo github/repo; exit 0; }\n\
              [ \"$1\" = api ] || { echo \"write-scope-gh: unexpected call: $*\" >&2; exit 127; }\n\
              for a in \"$@\"; do\n\
              case \"$a\" in\n\
              repos/github/repo) echo '{\"push\":true}'; exit 0 ;;\n\
+             repos/github/repo/issues/8786|repos/github/repo/issues/8787)\n\
+             echo '{\"body\":\"\",\"user\":{\"login\":\"fixture\",\"type\":\"User\"},\"author_association\":\"OWNER\"}'; exit 0 ;;\n\
              installation/repositories*) echo 'write-scope-gh: not an App installation token' >&2; exit 1 ;;\n\
              esac\n\
              done\n\

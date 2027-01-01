@@ -721,7 +721,7 @@ mod tests {
                 remove_was_called.set(true);
                 true
             },
-            &|_num| None,
+            &|_, _, _| Ok(None),
         );
 
         assert!(!remove_was_called.get(), "a Skip* decision must never invoke the remover");
@@ -765,7 +765,7 @@ mod tests {
             &|_path, _num| None,
             &|_path, _num| Err("no backup route in this test".to_string()),
             &|_path, _num| true,
-            &|_num| None,
+            &|_, _, _| Ok(None),
         );
 
         assert_eq!(report.removed, Vec::<u32>::new());
@@ -815,7 +815,7 @@ mod tests {
                 &|_path, _num| None,
                 &|_path, _num| Err("no backup route in this test".to_string()),
                 &|_path, _num| true,
-                &|_num| None,
+                &|_, _, _| Ok(None),
             );
 
             assert!(

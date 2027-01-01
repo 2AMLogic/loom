@@ -398,6 +398,34 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
     }
 }
 
+/// Join the issue and pull listings for the draw. Bind grants only to the
+/// head vouched for by the open-pull listing.
+pub(super) fn pulls_for_draw(
+    rows: &[RestIssue],
+    full: &HashMap<u32, RestPull>,
+    markers: &HashMap<u32, PullMarkers>,
+    heads: &HashMap<u32, String>,
+    slug: &str,
+    policy: &crate::comment_trust::TrustPolicy,
+    linkage_unverified: bool,
+) -> Vec<PullInput> {
+    rows.iter()
+        .filter(|row| row.is_pull_request)
+        .map(|row| {
+            let mut markers = markers.get(&row.number).cloned().unwrap_or_default();
+            markers.bind_cycle_grant(heads.get(&row.number).map(String::as_str));
+            match full.get(&row.number) {
+                Some(pull) => {
+                    let mut input = PullInput::from_rest(pull, slug, policy, false, markers);
+                    input.linkage_unverified |= linkage_unverified;
+                    input
+                }
+                None => pull_from_row(row, markers),
+            }
+        })
+        .collect()
+}
+
 /// Comment pages one gather may spend on externally opened ready issues.
 const EXTERNAL_THREAD_READS: usize = 20;
 
@@ -1665,24 +1693,15 @@ pub fn list(
             let comments = threads.comments(row, budget).ok()?;
             Some(TrustedComments::filtered(&policy, comments))
         });
-    let mut pulls: Vec<PullInput> = rows
-        .iter()
-        .filter(|r| r.is_pull_request)
-        .map(|r| {
-            let mut m = markers.get(&r.number).cloned().unwrap_or_default();
-            // #17447: a cycle grant admits a pass only at the head the
-            // listing vouches for; `heads` is empty when it cannot.
-            m.bind_cycle_grant(heads.get(&r.number).map(String::as_str));
-            match full.get(&r.number) {
-                Some(p) => {
-                    let mut pull = PullInput::from_rest(p, &slug, &policy, false, m);
-                    pull.linkage_unverified |= !pulls_complete || stale_listing;
-                    pull
-                }
-                None => pull_from_row(r, m),
-            }
-        })
-        .collect();
+    let mut pulls = pulls_for_draw(
+        &rows,
+        &full,
+        &markers,
+        &heads,
+        &slug,
+        &policy,
+        !pulls_complete || stale_listing,
+    );
     let mode = resolve_merge_mode(root).map(|m| m.mode);
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
     let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
@@ -1914,7 +1933,7 @@ pub fn list(
     // #17447: the cycle grants the markers show — their lifecycle spans,
     // and the close of a granted cycle that ended in a blocking review.
     let grant_closes = super::doctor_grant::tick(
-        &slug,
+        &inputs,
         root,
         Path::new(&gh_bin),
         &rows,

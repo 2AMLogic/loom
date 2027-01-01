@@ -429,10 +429,11 @@ fn ratification_key_span_rubric_attributes_survive_export() {
 #[test]
 fn ratification_no_verdict_attributes_survive_export() {
     use crate::role_runner::ratification_dispatch::{Dispatched, SessionRef};
+    use crate::role_runner::ratification_lane::key_session::{KeySession, KEY_CAUSE, KEY_WALL_MS};
     use crate::role_runner::ratification_lane::no_verdict::{
-        NoVerdictFound, KEY_DIAGNOSTIC, KEY_EXECUTION, KEY_LOG_ANCHOR, KEY_REVIEW_LINES,
+        KEY_DIAGNOSTIC, KEY_EXECUTION, KEY_LOG_ANCHOR, KEY_REVIEW_LINES,
     };
-    use crate::role_runner::ratification_lane::{key_span, Key};
+    use crate::role_runner::ratification_lane::{key_span, Key, KeyPost, WithheldClass};
     use prost::Message;
 
     let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
@@ -443,6 +444,7 @@ fn ratification_no_verdict_attributes_survive_export() {
         market_session: Some(SessionRef {
             execution: Some(execution.into()),
             log_anchor: Some(anchor.into()),
+            wall_ms: Some(31_000),
         }),
         ..Dispatched::default()
     };
@@ -457,7 +459,8 @@ fn ratification_no_verdict_attributes_survive_export() {
 
     let mut record =
         key_span("example-org/part-repo", 810, head, Key::Market, "no_verdict", None, Utc::now());
-    NoVerdictFound::of(Key::Market, &dispatched).stamp(&mut record.attributes);
+    let post = KeyPost::Withheld(WithheldClass::NoVerdict, "fixture".into());
+    KeySession::of(Key::Market, &post, &dispatched).stamp(&mut record.attributes);
     let request = build_traces_request(&[TelemetryEnvelope::new(
         "host",
         TelemetryRecord::Span(record),
@@ -475,6 +478,8 @@ fn ratification_no_verdict_attributes_survive_export() {
         (KEY_REVIEW_LINES, "2"),
         (KEY_EXECUTION, execution),
         (KEY_LOG_ANCHOR, anchor),
+        (KEY_CAUSE, "verdict_line_missing"),
+        (KEY_WALL_MS, "31000"),
     ] {
         assert!(
             attrs

@@ -176,8 +176,9 @@ pub struct Dispatched {
     pub market_session: Option<SessionRef>,
 }
 
-/// The identifiers that locate one session's retained output (#18088). Both
-/// are minted by the daemon; neither carries anything the session wrote.
+/// The identifiers that locate one session's retained output (#18088), and
+/// how long it ran (#18106). All are the daemon's own; none carries anything
+/// the session wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionRef {
     /// The session's `loom.role_attempt` `loom.sweep_id`.
@@ -185,6 +186,8 @@ pub struct SessionRef {
     /// The timestamp in the header that opens the session's section of
     /// `.loom/logs/role-ratification-<key>.log`.
     pub log_anchor: Option<String>,
+    /// The invocation's wall time in milliseconds, when the session ran.
+    pub wall_ms: Option<u64>,
 }
 
 impl Dispatched {
@@ -684,17 +687,21 @@ impl ReviewTarget<'_> {
                 // the invocation journals the usage it is owed before its root
                 // closes, and a stop before `close_session` still gets a word.
                 crate::observability::lifecycle::usage_owed::note();
+                let clock = std::time::Instant::now();
                 let outcome = runner.invoke(role_name(key), &prompt);
+                let wall_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
                 crate::observability::lifecycle::usage_owed::take();
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
+                let refused_before_launch = failed_before_launch(&outcome, runner, raw.as_deref());
                 session = Some(SessionRef {
                     execution: runner.trace_context().map(|t| t.execution),
                     log_anchor: runner.log_anchor(),
+                    wall_ms: (!refused_before_launch).then_some(wall_ms),
                 });
                 // #15911: and close the session's telemetry now, for the same reason.
                 close_session(runner, key, started_at, &outcome);
-                let (result, failure) = if failed_before_launch(&outcome, runner, raw.as_deref()) {
+                let (result, failure) = if refused_before_launch {
                     (
                         KeyOutcome::FailedClosed(format!("session did not succeed: {outcome:?}")),
                         Some(AttemptFailure::PreLaunch),
