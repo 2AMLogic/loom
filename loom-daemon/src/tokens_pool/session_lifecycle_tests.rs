@@ -1610,7 +1610,7 @@ fn extra_mount_sources_overlapping_home_credentials_are_refused() {
 fn extra_mounts_cannot_expose_the_seat_secrets_override_through_aliases() {
     use crate::tokens_pool::session_mount_gate::{check_extra_mounts, check_private_extra_mounts};
 
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _profiles, _profile_env) = setup();
     let parent = tmp.path().join("private");
     let secrets = parent.join("keys");
     let file = secrets.join("claude.key");
@@ -1621,6 +1621,7 @@ fn extra_mounts_cannot_expose_the_seat_secrets_override_through_aliases() {
     std::os::unix::fs::symlink(&secrets, &alias).unwrap();
     std::os::unix::fs::symlink(&file, &file_alias).unwrap();
     let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &alias);
+    let shield = format!("protected host path {}", alias.display());
     for host in [
         parent,
         secrets,
@@ -1638,13 +1639,14 @@ fn extra_mounts_cannot_expose_the_seat_secrets_override_through_aliases() {
             check_private_extra_mounts(&mounts, tmp.path(), &[]),
         ] {
             let err = result.unwrap_err().to_string();
-            assert!(err.contains("protected host path"), "{err}");
+            assert!(err.contains(&shield), "{err}");
         }
     }
     let safe = [ExtraMount {
         host: tmp.path().join("private/keys-other"),
         container: "/data".into(),
     }];
+    check_extra_mounts(&safe, tmp.path(), &[], &[]).unwrap();
     check_private_extra_mounts(&safe, tmp.path(), &[]).unwrap();
 }
 

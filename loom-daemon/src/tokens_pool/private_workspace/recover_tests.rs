@@ -8668,6 +8668,23 @@ fn admission(window: Option<u64>, seed: impl FnOnce(&Env), body: impl FnOnce(&En
     body(&env);
 }
 
+/// A private clone on the fake engine and a shared profile in the same
+/// inventory, for testing the worker's real Codex selection path.
+pub(crate) fn with_mixed_codex_profiles(body: impl FnOnce(&Path)) {
+    admission(
+        None,
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            AccountLifecycle::new(root, ProcessCodexRunner)
+                .unwrap()
+                .import_with_email("host", &env.config.profile.join("auth.json"), None)
+                .unwrap();
+            body(root);
+        },
+    );
+}
+
 /// AC (#17486): with the setting absent a job admission takes no turn — no
 /// exec, no record — and is admitted exactly as before.
 #[test]

@@ -182,7 +182,8 @@ const RESERVED_PREFIXES: &[&str] = &[
 // Also cover credential names of providers without a reserved namespace.
 const CREDENTIAL_SUFFIXES: &[&str] = &[
     "_API_KEY",
-    "_CLIENT_SECRET",
+    "_SECRET",
+    "_SECRET_KEY",
     "_ACCESS_KEY",
     "_PRIVATE_KEY",
     "_TOKEN",
@@ -580,6 +581,13 @@ pub(crate) fn extend_job_env(
     }
 }
 
+/// Keep the item's source until we can pair it with the right repository.
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchItem {
+    Prompt(u32),
+    Context(u32),
+}
+
 /// The item a launch is working, from the facts the launch carries, the
 /// launch's own first: its role prompt when that names exactly one number
 /// (`/loom:builder 42`, `/loom:champion --pr 7`), then the daemon's step id
@@ -589,12 +597,12 @@ pub(crate) fn extend_job_env(
 /// pull request), and each worker's variable must name its own. A prompt
 /// naming several items names no single one.
 #[must_use]
-pub fn issue_number(
+fn launch_item(
     inherited: Option<&str>,
     step_id: Option<&str>,
     claim_owned: Option<&str>,
     prompt: Option<&str>,
-) -> Option<u32> {
+) -> Option<LaunchItem> {
     let number = |text: &str| text.trim().parse::<u32>().ok().filter(|n| *n > 0);
     if let Some(rest) = prompt.and_then(|p| p.trim_start().strip_prefix("/loom:")) {
         let mut args = rest.split_whitespace();
@@ -613,7 +621,7 @@ pub fn issue_number(
             }
         }
         if sweep || item.is_some() {
-            return item;
+            return item.map(LaunchItem::Prompt);
         }
     }
     step_id
@@ -622,6 +630,7 @@ pub fn issue_number(
         .filter(|n| *n > 0)
         .or_else(|| claim_owned.and_then(number))
         .or_else(|| inherited.and_then(number))
+        .map(LaunchItem::Context)
 }
 
 /// The `-p` / `--prompt` value of a worker argv, in either spelling.
@@ -640,25 +649,29 @@ fn prompt_arg(args: &[std::ffi::OsString]) -> Option<&str> {
 }
 
 /// Set [`REPO_ENV`] and [`ISSUE_ENV`] on a launch that works one item.
-/// An inherited repository is kept; otherwise it is `repo`. Clear both
-/// variables if the launch has no single scope, including inherited values.
-pub fn apply_scope(
+/// A prompted item belongs to this checkout first. An item inferred from
+/// the launch context keeps that context's repository when available.
+fn apply_scope(
     command: &mut Command,
-    repo: impl FnOnce() -> Option<String>,
-    issue: Option<u32>,
+    origin: impl FnOnce() -> Option<String>,
+    item: Option<LaunchItem>,
     inherited_repo: Option<&str>,
 ) {
     command.env_remove(REPO_ENV).env_remove(ISSUE_ENV);
-    let Some(issue) = issue else {
-        return;
+    let inherited = || {
+        inherited_repo
+            .map(str::trim)
+            .filter(|repo| !repo.is_empty())
+            .map(str::to_owned)
     };
-    let repo = inherited_repo
-        .map(str::trim)
-        .filter(|repo| !repo.is_empty())
-        .map(str::to_owned)
-        .or_else(repo)
-        .filter(|repo| repo.split('/').filter(|part| !part.is_empty()).count() == 2);
-    let Some(repo) = repo else {
+    let (issue, repo) = match item {
+        Some(LaunchItem::Prompt(n)) => (n, origin().or_else(inherited)),
+        Some(LaunchItem::Context(n)) => (n, inherited().or_else(origin)),
+        None => return,
+    };
+    let Some(repo) =
+        repo.filter(|repo| repo.split('/').filter(|part| !part.is_empty()).count() == 2)
+    else {
         return;
     };
     command
@@ -713,9 +726,9 @@ pub fn plan_launch(
     facts: &LaunchFacts<'_>,
     repo: impl FnOnce() -> Option<String>,
 ) -> Result<()> {
-    let issue =
-        issue_number(facts.inherited_issue, facts.step_id, facts.claim_owned, prompt_arg(args));
-    apply_scope(command, repo, issue, facts.inherited_repo);
+    let item =
+        launch_item(facts.inherited_issue, facts.step_id, facts.claim_owned, prompt_arg(args));
+    apply_scope(command, repo, item, facts.inherited_repo);
     if host_native {
         let plan =
             config.host_plan(SeatClass::of_runtime(runtime), facts.secrets_dir, facts.home)?;

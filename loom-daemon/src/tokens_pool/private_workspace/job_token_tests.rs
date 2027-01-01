@@ -306,9 +306,12 @@ fn both_job_paths_run_under_renewal() {
     let (launch, _) = launch.split_once(';').unwrap();
     assert!(launch.contains("run_with_admission(args, admission)"), "{launch}");
     let lifecycle = production(include_str!("lifecycle.rs"));
-    let (before, launch) = lifecycle.split_once("job_token::supervise(").unwrap();
-    let (launch, _) = launch.split_once(';').unwrap();
-    assert!(before.contains("pub fn run_job("));
-    assert!(launch.contains("session_exec::run_host"), "{launch}");
+    let (_, entry) = lifecycle.split_once("pub fn run_job(").unwrap();
+    let (entry, helper) = entry.split_once("fn run_job_with(").unwrap();
+    assert!(entry.contains("run_job_with(workspace, args, crate::session_exec::run_host)"));
     assert_eq!(lifecycle.matches("run_host").count(), 1);
+    // The injected runner must be the callback supervised for this job.
+    let (_, launch) = helper.split_once("job_token::supervise(").unwrap();
+    let (launch, _) = launch.split_once(';').unwrap();
+    assert!(launch.ends_with(", run, )?"), "{launch}");
 }

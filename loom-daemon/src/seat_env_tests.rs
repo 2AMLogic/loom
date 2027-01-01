@@ -178,6 +178,8 @@ fn loom_harness_engine_and_cloud_credential_names_are_reserved() {
         "CLOUDSDK_AUTH_ACCESS_TOKEN",
         "OTHER_MODEL_API_KEY",
         "OTHER_CLOUD_CLIENT_SECRET",
+        "OTHER_SERVICE_SECRET",
+        "STRIPE_SECRET_KEY",
         "OTHER_PROVIDER_TOKEN",
         "DOCKER_HOST",
         "GH_TOKEN",
@@ -489,24 +491,31 @@ fn a_seat_exec_forwards_set_passthrough_and_scope_names_bare_and_never_the_secre
 
 #[test]
 fn the_item_comes_from_the_launchs_own_facts_before_an_inherited_one() {
+    use LaunchItem::{Context, Prompt};
     let (step, prompt) = (Some("step-judge-8-1700000000"), Some("/loom:builder 42"));
-    assert_eq!(issue_number(Some("7"), step, Some("9"), prompt), Some(42));
-    assert_eq!(issue_number(Some("7"), step, Some("9"), None), Some(8));
-    assert_eq!(issue_number(None, Some("step-doctor-8-1700000000-r2"), None, None), Some(8));
-    assert_eq!(issue_number(Some("7"), None, Some(" 9 "), None), Some(9));
-    assert_eq!(issue_number(Some("7"), None, None, None), Some(7));
-    assert_eq!(issue_number(None, None, None, Some("/loom:champion --pr 77")), Some(77));
-    assert_eq!(issue_number(None, None, None, Some("/loom:judge #5")), Some(5));
+    assert_eq!(launch_item(Some("7"), step, Some("9"), prompt), Some(Prompt(42)));
+    assert_eq!(launch_item(Some("7"), step, Some("9"), None), Some(Context(8)));
+    assert_eq!(
+        launch_item(None, Some("step-doctor-8-1700000000-r2"), None, None),
+        Some(Context(8))
+    );
+    assert_eq!(launch_item(Some("7"), None, Some(" 9 "), None), Some(Context(9)));
+    assert_eq!(launch_item(Some("7"), None, None, None), Some(Context(7)));
+    assert_eq!(launch_item(None, None, None, Some("/loom:champion --pr 77")), Some(Prompt(77)));
+    assert_eq!(launch_item(None, None, None, Some("/loom:judge #5")), Some(Prompt(5)));
     // A sweep on issue 42 launches a Judge on pull request 318: the Judge's
     // variable names the pull request, not the item it inherited.
-    assert_eq!(issue_number(Some("42"), None, Some("42"), Some("/loom:judge 318")), Some(318));
-    assert_eq!(issue_number(Some("7"), step, Some("9"), Some("/loom:sweep --prs 1 2")), None);
     assert_eq!(
-        issue_number(None, None, None, Some("/loom:sweep --builders-per-wave 2 #42")),
-        Some(42)
+        launch_item(Some("42"), None, Some("42"), Some("/loom:judge 318")),
+        Some(Prompt(318))
     );
-    assert_eq!(issue_number(Some("abc"), Some("daemon-3"), Some("x"), prompt), Some(42));
-    assert_eq!(issue_number(Some("abc"), Some("daemon-3"), Some("x"), None), None);
+    assert_eq!(launch_item(Some("7"), step, Some("9"), Some("/loom:sweep --prs 1 2")), None);
+    assert_eq!(
+        launch_item(None, None, None, Some("/loom:sweep --builders-per-wave 2 #42")),
+        Some(Prompt(42))
+    );
+    assert_eq!(launch_item(Some("abc"), Some("daemon-3"), Some("x"), prompt), Some(Prompt(42)));
+    assert_eq!(launch_item(Some("abc"), Some("daemon-3"), Some("x"), None), None);
 }
 
 #[test]
@@ -518,9 +527,9 @@ fn a_launch_that_names_no_single_item_has_none() {
         "fix issue 42 please",
         "/loom:builder 0",
     ] {
-        assert_eq!(issue_number(None, None, None, Some(prompt)), None, "{prompt}");
+        assert_eq!(launch_item(None, None, None, Some(prompt)), None, "{prompt}");
     }
-    assert_eq!(issue_number(None, None, None, None), None);
+    assert_eq!(launch_item(None, None, None, None), None);
 }
 
 #[test]
@@ -602,15 +611,44 @@ fn every_seat_class_working_an_item_gets_the_repository_and_the_item() {
 }
 
 #[test]
-fn an_inherited_repository_is_kept_and_an_unknown_one_clears_both_names() {
+fn a_prompted_item_uses_its_own_origin_before_the_parent_repository() {
+    let facts = LaunchFacts {
+        inherited_repo: Some("parent/repo"),
+        inherited_issue: Some("7"),
+        ..LaunchFacts::default()
+    };
+    for (origin, expected) in [(Some("child/repo"), "child/repo"), (None, "parent/repo")] {
+        let mut command = Command::new("agent");
+        plan_launch(
+            &SeatEnvConfig::default(),
+            &mut command,
+            "codex",
+            &args(&["-p", "/loom:judge 42"]),
+            true,
+            &facts,
+            || origin.map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(child(&command, REPO_ENV), Some(Some(expected.into())));
+        assert_eq!(child(&command, ISSUE_ENV), Some(Some("42".into())));
+    }
+}
+
+#[test]
+fn a_context_item_keeps_its_inherited_repository_and_an_unknown_one_clears_both_names() {
     let mut command = Command::new("agent");
-    apply_scope(&mut command, || Some("origin/name".into()), Some(4), Some("fixture/other"));
+    apply_scope(
+        &mut command,
+        || Some("origin/name".into()),
+        Some(LaunchItem::Context(4)),
+        Some("fixture/other"),
+    );
     assert_eq!(child(&command, REPO_ENV), Some(Some("fixture/other".into())));
     assert_eq!(child(&command, ISSUE_ENV), Some(Some("4".into())));
 
     for repo in [None, Some("basename-only"), Some("a/b/c"), Some("/name")] {
         let mut command = Command::new("agent");
-        apply_scope(&mut command, || repo.map(str::to_owned), Some(4), None);
+        apply_scope(&mut command, || repo.map(str::to_owned), Some(LaunchItem::Context(4)), None);
         assert_eq!(child(&command, REPO_ENV), Some(None), "{repo:?}");
         assert_eq!(child(&command, ISSUE_ENV), Some(None), "{repo:?}");
     }
@@ -623,15 +661,18 @@ fn an_inherited_repository_is_kept_and_an_unknown_one_clears_both_names() {
 
 #[test]
 fn an_empty_block_with_no_item_only_removes_scope() {
-    let host = Host::new();
     let mut command = Command::new("agent");
+    command.env(REPO_ENV, "parent/repo");
     plan_launch(
         &SeatEnvConfig::default(),
         &mut command,
         "claude",
         &args(&["--prompt", "/loom:guide"]),
         true,
-        &host.facts(),
+        &LaunchFacts {
+            inherited_repo: Some("parent/repo"),
+            ..LaunchFacts::default()
+        },
         || Some("owner/name".into()),
     )
     .unwrap();

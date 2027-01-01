@@ -11863,13 +11863,18 @@ must be owned by that uid, as the seat's profile directory already is.
 
 **`LOOM_REPO` and `LOOM_ISSUE`** apply while the block is present, even when
 it is empty (`{}`). A session that works one issue or pull request gets
-`LOOM_REPO` (`owner/name` of the checkout's `origin`, or an inherited
-`LOOM_REPO`) and `LOOM_ISSUE` (the issue or pull request number). A single
-target in the role prompt (`/loom:builder 42`, `/loom:champion --pr 7`) takes
-precedence so a Judge launched by a sweep names its own pull request. If the
-prompt is missing, Loom checks the daemon's step ID, the sweep's claim marker
-and finally an inherited `LOOM_ISSUE`. An explicit set such as
-`/loom:sweep --prs 1 2` clears both variables, even if a parent supplied them.
+`LOOM_REPO` (`owner/name`) and `LOOM_ISSUE` (the issue or pull request number).
+A single target in the role prompt (`/loom:builder 42`, `/loom:champion --pr 7`)
+takes precedence. Loom pairs that number with the launch checkout's `origin`,
+falling back to an inherited `LOOM_REPO` if it cannot resolve the remote.
+For an item inferred from the daemon's step ID, the sweep's claim marker or
+an inherited `LOOM_ISSUE`, in that order, Loom prefers the inherited repository.
+
+An explicit set such as `/loom:sweep --prs 1 2` clears both variables, even if
+a parent supplied them. Loom also clears both when it cannot identify a single
+item and repository. For example, `/loom:guide` with no item in its launch
+context clears even an explicitly set `LOOM_REPO`, so forge commands in that
+session lose that repository override.
 
 A supervised `accounts session job` forwards the same passthrough names and
 takes its scope from the selected clone and `--issue`. It receives both scope
@@ -11897,8 +11902,9 @@ field without commas, double quotes or line breaks.
 and cannot be a name Loom, a harness, Git, `gh`, Cargo or the container engine
 owns, nor a cloud or model-provider credential variable (`AWS_*`, `AZURE_*`,
 `GOOGLE_*`, `GCP_*`, `CLOUDSDK_*`, `ANTHROPIC_*`, `OPENAI_*`, `GEMINI_*` and
-`ZAI_*`). Loom also reserves names ending in `_API_KEY`, `_CLIENT_SECRET`,
-`_ACCESS_KEY`, `_PRIVATE_KEY`, `_TOKEN`, `_PASSWORD` or `_CREDENTIALS`.
+`ZAI_*`). Loom also reserves names ending in `_API_KEY`, `_SECRET` (including
+`_CLIENT_SECRET`), `_SECRET_KEY`, `_ACCESS_KEY`, `_PRIVATE_KEY`, `_TOKEN`,
+`_PASSWORD` or `_CREDENTIALS`.
 `passthrough` cannot list `secretFile.variable`. An unknown key or class name
 is an error.
 

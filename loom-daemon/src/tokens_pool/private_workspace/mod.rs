@@ -30,6 +30,8 @@ pub mod read_authority;
 mod read_authority_tests;
 #[cfg(test)]
 mod recover_tests;
+#[cfg(test)]
+pub(crate) use recover_tests::with_mixed_codex_profiles;
 mod repository;
 pub(crate) mod seat_reclaim;
 #[cfg(test)]
