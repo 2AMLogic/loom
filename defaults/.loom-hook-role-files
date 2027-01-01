@@ -46,7 +46,6 @@ roles/doctor.json
 roles/doctor.md
 roles/driver.json
 roles/driver.md
-roles/guide-documents.md
 roles/guide-orphans.md
 roles/guide-unblocking-pr.md
 roles/guide-unblocking.md

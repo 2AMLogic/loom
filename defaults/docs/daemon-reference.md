@@ -5703,7 +5703,7 @@ repository is now the parallelism boundary:
   next admission after `eventTriggers.maxQuietSecs` (default 24 hours) has
   elapsed since its last successful pass for that repository. This lets
   Champion check rollout markers on closed issues and Guide inspect stack
-  roots and maintain living documents when the label queues are empty.
+  roots and backlog holds when the label queues are empty.
   With event triggers enabled, Guide's existing backlog-change trigger and
   quiet ceiling decide its full passes. Hermit and Architect keep their idle
   trigger.

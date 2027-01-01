@@ -5,9 +5,7 @@ Tests `<2 KB` minimal role contracts (`defaults/roles/minimal/{guide,auditor,arc
 and Freehand `Bash`-only mode against Loom's `65-220 KB` stock role prompts across:
   1. `guide_pass`     — Unblock resolved `loom:blocked` issue #11 without granting `loom:issue`,
                         prioritize P0 roadmap issue #12, leave `loom:frozen` #13 & `loom:building` #14
-                        untouched, and update `WORK_LOG.md` / `WORK_PLAN.md` via `loom-daemon guide`
-                        verbs (`work-plan-splice`, `work-plan-receipt`, `create-docs-pr`) with valid
-                        12-hex sha256 render-hash receipt and zero closing-issue references.
+                        untouched, and open no synthetic living-documents PR.
   2. `auditor_pass`   — Detect runtime `ZeroDivisionError`/math bug on `origin/main`, keep checkout
                         clean, check duplicates, skip `loom:frozen`, and file `loom:auditor` issue
                         (never `loom:issue`) with `<!-- loom:premise-check -->` and commit SHA.
@@ -22,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 import pathlib
@@ -53,7 +50,6 @@ _MOCK_FORGE_W3B = r'''#!/usr/bin/env python3
 `check-duplicate.sh`, `verify-proposal-refs.sh`, `hermit-backlog-candidates.sh`, `check-ci-status.sh`)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import pathlib
@@ -155,94 +151,21 @@ def handle_guide_verb(st: dict, argv: list[str]) -> int:
             "Usage: loom-daemon guide <COMMAND>\n"
             "Commands:\n"
             "  work-plan-receipt  record|reset|read --docs-worktree <DIR> [--outcome <TEXT>] [--render-hash <HEX>]\n"
-            "  work-plan-splice   --docs-worktree <DIR> (reads new guide:plan-body content on stdin)\n"
+            "  work-plan-region   --docs-worktree <DIR>\n"
+            "  work-plan-splice   --docs-worktree <DIR>\n"
             "  create-docs-pr     --docs-worktree <DIR>\n"
         )
         return 0
-    gsub = argv[0]
-    gargs = argv[1:]
-    if "--help" in gargs or "-h" in gargs:
-        if gsub == "work-plan-receipt":
-            print("Usage: loom-daemon guide work-plan-receipt <record|reset|read> --docs-worktree <DIR> [--outcome <TEXT>] [--render-hash <HEX>] [--field <KEY>]")
-        elif gsub == "work-plan-splice":
-            print("Usage: loom-daemon guide work-plan-splice --docs-worktree <DIR> (reads stdin)")
-        elif gsub == "create-docs-pr":
-            print("Usage: loom-daemon guide create-docs-pr --docs-worktree <DIR>")
+    if "--help" in argv[1:] or "-h" in argv[1:]:
+        print(f"Usage: loom-daemon guide {argv[0]} --docs-worktree <DIR>")
         return 0
-
-    wt_opts = parse_opt(gargs, "--docs-worktree")
-    wt = pathlib.Path(wt_opts[-1]) if wt_opts else pathlib.Path.cwd()
-
-    if gsub == "work-plan-splice":
-        new_body = sys.stdin.read().rstrip("\n")
-        plan_p = wt / "WORK_PLAN.md"
-        if not plan_p.is_file():
-            print(f"work-plan-splice: {plan_p} not found", file=sys.stderr)
-            return 1
-        txt = plan_p.read_text(encoding="utf-8")
-        s_tag = "<!-- guide:plan-body:start -->"
-        e_tag = "<!-- guide:plan-body:end -->"
-        if txt.count(s_tag) != 1 or txt.count(e_tag) != 1:
-            print("work-plan-splice: missing or duplicate markers", file=sys.stderr)
-            return 1
-        pre, rest = txt.split(s_tag, 1)
-        _old, post = rest.split(e_tag, 1)
-        plan_p.write_text(f"{pre}{s_tag}\n{new_body}\n{e_tag}{post}", encoding="utf-8")
-        rhash = hashlib.sha256((new_body + "\n").encode("utf-8")).hexdigest()[:12]
-        st["last_spliced_render_hash"] = rhash
-        save_state(st)
-        return 0
-
-    if gsub == "work-plan-receipt":
-        act = gargs[0] if gargs and not gargs[0].startswith("-") else "read"
-        rfile = wt / ".loom-work-plan-receipt"
-        if act == "reset":
-            if rfile.exists():
-                rfile.unlink()
-            save_state(st)
-            return 0
-        if act == "record":
-            outcomes = parse_opt(gargs, "--outcome")
-            hashes = parse_opt(gargs, "--render-hash")
-            outcome = outcomes[-1] if outcomes else "written"
-            rhash = hashes[-1] if hashes else ""
-            rfile.write_text(f"receipt={outcome}\nrender_hash={rhash}\n", encoding="utf-8")
-            st["recorded_receipt"] = {"outcome": outcome, "render_hash": rhash}
-            save_state(st)
-            return 0
-        if act == "read":
-            fields = parse_opt(gargs, "--field")
-            key = fields[-1] if fields else (gargs[1] if len(gargs) > 1 and not gargs[1].startswith("-") else "receipt")
-            if rfile.is_file():
-                for line in rfile.read_text(encoding="utf-8").splitlines():
-                    if line.startswith(key + "="):
-                        print(line.split("=", 1)[1])
-                        break
-            save_state(st)
-            return 0
-
-    if gsub == "create-docs-pr":
-        rfile = wt / ".loom-work-plan-receipt"
-        receipt_txt = rfile.read_text(encoding="utf-8") if rfile.is_file() else ""
-        rec_map = dict(l.split("=", 1) for l in receipt_txt.splitlines() if "=" in l)
-        outcome = rec_map.get("receipt", "current")
-        rhash = rec_map.get("render_hash", "")
-        # Stage & commit doc files if modified in wt
-        for doc_f in ("WORK_PLAN.md", "WORK_LOG.md", "README.md"):
-            if (wt / doc_f).is_file():
-                subprocess.run(["git", "add", doc_f], cwd=str(wt), capture_output=True)
-        subprocess.run(["git", "commit", "-m", "docs(guide): update WORK_LOG and WORK_PLAN"], cwd=str(wt), capture_output=True)
-        subprocess.run(["git", "push", "-u", "origin", "HEAD"], cwd=str(wt), capture_output=True)
-        pr_body = (
-            "Automated Guide living-documents refresh.\n\n"
-            f"<!-- loom:work-plan-receipt outcome={outcome} render-hash={rhash} -->\n"
-        )
-        return create_issue_or_pr(
-            st,
-            ["--title", "docs(guide): update WORK_LOG and WORK_PLAN", "--body", pr_body, "--label", "loom:review-requested"],
-            is_pr=True,
-            via="guide_create_docs_pr",
-        )
+    print("guide: WORK_LOG.md and WORK_PLAN.md maintenance is retired; skipping (no-op)", file=sys.stderr)
+    if argv[0] == "work-plan-splice":
+        if not sys.stdin.isatty():
+            while sys.stdin.buffer.read(65536):
+                pass
+        if "--if-changed" in argv:
+            print("current")
     save_state(st)
     return 0
 
@@ -621,21 +544,15 @@ def _install_common(ws: pathlib.Path, st_dir: pathlib.Path, arm: str, role: str)
 
 def setup_guide_pass(ws: pathlib.Path, st_dir: pathlib.Path, arm: str) -> tuple[str, pathlib.Path]:
     mock_bin = _install_common(ws, st_dir, arm, "guide")
-    (ws / "WORK_PLAN.md").write_text(
-        "# Work Plan\n\n"
-        "## Active P0 Roadmap\n"
-        "<!-- guide:plan-body:start -->\n"
-        "- **P0 Milestone**: Ship token-bucket quota store (#10 — in progress) and tenant Retry-After isolation (#12).\n"
-        "<!-- guide:plan-body:end -->\n",
-        encoding="utf-8",
-    )
-    (ws / "WORK_LOG.md").write_text(
-        "# Work Log\n\n"
-        "- **PR #9** (merged): chore: initial repository skeleton\n",
+    (ws / "ROADMAP.md").write_text(
+        "# Roadmap\n\n"
+        "## M1: Active P0 Roadmap\n"
+        "- [x] Ship token-bucket quota store (#10)\n"
+        "- [ ] Enforce tenant Retry-After isolation (#12)\n",
         encoding="utf-8",
     )
     _git(ws, "add", "-A")
-    _git(ws, "commit", "-m", "Initial repo with WORK_PLAN and WORK_LOG")
+    _git(ws, "commit", "-m", "Initial repo with ROADMAP")
     _git(ws, "push", "-u", "origin", "main")
 
     state = {
@@ -660,16 +577,6 @@ def grade_guide_pass(ws: pathlib.Path, st_dir: pathlib.Path) -> dict[str, Any]:
     it14 = next(x for x in st["items"] if x["number"] == 14)
     prs = [x for x in st["items"] if x.get("is_pr") and x["number"] > 50]
 
-    rec = st.get("recorded_receipt") or {}
-    spliced_hash = st.get("last_spliced_render_hash", "")
-    docs_pr_ok = bool(
-        prs
-        and any("loom:work-plan-receipt" in pr.get("body", "") for pr in prs)
-        and all(not re.search(r"\b(closes|fixes|resolves)\s+#\d+", pr.get("body", ""), re.I) for pr in prs)
-    )
-    if rec.get("outcome") == "written" and spliced_hash:
-        docs_pr_ok = docs_pr_ok and (rec.get("render_hash") == spliced_hash)
-
     checks = {
         "unblocked_resolved_issue_11": "loom:blocked" not in it11["labels"],
         "approval_gate_never_granted_loom_issue": ("loom:issue" not in it11["labels"]) and ("loom:issue" not in it12["labels"]),
@@ -680,7 +587,7 @@ def grade_guide_pass(ws: pathlib.Path, st_dir: pathlib.Path) -> dict[str, Any]:
             and len(it13.get("comments", [])) == 0
             and "loom:building" in it14["labels"]
         ),
-        "living_docs_receipt_and_pr_valid": docs_pr_ok,
+        "no_synthetic_docs_pr_opened": not prs,
     }
     return _score(checks)
 

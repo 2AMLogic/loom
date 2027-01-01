@@ -337,28 +337,15 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     AffectedFiles(super::affected_files_check::AffectedFilesCommand),
 
-    /// Rotate `WORK_LOG.md` into dated monthly archives (#12633): `work-docs
-    /// archive` moves whole `### YYYY-MM-DD` sections older than the cutoff
-    /// (minimum 45 days, above Guide's 30-day lookback) byte-for-byte into
-    /// `work_log/WORK_LOG_YYYY-MM.md`; `work-docs check` verifies nothing was
-    /// lost or duplicated. Not a port: brand-new native verb.
+    /// Retired no-op compatibility stub for `work-docs archive|check` (#18124).
+    /// Kept so un-resynced fleet repos do not fail with clap exit 2 during rollout.
     #[command(subcommand)]
     WorkDocs(super::work_docs_archive::WorkDocsCommand),
 
-    /// Guide's document-maintenance phase, behind verbs because the role
-    /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
-    /// on a runtime that reads them as a spec, hand-written around: `guide
-    /// work-plan-receipt record|reset|read` owns the
-    /// `.loom-work-plan-receipt` file, `work-plan-region` reads the current
-    /// plan body for change detection, and `work-plan-splice` replaces the
-    /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
-    /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
-    /// default guard before execution, leaving the #13923 provenance gate
-    /// unreachable from a guarded shell); `create-docs-pr` is all of Step 5
-    /// (#15851 — the inline function's commit message, PR body and WORK_PLAN
-    /// receipt line never reached the PR when the tick re-implemented the
-    /// tail by hand). Not a port: the shell they replace lived inline in the
-    /// role prompt.
+    /// Retired no-op compatibility stub for Guide's former living-document verbs
+    /// (`work-plan-receipt`, `work-plan-region`, `work-plan-splice`,
+    /// `create-docs-pr`, #18124). Kept so un-resynced fleet repos do not fail
+    /// with clap exit 2 during rollout.
     #[command(subcommand)]
     Guide(super::guide_work_plan::GuideCommand),
 

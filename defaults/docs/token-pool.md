@@ -429,35 +429,18 @@ process). Cron example (probe every 10 minutes):
 */10 * * * * cd /path/to/repo && ./.loom/scripts/probe-tokens.sh --ranking >> .loom/logs/probe-tokens.log 2>&1
 ```
 
-### Consumer: Guide's pool-pressure backoff (#6135)
+### Retired consumer: Guide's pool-pressure backoff (#6135, retired #18124)
 
-Guide's Document Maintenance phase consults pool pressure (a read of the
-already-refreshed ranking, **never** its own `tokens check --ranking` probe)
-before filing a WORK_LOG/WORK_PLAN docs-maintenance PR, so it can defer to a
-later tick when the pool is under pressure instead of competing with
-substantive Builder/Judge/Doctor work for the fleet's scarcest capacity — the
-sweep queue tends to run dry at exactly the moments the pool is most
-exhausted, and Guide still ticks every 15-30 minutes regardless.
-`loom-daemon guide create-docs-pr` (Step 5, #15851; until then the role
-prompt's `pool_pressure_fraction()`) reduces the ranking to "fraction of
-accounts NOT `available`" and compares it against
-`guide.docsMaintenance.poolPressureThreshold` (default `0.70`, config
-precedence env > `.loom/config.json` > default, same as
-`buildGate.loadThreshold`); once at/above threshold, filing is deferred until
-either pressure clears or `guide.docsMaintenance.poolPressureMaxDeferSecs`
-(default `14400` = 4h) has elapsed since the last docs-maintenance PR merged
-— the "never starves permanently" ceiling. Absent or unparseable ranking
-data is a valid numeric `0` (no pressure), but a read that produces no
-number at all is treated as pressure-UNKNOWN: deferred, bounded
-by the same ceiling, never a silent proceed (#14162). Full mechanism:
-`defaults/.claude/commands/loom/guide-documents.md` → "Step 4b: Check Token-Pool
-Pressure".
+Guide's former Document Maintenance phase consulted pool pressure before filing
+`WORK_LOG.md` / `WORK_PLAN.md` docs-maintenance PRs so it could defer under
+high pool pressure. Living-document generation is retired (#18124); the
+`loom-daemon tokens pressure` read below remains available as a cheap
+ranking-derived pressure indicator.
 
-#### It goes through `loom-daemon tokens pressure`, not a file read (#13839)
+#### `loom-daemon tokens pressure` (#13839)
 
-The fraction is the one this verb prints — the same function, called
-in-process since #15851 (before that, the role prompt's function spawned
-the verb):
+The fraction is derived from the refreshed ranking file without probing the
+upstream API:
 
 ```bash
 loom-daemon tokens pressure [--workspace <repo root>]   # prints 0-1, exits 0

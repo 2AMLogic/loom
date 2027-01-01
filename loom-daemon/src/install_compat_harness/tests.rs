@@ -698,6 +698,7 @@ loom-daemon forge check-claim <number>   # exit 0 PRINTS the blocker token
 command -v loom-daemon >/dev/null 2>&1 || return 0
 out="$(loom-daemon guide work-plan-receipt read --docs-worktree "$DOCS_WT" \
     --field "$1" 2>/dev/null)"
+printf '%s\n' "$region" | loom-daemon guide work-plan-splice --docs-worktree "$DOCS_WT" --if-changed
 LOOM_HOLD="x" loom-daemon park-record apply --pr "$PR_NUMBER" --reason "champion hold" \
     --by champion >/dev/null 2>&1 || true
 printf '%s' "$body" | "${LOOM_DAEMON_BIN:-loom-daemon}" forge workflow-secrets-check >/dev/null 2>&1 || return 1
@@ -732,6 +733,7 @@ const PROMPT_TREE: &[&str] = &[
     "guide",
     "guide work-plan-receipt",
     "guide work-plan-receipt read",
+    "guide work-plan-splice",
     "merge-pr-refs",
     "merge-pr-refs loom-issue-trailer-refs",
     "tokens select",
@@ -768,6 +770,7 @@ fn prompt_calls_resolve_to_the_exact_command_paths() {
         "forge check-claim",
         "forge workflow-secrets-check",
         "guide work-plan-receipt read",
+        "guide work-plan-splice",
         "merge-pr-refs loom-issue-trailer-refs",
         "tokens select",
         "tokens bootstrap",
@@ -1148,8 +1151,8 @@ fn a_tree_without_prompts_reports_no_prompt_summary() {
 
 /// The real prompts against the real command tree, on an 8 MiB thread like
 /// the binary's main thread: the tree build needs more than libtest's 2 MiB
-/// in a debug build (#10616). Every call #15644 found by hand is among the
-/// pairs direction B probes.
+/// in a debug build (#10616). Check the active calls from #15644 and keep
+/// the retired Guide calls confined to the parser fixture (#18124).
 #[test]
 fn the_shipped_prompts_resolve_against_this_daemon() {
     let defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../defaults");
@@ -1166,8 +1169,6 @@ fn the_shipped_prompts_resolve_against_this_daemon() {
         "forge workflow-secrets-check",
         "forge verdict-proof",
         "forge verdict-proof 7 --protected-second-review",
-        "guide work-plan-receipt read",
-        "guide work-plan-splice",
         "merge-pr-refs loom-issue-trailer-refs",
         "host disable",
         "host enable",
@@ -1177,8 +1178,17 @@ fn the_shipped_prompts_resolve_against_this_daemon() {
         "forge pr",
         "lease pr claim",
         "park-record decision",
+        // Only the minimal Champion contract calls this one.
+        "champion-hold recency",
     ] {
         assert!(found.contains(path), "{path} not probed; found {found:#?}");
+    }
+    for path in [
+        "guide work-plan-receipt read",
+        "guide work-plan-splice",
+        "guide create-docs-pr",
+    ] {
+        assert!(!found.contains(path), "shipped prompt still invokes retired `{path}`");
     }
     assert!(
         !found
@@ -1368,4 +1378,128 @@ fn a_tree_that_ships_no_resync_probes_no_role_migration() {
     let report = run(&opts(repo.path(), "0.19.893", OldDaemon::Absent)).unwrap();
     assert!(report.violations.is_empty(), "{:?}", report.violations);
     assert!(report.notes.iter().all(|n| !n.contains("custom role")), "{:?}", report.notes);
+}
+
+/// An old daemon that needs two installed scripts to create a Guide docs PR,
+/// paired with new defaults that no longer ship either helper.
+fn guide_docs_repo() -> (tempfile::TempDir, CheckOptions) {
+    let dir = checkout("0.20.214", &[]);
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("loom-daemon/src")).unwrap();
+    std::fs::create_dir_all(root.join("defaults/scripts")).unwrap();
+    std::fs::create_dir_all(root.join("defaults/.claude/commands/loom")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/check-daemon-subcommand-versions.sh"), DETECTOR).unwrap();
+    std::fs::write(root.join("defaults/scripts/spawn-worker.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        root.join("loom-daemon/src/install_compat.rs"),
+        "// compat:invoked-files:begin\n\
+         pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[\n\
+             \".loom/scripts/spawn-worker.sh\",\n\
+             \".loom/scripts/docs-guide-lock.sh\",\n\
+             \".loom/scripts/guide-docs-telemetry.sh\",\n\
+         ];\n\
+         // compat:invoked-files:end\n",
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "old release"]);
+    git(root, &["tag", "v0.20.189"]);
+
+    let mut o = opts(root, "0.20.189", OldDaemon::Given(fake_daemon(root, "0.20.189")));
+    o.new_daemon = fake_daemon(root, "0.20.214");
+    o.command_tree = tree(&["guide create-docs-pr", "guide work-plan-region"]);
+    (dir, o)
+}
+
+fn assert_missing_guide_helpers(o: &CheckOptions, caller: &str) {
+    let report = run(o).unwrap();
+    assert_eq!(report.violations.len(), 2, "{caller}: {:?}", report.violations);
+    for helper in [
+        ".loom/scripts/docs-guide-lock.sh",
+        ".loom/scripts/guide-docs-telemetry.sh",
+    ] {
+        assert!(
+            report.violations.iter().any(|v| v.contains(helper)),
+            "{caller}: expected {helper} in {:?}",
+            report.violations
+        );
+    }
+}
+
+#[test]
+fn retired_guide_docs_pr_invoked_files_are_only_required_when_called() {
+    let (dir, o) = guide_docs_repo();
+    let prompt = dir.path().join("defaults/.claude/commands/loom/guide.md");
+    std::fs::write(&prompt, "# Guide\n\nBacklog health only.\n").unwrap();
+    let report = run(&o).unwrap();
+    assert!(
+        report.violations.is_empty(),
+        "uninvoked Guide docs-PR helpers must not force a false floor bump: {:?}",
+        report.violations
+    );
+
+    for verb in ["create-docs-pr", "\"$verb\""] {
+        let call = format!("loom-daemon guide {verb} --docs-worktree \"$DOCS_WT\"");
+        std::fs::write(&prompt, format!("# Guide\n\n```bash\n{call}\n```\n")).unwrap();
+        assert_missing_guide_helpers(&o, &call);
+    }
+}
+
+/// `auto`, the default prompt profile, runs the minimal contract and not the
+/// command prompt, so a call in just that file reaches the old daemon too.
+#[test]
+fn a_minimal_guide_prompt_alone_can_reach_the_old_helpers() {
+    let (dir, o) = guide_docs_repo();
+    let root = dir.path();
+    let minimal = root.join("defaults/roles/minimal/guide.md");
+    std::fs::create_dir_all(minimal.parent().unwrap()).unwrap();
+    std::fs::write(
+        root.join("defaults/.claude/commands/loom/guide.md"),
+        "# Guide\n\nBacklog health only.\n",
+    )
+    .unwrap();
+
+    for (verb, reaches) in [
+        ("create-docs-pr", true),
+        ("\"$verb\"", true),
+        ("work-plan-region", false),
+    ] {
+        let call = format!("loom-daemon guide {verb} --docs-worktree .");
+        std::fs::write(&minimal, format!("# Guide\n\n```bash\n{call}\n```\n")).unwrap();
+        if reaches {
+            assert_missing_guide_helpers(&o, &call);
+        } else {
+            let report = run(&o).unwrap();
+            assert!(report.violations.is_empty(), "{call}: {:?}", report.violations);
+        }
+    }
+
+    std::fs::write(&minimal, "# Guide\n\nBacklog health only.\n").unwrap();
+    let report = run(&o).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+}
+
+#[test]
+fn guide_scripts_can_reach_old_helpers_even_without_a_hard_probe() {
+    let (dir, o) = guide_docs_repo();
+    let script = dir.path().join("defaults/scripts/caller.sh");
+    for marker in [
+        "",
+        "# requires-daemon: guide optional",
+        "# requires-daemon: guide >= 0.20.189",
+    ] {
+        let body =
+            format!("#!/bin/sh\n{marker}\nloom-daemon guide create-docs-pr --docs-worktree .\n");
+        std::fs::write(&script, &body).unwrap();
+        assert_missing_guide_helpers(&o, &body);
+    }
+
+    // A resolved sibling verb does not use the docs-PR helpers.
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n# requires-daemon: guide >= 0.20.189\nloom-daemon guide work-plan-region --docs-worktree .\n",
+    ).unwrap();
+    let report = run(&o).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
 }

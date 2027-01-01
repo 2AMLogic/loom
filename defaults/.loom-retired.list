@@ -295,3 +295,50 @@ roles/judge-rebase.md
 # retire_agent_skills derives a retired references/ file of a skill that
 # still ships from the ownership marker (#17871).
 commands/loom/sweep-examples.md
+
+# #18124 (2027-01-01) — Guide living-document maintenance retired. Live forge
+# state, loom-ui, and telemetry make generated docs PRs redundant, so the
+# guide-documents prompt/role, archive doc, docs worktree/lock/telemetry
+# helpers, and dedicated shell test suites stop shipping. The generated
+# .agents/skills/loom-guide/references/guide-documents*.md copies are removed
+# automatically by retire_agent_skills via the ownership marker (#17871).
+commands/loom/guide-documents.md
+roles/guide-documents.md
+docs/work-docs-archive.md
+scripts/docs-worktree.sh
+scripts/docs-guide-lock.sh
+scripts/guide-docs-telemetry.sh
+scripts/tests/lib/guide-docs-pr-fixture.sh
+scripts/tests/lib/guide-plan-helpers.awk
+scripts/tests/test-docs-guide-lock.sh
+scripts/tests/test-docs-worktree.sh
+scripts/tests/test-guide-docs-pinned-paths.sh
+scripts/tests/test-guide-docs-pr-exclude-refresh.sh
+scripts/tests/test-guide-docs-pr-race.sh
+scripts/tests/test-guide-docs-telemetry.sh
+scripts/tests/test-guide-operator-attention-fold.sh
+scripts/tests/test-guide-plan-body-stable-sort.sh
+scripts/tests/test-guide-pool-pressure-defer.sh
+scripts/tests/test-guide-post-stage-hook.sh
+scripts/tests/test-guide-skip-docs.sh
+scripts/tests/test-guide-work-log-debounce.sh
+scripts/tests/test-guide-work-log-issue-out-of-order.sh
+scripts/tests/test-guide-work-log-issue-pagination.sh
+scripts/tests/test-guide-work-log-out-of-order-merge.sh
+scripts/tests/test-guide-work-log-pr-pagination.sh
+scripts/tests/test-guide-work-log-provenance.sh
+scripts/tests/test-guide-work-log-rotation.sh
+scripts/tests/test-guide-work-log-self-loop.sh
+scripts/tests/test-guide-work-plan-approved-review-label-fidelity.sh
+scripts/tests/test-guide-work-plan-debounce.sh
+scripts/tests/test-guide-work-plan-held-approved-reason.sh
+scripts/tests/test-guide-work-plan-held-issue-suffix.sh
+scripts/tests/test-guide-work-plan-held-unbucketed-count.sh
+scripts/tests/test-guide-work-plan-inventory-read-guard.sh
+scripts/tests/test-guide-work-plan-never-list.sh
+scripts/tests/test-guide-work-plan-operator-hold-exclude.sh
+scripts/tests/test-guide-work-plan-provenance.sh
+scripts/tests/test-guide-work-plan-ready-open-pr-exclude.sh
+scripts/tests/test-guide-work-plan-receipt.sh
+scripts/tests/test-guide-work-plan-roadmap-convention.sh
+scripts/tests/test-guide-work-plan-stamp.sh

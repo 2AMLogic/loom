@@ -4,8 +4,9 @@
 //! direction B proves it against a release binary. Its `(file, subcommand)`
 //! pairs come from the shell detector, which reads `*.sh`; the role and command
 //! prompts under `defaults/.claude/commands/loom/` (which `defaults/roles/*.md`
-//! symlink to) call `loom-daemon <verb>` directly, and neither the detector
-//! nor the hard-floor walk saw them. A prompt could adopt a verb newer than
+//! symlink to) and the contracts under `defaults/roles/minimal/` call
+//! `loom-daemon <verb>` directly, and neither the detector nor the hard-floor
+//! walk saw them. A prompt could adopt a verb newer than
 //! the floor with nothing forcing the floor to move: #15639 found it behind
 //! `guide work-plan-receipt` and `forge workflow-secrets-check`.
 //!
@@ -48,8 +49,9 @@ use super::Gaps;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-/// Where the prompts live under a `defaults/` tree.
-pub const PROMPT_DIR: &str = ".claude/commands/loom";
+/// Where the prompts live under a `defaults/` tree: the command prompts, and
+/// the minimal role contracts the default `auto` profile runs in their place.
+pub const PROMPT_DIRS: [&str; 2] = [".claude/commands/loom", "roles/minimal"];
 
 const PROTECTED_REVIEW_FLAG: &str = "--protected-second-review";
 
