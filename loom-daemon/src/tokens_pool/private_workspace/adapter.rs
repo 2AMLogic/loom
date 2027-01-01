@@ -48,26 +48,30 @@ pub(super) fn check(profile: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(super) fn home_override() -> Option<PathBuf> {
+    env_path("LOOM_CODEX_HOME").or_else(|| env_path("CODEX_HOME"))
+}
+
+/// spawn-codex.sh appends the literal profile to the root, even when an
+/// empty profile-root override disables registry discovery.
+pub(super) fn named_home(name: &Path) -> Option<PathBuf> {
+    env_path("LOOM_CODEX_PROFILE_ROOT")
+        .or_else(|| env_path("HOME").map(|home| home.join(".loom/codex-profiles")))
+        .map(|root| root.join(name))
+}
+
 pub(super) fn check_environment() -> Result<()> {
     check(None)?;
-    let env_path = |key| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
     let ambient =
         env_path("CODEX_HOME").or_else(|| env_path("HOME").map(|home| home.join(".codex")));
-    let requested = env_path("LOOM_CODEX_HOME")
-        .or_else(|| env_path("CODEX_HOME"))
-        .or_else(|| {
-            env_path("LOOM_CODEX_PROFILE").and_then(|name| {
-                // Match the direct adapter's explicit-name path even when an
-                // empty profile-root override disables inventory discovery.
-                env_path("LOOM_CODEX_PROFILE_ROOT")
-                    .or_else(|| env_path("HOME").map(|home| home.join(".loom/codex-profiles")))
-                    .map(|root| root.join(name))
-            })
-        })
+    let requested = home_override()
+        .or_else(|| env_path("LOOM_CODEX_PROFILE").and_then(|name| named_home(&name)))
         .or_else(|| ambient.clone());
     check(requested.as_deref())?;
     // NO_EXPORT leaves Codex's ambient home intact despite a Loom-only pin.

@@ -873,6 +873,141 @@ fn judge_recovers_from_claude_exhaustion_on_gemini() {
     judge_pool_recovery("opencode");
 }
 
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
+fn shared_judge_profile_pin_names_the_directory_even_when_an_account_has_that_name() {
+    assert_shared_judge_fallback(Some("work"), true, Some("work"));
+}
+
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
+fn shared_judge_cannot_resume_an_unnamed_handle_after_its_account_is_disabled() {
+    assert_shared_judge_fallback(None, false, None);
+}
+
+/// The account called "work" owns ready/, but the directory work/ belongs
+/// to "other". Both have a readable login and a trusted Judge hook.
+fn assert_shared_judge_fallback(account: Option<&str>, enabled: bool, pin: Option<&str>) {
+    use crate::env_test_support::EnvGuard;
+    use crate::roll_pause::resume::CapturedHandle;
+    use crate::step_dispatch::session_ledger;
+    use crate::step_role::StepRole;
+    use crate::tokens_pool::codex_hooks::test_support::guard_ready_in_workspace;
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let credentials = tempfile::tempdir().unwrap();
+    let profiles = credentials.path().join("codex-profiles");
+    let _env = Environment::isolated(credentials.path());
+    let _settings = EnvGuard::clear(&[
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_SPAWN_NO_EXPORT",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_CODEX_SANDBOX",
+    ])
+    .and_set("LOOM_SHARED_ACCOUNTS_ROOT", Some("".as_ref()))
+    .and_set("LOOM_RUNTIME_JUDGE", Some("codex".as_ref()))
+    .and_set(session_ledger::ENABLED_ENV, Some("1".as_ref()));
+    let (reg, _, _, _scope) = fixture(root, &json!({}));
+    assert!(!reg.config.skip_label_flip);
+    for name in ["ready", "work"] {
+        let home = profiles.join(name);
+        guard_ready_in_workspace(root, &home);
+        fs::write(home.join("auth.json"), "{}").unwrap();
+    }
+    let mut registry = json!({"version": 1, "accounts": [
+        {"provider":"codex", "name":"work", "credential_kind":"codex_home",
+         "credential_reference":"ready", "enabled":true},
+        {"provider":"codex", "name":"other", "credential_kind":"codex_home",
+         "credential_reference":"work", "enabled":true}
+    ]});
+    fs::write(root.join(".loom/accounts.json"), registry.to_string()).unwrap();
+    let request = StepSpawnRequest::new(9250, StepRole::Judge);
+    let saved = profiles.join("ready");
+    let id = uuid::Uuid::new_v4().to_string();
+    fs::create_dir_all(saved.join("sessions")).unwrap();
+    fs::write(saved.join(format!("sessions/rollout-test-{id}.jsonl")), "{}").unwrap();
+    session_ledger::record_codex_ended(
+        root,
+        request.item,
+        request.role,
+        &CapturedHandle {
+            runtime: "codex".into(),
+            session_id: id,
+            account: account.map(str::to_owned),
+            session_store: Some(saved.display().to_string()),
+            sandbox: Some("workspace-write".into()),
+            container: None,
+            cwd: None,
+            captured_at: chrono::Utc::now().to_rfc3339(),
+        },
+        None,
+        chrono::Utc::now(),
+    );
+    let resolve = || SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
+    // The session is resumable before the operator changes the binding.
+    assert_eq!(resolve().resume().unwrap().account.as_deref(), Some("work"));
+    let _pin = pin.map(|name| EnvGuard::set("LOOM_CODEX_PROFILE", name));
+    if !enabled {
+        registry["accounts"][0]["enabled"] = false.into();
+        fs::write(root.join(".loom/accounts.json"), registry.to_string()).unwrap();
+    }
+    let launch = resolve();
+    assert_eq!(launch.runtime(), Some("codex"));
+    assert!(launch.resume().is_none(), "must not resume in ready/");
+
+    // Run the shipped adapter with a fixture hook verifier and a Codex
+    // stand-in that reports only the effective home, never the account label.
+    let bin = credentials.path();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts/spawn-codex.sh"),
+        bin.join("spawn-codex.sh"),
+    )
+    .unwrap();
+    fs::write(
+        bin.join("provision-codex-hooks.sh"),
+        r#"test -f "$CODEX_HOME/loom-codex-hooks.json""#,
+    )
+    .unwrap();
+    fs::write(bin.join("codex"), "#!/bin/sh\nprintenv CODEX_HOME\n").unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = std::process::Command::new("bash");
+    child
+        .env_clear()
+        .current_dir(root)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", bin)
+        .env("LOOM_CODEX_PROFILE_ROOT", profiles.as_os_str())
+        .env("LOOM_ROLE", "judge")
+        .env("LOOM_CODEX_NO_CAPTURE", "1")
+        .env("LOOM_SWEEP_NICE", "0")
+        .arg(bin.join("spawn-codex.sh"))
+        .args(["-p", "/loom:judge 9250"]);
+    if let Some(name) = pin {
+        child.env("LOOM_CODEX_PROFILE", name);
+    }
+    if let Some(selection) = launch.selection {
+        selection.apply(&mut child);
+    }
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        Path::new(String::from_utf8(output.stdout).unwrap().trim())
+            .canonicalize()
+            .unwrap(),
+        profiles.join("work").canonicalize().unwrap()
+    );
+    if enabled {
+        let _matching = EnvGuard::set("LOOM_CODEX_PROFILE", "ready");
+        assert_eq!(resolve().resume().unwrap().account.as_deref(), Some("work"));
+        let _ambient = EnvGuard::set("LOOM_SPAWN_NO_EXPORT", "1");
+        assert!(resolve().resume().is_none(), "adapter ignores LOOM_CODEX_HOME");
+    }
+}
+
 /// Weigh the same review-requested PR on both ticks, with both registry gates.
 fn judge_draw(root: &Path, registry: &Mutex<SweepRegistry>, pr: u32) -> Option<u32> {
     use crate::step_dispatch::{

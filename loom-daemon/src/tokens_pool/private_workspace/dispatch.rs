@@ -24,24 +24,36 @@ pub(super) const WRONG_ACCOUNT: &str =
 /// when it agrees with the operator's binding, including a named account.
 /// Refuse the resume before any lease or host-mode early return so the
 /// caller can retry fresh with the original binding intact.
-fn pinned_home(root: &Path, resume: Option<&Path>, name: Option<&str>) -> Result<Option<PathBuf>> {
-    let home = ["LOOM_CODEX_HOME", "CODEX_HOME"]
-        .into_iter()
-        .find_map(|key| {
-            std::env::var_os(key)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
+fn pinned_home(
+    root: &Path,
+    resume: Option<&Path>,
+    name: Option<&std::ffi::OsStr>,
+) -> Result<Option<PathBuf>> {
+    let home = adapter::home_override();
     let Some(resume) = resume else {
         return Ok(home);
     };
+    // NO_EXPORT ignores the resume's LOOM_CODEX_HOME entirely.
+    if std::env::var_os("LOOM_SPAWN_NO_EXPORT").is_some_and(|v| !v.is_empty()) {
+        bail!("{WRONG_ACCOUNT}");
+    }
     let explicit = match (home, name) {
         (Some(path), _) => Some(path),
-        (None, Some(name)) => Some(account(root, name)?.credential_reference),
+        // With private seats, fresh dispatch prepares a registry account by
+        // name. On a shared host it leaves the pin for spawn-codex.sh, where
+        // the same text identifies a directory and may be a different seat.
+        (None, Some(name)) if uses_private(root)? => {
+            Some(account(root, name.to_str().context(WRONG_ACCOUNT)?)?.credential_reference)
+        }
+        (None, Some(name)) => {
+            let name = name.to_str().context(WRONG_ACCOUNT)?;
+            crate::tokens_pool::account_registry::validate_name(name)?;
+            Some(adapter::named_home(Path::new(name)).context(WRONG_ACCOUNT)?)
+        }
         (None, None) => None,
     };
     if let Some(path) = explicit {
-        if path.canonicalize()? != resume.canonicalize()? {
+        if !path.is_absolute() || path.canonicalize()? != resume.canonicalize()? {
             bail!("{WRONG_ACCOUNT}");
         }
     }
@@ -604,9 +616,7 @@ impl Selection {
         if runtime == "codex" {
             adapter::check_environment()?;
         }
-        let profile_name = std::env::var("LOOM_CODEX_PROFILE")
-            .ok()
-            .filter(|v| !v.is_empty());
+        let profile_name = std::env::var_os("LOOM_CODEX_PROFILE").filter(|v| !v.is_empty());
         let pinned = pinned_home(root, pinned_profile, profile_name.as_deref())?;
         if runtime == "codex"
             && ["LOOM_CODEX_NO_EXEC", "LOOM_SPAWN_NO_EXPORT"]
@@ -710,8 +720,8 @@ impl Selection {
                 .context("explicit Codex profile is not an inventoried account")?;
             return prepare(account.id.name, profile).map(Some);
         }
-        if let Some(name) = profile_name {
-            let account = account(root, &name)?;
+        if let Some(name) = profile_name.as_deref().and_then(std::ffi::OsStr::to_str) {
+            let account = account(root, name)?;
             return prepare(account.id.name, account.credential_reference).map(Some);
         }
         let manifest = [

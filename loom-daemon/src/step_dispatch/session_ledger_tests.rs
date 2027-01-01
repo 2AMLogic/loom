@@ -251,12 +251,12 @@ fn the_pinned_account_must_be_selectable_for_the_resume() {
     let _env = crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV;
     let prior = std::env::var_os(_env);
     std::env::set_var(_env, "");
-    assert!(pinned_account_usable(tmp.path(), &seat));
+    assert!(claude_account_usable(tmp.path(), &seat));
     seat.account = Some("gone".into());
-    assert!(!pinned_account_usable(tmp.path(), &seat));
+    assert!(!claude_account_usable(tmp.path(), &seat));
     // A host-stored record has no account to pin.
     seat.account = None;
-    assert!(pinned_account_usable(tmp.path(), &seat));
+    assert!(claude_account_usable(tmp.path(), &seat));
     match prior {
         Some(v) => std::env::set_var(_env, v),
         None => std::env::remove_var(_env),
@@ -471,18 +471,21 @@ fn builder_step_links_its_session_to_opened_pr_for_doctor_but_never_judge() {
 #[serial_test::serial(loom_config_env)]
 fn builder_retry_checks_the_live_rollout_after_doctor_continues_the_session() {
     use crate::roll_pause::resume::CapturedHandle;
-    let _env = crate::env_test_support::EnvGuard::set(ENABLED_ENV, "1");
+    let _env = crate::env_test_support::EnvGuard::set(ENABLED_ENV, "1")
+        .and_set("LOOM_SHARED_ACCOUNTS_ROOT", Some("".as_ref()));
     let ws = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let sessions = home.path().join("sessions");
+    let profiles = tempfile::tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let home = profiles.path().join("builder");
+    let sessions = home.join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(home.path().join("auth.json"), "{}").unwrap();
+    std::fs::write(home.join("auth.json"), "{}").unwrap();
     let rollout = sessions.join(format!("rollout-test-{SID}.jsonl"));
     std::fs::write(&rollout, "{}").unwrap();
     let handle = CapturedHandle {
         runtime: "codex".into(),
         session_id: SID.into(),
-        session_store: Some(home.path().display().to_string()),
+        session_store: Some(home.display().to_string()),
         account: None,
         container: None,
         sandbox: Some("workspace-write".into()),
@@ -491,7 +494,11 @@ fn builder_retry_checks_the_live_rollout_after_doctor_continues_the_session() {
     };
     let root = ws.path();
     record_codex_ended(root, 10, StepRole::Builder, &handle, Some(25), Utc::now());
-    assert!(matches!(decide_for(root, 25, StepRole::Doctor), Decision::Resume(_)));
+    // A capture without a name still pins the one account owning its home.
+    assert!(matches!(
+        decide_for(root, 25, StepRole::Doctor),
+        Decision::Resume(r) if r.account.as_deref() == Some("builder")
+    ));
     let file = std::fs::File::options().write(true).open(&rollout).unwrap();
     file.set_len(DEFAULT_CONTEXT_CAP).unwrap();
     assert!(matches!(decide_for(root, 10, StepRole::Builder), Decision::Resume(_)));
@@ -600,6 +607,24 @@ fn codex_handle_settles_into_ledger_measures_rollout_and_checks_seat_health() {
     assert_eq!(resumed.container.as_deref(), Some("loom-codex-session-seat01"));
     assert_eq!(resumed.sandbox.as_deref(), Some("danger-full-access"));
 
+    let mut unnamed = saved.clone();
+    for record in &mut unnamed.records {
+        record.account = None;
+    }
+    save(&ws, &unnamed).unwrap();
+    let decide = || decide_for(&ws, 26, StepRole::Doctor);
+    assert!(matches!(decide(), Decision::Resume(r) if r.account.as_deref() == Some("seat01")));
+    // A registry alias for the same home makes the identity ambiguous.
+    let registry = ws.join(".loom/accounts.json");
+    let original = std::fs::read(&registry).unwrap();
+    let mut aliases: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let mut alias = aliases["accounts"][0].clone();
+    alias["name"] = "alias".into();
+    aliases["accounts"].as_array_mut().unwrap().push(alias);
+    std::fs::write(&registry, aliases.to_string()).unwrap();
+    assert_eq!(reason(&decide()), Some(FreshReason::StoreUnreachable));
+    std::fs::write(&registry, original).unwrap();
+
     // Session containers mount the profile from this host. Losing either
     // the entire tree or just the rollout must prevent a resume.
     let sessions = seat_dir.join("sessions");
@@ -621,15 +646,22 @@ fn codex_handle_settles_into_ledger_measures_rollout_and_checks_seat_health() {
         }
     }
 
+    // A nameless capture must pass the same liveness and health checks.
+    let assert_unreachable = || {
+        for ledger in [&saved, &unnamed] {
+            save(&ws, ledger).unwrap();
+            let d = decide();
+            assert_eq!(reason(&d), Some(FreshReason::StoreUnreachable));
+            assert!(matches!(d, Decision::Fresh { handoff: Some(h), .. } if h.contains("#26")));
+        }
+    };
     // Session container down -> fail-safe Fresh(StoreUnreachable) with handoff.
     {
         let _down = liveness::test_support::set(liveness::test_support::states(&[(
             "seat01",
             SessionState::Missing,
         )]));
-        let d = decide_for(&ws, 26, StepRole::Doctor);
-        assert_eq!(reason(&d), Some(FreshReason::StoreUnreachable));
-        assert!(matches!(d, Decision::Fresh { handoff: Some(h), .. } if h.contains("#26")));
+        assert_unreachable();
     }
 
     // Account exhausted in health snapshot -> fail-safe Fresh(StoreUnreachable) with handoff.
@@ -645,13 +677,5 @@ fn codex_handle_settles_into_ledger_measures_rollout_and_checks_seat_health() {
         now_secs,
     )
     .unwrap();
-    let d = decide_for(&ws, 26, StepRole::Doctor);
-    assert_eq!(reason(&d), Some(FreshReason::StoreUnreachable));
-    assert!(matches!(
-        d,
-        Decision::Fresh {
-            handoff: Some(_),
-            ..
-        }
-    ));
+    assert_unreachable();
 }

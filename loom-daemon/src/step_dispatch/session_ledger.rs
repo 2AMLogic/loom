@@ -243,11 +243,6 @@ pub fn decide(
     if record.context_size > cfg.context_cap {
         return fresh(FreshReason::OverContextCap, Some(record));
     }
-    // A transcript written inside a persistent seat resumes only in that seat
-    // (#14371). The launch pins the record's account and store (#14981), so a
-    // seat-stored record resumes like any other; `live_size` is also
-    // where a pin that cannot be honoured (account gone, bad-marked,
-    // exhausted) resolves Fresh with a handoff, instead of a failed launch.
     let Some(size) = live_size(record) else {
         return fresh(FreshReason::StoreUnreachable, Some(record));
     };
@@ -648,63 +643,56 @@ pub fn settle_step_session(
     }
 }
 
-/// Whether the account `record` must resume in can be selected now (#14981,
-/// #18123): asked early so a pin that cannot be honoured (account missing,
-/// disabled, container down, bad-marked, or exhausted) runs Fresh with a
-/// handoff rather than failing the spawn. A record with no account
-/// (host-stored) has nothing to pin.
-fn pinned_account_usable(root: &Path, record: &SessionRecord) -> bool {
-    let Some(account) = record.account.as_deref() else {
-        return true;
-    };
-    if record.runtime == "codex" {
-        return pinned_codex_account_usable(root, account, record.session_store.as_deref());
-    }
-    crate::tokens_pool::select::select_pinned_token(root, account, None).is_ok()
+/// Only host-stored Claude sessions have no account to pin (#14981).
+fn claude_account_usable(root: &Path, record: &SessionRecord) -> bool {
+    record.account.as_deref().is_none_or(|account| {
+        crate::tokens_pool::select::select_pinned_token(root, account, None).is_ok()
+    })
 }
 
-fn pinned_codex_account_usable(
-    root: &Path,
-    account_name: &str,
-    session_store: Option<&str>,
-) -> bool {
+/// A Codex store pins the child even when the capture had no account name.
+/// Resolve the canonical home to exactly one account before checking health.
+/// Multiple bindings are unsafe because the worker also looks up by home.
+fn codex_resume_account(root: &Path, record: &SessionRecord) -> Option<String> {
     use crate::tokens_pool::{
-        account_registry::{account_inventory_quiet, AccountProvider},
+        account_registry::codex_inventory_observed,
         health::inventory_health_snapshot,
-        session_lifecycle::liveness,
+        session_lifecycle::{container_name, liveness},
     };
-    let Ok(inventory) = account_inventory_quiet(root, AccountProvider::Codex) else {
-        return false;
-    };
-    let Some(account) = inventory
-        .iter()
-        .find(|a| a.id.name == account_name && a.enabled)
-    else {
-        return false;
-    };
-    if let Some(store) = session_store.map(str::trim).filter(|s| !s.is_empty()) {
-        let store_path = Path::new(store);
-        let matches = account.credential_reference == store_path
-            || (store_path.canonicalize().ok().is_some()
-                && account.credential_reference.canonicalize().ok()
-                    == store_path.canonicalize().ok());
-        if !matches {
-            return false;
-        }
+    let home = Path::new(record.session_store.as_deref()?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let home = home.canonicalize().ok()?;
+    let (inventory, complete) = codex_inventory_observed(root).ok()?;
+    let mut matches = inventory.iter().filter(|a| a.credential_reference == home);
+    let account = matches.next()?;
+    if !complete
+        || matches.next().is_some()
+        || !account.enabled
+        || record
+            .account
+            .as_ref()
+            .is_some_and(|name| name != &account.id.name)
+        || record
+            .container
+            .as_deref()
+            .is_some_and(|name| name != container_name(&account.id.name))
+    {
+        return None;
     }
     let liveness = liveness::published();
     if liveness::is_session_down(account, liveness.as_ref())
         || liveness::bare_sandbox_blocked(account)
     {
-        return false;
+        return None;
     }
     let now = crate::script_helpers::now_epoch_secs();
-    let Ok(health_state) = inventory_health_snapshot(root, &inventory, now) else {
-        return false;
-    };
-    health_state
+    inventory_health_snapshot(root, &inventory, now)
+        .ok()?
         .get(&account.id)
         .is_none_or(|entry| entry.is_eligible_at(now))
+        .then(|| account.id.name.clone())
 }
 
 /// [`decide`] for the workspace at `root`, against the real ledger, host and
@@ -718,7 +706,7 @@ pub fn decide_for(root: &Path, item: u32, role: StepRole) -> Decision {
             handoff: None,
         };
     }
-    decide(
+    let decision = decide(
         &load(root),
         item,
         role,
@@ -726,15 +714,29 @@ pub fn decide_for(root: &Path, item: u32, role: StepRole) -> Decision {
         &crate::host_identity::lease_host_identity(),
         &cfg,
         &|r| {
-            let size = crate::roll_pause::resume::session_transcript_size(
+            crate::roll_pause::resume::session_transcript_size(
                 &r.runtime,
                 &r.session_id,
                 r.session_store.as_deref(),
             )
-            .ok()?;
-            pinned_account_usable(root, r).then_some(size)
+            .ok()
         },
-    )
+    );
+    let Decision::Resume(mut record) = decision else {
+        return decision;
+    };
+    if record.runtime == "codex" {
+        if let Some(account) = codex_resume_account(root, &record) {
+            record.account = Some(account);
+            return Decision::Resume(record);
+        }
+    } else if claude_account_usable(root, &record) {
+        return Decision::Resume(record);
+    }
+    Decision::Fresh {
+        reason: FreshReason::StoreUnreachable,
+        handoff: Some(handoff(&record, role)),
+    }
 }
 
 #[cfg(test)]

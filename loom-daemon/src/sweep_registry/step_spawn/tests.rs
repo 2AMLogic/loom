@@ -5682,15 +5682,18 @@ fn saved_codex_step_cannot_override_a_new_sandbox_policy() {
     use crate::env_test_support::EnvGuard;
     use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
     let _env = EnvGuard::set(session_ledger::ENABLED_ENV, "1")
+        .and_set("LOOM_SHARED_ACCOUNTS_ROOT", Some("".as_ref()))
         .and_set("LOOM_CODEX_SANDBOX", None)
         .and_set("LOOM_CODEX_SESSION_EXEC", None)
         .and_set("LOOM_CODEX_CONTAINER_SANDBOX", None);
     let ws = tempdir().unwrap();
-    let home = tempdir().unwrap();
-    let sessions = home.path().join("sessions");
+    let profiles = tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let home = profiles.path().join("test");
+    let sessions = home.join("sessions");
     let id = uuid::Uuid::new_v4().to_string();
     std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(home.path().join("auth.json"), "{}").unwrap();
+    std::fs::write(home.join("auth.json"), "{}").unwrap();
     std::fs::write(sessions.join(format!("rollout-test-{id}.jsonl")), "{}").unwrap();
     let request = StepSpawnRequest::new(9250, StepRole::Judge);
     let mut record = SessionRecord {
@@ -5699,8 +5702,8 @@ fn saved_codex_step_cannot_override_a_new_sandbox_policy() {
         host: crate::host_identity::lease_host_identity(),
         runtime: "codex".into(),
         session_id: id,
-        account: None,
-        session_store: Some(home.path().display().to_string()),
+        account: Some("test".into()),
+        session_store: Some(home.display().to_string()),
         container: None,
         sandbox: Some("workspace-write".into()),
         ended_at: Utc::now(),
@@ -5732,7 +5735,7 @@ fn saved_codex_step_cannot_override_a_new_sandbox_policy() {
     save(&record);
     assert!(resume().is_none(), "an expired host override cannot survive a restart");
     record.container = Some("loom-codex-session-test".into());
-    std::fs::write(home.path().join(".session-managed.json"), "{}").unwrap();
+    std::fs::write(home.join(".session-managed.json"), "{}").unwrap();
     save(&record);
     assert_eq!(resume().unwrap().requested_sandbox(), None, "only posture can grant access");
     let _sandbox = EnvGuard::set("LOOM_CODEX_CONTAINER_SANDBOX", "codex");
