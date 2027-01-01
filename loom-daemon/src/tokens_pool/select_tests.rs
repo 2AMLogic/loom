@@ -1956,3 +1956,321 @@ fn an_unreported_retry_walks_the_pool_and_leaves_launches_sticky() {
     assert_eq!(draw(RotateFrom::Unreported("alpha")).name, "alpha");
     assert!(!pool.path().join(".bad_tokens").exists());
 }
+
+/// Review finding 1: with a fresh all-healthy `.ranking` (`alpha, beta, gamma`)
+/// and `spreadTopN` caps (as well as uncapped), retries never widen past a
+/// usable operator pin (`tokens pin set`), including after a full pass over a
+/// two-account pin (`alpha -> beta -> alpha`), for both window sizes 4 and 0 —
+/// while unpinned draws still spill over past `spreadTopN` caps.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn capped_ranked_retries_stay_inside_operator_pin_and_unpinned_draws_spill_over() {
+    for window in ["4", "0"] {
+        let (ws, pool, _env) = rotation_fixture(&["alpha", "beta", "gamma"], window);
+        fs::write(
+            pool.path().join(".ranking"),
+            "alpha|available\nbeta|available\ngamma|available\n",
+        )
+        .unwrap();
+
+        let launch = || select_launch_seat(ws.path(), LaunchSeatRequest::default()).unwrap();
+        let retry = |history: &RotationHistory| {
+            select_launch_seat(
+                ws.path(),
+                LaunchSeatRequest {
+                    rotate_from: RotateFrom::Tried(history),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // 1) Pin `alpha` (`tokens pin set alpha`), cap 1 and uncapped:
+        //    capped launch draws `alpha`; any retry from `alpha` finds no
+        //    alternative instead of escaping to `beta` or `gamma`.
+        super::super::allowlist::write_allowlist(ws.path(), &["alpha".to_string()]).unwrap();
+        for cap in [Some("1"), None] {
+            let _cap = crate::env_test_support::EnvGuard::clear(&["LOOM_TOKEN_SPREAD_TOP_N"])
+                .and_set("LOOM_TOKEN_SPREAD_TOP_N", cap.map(std::ffi::OsStr::new));
+            fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+            if cap == Some("1") || window == "0" {
+                assert_eq!(launch().name, "alpha", "window={window} cap={cap:?}");
+            }
+            let mut history = RotationHistory::default();
+            history.record("alpha");
+            let err = retry(&history).unwrap_err();
+            assert!(
+                err.0
+                    .contains("alpha: current account skipped for this rotation")
+                    && err.0.contains("beta: outside the operator allowlist")
+                    && err.0.contains("gamma: outside the operator allowlist"),
+                "window={window} cap={cap:?}: {err}"
+            );
+            // Legacy unreported wrapper stays on `alpha` rather than widening.
+            let legacy = select_launch_seat(
+                ws.path(),
+                LaunchSeatRequest {
+                    rotate_from: RotateFrom::Unreported("alpha"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(legacy.name, "alpha", "window={window} cap={cap:?}");
+        }
+
+        // 2) Pin `alpha, beta` (`tokens pin set alpha beta`), cap 2, cap 1,
+        //    and uncapped: retries from `alpha` bounce `alpha -> beta ->
+        //    alpha -> beta` and never escape into `gamma` even after a full
+        //    pass.
+        super::super::allowlist::write_allowlist(
+            ws.path(),
+            &["alpha".to_string(), "beta".to_string()],
+        )
+        .unwrap();
+        for cap in [Some("2"), Some("1"), None] {
+            let _cap = crate::env_test_support::EnvGuard::clear(&["LOOM_TOKEN_SPREAD_TOP_N"])
+                .and_set("LOOM_TOKEN_SPREAD_TOP_N", cap.map(std::ffi::OsStr::new));
+            fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+            if cap.is_some() || window == "0" {
+                assert_eq!(launch().name, "alpha", "window={window} cap={cap:?}");
+            }
+            let mut history = RotationHistory::default();
+            let mut current = "alpha".to_string();
+            for expected in ["beta", "alpha", "beta", "alpha"] {
+                history.record(&current);
+                let next = retry(&history).unwrap();
+                assert_eq!(
+                    (next.mode, next.name.as_str()),
+                    ("ranked", expected),
+                    "window={window} cap={cap:?}"
+                );
+                current = next.name;
+            }
+        }
+
+        // 3) Unpinned (`tokens unpin`), cap 1 and cap 2: spillover visits all
+        //    three accounts in one pass.
+        super::super::allowlist::clear_allowlist(ws.path()).unwrap();
+        for cap in ["1", "2"] {
+            let _cap = crate::env_test_support::EnvGuard::set("LOOM_TOKEN_SPREAD_TOP_N", cap);
+            fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+            let first = launch().name;
+            let mut history = RotationHistory::default();
+            let mut current = first;
+            let mut visited = HashSet::from([current.clone()]);
+            for _ in 0..2 {
+                history.record(&current);
+                let next = retry(&history).unwrap();
+                assert_eq!(next.mode, "ranked");
+                assert!(
+                    visited.insert(next.name.clone()),
+                    "window={window} cap={cap}: repeated {}",
+                    next.name
+                );
+                current = next.name;
+            }
+            assert_eq!(visited.len(), 3, "window={window} cap={cap}");
+        }
+    }
+}
+
+/// Review finding 2: atomically replacing `.ranking` immediately after its
+/// first read/close (`alpha|rate_limited, beta|available` ->
+/// `alpha|blocked, beta|exhausted`) must never mix old hard exclusions with
+/// empty ranked passes from the new file to return blocked `alpha` in `random`
+/// mode.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn atomic_ranking_replacement_never_mixes_old_exclusions_with_new_ranked_rows() {
+    let (ws, pool, _env) = rotation_fixture(&["alpha", "beta"], "4");
+    let ranking_path = pool.path().join(".ranking");
+    let initial = "alpha|rate_limited\nbeta|available\n";
+    let replacement = "alpha|blocked\nbeta|exhausted\n";
+
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = ResetHook;
+
+    // 1) Deterministic `IN_CLOSE_NOWRITE`-equivalent trigger: replace
+    //    `.ranking` atomically the instant `RankingSnapshot::read` closes it.
+    for _ in 0..10 {
+        crate::fs_util::write_atomic(
+            &ranking_path,
+            initial.as_bytes(),
+            crate::fs_util::AtomicOpts::default(),
+        )
+        .unwrap();
+        let path_for_hook = ranking_path.clone();
+        AFTER_RANKING_READ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                crate::fs_util::write_atomic(
+                    &path_for_hook,
+                    replacement.as_bytes(),
+                    crate::fs_util::AtomicOpts::default(),
+                )
+                .unwrap();
+            }));
+        });
+        let selected = select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((selected.mode, selected.name.as_str()), ("ranked", "beta"));
+    }
+    AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+
+    // Once the replacement snapshot itself is observed, selection exits closed
+    // naming both hard exclusions.
+    let err = select_launch_seat(
+        ws.path(),
+        LaunchSeatRequest {
+            auto_unpin: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.0
+            .contains("alpha: hard-excluded by .ranking status (blocked)"),
+        "{err}"
+    );
+    assert!(
+        err.0
+            .contains("beta: hard-excluded by .ranking status (exhausted)"),
+        "{err}"
+    );
+
+    // 2) Concurrent atomic-rename writer vs selector loop: every draw sees
+    //    either `Ok(ranked beta)` or `Err(all hard-excluded)`, never `alpha`.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stop = stop.clone();
+    let writer_path = ranking_path.clone();
+    let writer = std::thread::spawn(move || {
+        let mut flip = false;
+        while !writer_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let body = if flip { initial } else { replacement };
+            let _ = crate::fs_util::write_atomic(
+                &writer_path,
+                body.as_bytes(),
+                crate::fs_util::AtomicOpts::default(),
+            );
+            flip = !flip;
+        }
+    });
+
+    for _ in 0..100 {
+        match select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        ) {
+            Ok(sel) => assert_eq!((sel.mode, sel.name.as_str()), ("ranked", "beta")),
+            Err(e) => {
+                assert!(e.0.contains("alpha: hard-excluded"), "{e}");
+                assert!(e.0.contains("beta: hard-excluded"), "{e}");
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+}
+
+/// Review finding 3: a non-regular `.token` entry (such as a writerless or
+/// writer-watched FIFO `z.token` alongside 12 regular `.token` files) must be
+/// filtered out before opening so draws never hang or open the pipe.
+#[cfg(unix)]
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn non_regular_fifo_token_entry_never_hangs_or_opens() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let names: Vec<String> = (1..=12).map(|i| format!("acct-{i:02}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    for window in ["4", "0"] {
+        let (ws, pool, _env) = rotation_fixture(&name_refs, window);
+        let fifo_path = pool.path().join("z.token");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        // Part A: writerless FIFO across random, allowlist (naming `z`), and
+        // ranked (naming `z|available`) tiers must finish promptly without
+        // blocking.
+        let ws_path = ws.path().to_path_buf();
+        let pool_path = pool.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let sel = select_launch_seat(&ws_path, LaunchSeatRequest::default()).unwrap();
+                assert_ne!(sel.name, "z");
+            }
+            fs::write(pool_path.join(".allowlist"), "z\nacct-01\nacct-02\n").unwrap();
+            for _ in 0..6 {
+                let sel = select_launch_seat(&ws_path, LaunchSeatRequest::default()).unwrap();
+                assert!(sel.name == "acct-01" || sel.name == "acct-02");
+            }
+            fs::remove_file(pool_path.join(".allowlist")).unwrap();
+            fs::write(pool_path.join(".ranking"), "z|available\nacct-03|available\n").unwrap();
+            for _ in 0..4 {
+                let sel = select_launch_seat(&ws_path, LaunchSeatRequest::default()).unwrap();
+                assert_eq!(sel.name, "acct-03");
+            }
+            fs::remove_file(pool_path.join(".ranking")).unwrap();
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("selection hung on writerless z.token FIFO");
+        worker.join().unwrap();
+
+        // Part B: with a writer watching `z.token`, 0/12 draws open the pipe.
+        let pipe_opened = Arc::new(AtomicBool::new(false));
+        let releasing = Arc::new(AtomicBool::new(false));
+        let writer_opened = pipe_opened.clone();
+        let writer_releasing = releasing.clone();
+        let writer_fifo = fifo_path.clone();
+        let pipe_watcher = std::thread::spawn(move || {
+            if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&writer_fifo) {
+                if !writer_releasing.load(Ordering::Acquire) {
+                    writer_opened.store(true, Ordering::Release);
+                    let _ = std::io::Write::write_all(&mut f, b"key-from-fifo\n");
+                }
+            }
+        });
+        // Give the watcher thread a moment to block in `open(O_WRONLY)`.
+        std::thread::sleep(Duration::from_millis(25));
+
+        for _ in 0..12 {
+            let sel = select_launch_seat(ws.path(), LaunchSeatRequest::default()).unwrap();
+            assert_ne!(sel.name, "z");
+        }
+        assert!(
+            !pipe_opened.load(Ordering::Acquire),
+            "window={window}: selector opened z.token FIFO when a writer was watching"
+        );
+
+        // Unblock and join the watcher cleanly.
+        releasing.store(true, Ordering::Release);
+        let _drain = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path);
+        pipe_watcher.join().unwrap();
+    }
+}

@@ -261,6 +261,30 @@ if [[ -n "$selector" ]]; then
     rm "$AFF_WS/.loom/tokens/.allowlist"
     mv "$AFF_STUB/ranking" "$AFF_WS/.loom/tokens/.ranking"
 
+    # Capped and uncapped fresh rankings must also keep retries within a
+    # usable `tokens pin set` allowlist, while unpinned capped rankings keep
+    # spilling over past the saturated account.
+    for window in 4 0; do
+        LOOM_SHARED_TOKENS_DIR="$AFF_POOL" "$selector" tokens pin set alpha --workspace "$AFF_WS" >/dev/null
+        for cap in 1 0; do
+            printf '0' > "$AFF_WS/.loom/tokens/.rotation_cursor"
+            run_wrapper gamma "$window" "$cap" alpha 2
+            assert_eq "1" "$wrapper_status" "ranked pin 'alpha' refuses outside accounts (window $window, cap $cap)"
+            assert_eq "alpha" "$attempts" "ranked one-account pin stays on alpha (window $window, cap $cap)"
+        done
+        LOOM_SHARED_TOKENS_DIR="$AFF_POOL" "$selector" tokens pin set alpha beta --workspace "$AFF_WS" >/dev/null
+        for cap in 2 1 0; do
+            printf '0' > "$AFF_WS/.loom/tokens/.rotation_cursor"
+            run_wrapper gamma "$window" "$cap" alpha 2
+            assert_eq "1" "$wrapper_status" "ranked pin 'alpha beta' never widens to gamma (window $window, cap $cap)"
+            assert_eq "alpha,beta,alpha" "$attempts" "ranked two-account pin revisits sibling after full pass (window $window, cap $cap)"
+        done
+        LOOM_SHARED_TOKENS_DIR="$AFF_POOL" "$selector" tokens unpin --workspace "$AFF_WS" >/dev/null
+        printf '0' > "$AFF_WS/.loom/tokens/.rotation_cursor"
+        run_wrapper gamma "$window" 1 alpha 2
+        assert_eq "0" "$wrapper_status" "unpinned spreadTopN=1 spills over to gamma (window $window)"
+    done
+
     # A Git checkout must ignore the obsolete name in its retired pool.
     git init -q "$AFF_WS"
     mv "$AFF_WS/.loom/tokens/alpha.token" "$AFF_WS/.loom/tokens/obsolete.token"

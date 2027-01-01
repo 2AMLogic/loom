@@ -481,6 +481,76 @@ fn concurrent_session_stays_inside_the_operator_allowlist() {
 }
 
 #[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
+fn capped_ranked_concurrent_session_stays_inside_allowlist_and_spills_when_unpinned() {
+    for window in [4, 0] {
+        // 1) Ranked `alpha, beta, gamma` with `spreadTopN` caps + operator pin:
+        //    1-account pin refuses without spending a swap; 2-account pin
+        //    revisits `alpha` after `beta` instead of widening to `gamma`.
+        let pool = host_pool();
+        let dir = pool.path().join(".loom/tokens");
+        let (ws, _env) = affinity_workspace(&dir, window);
+        std::fs::write(dir.join("gamma.token"), "fake-gamma").unwrap();
+        std::fs::write(dir.join(".ranking"), "alpha|available\nbeta|available\ngamma|available\n")
+            .unwrap();
+        std::fs::write(dir.join(".rotation_cursor"), "0").unwrap();
+
+        let (registry, placeholder) = armed(
+            Arc::new(HostPool {
+                workspace: ws.path().to_owned(),
+                model: Some("opus".into()),
+            }),
+            "https://api.anthropic.com",
+            2,
+        );
+        let rotate = || ask(&registry, &placeholder, Reason::ConcurrentSession);
+
+        {
+            let _cap = crate::env_test_support::EnvGuard::set("LOOM_TOKEN_SPREAD_TOP_N", "1");
+            std::fs::write(dir.join(".allowlist"), "alpha\n").unwrap();
+            for _ in 0..3 {
+                assert_eq!(rotate(), Err(ControlRefusal::PoolExhausted), "window={window}");
+            }
+            assert_eq!(current_credential(&registry), OLD);
+        }
+
+        {
+            let _cap = crate::env_test_support::EnvGuard::set("LOOM_TOKEN_SPREAD_TOP_N", "2");
+            std::fs::write(dir.join(".allowlist"), "alpha\nbeta\n").unwrap();
+            for name in ["beta", "alpha"] {
+                let swap = rotate().unwrap();
+                assert_eq!(swap.account, name, "window={window}");
+                assert!(!swap.marked);
+            }
+            assert_eq!(rotate(), Err(ControlRefusal::RotationLimit));
+        }
+
+        // 2) Unpinned with `spreadTopN=1`: concurrent-session retries still
+        //    spill over across all three ranked accounts.
+        std::fs::remove_file(dir.join(".allowlist")).unwrap();
+        std::fs::write(dir.join(".rotation_cursor"), "0").unwrap();
+        let _cap = crate::env_test_support::EnvGuard::set("LOOM_TOKEN_SPREAD_TOP_N", "1");
+        let (unpinned_reg, unpinned_ph) = armed(
+            Arc::new(HostPool {
+                workspace: ws.path().to_owned(),
+                model: Some("opus".into()),
+            }),
+            "https://api.anthropic.com",
+            2,
+        );
+        let first = ask(&unpinned_reg, &unpinned_ph, Reason::ConcurrentSession)
+            .unwrap()
+            .account;
+        let second = ask(&unpinned_reg, &unpinned_ph, Reason::ConcurrentSession)
+            .unwrap()
+            .account;
+        assert_eq!((first.as_str(), second.as_str()), ("beta", "gamma"), "window={window}");
+        assert!(!dir.join(".bad_tokens").exists());
+    }
+}
+
+#[test]
 fn model_scope_is_honored_for_exhaustion_and_ignored_for_auth_death() {
     let pool = FakePool::offering("beta", NEW);
     let (registry, placeholder) = armed(pool.clone(), "https://api.anthropic.com", 8);

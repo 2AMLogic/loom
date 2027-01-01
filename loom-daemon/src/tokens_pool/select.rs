@@ -633,18 +633,32 @@ fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
     )
 }
 
-pub(crate) fn read_token_file(path: &Path) -> std::io::Result<String> {
-    let raw = std::fs::read_to_string(path)?;
-    Ok(raw.split_whitespace().collect::<Vec<_>>().join(""))
+/// Open `path` only when it is a regular file, without blocking on a FIFO or
+/// device node (#18122).
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
 }
 
-fn file_age_seconds(path: &Path) -> Option<u64> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    std::time::SystemTime::now()
-        .duration_since(modified)
-        .ok()
-        .map(|d| d.as_secs())
+pub(crate) fn read_token_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = open_regular_file(path)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw.split_whitespace().collect::<Vec<_>>().join(""))
 }
 
 fn list_token_files(tokens_dir: &Path) -> Vec<PathBuf> {
@@ -653,8 +667,8 @@ fn list_token_files(tokens_dir: &Path) -> Vec<PathBuf> {
     };
     let mut out: Vec<PathBuf> = entries
         .filter_map(Result::ok)
+        .filter(super::paths::is_token_file)
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("token"))
         .collect();
     out.sort();
     out
@@ -806,21 +820,91 @@ fn parse_reset(field: &str) -> Option<String> {
     Some(field.to_string())
 }
 
-/// Yield `(name, status, util_5h)` triples from the ranking file, one per
-/// parseable line via the shared [`parse_ranking_line`] parser. Format:
-/// `name|status|5h_util|limit_reset` per line; the third and fourth fields are
-/// optional, so a legacy `name|status` line yields `util_5h = None` (backward
-/// compatible). Malformed/empty lines are skipped; `status` defaults to `""`.
-/// Selection ignores the reset instant — it is telemetry, not an input to the
-/// tiered pick — so this projects the row down to the triple selection uses.
+#[cfg(test)]
+std::thread_local! {
+    /// Fired immediately after [`RankingSnapshot::read`] closes `.ranking`
+    /// (the exact deterministic instant Linux `IN_CLOSE_NOWRITE` fires), so
+    /// tests can atomically replace `.ranking` mid-selection without races.
+    static AFTER_RANKING_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Consistent single-read snapshot of `.ranking` (content + `fstat` age,
+/// #18122).
+///
+/// Captured from one open file descriptor so an atomic `.ranking` replacement
+/// mid-selection can never mix old hard-exclusions with new ranked rows, or
+/// old freshness metadata with new contents.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RankingSnapshot {
+    rows: Vec<(String, String, Option<f64>)>,
+    age_secs: Option<u64>,
+}
+
+impl RankingSnapshot {
+    pub(crate) fn read(ranking_file: &Path) -> Self {
+        use std::io::Read;
+        let snapshot = (|| -> Option<Self> {
+            let mut file = open_regular_file(ranking_file).ok()?;
+            let meta = file.metadata().ok()?;
+            let age_secs = meta.modified().ok().map(|modified| {
+                std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .map_or(0, |d| d.as_secs())
+            });
+            let mut text = String::new();
+            file.read_to_string(&mut text).ok()?;
+            let rows = text
+                .lines()
+                .filter_map(parse_ranking_line)
+                .map(|row| (row.name, row.status, row.util_5h))
+                .collect();
+            Some(Self { rows, age_secs })
+        })()
+        .unwrap_or_default();
+
+        #[cfg(test)]
+        AFTER_RANKING_READ_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+
+        snapshot
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.age_secs.is_some_and(|age| age < RANKING_FRESH_SECONDS)
+    }
+
+    fn is_stale(&self) -> bool {
+        self.age_secs
+            .is_some_and(|age| age >= RANKING_FRESH_SECONDS)
+    }
+
+    pub(crate) fn hard_exclusions(&self, tokens_dir: &Path) -> HashMap<String, String> {
+        self.rows
+            .iter()
+            .filter(|(name, status, _)| is_hard_excluded(tokens_dir, name, status))
+            .map(|(name, status, _)| (name.clone(), status.clone()))
+            .collect()
+    }
+
+    fn stale_exclusions(&self) -> HashSet<String> {
+        if !self.is_stale() {
+            return HashSet::new();
+        }
+        self.rows
+            .iter()
+            .filter(|(_, status, _)| !is_healthy_status(status))
+            .map(|(name, _, _)| name.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
 fn read_ranking(ranking_file: &Path) -> Vec<(String, String, Option<f64>)> {
-    let Ok(text) = std::fs::read_to_string(ranking_file) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(parse_ranking_line)
-        .map(|row| (row.name, row.status, row.util_5h))
-        .collect()
+    RankingSnapshot::read(ranking_file).rows
 }
 
 fn read_allowlist_lines(allowlist_file: &Path) -> Vec<String> {
@@ -1088,32 +1172,41 @@ struct Draw<'a> {
 }
 
 impl Draw<'_> {
+    fn is_retry(self) -> bool {
+        !self.tried.is_empty() || self.unreported_from.is_some()
+    }
+
     fn skips(self, name: &str) -> bool {
         self.tried.iter().any(|tried| tried == name)
             || is_bad_for_class(self.workspace, name, self.model_class)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ranked_candidates(
     tokens_dir: &Path,
-    ranking_file: &Path,
+    ranking: &RankingSnapshot,
     draw: Draw<'_>,
+    allowed_on_retry: Option<&HashSet<String>>,
     cap: Option<usize>,
     healthy_only: bool,
     load_gate: f64,
     manifest: &HashMap<String, ManifestRow>,
 ) -> Vec<SelectedToken> {
     let mut out = Vec::new();
-    for (name, status, util) in read_ranking(ranking_file) {
-        if is_hard_excluded(tokens_dir, &name, &status) {
+    for (name, status, util) in &ranking.rows {
+        if allowed_on_retry.is_some_and(|allowed| !allowed.contains(name)) {
             continue;
         }
-        if healthy_only && !is_healthy_status(&status) {
+        if is_hard_excluded(tokens_dir, name, status) {
+            continue;
+        }
+        if healthy_only && !is_healthy_status(status) {
             continue;
         }
         // #5609: a manifest row naming a non-Claude provider is never
         // selected by the Claude selector, regardless of ranking status.
-        if is_non_claude(manifest, &name) {
+        if is_non_claude(manifest, name) {
             continue;
         }
         // Load gate (issue #4195): the preferred pass additionally excludes
@@ -1121,7 +1214,7 @@ fn collect_ranked_candidates(
         // (unmeasured) utilization is never gated. The fallback pass drops the
         // gate so a fully-loaded pool still dispatches.
         if healthy_only {
-            if let Some(u) = util {
+            if let Some(u) = *util {
                 if u >= load_gate {
                     continue;
                 }
@@ -1131,7 +1224,7 @@ fn collect_ranked_candidates(
         if !token_file.is_file() {
             continue;
         }
-        if draw.skips(&name) {
+        if draw.skips(name) {
             continue;
         }
         let Ok(key) = read_token_file(&token_file) else {
@@ -1140,9 +1233,9 @@ fn collect_ranked_candidates(
         if key.is_empty() {
             continue;
         }
-        let upstream_id = upstream_id_for(manifest, &name);
+        let upstream_id = upstream_id_for(manifest, name);
         out.push(SelectedToken {
-            name,
+            name: name.clone(),
             file: token_file,
             key,
             mode: "ranked",
@@ -1157,49 +1250,51 @@ fn collect_ranked_candidates(
     out
 }
 
-/// Strategy 1: read `.ranking`, select from the rotating active window when
-/// repo affinity is active (#18122), else rotate one-per-account across
-/// eligible entries.
+/// Strategy 1: select from the single `.ranking` snapshot, using the rotating
+/// active window when repo affinity is active (#18122), else rotating
+/// one-per-account across eligible entries.
+///
+/// On a retry (`draw.is_retry()`), when `governing_allowlist` is `Some`,
+/// ranked selection stays within the operator's usable pin even under
+/// `spreadTopN`, while unpinned draws keep full spillover.
 fn try_ranking(
     tokens_dir: &Path,
-    ranking_file: &Path,
+    ranking: &RankingSnapshot,
     draw: Draw<'_>,
     rng: &mut Rng,
-    hard: &HashSet<String>,
+    governing_allowlist: Option<&HashSet<String>>,
     manifest: &HashMap<String, ManifestRow>,
     order: &SelectionOrder,
 ) -> Option<SelectedToken> {
-    let age = file_age_seconds(ranking_file)?;
-    if age >= RANKING_FRESH_SECONDS {
+    if !ranking.is_fresh() {
         return None;
     }
 
     let cap = resolve_spread_top_n(draw.workspace);
     let load_gate = resolve_load_gate();
+    let allowed_on_retry = draw.is_retry().then_some(governing_allowlist).flatten();
 
-    let collect = |draw, healthy_only| {
-        collect_ranked_candidates(
+    let mut eligible = collect_ranked_candidates(
+        tokens_dir,
+        ranking,
+        draw,
+        allowed_on_retry,
+        cap,
+        true,
+        load_gate,
+        manifest,
+    );
+    if eligible.is_empty() {
+        eligible = collect_ranked_candidates(
             tokens_dir,
-            ranking_file,
+            ranking,
             draw,
+            allowed_on_retry,
             cap,
-            healthy_only,
+            false,
             load_gate,
             manifest,
-        )
-    };
-    let mut eligible = collect(draw, true);
-    if eligible.is_empty() {
-        // If only retry history emptied the healthy rows, a launch would not
-        // have looked past them. Let a usable allowlist say where to go next
-        // instead of drawing an unhealthy account the operator left out.
-        if !draw.tried.is_empty()
-            && allowlist_governs(tokens_dir, draw, hard)
-            && !collect(Draw { tried: &[], ..draw }, true).is_empty()
-        {
-            return None;
-        }
-        eligible = collect(draw, false);
+        );
     }
     order.pick(tokens_dir, eligible, rng)
 }
@@ -1207,39 +1302,8 @@ fn try_ranking(
 /// Hard exclusion set sourced from the `.ranking` file's status field,
 /// **regardless of the file's age** (issue #5629): `name -> status` for every
 /// row [`is_hard_excluded`] in `tokens_dir`.
-///
-/// Tier 1 already refuses to rank these in any pass, but before #5629 that
-/// knowledge reached tiers 2/3 only via [`stale_ranking_exclusions`], which
-/// fires only once the ranking has gone stale. A *fresh* ranking whose only
-/// rows were `exhausted` therefore produced no tier-1 candidate **and** an
-/// empty exclusion set, so tier 3 (`mode=random`, which consults only
-/// `.bad_tokens`) handed back the very account the ranking had ruled out.
-///
-/// Returned as a map rather than a set so the empty-pool error can name the
-/// offending status per account ([`describe_exclusion`]).
 fn ranking_hard_exclusions(tokens_dir: &Path, ranking_file: &Path) -> HashMap<String, String> {
-    read_ranking(ranking_file)
-        .into_iter()
-        .filter(|(name, status, _)| is_hard_excluded(tokens_dir, name, status))
-        .map(|(name, status, _)| (name, status))
-        .collect()
-}
-
-/// Advisory exclusion set sourced from a *stale* `.ranking` (issue #3894).
-///
-/// Hard-excluded statuses are deliberately **not** filtered out here — they are
-/// a subset of "non-healthy" and are unioned into the same exclusion set by
-/// [`select_token`]; the distinction only matters for the fail-safe retry,
-/// which re-runs with the hard set and drops just the advisory remainder.
-fn stale_ranking_exclusions(ranking_file: &Path) -> HashSet<String> {
-    match file_age_seconds(ranking_file) {
-        Some(age) if age >= RANKING_FRESH_SECONDS => read_ranking(ranking_file)
-            .into_iter()
-            .filter(|(_, status, _)| !is_healthy_status(status))
-            .map(|(name, _, _)| name)
-            .collect(),
-        _ => HashSet::new(),
-    }
+    RankingSnapshot::read(ranking_file).hard_exclusions(tokens_dir)
 }
 
 fn select_from_unranked_files(
@@ -1269,43 +1333,62 @@ fn select_from_unranked_files(
     }
 }
 
-/// Token files the allowlist offers this draw.
-fn allowlist_candidates(
+/// Token files `allowlist_names` offers this draw.
+fn allowlist_candidates_from_names(
     tokens_dir: &Path,
+    allowlist_names: &[String],
     draw: Draw<'_>,
     exclude: &HashSet<String>,
 ) -> Vec<PathBuf> {
-    read_allowlist_lines(&tokens_dir.join(".allowlist"))
-        .into_iter()
-        .filter(|name| !exclude.contains(name))
+    allowlist_names
+        .iter()
+        .filter(|name| !exclude.contains(*name))
         .map(|name| tokens_dir.join(format!("{name}.token")))
         .filter(|f| f.is_file() && !draw.skips(&stem(f)))
         .collect()
 }
 
-/// True when the allowlist holds an account this launch could run on, whether
-/// or not it has tried it. Retry history chooses among the operator's accounts.
-/// It must never open the rest of the pool the way a pin whose accounts are
-/// all unusable does.
-fn allowlist_governs(tokens_dir: &Path, draw: Draw<'_>, exclude: &HashSet<String>) -> bool {
-    allowlist_candidates(tokens_dir, Draw { tried: &[], ..draw }, exclude)
+/// Returns the set of pinned account names when `.allowlist` holds at least
+/// one account this launch could actually run on (ignoring retry history).
+/// Retry history chooses among the operator's usable pinned accounts and must
+/// never widen into unpinned accounts, whereas a pin whose accounts are all
+/// dead/unusable yields to the pool.
+fn governing_allowlist(
+    tokens_dir: &Path,
+    allowlist_names: &[String],
+    draw: Draw<'_>,
+    hard: &HashSet<String>,
+) -> Option<HashSet<String>> {
+    if allowlist_names.is_empty() {
+        return None;
+    }
+    let fresh_draw = Draw {
+        tried: &[],
+        unreported_from: None,
+        ..draw
+    };
+    let has_usable = allowlist_candidates_from_names(tokens_dir, allowlist_names, fresh_draw, hard)
         .iter()
-        .any(|file| read_token_file(file).is_ok_and(|key| !key.is_empty()))
+        .any(|file| read_token_file(file).is_ok_and(|key| !key.is_empty()));
+    has_usable.then(|| allowlist_names.iter().cloned().collect())
 }
 
 /// Strategies 2 and 3: the allowlist, then the whole pool unless the
 /// allowlist governs this draw.
+#[allow(clippy::too_many_arguments)]
 fn try_unranked(
     tokens_dir: &Path,
+    allowlist_names: &[String],
+    allowlist_governs: bool,
     draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
     manifest: &HashMap<String, ManifestRow>,
     order: &SelectionOrder,
 ) -> Option<SelectedToken> {
-    let allowed = allowlist_candidates(tokens_dir, draw, exclude);
+    let allowed = allowlist_candidates_from_names(tokens_dir, allowlist_names, draw, exclude);
     let mut selected = select_from_unranked_files(tokens_dir, allowed, "allowlist", rng, order);
-    if selected.is_none() && !allowlist_governs(tokens_dir, draw, exclude) {
+    if selected.is_none() && !allowlist_governs {
         selected = try_random(tokens_dir, draw, rng, exclude, order);
     }
     selected.map(|mut token| {
@@ -1559,7 +1642,12 @@ fn select_inner(
         }
     };
 
-    let ranking_file = tokens_dir.join(".ranking");
+    // Capture `.ranking`, `index.json`, and `.allowlist` once so every pass
+    // (including ranked preference, stale advisory exclusions, fail-safe
+    // retry, and full-pass sibling revisit) operates on one consistent
+    // snapshot (#18122).
+    let ranking = RankingSnapshot::read(&tokens_dir.join(".ranking"));
+    let allowlist_names = read_allowlist_lines(&tokens_dir.join(".allowlist"));
 
     // #5609 (design D8/D9): `index.json` rows keyed by name, consulted below
     // both to skip a non-Claude account and to carry `upstream_id` through to
@@ -1576,7 +1664,7 @@ fn select_inner(
     //   advisory   — other non-healthy statuses from a *stale* ranking
     //                (#3894); readmitted by the fail-safe if they would empty
     //                the pool.
-    let hard_map = ranking_hard_exclusions(tokens_dir, &ranking_file);
+    let hard_map = ranking.hard_exclusions(tokens_dir);
     let mut hard: HashSet<String> = hard_map.keys().cloned().collect();
     let non_claude: HashSet<String> = manifest
         .iter()
@@ -1585,57 +1673,81 @@ fn select_inner(
         .collect();
     hard.extend(non_claude.iter().cloned());
 
-    let order = SelectionOrder::resolve(draw, now_secs);
-    if let Some(selected) =
-        try_ranking(tokens_dir, &ranking_file, draw, rng, &hard, &manifest, &order)
-    {
-        return Ok(selected);
-    }
-
-    let mut exclude = stale_ranking_exclusions(&ranking_file);
+    let mut exclude = ranking.stale_exclusions();
     exclude.extend(hard.iter().cloned());
 
-    if let Some(selected) = try_unranked(tokens_dir, draw, rng, &exclude, &manifest, &order) {
-        return Ok(selected);
-    }
+    let governing = governing_allowlist(tokens_dir, &allowlist_names, draw, &hard);
+    let order = SelectionOrder::resolve(draw, now_secs);
 
-    // Fail-safe: the *advisory* exclusions emptied the pool. Retry with only
-    // the hard exclusions still in force, so a live pool never hard-fails on
-    // stale advice — but an account the ranking positively reports as
-    // exhausted/blocked, or that the manifest positively reports as a
-    // non-Claude provider, is still never handed out.
-    if exclude.len() > hard.len() {
-        if let Some(selected) = try_unranked(tokens_dir, draw, rng, &hard, &manifest, &order) {
-            return Ok(selected);
+    let attempt = |pass_draw: Draw<'_>, rng: &mut Rng| -> Option<SelectedToken> {
+        if let Some(selected) =
+            try_ranking(tokens_dir, &ranking, pass_draw, rng, governing.as_ref(), &manifest, &order)
+        {
+            return Some(selected);
         }
+        if let Some(selected) = try_unranked(
+            tokens_dir,
+            &allowlist_names,
+            governing.is_some(),
+            pass_draw,
+            rng,
+            &exclude,
+            &manifest,
+            &order,
+        ) {
+            return Some(selected);
+        }
+        // Fail-safe: the *advisory* exclusions emptied the pool. Retry with
+        // only the hard exclusions still in force, so a live pool never
+        // hard-fails on stale advice — but an account the ranking positively
+        // reports as exhausted/blocked, or that the manifest positively
+        // reports as a non-Claude provider, is still never handed out.
+        if exclude.len() > hard.len() {
+            if let Some(selected) = try_unranked(
+                tokens_dir,
+                &allowlist_names,
+                governing.is_some(),
+                pass_draw,
+                rng,
+                &hard,
+                &manifest,
+                &order,
+            ) {
+                return Some(selected);
+            }
+        }
+        None
+    };
+
+    if let Some(selected) = attempt(draw, rng) {
+        return Ok(selected);
     }
 
     // Only after every tier (including stale-ranking fallback) has failed
-    // may we revisit a sibling. Keep the current account excluded. The
-    // single-element slice makes this second pass terminal.
+    // may we revisit a sibling. Keep the current account excluded, and reuse
+    // the exact same `.ranking` / `.allowlist` snapshot.
+    let mut final_draw = draw;
     if let [.., _, current] = draw.tried {
-        return select_inner(
-            Draw {
-                tried: std::slice::from_ref(current),
-                ..draw
-            },
-            Some(rng),
-            now_secs,
-        );
+        let revisit_draw = Draw {
+            tried: std::slice::from_ref(current),
+            ..draw
+        };
+        if let Some(selected) = attempt(revisit_draw, rng) {
+            return Ok(selected);
+        }
+        final_draw = revisit_draw;
     }
 
     // Per-token exclusion detail (#4643): say WHY each account was excluded and
     // WHICH binary decided, so a recurrence is diagnosable from the sweep log
     // alone instead of by reading this source file.
-    let allowlist: Option<Vec<String>> = allowlist_governs(tokens_dir, draw, &hard)
-        .then(|| read_allowlist_lines(&tokens_dir.join(".allowlist")));
     let detail: String = all_tokens
         .iter()
         .map(|f| {
             let name = stem(f);
-            if draw.tried.contains(&name) {
+            if final_draw.tried.contains(&name) {
                 format!("\n  - {name}: current account skipped for this rotation")
-            } else if allowlist
+            } else if governing
                 .as_ref()
                 .is_some_and(|names| !names.contains(&name))
             {
