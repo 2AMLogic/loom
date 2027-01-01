@@ -293,6 +293,7 @@ requires all of the following:
 | Queue repository, something above not proven | nothing; the hold stands and the reason is printed | `5` | The operator fixes it and re-runs |
 | A required context is red, or the forge cannot be read | nothing | `1` | The operator |
 | The audit comment did not post | nothing; the hold stands | `1` | The operator re-runs |
+| The head, base, body or hold labels changed during the audit POST (any mode) | the audit comment only; `loom:blocked` stays | `5` | The operator checks the PR and re-runs |
 | The label did not come off | the audit comment only: the release is incomplete | `1` | The operator removes `loom:blocked` |
 
 A dry run writes nothing. With an older daemon that lacks `merge-pr queue-release`,

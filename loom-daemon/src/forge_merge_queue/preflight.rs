@@ -291,12 +291,26 @@ pub fn github_preflight(
             what: "the default branch".to_string(),
             detail: "not visible to this credential; pass --branch".to_string(),
         })?;
-    let rules: Vec<BranchRule> = read(
-        gh,
-        nwo,
-        &format!("repos/{nwo}/rules/branches/{branch}?per_page=100"),
-        &format!("the rules on '{branch}'"),
-    )?;
+    // Every page: a rule past the first still binds the branch (#18107).
+    let mut rules: Vec<BranchRule> = Vec::new();
+    for page in 1.. {
+        let next = if page == 1 {
+            String::new()
+        } else {
+            format!("&page={page}")
+        };
+        let batch: Vec<BranchRule> = read(
+            gh,
+            nwo,
+            &format!("repos/{nwo}/rules/branches/{branch}?per_page=100{next}"),
+            &format!("the rules on '{branch}'"),
+        )?;
+        let more = batch.len() == 100;
+        rules.extend(batch);
+        if !more {
+            break;
+        }
+    }
     evaluate_capability(&branch, &repo, &rules)
 }
 

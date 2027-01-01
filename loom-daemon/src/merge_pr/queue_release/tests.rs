@@ -36,6 +36,8 @@ struct FakeHost {
     queue_reads: Cell<usize>,
     comment_ok: bool,
     label_ok: bool,
+    /// What a second actor changes while the audit POST is in flight.
+    during_post: Option<(&'static str, serde_json::Value)>,
     writes: RefCell<Vec<String>>,
 }
 
@@ -55,6 +57,7 @@ impl FakeHost {
             queue_reads: Cell::new(0),
             comment_ok: true,
             label_ok: true,
+            during_post: None,
             writes: RefCell::new(Vec::new()),
         }
     }
@@ -105,14 +108,19 @@ impl Host for FakeHost {
         if head.is_empty() {
             "{}".to_string()
         } else {
-            json!({
+            let mut pr = json!({
                 "number": 42,
                 "body": self.body,
                 "labels": self.labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
                 "head": {"sha": head},
                 "base": self.live_base,
-            })
-            .to_string()
+            });
+            if let Some((field, value)) = &self.during_post {
+                if !self.writes.borrow().is_empty() {
+                    pr[*field] = value.clone();
+                }
+            }
+            pr.to_string()
         }
     }
     fn required_checks(&self, _: &str, _: &str, _: &str) -> Result<GateInputs, String> {
@@ -445,4 +453,32 @@ fn the_live_decision_matches_the_native_one() {
     let kept = decide_live(&overridden, &at, &["lint".to_string()], &[]);
     assert!(matches!(&kept, Decision::Keep(why) if why.contains("override")), "{kept:?}");
     assert!(host.writes.borrow().is_empty() && clean.writes.borrow().is_empty());
+}
+
+#[test]
+fn a_change_during_the_audit_post_keeps_the_label() {
+    let park = r#"<!-- loom:park Blocked by: (unstated) by=human reason="wait" -->"#;
+    for (why, field, value) in [
+        ("the PR body", "body", json!(park)),
+        ("the head is now", "head", json!({"sha": MOVED})),
+        ("base changed", "base", json!({"ref": "release", "sha": BASE})),
+        ("labels", "labels", json!([{"name": "loom:blocked"}])),
+        ("could not be re-read", "head", json!(null)),
+    ] {
+        for mode in [MergeMode::Queue, MergeMode::Direct] {
+            let mut host = FakeHost::new();
+            host.mode = Ok(mode);
+            host.gate = Ok(gate(&[AUTHZ], &[], &[]));
+            if mode == MergeMode::Direct {
+                host.gate = Ok(gate(&[], &[], &[]));
+            }
+            host.during_post = Some((field, value.clone()));
+            let (outcome, records) = drive(&inputs(), &host);
+            let text = said(&records);
+            assert_eq!(outcome, Outcome::Hold, "{why}");
+            assert_eq!(*host.writes.borrow(), [comment()], "{why}: the audit only");
+            assert!(text.contains("posted ONLY the audit comment"), "{why}: {text}");
+            assert!(text.contains(why), "{why}: {text}");
+        }
+    }
 }

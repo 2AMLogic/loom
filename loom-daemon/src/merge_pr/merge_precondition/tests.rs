@@ -223,7 +223,13 @@ fn named(detail: &str) -> Vec<(String, String)> {
 }
 
 fn pr_doc(sha: &str) -> String {
-    format!(r#"{{"head":{{"sha":"{sha}"}}}}"#)
+    json!({
+        "number": 42,
+        "head": {"sha": sha},
+        "base": {"ref": "main", "sha": HEAD},
+        "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+    })
+    .to_string()
 }
 
 #[test]

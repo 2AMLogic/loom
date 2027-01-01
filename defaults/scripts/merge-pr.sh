@@ -1124,7 +1124,21 @@ if [[ "$_REVIEW_SIGNAL_GUARDS_RC" -ne 0 ]]; then
 fi
 unset _REVIEW_SIGNAL_GUARDS_RC _RSG_LABELS_BEFORE
 # #14101: the deferred forge writes of _release_champion_hold; a no-op unless it decided to release (never in --dry-run).
-_apply_champion_hold_release() { [[ "$_HOLD_RELEASE_PENDING" == "true" ]] || return 0; forge_gh_comment_rl_safe "$REPO_NWO" "$PR_NUMBER" "$_HOLD_RELEASE_COMMENT" 1 || error "--release-hold: could not post the audit comment on PR #$PR_NUMBER; loom:blocked was NOT removed."; forge_gh_remove_label_rl_safe "$REPO_NWO" "$PR_NUMBER" "loom:blocked" || error "--release-hold: audit comment posted but could not remove loom:blocked from PR #$PR_NUMBER; remove it and re-run."; success "Released Champion hold on PR #$PR_NUMBER as @$_HOLD_RELEASE_OP"; _HOLD_RELEASE_PENDING=false; }
+_apply_champion_hold_release() { [[ "$_HOLD_RELEASE_PENDING" == "true" ]] || return 0; forge_gh_comment_rl_safe "$REPO_NWO" "$PR_NUMBER" "$_HOLD_RELEASE_COMMENT" 1 || error "--release-hold: could not post the audit comment on PR #$PR_NUMBER; loom:blocked was NOT removed."; _recheck_hold_after_audit; forge_gh_remove_label_rl_safe "$REPO_NWO" "$PR_NUMBER" "loom:blocked" || error "--release-hold: audit comment posted but could not remove loom:blocked from PR #$PR_NUMBER; remove it and re-run."; success "Released Champion hold on PR #$PR_NUMBER as @$_HOLD_RELEASE_OP"; _HOLD_RELEASE_PENDING=false; }
+
+# #18107: a park can arrive during the audit POST; only an unchanged PR loses loom:blocked. A daemon without queue-release has no recheck (explicit direct mode only).
+_recheck_hold_after_audit() {
+  local bin="${LOOM_DAEMON_BIN:-loom-daemon}" out help rc=0 kept="--release-hold: posted only the audit comment on PR #$PR_NUMBER; loom:blocked was NOT removed"
+  help="$("$bin" merge-pr --help)" || error "$kept: the daemon's post-audit recheck could not be checked."
+  grep -Eq '^[[:blank:]]+queue-release([[:blank:]]|$)' <<<"$help" || return 0
+  out="$(printf '%s\n' "$PR_JSON" | "$bin" merge-pr queue-release --after-audit --repo "$REPO_NWO" --pr "$PR_NUMBER" --head-sha "$PR_HEAD_SHA" \
+    --checked-head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT")" || rc=$?
+  case "$rc:${out%%$'\n'*}" in
+    "0:LOOM-QUEUE-RELEASE-UNCHANGED") return 0 ;;
+    "3:LOOM-QUEUE-RELEASE-KEEP") warning "${out#*$'\n'}" >&2; exit 5 ;;
+    *) error "$kept: the post-audit recheck gave no answer (exit $rc)." ;;
+  esac
+}
 
 # The #8248 required-check freshness guard, its #8508 re-date remedy (exit 4),
 # the #10388 merge-tree re-verification and the #10444/#10567 CI-run

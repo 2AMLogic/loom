@@ -217,6 +217,54 @@ pub fn decide_live(
     Decision::Record
 }
 
+/// `before` is a PR read that preceded the audit POST, and `checked_head` the
+/// head the merge checks read.
+/// A park can arrive during that round trip without moving the head or a
+/// label, and the label removal applies to the whole PR, so it needs the same
+/// head, base and body, and labels that still show the hold (#18107).
+///
+/// # Errors
+///
+/// What changed, or which read was unusable. The label must then stay.
+pub fn unchanged_after_audit(
+    host: &dyn Host,
+    repo: &str,
+    pr: &str,
+    checked_head: &str,
+    before: &str,
+) -> Result<(), String> {
+    let parse = |json: &str| {
+        let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+        Pull::from_rest(&value).filter(|p| pr.parse::<u64>() == Ok(p.number))
+    };
+    let (Some(before), Some(after)) = (parse(before), parse(&host.get_pr_nocache(repo, pr))) else {
+        return Err("the PR could not be re-read".into());
+    };
+    if after.head != checked_head {
+        return Err(format!("the head is now {}", after.head));
+    }
+    if (&after.base_ref, &after.base_sha) != (&before.base_ref, &before.base_sha) {
+        return Err("the PR base changed".into());
+    }
+    if after.body != before.body {
+        return Err("the PR body, where parks are recorded, changed".into());
+    }
+    if !super::labels::hold_shape(&after.labels.join("\n")) {
+        return Err("the PR labels no longer show an approved Champion hold".into());
+    }
+    Ok(())
+}
+
+/// What the operator reads when only the audit comment was written.
+#[must_use]
+pub fn audit_only_message(pr: &str, why: &str) -> String {
+    format!(
+        "Merge held: --release-hold posted ONLY the audit comment on PR #{pr}; loom:blocked was \
+NOT removed: {why} (read again after the audit comment). Check the PR, then re-run \
+`merge-pr.sh {pr} --release-hold`. Exiting 5: not merged."
+    )
+}
+
 /// What the operator reads after a recorded release: who acts next.
 #[must_use]
 pub fn recorded_message(pr: &str) -> String {

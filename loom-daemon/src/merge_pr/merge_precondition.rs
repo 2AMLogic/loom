@@ -395,7 +395,9 @@ pub fn run(
     let pr = inputs.pr.as_str();
     let dry_run = inputs.dry_run;
 
-    let mut precondition = fresh_head_sha(&host.get_pr_nocache(&inputs.repo, pr));
+    // Also the "before" that the release writes compare against (#18107).
+    let pr_json = host.get_pr_nocache(&inputs.repo, pr);
+    let mut precondition = fresh_head_sha(&pr_json);
     if precondition.is_empty() {
         precondition = inputs.head_sha.clone();
     }
@@ -431,7 +433,9 @@ pub fn run(
                     return Ok(Outcome::Hold);
                 }
                 queue_release::Decision::Record => {
-                    if let Some(failed) = write_release(inputs, host, release, &mut emit)? {
+                    if let Some(failed) =
+                        write_release(inputs, host, release, &precondition, &pr_json, &mut emit)?
+                    {
                         return Ok(failed);
                     }
                     emit(Record::StderrWarning(queue_release::recorded_message(pr)))?;
@@ -455,7 +459,7 @@ is healthy."
                     Err(outcome) => return Ok(outcome),
                     Ok(record) => emit(record)?,
                 }
-                return finish(inputs, host, &precondition, emit);
+                return finish(inputs, host, &precondition, &pr_json, emit);
             }
         };
         for note in required::status_disagreements(pr, &precondition, &required, &runs) {
@@ -511,15 +515,18 @@ is healthy."
         }
     }
 
-    finish(inputs, host, &precondition, emit)
+    finish(inputs, host, &precondition, &pr_json, emit)
 }
 
-/// The deferred release writes: the audit comment, then the label. `Some` is
-/// the refusal for a write that did not land.
+/// The deferred release writes: the audit comment, then the label. `before` is
+/// the PR as read ahead of both. `Some` is the refusal for a write that did not
+/// land, or the hold for a PR that changed during the audit POST.
 fn write_release(
     inputs: &Inputs,
     host: &dyn Host,
     (operator, body): &(String, String),
+    checked_head: &str,
+    before: &str,
     emit: &mut impl FnMut(Record) -> io::Result<()>,
 ) -> io::Result<Option<Outcome>> {
     let pr = inputs.pr.as_str();
@@ -529,6 +536,12 @@ fn write_release(
             "--release-hold: could not post the audit comment on PR #{pr}; loom:blocked was NOT \
 removed."
         ))));
+    }
+    if let Err(why) =
+        queue_release::unchanged_after_audit(host, &inputs.repo, pr, checked_head, before)
+    {
+        emit(Record::StderrWarning(queue_release::audit_only_message(pr, &why)))?;
+        return Ok(Some(Outcome::Hold));
     }
     if !host.remove_label(&inputs.repo, pr, BLOCKED_LABEL) {
         return Ok(Some(Outcome::Blocked(format!(
@@ -549,11 +562,13 @@ fn finish(
     inputs: &Inputs,
     host: &dyn Host,
     precondition: &str,
+    before: &str,
     mut emit: impl FnMut(Record) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     let pr = inputs.pr.as_str();
     if let (false, Some(release)) = (inputs.dry_run, inputs.hold_release.as_ref()) {
-        if let Some(failed) = write_release(inputs, host, release, &mut emit)? {
+        if let Some(failed) = write_release(inputs, host, release, precondition, before, &mut emit)?
+        {
             return Ok(failed);
         }
     }

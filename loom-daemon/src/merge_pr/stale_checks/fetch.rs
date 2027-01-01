@@ -256,6 +256,38 @@ pub fn required_contexts_in(
     fetch_required(gh, nwo, base_ref, store)
 }
 
+/// [`ruleset_contexts`] over every page of the branch's effective rules: a
+/// requirement past the first page still binds the branch (#18107). Each page
+/// gets the same bounded retry; any unread page fails the whole read.
+fn all_ruleset_contexts(
+    gh: &str,
+    nwo: &str,
+    base_ref: &str,
+    store: Option<&Path>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<Vec<String>, String> {
+    let mut contexts = Vec::new();
+    for page in 1.. {
+        // The first URL is the shared conditional entry; pages hold 30.
+        let next = if page == 1 {
+            String::new()
+        } else {
+            format!("?page={page}")
+        };
+        let url = format!("repos/{nwo}/rules/branches/{base_ref}{next}");
+        let mut read = || conditional(gh, nwo, store, |r| r.read(&url, RULES_OP));
+        let body =
+            crate::forge_retry::bounded(&mut read, |e| ruleset_read_retryable(e), &mut sleep)?;
+        contexts.extend(ruleset_contexts(&body)?);
+        let rules: Vec<Value> = serde_json::from_str(body.trim())
+            .map_err(|e| format!("rulesets response was not JSON: {e}"))?;
+        if rules.len() < 30 {
+            break;
+        }
+    }
+    Ok(contexts)
+}
+
 /// The contexts a `rules/branches/{ref}` answer requires, in rule order.
 pub(crate) fn ruleset_contexts(body: &str) -> Result<Vec<String>, String> {
     let v: serde_json::Value = serde_json::from_str(body.trim())
@@ -420,19 +452,14 @@ fn fetch_required_with(
     let (owner, repo) = split_nwo(nwo)?;
     let mut notices: Vec<String> = Vec::new();
 
-    let url = format!("repos/{nwo}/rules/branches/{base_ref}");
-    let mut ruleset_read = || conditional(gh, nwo, store, |r| r.read(&url, RULES_OP));
-    let ruleset =
-        match crate::forge_retry::bounded(&mut ruleset_read, |e| ruleset_read_retryable(e), sleep)
-            .and_then(|body| ruleset_contexts(&body))
-        {
-            Ok(contexts) => contexts.join("\n"),
-            Err(e) if is_plan_gated(&e) => {
-                notices.push(plan_gated_notice("ruleset", base_ref, &e));
-                String::new()
-            }
-            Err(e) => return Err(format!("ruleset lookup failed: {e}")),
-        };
+    let ruleset = match all_ruleset_contexts(gh, nwo, base_ref, store, sleep) {
+        Ok(contexts) => contexts.join("\n"),
+        Err(e) if is_plan_gated(&e) => {
+            notices.push(plan_gated_notice("ruleset", base_ref, &e));
+            String::new()
+        }
+        Err(e) => return Err(format!("ruleset lookup failed: {e}")),
+    };
 
     let query = "query($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { branchProtectionRule { requiredStatusCheckContexts } } } }";
     let classic = match gh_api(

@@ -379,7 +379,7 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 labels() { jq -Rn '[inputs | select(length > 0) | {name: .}]' <"$S/labels"; }
 pr_doc() {
-    local head base=main body="Closes #1"; head="$(cat "$S/head")"
+    local head base body="Closes #1"; head="$(cat "$S/head")"; base="$(cat "$S/base" 2>/dev/null || echo main)"
     if [ -e "$S/body" ]; then
         body="$(cat "$S/body")"
         if [ -e "$S/initial_read" ] && [ -e "$S/body.after" ]; then
@@ -471,11 +471,20 @@ case "$PATHARG" in
                     author_association: "OWNER", user: {login: $login, type: (if $login == "alice" then "User" else "Bot" end)},
                     html_url: "https://example.invalid/c"}]' "$S/comments.json" >"$S/c.tmp" || exit 1
             mv "$S/c.tmp" "$S/comments.json"
+            # A second actor parks the PR while the audit POST is in flight.
+            [ ! -e "$S/body.on_post" ] || cp "$S/body.on_post" "$S/body"
             emit "$(jq 'last' "$S/comments.json")"
         else
             emit "$(cat "$S/comments.json")"
         fi ;;
-    "$R"/rules/branches/main*) emit "$(cat "$S/rules.json")" ;;
+    "$R"/rules/branches/*)
+        # Two pages: `$S/rules.page2.json` is served only for `page=2`.
+        [[ "$PATHARG" == "$R/rules/branches/$(cat "$S/base" 2>/dev/null || echo main)"* ]] || { emit '[]'; exit 0; }
+        case "$PATHARG" in
+            *page=2*) emit "$(cat "$S/rules.page2.json" 2>/dev/null || echo '[]')" ;;
+            *) emit "$(cat "$S/rules.json")" ;;
+        esac ;;
+    "$R"/branches/stable) emit "$(jq -n --arg sha "$FAKE_BASE" '{protected: false, commit: {sha: $sha, commit: {committer: {date: "2026-12-01T00:00:00Z"}}}}')" ;;
     "$R"/branches/main/protection*) echo "gh: Branch not protected (HTTP 404)" >&2; exit 1 ;;
     "$R"/branches/main)
         branch='{"protected":false}'
@@ -744,6 +753,51 @@ PARK
     assert_eq 1 "$RC" "$path: a failed label removal is an error"
     assert_contains "$OUT" "could not remove loom:blocked" "$path: reported as incomplete"
     assert_not_contains "$OUT" "Champion hands PR #7" "$path: no handoff is promised"
+done
+
+for path in native retained; do
+    # The authorization rule, then a further requirement, on the second page.
+    for later in authorization unmet; do
+        queue_reset
+        page2="$(jq -c '[.[1]]' "$T/s/rules.json")"
+        if [[ "$later" == unmet ]]; then
+            page2="$(jq -c '.[0].parameters.required_status_checks = [{context: "late-check"}]' <<<"$page2")"
+            jq -c '[.[0], .[1]] + [range(98) | {type: "deletion"}]' "$T/s/rules.json" >"$T/s/r"
+        else
+            jq -c '[.[0]] + [range(99) | {type: "deletion"}]' "$T/s/rules.json" >"$T/s/r"
+        fi
+        mv "$T/s/r" "$T/s/rules.json"; echo "$page2" >"$T/s/rules.page2.json"
+        queue_run "$path"
+        assert_eq 5 "$RC" "$path: second-page $later -> exit 5"
+        if [[ "$later" == authorization ]]; then
+            assert_eq "$RECORDED" "$WRITES" "$path: a second-page authorization rule still releases"
+            champion_pass
+        else
+            assert_eq "" "$WRITES" "$path: a second-page requirement keeps the hold"
+            assert_contains "$OUT" "late-check" "$path: names the second-page requirement"
+        fi
+    done
+
+    # The queue is on the PR's target; the default branch has none.
+    queue_reset; echo stable >"$T/s/base"; queue_run "$path"
+    assert_eq "$RECORDED" "$WRITES" "$path: releases against a non-default target"
+    assert_grep "champion:hold-released-by-operator head=$H base=stable -->" "$T/s/comments.json" "$path: audit names stable"
+    champion_pass
+    assert_grep "rules/branches/stable" "$T/s/gh.argv" "$path: handoff read the target's rules"
+    assert_no_grep "rules/branches/main" "$T/s/gh.argv" "$path: never read the default branch's rules"
+
+    # A park lands during the audit POST, in queue and direct mode.
+    for mode in queue direct; do
+        queue_reset; echo "$mode" >"$T/s/mode"
+        echo '{"total_count":1,"statuses":[{"context":"loom/merge-authorization","state":"success"}]}' >"$T/s/status.json"
+        echo 'Closes #1' >"$T/s/body"
+        printf '%s\n' 'Closes #1' '<!-- loom:park Blocked by: (unstated) by=human at=2026-12-02T00:02:00Z reason="wait" -->' >"$T/s/body.on_post"
+        queue_run "$path"
+        assert_eq 5 "$RC" "$path: $mode park during the POST -> exit 5"
+        assert_eq "COMMENT champion:hold-released-by-operator head=$H" "$WRITES" "$path: $mode only the audit; no label change or merge"
+        assert_eq present "$(label)" "$path: $mode keeps loom:blocked"
+        assert_contains "$OUT" "posted ONLY the audit comment" "$path: $mode says what was written"
+    done
 done
 
 # The retained path really was the retained path.
