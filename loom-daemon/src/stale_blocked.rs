@@ -707,8 +707,8 @@ fn local_numbers(declared: &[crate::park_record::BlockerRef]) -> impl Iterator<I
 pub fn cited_among(kind: Artifact, input: &extract::Input, closed: &[i64]) -> Vec<i64> {
     // A qualified park-record blocker is another repo's artifact; mask it so
     // its number can never match a local closed number (#10443).
-    let unquoted = crate::park_record::mask_quoted_markers(&input.body);
-    let body = crate::park_record::mask_qualified(&unquoted);
+    let body = crate::park_record::mask_withdrawn_markers(&input.body);
+    let body = crate::park_record::mask_qualified(&body);
     let fleet = crate::forge_identity::FleetLogins::current();
     let mut refs: Vec<i64> = extract::extract_with_body(body, input, &fleet)
         .split_whitespace()

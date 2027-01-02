@@ -856,4 +856,13 @@ fn retracting_a_wrapped_marker_never_hides_the_records_below_it() {
     let mut f = Fake::new(&unsafe_body.replace(below, hold), &["loom:blocked"]);
     assert_eq!(rrun(&mut f, &rreq(11, None)).0, exit::REFUSED);
     assert!(f.mutations().is_empty(), "{:?}", f.calls);
+
+    // Even at the end of the body, a fence would hide the audit line and
+    // every record that a future `apply` appends.
+    let last = unsafe_body.strip_suffix(below).unwrap();
+    let mut f = Fake::new(last, &["loom:blocked"]);
+    let (code, _, err) = rrun(&mut f, &rreq(11, None));
+    assert_eq!(code, exit::REFUSED, "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.calls);
+    assert_eq!(f.state.body, last);
 }

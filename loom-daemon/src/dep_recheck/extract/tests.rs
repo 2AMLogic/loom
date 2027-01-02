@@ -57,29 +57,51 @@ fn a_bare_mention_with_no_phrase_is_not_a_reference() {
 #[test]
 fn retracted_park_markers_are_not_prose_in_bodies_or_comments() {
     let marker = "<!-- loom:park Blocked by: #1049 by=guide -->";
-    assert_eq!(refs(&format!("`{marker}`"), vec![]), "");
+    let audit = "Park withdrawn: #1049 — by=guide reason=\"retired\"";
+    let withdrawn = format!("`{marker}`\n\n{audit}");
+    assert_eq!(refs(&withdrawn, vec![]), "");
     // Existing prose extraction accepts an indented dependency.
-    let body = format!("    Depends on #1051\n\n```text\n{marker}\n```");
-    let human = comment("a-human", &format!("`{marker}` Requires #1052"));
+    let body = format!("    Depends on #1051\n\n{withdrawn}");
+    let human = comment("a-human", &format!("{withdrawn}\nRequires #1052"));
     assert_eq!(refs(&body, vec![human]), "1051 1052");
 
-    // An unclosed example in the body ends at the comment boundary.
-    let live = comment("a-human", "<!-- loom:park Blocked by: #1053 -->");
-    assert_eq!(refs(&format!("```\n{marker}"), vec![live]), "1053");
+    // An audit in another document cannot withdraw this citation.
+    assert_eq!(refs(&format!("`{marker}`"), vec![comment("a-human", audit)]), "1049");
+}
+
+#[test]
+fn only_a_later_withdrawal_of_the_same_blocker_masks_a_quoted_marker() {
+    let marker = "<!-- loom:park Blocked by: #1049 by=curator -->";
+    let audit = "Park withdrawn: #1049 — by=guide reason=\"retired\"";
+    for body in [
+        format!("`{marker}`"),
+        format!("{marker}\n\n{audit}"),
+        format!("`{marker}`\n\n{audit}\n\n```\n{marker}"),
+        format!("`{marker}`\n\nPark withdrawn: other/repo#1049"),
+        format!("`{marker}`\n\nPark withdrawn: #1050 — reason=\"see #1049\""),
+        format!("`<!-- loom:park Blocked by: #1049, #1051 -->`\n\n{audit}"),
+    ] {
+        assert_eq!(refs(&body, vec![]), "1049", "{body}");
+    }
 }
 
 #[test]
 fn masking_a_quoted_record_keeps_the_citations_around_it() {
     let quoted = "`<!-- loom:park Blocked by: #1 reason=\"see `Blocked by #2`\" -->`";
+    let audit = "Park withdrawn: #1 — by=guide reason=\"retired\"";
     assert_eq!(
-        refs(&format!("Requires #3 {quoted} Requires #4\nDepends on #5"), vec![]),
+        refs(&format!("Requires #3 {quoted} Requires #4\nDepends on #5\n\n{audit}"), vec![]),
         "3 4 5"
     );
     // A quoted bare sentinel has no end of its own. It must not reach into the
     // live record after it, or the prose between them.
     let live = "<!-- loom:park Blocked by: #7 reason=\"Requires #8\" -->";
-    assert_eq!(refs(&format!("`<!-- loom:park ` Requires #6\n\n{live}"), vec![]), "6 7 8");
-    assert_eq!(refs("`<!-- loom:park ` Requires #6 ` -->`", vec![]), "6");
+    let audit = "Park withdrawn: #6 — by=guide reason=\"retired\"";
+    assert_eq!(
+        refs(&format!("`<!-- loom:park ` Requires #6\n\n{live}\n\n{audit}"), vec![]),
+        "6 7 8"
+    );
+    assert_eq!(refs(&format!("`<!-- loom:park ` Requires #6 ` -->`\n\n{audit}"), vec![]), "6");
 }
 
 #[test]

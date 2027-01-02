@@ -336,9 +336,8 @@ pub fn precheck_retract(req: &RetractRequest) -> Option<String> {
 /// A marker naming `target` and other references is refused — demoting it
 /// would silently drop the other blockers. So is an edit after which
 /// [`super::parse`] still reads the blocker (a stray backtick beside the
-/// marker), or no longer reads exactly the other records it read before (the
-/// added backticks opened a fence, #18133). Every refusal leaves the body
-/// untouched.
+/// marker), changes which other records are live, or leaves the audit line
+/// inside a code block (#18133). Every refusal leaves the body untouched.
 pub fn compose_retract_body(
     body: &str,
     target: &BlockerRef,
@@ -364,8 +363,7 @@ pub fn compose_retract_body(
         return Ok(None);
     }
     let line = super::render_withdrawn(target, by, at, reason);
-    let head = demoted.trim_end();
-    let new_body = format!("{head}\n\n{line}\n");
+    let new_body = append_record(&demoted, &line);
     let names_target = |r: &ParkRecord| r.blocker.as_ref() == Some(target);
     let live = parse(&new_body);
     if live.iter().any(names_target) {
@@ -381,6 +379,14 @@ pub fn compose_retract_body(
             "wrapping the marker for {target} in a code span would change which other park \
              records are live (backticks in a marker that spans several lines?); put the marker \
              on one line and retry"
+        ));
+    }
+    // Even the last marker can open a fence. The audit line uses the same
+    // paragraph break as a future park, so it must survive block masking too.
+    if super::blank_block_code(&new_body).lines().next_back() != Some(line.as_str()) {
+        return Err(format!(
+            "wrapping the marker for {target} would hide the withdrawal and future parks \
+             inside a code block. Put the marker on one line and close any open fence"
         ));
     }
     Ok(Some(new_body))

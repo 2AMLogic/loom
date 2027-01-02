@@ -523,12 +523,12 @@ fn read_text(
     // never as a local `#N` (#10443). An issue's `## Dependencies` checklist
     // lines are judged by the checklist rule alone, never also as prose: a
     // `- [ ] Blocked by #N` line whose ref merged is Unticked, not Stale (#9274).
-    // Quoted markers go first, while the Markdown around them is intact (#18133).
-    let unquoted = crate::park_record::mask_quoted_markers(&input.body);
+    // Check withdrawals while the Markdown around them is intact (#18133).
+    let prose_body = crate::park_record::mask_withdrawn_markers(&input.body);
     let prose_body = if kind == Artifact::Issue {
-        named::mask_checklist_lines(&unquoted)
+        named::mask_checklist_lines(&prose_body)
     } else {
-        unquoted.into_owned()
+        prose_body.into_owned()
     };
     let prose_body = crate::park_record::mask_qualified(&prose_body);
     // Every live local record is evidence in its own right: one may sit on a
