@@ -199,10 +199,11 @@ impl GhReads {
     }
 
     /// Every check-run for `sha`, folded into one `{total_count, check_runs}`
-    /// document. Page 1 is conditional; further pages (only when
-    /// `total_count` exceeds one page) are unconditional. A short read or a
-    /// change in `total_count` between pages is [`ReadError::Fatal`] — an
-    /// unread page can hide the only failure (#8895, #18135).
+    /// document. Page 1 is conditional. Further pages are unconditional.
+    /// A short read or an invalid count on a later page is [`ReadError::Fatal`].
+    /// CI can register jobs between pages, so a changed `total_count` is
+    /// [`ReadError::Transient`]. Discard the whole read in either case because
+    /// an unread page can hide the only failure (#8895, #18135).
     pub fn check_runs(&mut self, sha: &str) -> Result<Value, ReadError> {
         let base = format!("repos/{}/commits/{sha}/check-runs?per_page={PER_PAGE}", self.nwo());
         let first = self.get_checks_entry(&base, ops::CI_CHECK_RUNS_FOR_SHA)?;
@@ -223,9 +224,14 @@ impl GhReads {
             let body =
                 self.get(&format!("{base}&page={page}"), ops::CI_CHECK_RUNS_FOR_SHA, None)?;
             let more = parse(&body, "check-runs page")?;
-            if more.get("total_count").and_then(Value::as_u64) != Some(total) {
+            let Some(page_total) = more.get("total_count").and_then(Value::as_u64) else {
                 return Err(ReadError::Fatal(format!(
-                    "unreadable: check-runs page {page} has missing or inconsistent total_count (expected {total})"
+                    "unreadable: check-runs page {page} has missing or invalid total_count"
+                )));
+            };
+            if page_total != total {
+                return Err(ReadError::Transient(format!(
+                    "check-runs total_count changed from {total} to {page_total} on page {page}"
                 )));
             }
             match more.get("check_runs") {
