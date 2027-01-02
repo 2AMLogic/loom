@@ -395,12 +395,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   branch and the clone's verified repository), and Git must prove in the
   clone that the head's history reaches the checked-out commit
   (`merge-base --is-ancestor`, replace refs and grafts ignored, no lazy
-  fetch; a head the clone lacks is fetched by the second look below). A commit the merged head does not reach stays as
+  fetch; a head the clone lacks is fetched by the second look below). A
+  commit the merged head does not reach stays as
   `commit not in the merged PR's history`, published elsewhere or not; a
   head the clone does not hold and could not fetch, one that is not a commit
-  or not an object ID, or a history Git
-  cannot walk — including a shallow clone that does not show the commit —
-  stays as `PR status unknown (…)` naming which, and the
+  or not an object ID, or a history Git cannot walk — including a shallow
+  clone that does not show the commit — stays as `PR status unknown (…)` naming which, and the
   pass goes on to the next checkout. An open PR on the branch still wins
   over the earlier merge. A branch with several merged PRs is cleared by
   any one of them that is past grace by its own merge time and reaches the
