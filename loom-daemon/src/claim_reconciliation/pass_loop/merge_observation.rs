@@ -191,7 +191,8 @@ use crate::merge_pr::partial_reset::{self, IssueView, PreMerge};
 use crate::merge_pr::post_merge_bookkeeping::{self as bookkeeping, Host};
 use crate::merge_pr::post_merge_cleanup as cleanup;
 use crate::merge_pr::refs::{
-    closing_ref_negation_status, closing_refs, partial_increment_refs, ClosingRefNegationStatus,
+    closing_ref_negation_status, closing_refs, has_real_close, partial_increment_refs,
+    ClosingRefNegationStatus,
 };
 
 /// How many recently-updated closed PRs the discovery listing reads. The
@@ -541,8 +542,8 @@ pub trait Forge {
     /// `gh api repos/<nwo>/issues/<n>` with the shell's `{}` fallback on a
     /// failed read.
     fn read_issue(&self, repo: &str, issue: &str) -> String;
-    /// Every commit message of the PR, concatenated; empty on failure.
-    fn commit_messages(&self, repo: &str, pr: &str) -> String;
+    /// Every commit message of the PR, concatenated; `None` on failure.
+    fn commit_messages(&self, repo: &str, pr: &str) -> Option<String>;
     /// `pr` / `open` / `closed` / empty for the branch-derived close.
     fn issue_kind(&self, repo: &str, issue: &str) -> String;
     /// `forge_pr_close_targets`'s output: one issue number per line, sorted.
@@ -578,6 +579,28 @@ pub trait Forge {
     fn author_trusted(&self, repo: &str, issue: &str) -> bool;
 }
 
+/// `forge_pr_close_targets`' output from `gh pr view --json
+/// closingIssuesReferences`: the numbers of the targets in `repo`, one per
+/// line, sorted and deduped. A target in another repository is not this
+/// repository's issue of the same number. `None` when unreadable.
+fn local_close_targets(repo: &str, json: &[u8]) -> Option<String> {
+    let doc: Value = serde_json::from_slice(json).ok()?;
+    let mut nums = std::collections::BTreeSet::new();
+    for target in doc.get("closingIssuesReferences")?.as_array()? {
+        let n = target.get("number")?.as_u64()?;
+        let url = target.get("url")?.as_str()?.to_ascii_lowercase();
+        if url.ends_with(&format!("/{repo}/issues/{n}").to_ascii_lowercase()) {
+            nums.insert(n);
+        }
+    }
+    Some(
+        nums.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// Adapt a [`Forge`] into the [`bookkeeping::Host`] the retired passes take,
 /// intercepting comment posts for the overlap-release dedupe
 /// ([`comment_already_posted`]).
@@ -587,7 +610,7 @@ impl<F: Forge> Host for AsHost<'_, F> {
     fn read_issue(&self, repo: &str, issue: &str) -> String {
         self.0.read_issue(repo, issue)
     }
-    fn commit_messages(&self, repo: &str, pr: &str) -> String {
+    fn commit_messages(&self, repo: &str, pr: &str) -> Option<String> {
         self.0.commit_messages(repo, pr)
     }
     fn issue_kind(&self, repo: &str, issue: &str) -> String {
@@ -1102,6 +1125,7 @@ fn run_bookkeeping_pass(
     };
     let facts = bookkeeping::Facts {
         close_targets: Some(targets.to_string()),
+        close_targets_unreadable: false,
     };
     match bookkeeping::run(pass, &inputs, &facts, &AsHost(f)) {
         bookkeeping::Outcome::Done(records) => {
@@ -1146,10 +1170,20 @@ fn partial_reset_observed(
     }
     let mut complete = true;
     let pr_s = rec.pr.to_string();
-    let commits = f.commit_messages(&rec.repo, &pr_s);
+    let read = f.commit_messages(&rec.repo, &pr_s);
+    let commits = read.clone().unwrap_or_default();
     let body_refs = closing_refs(&rec.body);
     let commit_refs = closing_refs(&commits);
-    for n in partial_increment_refs(&rec.body) {
+    let mut declared = partial_increment_refs(&rec.body);
+    if let Some(n) = bookkeeping::branch_refs_declaration(&rec.body, &rec.branch) {
+        // Unread commits may hold a close: keep the claim and retry (#18055).
+        if read.is_none() {
+            complete = false;
+        } else if !has_real_close(&rec.repo, n, &rec.body, &commits, targets) {
+            declared.push(n);
+        }
+    }
+    for n in declared {
         let n_s = n.to_string();
         let issue_json = f.read_issue(&rec.repo, &n_s);
         let view = IssueView::from_json(&issue_json);
@@ -1740,15 +1774,16 @@ impl Forge for GhForge<'_> {
         self.bookkeeping.read_issue(repo, issue)
     }
 
-    fn commit_messages(&self, repo: &str, pr: &str) -> String {
+    fn commit_messages(&self, repo: &str, pr: &str) -> Option<String> {
         if let Some(hit) = self.commits.borrow().get(pr) {
-            return hit.clone();
+            return Some(hit.clone());
         }
-        let msgs = self.bookkeeping.commit_messages(repo, pr);
+        // A failed read is not cached: the next tick reads again.
+        let msgs = self.bookkeeping.commit_messages(repo, pr)?;
         self.commits
             .borrow_mut()
             .insert(pr.to_string(), msgs.clone());
-        msgs
+        Some(msgs)
     }
 
     fn issue_kind(&self, repo: &str, issue: &str) -> String {
@@ -1765,28 +1800,13 @@ impl Forge for GhForge<'_> {
                 repo,
                 "--json",
                 "closingIssuesReferences",
-                "--jq",
-                ".closingIssuesReferences[].number",
             ]),
         )
         .ok()?;
         if !out.status.success() {
             return None;
         }
-        let raw = String::from_utf8_lossy(&out.stdout).into_owned();
-        // `forge_pr_close_targets`' `sort -un`.
-        let mut nums: Vec<u64> = raw
-            .lines()
-            .filter_map(|l| l.trim().parse::<u64>().ok())
-            .collect();
-        nums.sort_unstable();
-        nums.dedup();
-        Some(
-            nums.into_iter()
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+        local_close_targets(repo, &out.stdout)
     }
 
     fn issue_comments(&self, repo: &str, issue: &str) -> Vec<String> {

@@ -616,3 +616,28 @@ fn emphasis_does_not_rescue_backticked_or_mid_sentence_mentions() {
 fn the_snippet_function_matches_emphasised_declarations() {
     assert_eq!(partial_increment_ref_snippets("**Part of #694** - x", 694), "**Part of #694");
 }
+
+#[test]
+fn declares_refs_is_line_anchored_and_outside_code() {
+    for body in [
+        "Refs #42",
+        "- refs #42 (one check remains)",
+        "> **Refs #42**",
+        "x\r\n3. Refs #42\r\n",
+    ] {
+        assert!(declares_refs(body, 42), "{body:?}");
+    }
+    for body in [
+        "Refs #420",
+        "Refs #4",
+        "see Refs #42",
+        "`Refs #42`",
+        "```\nRefs #42\n```",
+        "Refs\n#42",
+        "Refs: see #42",
+    ] {
+        assert!(!declares_refs(body, 42), "{body:?}");
+    }
+    // `Refs` is not one of the keywords that declare any issue partial.
+    assert!(partial_increment_refs("Refs #42").is_empty());
+}

@@ -935,8 +935,9 @@ fn declares_partial(body: &str, issue: u32) -> bool {
 /// `Contributes to #N` declares a partial increment (slice-branch reuse is
 /// legitimate, #3667), and a closing keyword means GitHub closed the issue
 /// itself, so a still-open issue was reopened on purpose. A body that declares
-/// the increment partial in other words ([`declares_partial`]) is the same
-/// declaration, but only when `trusted` vouches for the PR's author (#17946).
+/// the increment partial in other words ([`declares_partial`], or a `Refs #N`
+/// line, #18055) is the same declaration, but only when `trusted` vouches for
+/// the PR's author (#17946).
 /// Anything that is not a JSON array is `None`, never an absence.
 fn merged_branch_pr_candidates(
     stdout: &str,
@@ -963,7 +964,9 @@ fn merged_branch_pr_candidates(
         if linkage_refs(body).iter().any(|&(n, _)| n == issue) {
             continue;
         }
-        if declares_partial(body, issue) && trusted(pr) {
+        let prose_or_refs = declares_partial(body, issue)
+            || crate::merge_pr::refs::declares_refs(body, u64::from(issue));
+        if prose_or_refs && trusted(pr) {
             continue;
         }
         out.push((number, merged_at.to_string()));
@@ -1624,6 +1627,31 @@ mod tests {
             Some(vec![(6628, "2026-08-27T12:16:30Z".to_string())]),
             "an untrusted body is prose, not a declaration"
         );
+    }
+
+    /// #18055: a plain `Refs #N` landing is unfinished work, so it must not
+    /// refuse the next claim as delivered.
+    #[test]
+    fn a_refs_landing_does_not_block_the_next_claim() {
+        let trust = fleet_trust();
+        let fleet = crate::comment_trust::records::TEST_FLEET_AUTHOR;
+        let listing = |body: &str, author: &str| {
+            format!(r#"[{{"number":9,"merged_at":"t","body":"{body}",{author}}}]"#)
+        };
+        let candidates = |stdout: &str| {
+            merged_branch_pr_candidates(stdout, 42, &|pr| trust.trusts_json(pr)).map(|c| c.len())
+        };
+        for body in [
+            "Refs #42",
+            r"Refs #42 (does not close it: one check remains)",
+        ] {
+            assert_eq!(candidates(&listing(body, fleet)), Some(0), "{body:?}");
+        }
+        for body in ["Summary", "Refs #420", "Refs #7", "`Refs #42`"] {
+            assert_eq!(candidates(&listing(body, fleet)), Some(1), "{body:?}");
+        }
+        let outsider = r#""user":{"login":"outsider","type":"User"},"author_association":"NONE""#;
+        assert_eq!(candidates(&listing("Refs #42", outsider)), Some(1));
     }
 
     #[test]

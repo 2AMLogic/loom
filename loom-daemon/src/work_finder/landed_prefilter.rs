@@ -38,9 +38,11 @@
 //! keyword the issue stays open with nothing else to say it is done. It
 //! counts when its head is in this repository, it merged into the default
 //! branch, and after the last reopen ([`branch_landing`]). A `Part of #N` /
-//! `Refs #N` PR is not in the closes-graph, so its merge never counts: that
-//! work is unfinished, and the issue keeps its stage (the no-op cooldown
-//! handles a dispatch that finds nothing to do). A merge older than the
+//! `Refs #N` PR is not in the closes-graph, so from any other branch its merge
+//! never counts: that work is unfinished, and the issue keeps its stage (the
+//! no-op cooldown handles a dispatch that finds nothing to do). From the
+//! issue's own branch it counts like any other (the branch read sees no body),
+//! and Curator keeps the issue once (#18055). A merge older than the
 //! issue's last reopen is a person asking for more work, and does not count
 //! either. Nor does a PR merged in another repository whose body says
 //! `Closes owner/repo#N` (#11899): it is in the closes-graph, but anyone can

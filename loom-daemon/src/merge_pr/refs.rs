@@ -58,6 +58,7 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use pulldown_cmark::{Event, Parser, Tag};
 use regex::Regex;
 
 /// Drop fenced code blocks, mirroring the shell's
@@ -122,6 +123,11 @@ fn blank_inline_code(text: &str) -> String {
     .into_owned()
 }
 
+/// The line anchor of a non-closing declaration: an optional list or
+/// blockquote marker and optional emphasis, then the keyword group.
+const DECLARATION_HEAD: &str =
+    r"(?im)^[[:blank:]\x0B\x0C\r]*([-*+>]|[0-9]+\.)?[[:blank:]\x0B\x0C\r]*(?:\*\*|__|\*|_)?";
+
 /// Issue numbers declared with a NON-closing partial-increment keyword
 /// (`Part of #N` / `Contributes to #N`), deduped and ascending.
 ///
@@ -132,15 +138,86 @@ fn blank_inline_code(text: &str) -> String {
 pub fn partial_increment_refs(text: &str) -> Vec<u64> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?im)^[[:blank:]\x0B\x0C\r]*([-*+>]|[0-9]+\.)?[[:blank:]\x0B\x0C\r]*(?:\*\*|__|\*|_)?(Part of|Contributes to)[[:blank:]\x0B\x0C\r]+#([0-9]+)")
-            .expect("static partial-increment pattern")
+        Regex::new(&format!(
+            r"{DECLARATION_HEAD}(Part of|Contributes to)[[:blank:]\x0B\x0C\r]+#([0-9]+)"
+        ))
+        .expect("static partial-increment pattern")
     });
-    let cleaned = blank_inline_code(&strip_fenced_code_blocks(text));
+    declared_numbers(re, text)
+}
 
+/// `text` with every Markdown code block and code span overwritten: fences of
+/// either kind, indented blocks and inline code. Blocks become spaces; a span
+/// becomes `x`, so the text after it does not turn line-leading.
+fn markdown_prose(text: &str) -> String {
+    let mut bytes = text.as_bytes().to_vec();
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        let fill = match event {
+            Event::Start(Tag::CodeBlock(_)) => b' ',
+            Event::Code(_) => b'x',
+            _ => continue,
+        };
+        for b in &mut bytes[range] {
+            if !matches!(*b, b'\n' | b'\r') {
+                *b = fill;
+            }
+        }
+    }
+    // Ranges cover whole characters, so this never replaces anything.
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Whether `text` declares `Refs #issue` outside code, anchored like
+/// [`partial_increment_refs`] (#18055).
+///
+/// Unlike those keywords, `Refs` is also how a PR cites a neighbouring issue,
+/// so callers ask only about the PR's own `feature/issue-N` issue, and a real
+/// close of it ([`has_real_close`]) wins over the line.
+#[must_use]
+pub fn declares_refs(text: &str, issue: u64) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(&format!(r"{DECLARATION_HEAD}(Refs)[[:blank:]\x0B\x0C\r]+#([0-9]+)"))
+            .expect("static refs-declaration pattern")
+    });
+    captured_numbers(re, &markdown_prose(text)).contains(&issue)
+}
+
+/// Whether something really closes `repo`'s `issue` on merge: the forge's
+/// closing targets in `repo` (one number per line), or a closing keyword
+/// before `#N` / `repo#N` in a commit message or in the body outside code
+/// (GitHub ignores code in a body, #15058).
+#[must_use]
+pub fn has_real_close(
+    repo: &str,
+    issue: u64,
+    body: &str,
+    commits: &str,
+    close_targets: &str,
+) -> bool {
+    let n = issue.to_string();
+    let re = Regex::new(&format!(
+        r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\b[[:blank:]\x0B\x0C\r]+(?:{})?#{issue}\b",
+        regex::escape(repo)
+    ))
+    .expect("qualified closing-reference pattern");
+    close_targets.lines().any(|l| l.trim() == n)
+        || re.is_match(&markdown_prose(body))
+        || re.is_match(commits)
+}
+
+/// The numbers `re`'s third group captures in `text` outside code, deduped and
+/// ascending.
+fn declared_numbers(re: &Regex, text: &str) -> Vec<u64> {
+    captured_numbers(re, &blank_inline_code(&strip_fenced_code_blocks(text)))
+}
+
+/// The numbers `re`'s third group captures in `cleaned`, deduped and ascending.
+fn captured_numbers(re: &Regex, cleaned: &str) -> Vec<u64> {
     // Capture group 3 only — NOT a digit scan over the whole match, which would
     // also read a numbered-list marker's own ordinal as an issue number.
     let mut set: BTreeSet<u64> = BTreeSet::new();
-    for caps in re.captures_iter(&cleaned) {
+    for caps in re.captures_iter(cleaned) {
         if let Some(n) = caps.get(3).and_then(|m| m.as_str().parse::<u64>().ok()) {
             set.insert(n);
         }

@@ -35,7 +35,7 @@ pub(crate) struct PostMergeBookkeepingArgs {
     #[arg(long, value_name = "N")]
     pr: String,
 
-    /// The merged PR's head branch (`branch-close`).
+    /// The merged PR's head branch (`partial-reset`, `branch-close`).
     #[arg(long, value_name = "BRANCH", default_value = "")]
     branch: String,
 
@@ -55,6 +55,10 @@ pub(crate) struct PostMergeBookkeepingArgs {
     /// `forge_pr_close_targets`' output. Pass it (empty included) once fetched.
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     close_targets: Option<String>,
+
+    /// The `forge_pr_close_targets` lookup failed (`partial-reset`).
+    #[arg(long)]
+    close_targets_unreadable: bool,
 }
 
 impl PostMergeBookkeepingArgs {
@@ -77,6 +81,7 @@ impl PostMergeBookkeepingArgs {
         };
         let facts = Facts {
             close_targets: self.close_targets,
+            close_targets_unreadable: self.close_targets_unreadable,
         };
         let host = SystemHost::for_merge_pr(self.forge_helpers);
         match run(self.step, &inputs, &facts, &host) {

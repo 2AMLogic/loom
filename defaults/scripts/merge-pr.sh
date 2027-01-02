@@ -1578,12 +1578,18 @@ _daemon_watches_this_workspace() {
 _post_merge_bookkeeping() {
   [[ "$FORGE_TYPE" == "github" ]] || return 0
   local step="$1" bin="${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}" body out="" rc=0 level text
-  local base=(merge-pr post-merge-bookkeeping --step "$step" --repo "$REPO_NWO" --pr "$PR_NUMBER" --branch "${PR_BRANCH:-}" --conflicted "${PARTIAL_CONFLICT_ISSUES:-}" --open-before-merge "${PARTIAL_OPEN_BEFORE_MERGE:-}" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh")
+  local targets base=(merge-pr post-merge-bookkeeping --step "$step" --repo "$REPO_NWO" --pr "$PR_NUMBER" --branch "${PR_BRANCH:-}" --conflicted "${PARTIAL_CONFLICT_ISSUES:-}" --open-before-merge "${PARTIAL_OPEN_BEFORE_MERGE:-}" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh")
   body="$(echo "$PR_JSON" | jq -r '.body // ""')"
   for _ in 1 2; do
     rc=0; out="$(printf '%s' "$body" | "$bin" "${base[@]}")" || rc=$?
     [[ $rc -eq 3 && "$out" == "LOOM-NEED close-targets" ]] || break
-    base+=(--close-targets "$(forge_pr_close_targets "$PR_NUMBER" "$GH" 2>/dev/null || true)")
+    if targets="$(forge_pr_close_targets "$PR_NUMBER" "$GH" 2>/dev/null)"; then
+      base+=(--close-targets "$targets")
+    elif [[ "$step" == partial-reset ]]; then
+      base+=(--close-targets-unreadable)
+    else
+      base+=(--close-targets "")
+    fi
   done
   [[ $rc -ne 0 || "${out##*$'\n'}" == "LOOM-POST-MERGE-BOOKKEEPING DONE" ]] || rc=4
   if [[ $rc -ne 0 ]]; then

@@ -244,8 +244,8 @@ impl Forge for FakeForge {
     fn read_issue(&self, repo: &str, issue: &str) -> String {
         fake_read_issue(self, repo, issue)
     }
-    fn commit_messages(&self, _repo: &str, _pr: &str) -> String {
-        self.commits.clone()
+    fn commit_messages(&self, _repo: &str, _pr: &str) -> Option<String> {
+        (self.commits != UNREADABLE_COMMITS).then(|| self.commits.clone())
     }
     fn issue_kind(&self, repo: &str, issue: &str) -> String {
         fake_issue_kind(self, repo, issue)
@@ -318,7 +318,7 @@ impl bookkeeping::Host for FakeForge {
     fn read_issue(&self, repo: &str, issue: &str) -> String {
         fake_read_issue(self, repo, issue)
     }
-    fn commit_messages(&self, repo: &str, pr: &str) -> String {
+    fn commit_messages(&self, repo: &str, pr: &str) -> Option<String> {
         Forge::commit_messages(self, repo, pr)
     }
     fn issue_kind(&self, repo: &str, issue: &str) -> String {
@@ -1546,6 +1546,7 @@ fn script_merge_and_direct_forge_merge_converge_after_one_tick() {
     };
     let shell_facts = bookkeeping::Facts {
         close_targets: Some("3\n6\n11\n".into()),
+        close_targets_unreadable: false,
     };
     for pass in [
         bookkeeping::Pass::PartialReset,
@@ -2397,9 +2398,9 @@ esac"#
     );
     let forge = GhForge::new(&gh, dir.path());
     let rows = rows_after(|| {
-        assert_eq!(forge.commit_messages("o/r", "9"), "a");
-        assert_eq!(forge.commit_messages("o/r", "9"), "a");
-        assert_eq!(forge.commit_messages("o/r", "10"), "b");
+        assert_eq!(forge.commit_messages("o/r", "9").as_deref(), Some("a"));
+        assert_eq!(forge.commit_messages("o/r", "9").as_deref(), Some("a"));
+        assert_eq!(forge.commit_messages("o/r", "10").as_deref(), Some("b"));
         assert_eq!(
             forge.label_events("o/r", "5").as_deref().map(str::trim),
             Some(r#"[{"event":"labeled"}]"#)
@@ -2438,4 +2439,166 @@ esac"#
         assert_eq!(calls(&rows, op), n, "{op}: {rows:?}");
     }
     assert_eq!(calls(&rows, "post_merge.issue_close"), 0, "{rows:?}");
+}
+
+// --- `Refs #N` for the branch issue (#18055) --------------------------------
+
+/// PR #9 from `feature/issue-42` merged with `body`; #42 and #7 are open and
+/// `loom:building` on claims that predate the merge.
+fn branch_42_forge(body: &str, targets: &str) -> FakeForge {
+    let f = FakeForge {
+        merged: vec![MergedPull {
+            body: body.into(),
+            ..merged_row()
+        }],
+        ..FakeForge::default()
+    };
+    f.close_targets.borrow_mut().replace(targets.into());
+    for n in ["42", "7"] {
+        f.issues
+            .borrow_mut()
+            .insert(n.into(), FakeIssue::open(&["loom:building"]));
+        f.timeline_at(n, BEFORE_MERGE);
+    }
+    f
+}
+
+fn observe(f: &FakeForge) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    run(f, &store, false);
+    assert!(store.load(9).unwrap().complete());
+    // Replay changes nothing.
+    let calls = f.calls().len();
+    run(f, &store, false);
+    assert_eq!(f.calls().len(), calls);
+}
+
+fn assert_partial_of_42(f: &FakeForge, label: &str, body: &str) {
+    assert_eq!(f.state("42"), "open", "{body:?}");
+    assert_eq!(f.labels("42"), [label], "{body:?}");
+    assert_eq!(f.comment_count("42"), 1, "{body:?}: {:?}", f.headings("42"));
+    assert!(f.headings("42")[0].starts_with("## Partial Increment Merged"), "{body:?}");
+    assert!(!f.calls().iter().any(|c| c.starts_with("close")), "{body:?}");
+}
+
+#[test]
+fn observed_refs_for_the_branch_issue_is_a_partial_increment() {
+    for body in [
+        "Part of #42",
+        "Refs #42",
+        "Refs #42 (does not close it: one check remains)",
+        "#42 stays open: one acceptance criterion is not met\nRefs #42",
+        "Partial: does not close the issue\nRefs #42",
+        "Not `Closes`: one check is only partly met\nRefs #42",
+    ] {
+        let f = branch_42_forge(body, "");
+        observe(&f);
+        assert_partial_of_42(&f, "loom:issue", body);
+        assert_eq!(f.labels("7"), ["loom:building"], "{body:?}");
+    }
+    for body in ["Part of #42", "Refs #42"] {
+        let f = branch_42_forge(body, "");
+        f.issues.borrow_mut().get_mut("42").unwrap().body =
+            "<!-- loom:remainder-hold reason=\"x\" -->".into();
+        observe(&f);
+        assert_partial_of_42(&f, "loom:operator", body);
+    }
+}
+
+#[test]
+fn observed_refs_replay_preserves_a_newer_claim() {
+    let f = branch_42_forge("Refs #42", "");
+    f.timeline_at("42", AFTER_MERGE);
+    observe(&f);
+    assert_eq!(f.state("42"), "open");
+    assert_eq!(f.labels("42"), ["loom:building"]);
+    assert_eq!(f.comment_count("42"), 0);
+}
+
+#[test]
+fn observed_branch_issue_without_a_refs_line_is_still_closed_once() {
+    for body in [
+        "Summary.",
+        "Refs #420",
+        "Refs #7",
+        "```\nRefs #42\n```",
+        "#42 stays open: one acceptance criterion is not met",
+        "Partial: does not close the issue",
+        "Not `Closes`: one check is only partly met",
+    ] {
+        let f = branch_42_forge(body, "");
+        observe(&f);
+        assert_eq!(f.state("42"), "closed", "{body:?}");
+        assert_eq!(f.calls().iter().filter(|c| *c == "close 42").count(), 1, "{body:?}");
+        assert_eq!(f.labels("7"), ["loom:building"], "{body:?}");
+        assert_eq!(f.comment_count("7"), 0, "{body:?}");
+    }
+}
+
+#[test]
+fn observed_real_close_beats_the_refs_line() {
+    // The forge closed #42 for this merge: no reopen, no ready swap.
+    for body in ["Closes #42", "Closes #42\nRefs #42", "Refs #42"] {
+        let mut f = branch_42_forge(body, "42\n");
+        f.issues
+            .borrow_mut()
+            .insert("42".into(), FakeIssue::closed(&["loom:building"]));
+        f.cbm.insert("42".into(), this_merge(42));
+        observe(&f);
+        assert_eq!(f.state("42"), "closed", "{body:?}");
+        assert!(!f.labels("42").iter().any(|l| l == "loom:issue"), "{body:?}");
+        assert!(f.headings("42").is_empty(), "{body:?}: {:?}", f.headings("42"));
+    }
+    // A closing commit, the issue not yet closed: no ready swap either.
+    let mut f = branch_42_forge("Refs #42", "");
+    f.commits = "Closes #42".into();
+    observe(&f);
+    assert_eq!(f.labels("42"), ["loom:building"]);
+    assert_eq!(f.comment_count("42"), 0);
+    // Reopened after the merge: the deliberate reopen survives (#15145).
+    let f = branch_42_forge("Refs #42\nCloses #42", "42\n");
+    f.reopened_at("42", AFTER_MERGE);
+    observe(&f);
+    assert_eq!(f.state("42"), "open");
+    assert!(!f.calls().iter().any(|c| c.starts_with("close")));
+}
+
+/// A `FakeForge::commits` value standing for a failed commits read.
+const UNREADABLE_COMMITS: &str = "<unreadable>";
+
+#[test]
+fn observed_unreadable_commits_keep_the_refs_claim_and_retry() {
+    let mut f = branch_42_forge("Refs #42", "");
+    f.commits = UNREADABLE_COMMITS.into();
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, false);
+    assert!(!store.load(9).unwrap().complete());
+    assert_eq!(f.state("42"), "open");
+    assert_eq!(f.labels("42"), ["loom:building"]);
+    assert_eq!(f.comment_count("42"), 0);
+    // The read comes back: the next tick finishes the reset.
+    f.commits = String::new();
+    run(&f, &store, false);
+    assert!(store.load(9).unwrap().complete());
+    assert_partial_of_42(&f, "loom:issue", "Refs #42");
+}
+
+#[test]
+fn observed_close_targets_keep_only_this_repository() {
+    let json = br#"{"closingIssuesReferences":[
+        {"number":42,"url":"https://github.com/owner/elsewhere/issues/42"},
+        {"number":7,"url":"https://github.com/O/R/issues/7"},
+        {"number":7,"url":"https://github.com/o/r/issues/7"}]}"#;
+    assert_eq!(local_close_targets("o/r", json).as_deref(), Some("7"));
+    assert_eq!(
+        local_close_targets("o/r", br#"{"closingIssuesReferences":[]}"#).as_deref(),
+        Some("")
+    );
+    assert_eq!(local_close_targets("o/r", b"nope"), None);
+    // A foreign close of #42 leaves the local `Refs #42` a partial increment.
+    let f = branch_42_forge("Refs #42\nCloses owner/elsewhere#42", "");
+    observe(&f);
+    assert_partial_of_42(&f, "loom:issue", "foreign close");
 }
