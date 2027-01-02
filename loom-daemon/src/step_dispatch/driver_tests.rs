@@ -1791,6 +1791,40 @@ fn a_worklist_tick_names_no_repo_of_another_forge() {
     assert_eq!(listed, own, "each was listed on its own forge");
 }
 
+/// #18139: a repo `gh` names from a pinned enterprise remote is that forge's,
+/// though `origin` is a `github.com` repo of the same name.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_keeps_a_pinned_enterprise_upstream_off_the_mirror() {
+    const ENTERPRISE: &str = "git.enterprise.example";
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, _env) = worklist_fixture(&case);
+    let url = format!("https://{ENTERPRISE}/{}", fixture.repos[0]);
+    for args in [
+        ["remote", "add", "upstream", &url],
+        ["config", "--local", "remote.upstream.gh-resolved", "base"],
+    ] {
+        let out = crate::test_git_helpers::git_out(&fixture.roots[0], &args);
+        assert!(out.status.success());
+    }
+
+    let report = fixture.tick(&case, 1, None);
+
+    let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+    assert_eq!(named, [Some(vec![fixture.repos[1].to_ascii_lowercase()])]);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok), (2, 1));
+    let key = format!("{ENTERPRISE}/{}", fixture.repos[0].to_ascii_lowercase());
+    assert_eq!(stats.fallback_repos, [key]);
+    let log = std::fs::read_to_string(fixture.roots[0].join("fixture-gh.log")).unwrap();
+    let listings: Vec<&str> = log.lines().filter(|l| l.contains("state=open")).collect();
+    assert!(listings.len() >= 2, "{log}");
+    let there = format!("--hostname {ENTERPRISE}");
+    assert!(listings.iter().all(|l| l.contains(&there)), "{log}");
+}
+
 /// #18139: on the direct chain a repo is resolved by its own gather, so one
 /// the deadline skips costs no resolve.
 #[test]

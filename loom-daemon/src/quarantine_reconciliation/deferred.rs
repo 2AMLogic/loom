@@ -107,10 +107,7 @@ pub(crate) fn schedule(gh_bin: PathBuf, roots: Vec<PathBuf>) -> bool {
     let spawned = std::thread::Builder::new()
         .name("quarantine-reconcile-deferred".into())
         .spawn(move || {
-            let result = run_once_after_breaker(&roots, global_wait, std::thread::sleep, |root| {
-                super::forge::reconcile_workspace_pass(&gh_bin, root)
-            });
-            log_result(&result, roots.len());
+            log_result(&retry(&gh_bin, &roots, global_wait, std::thread::sleep), roots.len());
         });
     if let Err(e) = spawned {
         log::warn!(
@@ -119,6 +116,21 @@ pub(crate) fn schedule(gh_bin: PathBuf, roots: Vec<PathBuf>) -> bool {
         );
     }
     true
+}
+
+/// [`run_once_after_breaker`] with the real pass. Its roots share one round of
+/// mirror requests, made once the breaker is clear (#18139), so a slow mirror
+/// is one wait and not one per root.
+fn retry(
+    gh_bin: &Path,
+    roots: &[PathBuf],
+    wait: impl FnMut() -> Option<Duration>,
+    sleep: impl FnMut(Duration),
+) -> Sweep {
+    let primed = super::forge::prime_listing(roots);
+    run_once_after_breaker(roots, wait, sleep, |root| {
+        super::forge::reconcile_workspace_primed(gh_bin, root, &primed)
+    })
 }
 
 fn log_result(result: &Sweep, roots: usize) {
@@ -223,6 +235,47 @@ mod tests {
         let out = sweep(&all, |root| (root != Path::new("/w/b")).then_some((3, 1)));
         assert_eq!(out.skipped, roots(&["/w/b"]));
         assert_eq!((out.checked, out.released), (6, 2));
+    }
+
+    /// #18139: the retry asks the mirror for all its roots in one request, and
+    /// only once the breaker is clear.
+    #[test]
+    #[serial_test::serial]
+    fn the_retry_names_every_root_in_one_request_after_the_breaker() {
+        use crate::discovery::published::test_support::{reset_on_demand, set, MirrorRoot};
+        use crate::discovery::tests::{strict_mirror, LiveMirror};
+        use crate::write_scope_test_support::WritableRoot;
+
+        let (base, seen) = strict_mirror(|_| Duration::ZERO);
+        let _mirror = LiveMirror::at(&base);
+        reset_on_demand();
+        set(Vec::new());
+        let fixtures = ["acme/a", "acme/b", "acme/c"].map(MirrorRoot::new);
+        let writable = fixtures
+            .each_ref()
+            .map(|f| WritableRoot::register_with_gh(f.path(), &f.gh));
+        let all: Vec<PathBuf> = fixtures.iter().map(|f| f.path().to_path_buf()).collect();
+
+        let waited = std::cell::Cell::new(false);
+        let out = retry(
+            &writable[0].gh,
+            &all,
+            || (!waited.replace(true)).then_some(MIN_POLL),
+            |_| assert!(seen.lock().unwrap().is_empty(), "asked while the breaker cools"),
+        );
+
+        assert!(out.skipped.is_empty(), "{out:?}");
+        let mut named: Vec<String> = writable.iter().map(|w| w.repo.clone()).collect();
+        named.sort();
+        let asked: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.repos.clone())
+            .collect();
+        assert_eq!(asked, [Some(named)]);
+        reset_on_demand();
+        set(Vec::new());
     }
 
     /// Scheduling is a no-op for an empty set and at most once per process.

@@ -94,6 +94,44 @@ pub(crate) fn is_legacy_pinned(root: &Path, env: GhRepoEnv) -> bool {
     state::with(|s| s.legacy.contains(&pin))
 }
 
+/// What is remembered of the repo `gh repo view` names from `root`: the local
+/// base repo and its post-redirect name when a record holds one. `None` when
+/// there is none, or gh is known to name another repo than the local answer.
+fn remembered(root: &Path) -> Option<(base::BaseRepo, Option<String>)> {
+    let base = base_repo(root, GhRepoEnv::Ignore)?;
+    if is_legacy_pinned(root, GhRepoEnv::Ignore) {
+        return None;
+    }
+    let renamed = enabled()
+        .then(|| record::load(&record::record_key(&base.host, &base.nwo)))
+        .flatten()
+        .map(|r| r.full_name())
+        .filter(|name| !name.starts_with('/') && !name.ends_with('/'));
+    Some((base, renamed))
+}
+
+/// The `owner/name` `gh repo view` answers from `root`, without asking the
+/// forge: the last verified name, else the one its remote is configured with.
+pub(crate) fn remembered_slug(root: &Path) -> Option<String> {
+    remembered(root).map(|(base, renamed)| renamed.unwrap_or(base.nwo))
+}
+
+/// The host `slug` is on, where `slug` is the repo `gh` named from `root`
+/// (#18139): the host of the remote it was named from, never `origin`'s by
+/// default. No forge read. `None` when that remote cannot be told.
+pub(crate) fn host_of(root: &Path, slug: &str) -> Option<String> {
+    if let Some((base, renamed)) = remembered(root) {
+        let is = |name: &str| name.eq_ignore_ascii_case(slug);
+        if is(&base.nwo) || renamed.as_deref().is_some_and(is) {
+            return base.chosen_host().map(str::to_string);
+        }
+    }
+    // gh chose another remote than the local order does.
+    base_repo(root, GhRepoEnv::Ignore)?
+        .host_naming(slug)
+        .map(str::to_string)
+}
+
 /// How long a verified record is used without a re-read
 /// (`LOOM_REPO_FACTS_VERIFY_SECS`, default six hours).
 pub(crate) fn verify_ttl_secs() -> i64 {

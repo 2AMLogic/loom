@@ -60,12 +60,12 @@ pub struct Target {
     pub slug: String,
     pub gh_bin: PathBuf,
     pub root_dir: PathBuf,
-    /// The host this repo is listed on when the mirror cannot hold it
+    /// Where this repo is when the mirror cannot hold it
     /// ([`Self::checked_for_mirror`]): it is never named to the mirror nor
     /// served a worklist row, even one under the same slug (#18139). `None`
     /// for a `github.com` repo, and on the direct backend, which asks no
     /// mirror.
-    pub off_mirror: Option<String>,
+    pub off_mirror: Option<crate::forge_mirror::OffMirror>,
 }
 
 impl Target {
@@ -75,7 +75,7 @@ impl Target {
     pub fn key(&self) -> String {
         let slug = self.slug.to_ascii_lowercase();
         match &self.off_mirror {
-            Some(host) => format!("{host}/{slug}"),
+            Some(off) => format!("{}/{slug}", off.label()),
             None => slug,
         }
     }
@@ -139,11 +139,12 @@ impl Discovery {
         now: DateTime<Utc>,
         targets: impl IntoIterator<Item = T>,
     ) -> TickSnapshot {
+        let order = next_order();
         let state = match chain.backend() {
             BackendKind::Direct => State::Direct,
             BackendKind::Mirror => State::Mirror(self.mirror.fetch(targets)),
         };
-        self.snapshot(chain, state, now)
+        self.snapshot(chain, state, now, order)
     }
 
     /// Like [`Self::begin_tick`] for a worklist chain with the requests
@@ -156,12 +157,14 @@ impl Discovery {
         targets: impl IntoIterator<Item = T>,
         fetch: impl FnMut(&[String], Option<&str>) -> mirror::Fetched,
     ) -> TickSnapshot {
+        let order = next_order();
         let state = State::Mirror(self.mirror.fetch_with(targets, fetch));
-        self.snapshot(chain, state, now)
+        self.snapshot(chain, state, now, order)
     }
 
-    fn snapshot(&self, chain: Chain, state: State, now: DateTime<Utc>) -> TickSnapshot {
+    fn snapshot(&self, chain: Chain, state: State, now: DateTime<Utc>, order: u64) -> TickSnapshot {
         TickSnapshot {
+            order,
             state,
             chain,
             now,
@@ -181,6 +184,13 @@ impl Discovery {
             },
         }
     }
+}
+
+/// The place of a snapshot begun now among all this process took. It is drawn
+/// before the worklist is asked, so a higher one never holds older rows.
+fn next_order() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 enum State {
@@ -218,6 +228,8 @@ impl Notes {
 
 /// The one snapshot of a step tick (module docs).
 pub struct TickSnapshot {
+    /// When this snapshot was begun, relative to others ([`next_order`]).
+    order: u64,
     state: State,
     chain: Chain,
     now: DateTime<Utc>,

@@ -100,17 +100,22 @@ batches costs one wait, never one each: batches answered by the deadline are
 served, and only the unanswered ones fail. A tick with nothing to list sends
 no request.
 
-Only `github.com` repos are named. A repo whose listing goes to another host
-(`GH_HOST`, its `origin`, or a Gitea forge) is never sent to the mirror. It
-is listed on its own forge at the fallback pace, and is not served the rows of
-a `github.com` repo with the same name.
+Only repos known to be on `github.com` are named. The host is that of the
+remote `gh` resolves the repo from, which may be a `gh repo set-default` pin or
+`upstream` rather than `origin`. A repo on another host (by that remote,
+`GH_HOST` or a Gitea forge), or whose host cannot be told, is never sent to
+the mirror. It is listed on its own forge at the fallback pace, and is not
+served the rows of a `github.com` repo with the same name. The startup
+quarantine pass, the loops that read the published snapshot and the change
+stream follow the same rule.
 
 Every request is ETagged and conditional, but only on the ETag of the last
 request that named **exactly the same repos**. The daemon keeps one
 in-memory `(etag, body)` per batch, replaced on that batch's `200`, dropped
-on restart, never persisted and never merged with the change stream. An
+when the mirror's origin or key changes and on restart, never persisted and never merged with the change stream. An
 unchanged batch costs a `304`. A batch whose membership changed asks
-unconditionally, so a `304` for it can never supply another batch's rows.
+unconditionally, so a `304` for it can never supply another batch's rows. A
+`304` that names a different ETag than the one sent is a failed request.
 
 A failed batch (a non-2xx, a timeout or a malformed body) reuses nothing,
 even with a cached body: only its repos fall to the next tier, and the tick's

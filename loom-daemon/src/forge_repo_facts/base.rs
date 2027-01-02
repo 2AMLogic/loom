@@ -55,7 +55,38 @@ pub(crate) struct BaseRepo {
     pub(crate) ambiguous: bool,
     /// `origin`'s `owner/repo`, when there is an origin.
     pub(crate) origin_nwo: Option<String>,
+    /// Every remote's `(name, host, owner/repo)`, `url.*.insteadOf` applied.
+    remotes: Vec<(String, String, String)>,
+    /// The remote a `gh repo set-default` pin chose, if one did.
+    pinned: Option<String>,
     pub(crate) fp: ConfigFp,
+}
+
+impl BaseRepo {
+    /// The host gh reads this repo on: the pinned remote's, else that of the
+    /// remotes naming it. `None` when those are on several hosts (gh's choice
+    /// then depends on which it is logged in to) or there is none.
+    pub(super) fn chosen_host(&self) -> Option<&str> {
+        match &self.pinned {
+            Some(pin) => self
+                .remotes
+                .iter()
+                .find(|(name, ..)| name == pin)
+                .map(|(_, host, _)| host.as_str()),
+            None => self.host_naming(&self.nwo),
+        }
+    }
+
+    /// The one host whose remotes name `slug`; `None` for none or several.
+    pub(super) fn host_naming(&self, slug: &str) -> Option<&str> {
+        let mut hosts = self
+            .remotes
+            .iter()
+            .filter(|(.., nwo)| nwo.eq_ignore_ascii_case(slug))
+            .map(|(_, host, _)| host.as_str());
+        let first = hosts.next()?;
+        hosts.all(|h| h == first).then_some(first)
+    }
 }
 
 /// One `git config` entry: `(origin, key, value)`.
@@ -202,8 +233,8 @@ fn names_itself(name: &str, value: &str, remotes: &[Remote], remote_count: usize
     value.eq_ignore_ascii_case("base") || value.eq_ignore_ascii_case(&remote.nwo)
 }
 
-/// Resolve the base repo from a snapshot.
-pub(super) fn resolve(snap: &Snapshot, gh_repo: Option<&str>) -> Option<BaseRepo> {
+/// Resolve the base repo from `root`'s snapshot.
+pub(super) fn resolve(root: &Path, snap: &Snapshot, gh_repo: Option<&str>) -> Option<BaseRepo> {
     let remote_text: String = snap
         .entries
         .iter()
@@ -239,12 +270,36 @@ pub(super) fn resolve(snap: &Snapshot, gh_repo: Option<&str>) -> Option<BaseRepo
             .is_none_or(|o| !o.eq_ignore_ascii_case(e))
     });
     let via_env = env_nwo.is_some();
+    let pinned_to = remotes
+        .iter()
+        .find(|r| {
+            r.gh_resolved
+                .as_deref()
+                .is_some_and(|v| v == "base" || (v.contains('/') && nwo_from_repo_arg(v).is_some()))
+        })
+        .map(|r| r.name.clone());
+    // The raw URL of a rewritten remote names no host gh would contact.
+    let effective = remote_names
+        .iter()
+        .filter_map(|name| {
+            let (host, nwo) = if rewrites {
+                let url = git(root, &["remote", "get-url", name])?;
+                crate::forge_cmd::parse_remote_url(String::from_utf8_lossy(&url).trim())?
+            } else {
+                let r = remotes.iter().find(|r| r.name == *name)?;
+                (r.host.clone(), r.nwo.clone())
+            };
+            Some(((*name).to_string(), host.to_ascii_lowercase(), nwo))
+        })
+        .collect();
     Some(BaseRepo {
         host: host_for(&target.nwo, &remotes, gh_repo, via_env),
         nwo: target.nwo,
         via: target.via,
         ambiguous: remote_names.len() > 1 || pinned || rewrites || foreign_host || env_differs,
         origin_nwo,
+        remotes: effective,
+        pinned: pinned_to,
         fp: snap.fp.clone(),
     })
 }
@@ -261,7 +316,7 @@ pub(crate) fn base_repo(root: &Path, env: GhRepoEnv) -> Option<BaseRepo> {
         }
     }
     let snap = snapshot(root, gh_repo.clone())?;
-    let base = resolve(&snap, gh_repo.as_deref());
+    let base = resolve(root, &snap, gh_repo.as_deref());
     state::with(|s| s.base_memo.insert(key, (snap.fp.clone(), base.clone())));
     base
 }

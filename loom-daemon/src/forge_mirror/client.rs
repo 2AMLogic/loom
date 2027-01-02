@@ -382,6 +382,17 @@ pub async fn get_json_conditional(
         .map_err(|e| MirrorError::Transport(classify_reqwest_error(&e).to_string()))?;
     let status = res.status().as_u16();
     if status == 304 {
+        // A `304` may name the validator it confirmed. One naming another
+        // confirms nothing the caller holds (#18139).
+        let other = etag.is_some_and(|sent| {
+            res.headers()
+                .get_all(reqwest::header::ETAG)
+                .iter()
+                .any(|v| !v.to_str().is_ok_and(|got| same_tag(got, sent)))
+        });
+        if other {
+            return Err(MirrorError::Malformed("a 304 named another ETag than was sent".into()));
+        }
         return Ok(Conditional::NotModified);
     }
     check_status(status)?;
@@ -395,6 +406,16 @@ pub async fn get_json_conditional(
         .await
         .map_err(|e| MirrorError::Malformed(classify_reqwest_error(&e).to_string()))?;
     Ok(Conditional::Modified { etag, body })
+}
+
+/// `If-None-Match`'s weak comparison (RFC 9110 §8.8.3.2): `W/` is ignored, as
+/// a proxy that recompresses the body adds it.
+fn same_tag(a: &str, b: &str) -> bool {
+    let opaque = |tag: &str| {
+        let tag = tag.trim();
+        tag.strip_prefix("W/").unwrap_or(tag).to_string()
+    };
+    opaque(a) == opaque(b)
 }
 
 /// The verdict on an answer's status line, shared by every call: a `401` or

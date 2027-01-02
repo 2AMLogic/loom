@@ -13,6 +13,7 @@ use serial_test::serial;
 use super::mirror::Fetched;
 use super::*;
 use crate::forge_mirror::client::{Conditional, MirrorError};
+use crate::forge_mirror::OffMirror;
 use anyhow::anyhow;
 
 /// The fallback tiers' backstop pace in these tests.
@@ -739,7 +740,7 @@ fn incomplete_worklist_rows_are_resolved_before_drawing_a_builder() {
         let mut discovery = Discovery::unseeded(BACKSTOP);
         let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(600));
         let worklist = discovery.mirror.fetch_from(&active, [slug.as_str()]);
-        let snap = discovery.snapshot(wl(), State::Mirror(worklist), now());
+        let snap = discovery.snapshot(wl(), State::Mirror(worklist), now(), next_order());
         let mut capabilities = crate::capability::HostCapabilities::default();
         if holds_profile {
             capabilities.host.insert(PROFILE.into());
@@ -822,7 +823,7 @@ fn a_shorter_worklist_bound_holds_builders_while_the_issue_remains_visible() {
         let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(bound));
         let worklist = discovery.mirror.fetch_from(&active, [slug]);
         assert_eq!(worklist.not_modified, stale);
-        let snap = discovery.snapshot(wl(), State::Mirror(worklist), now());
+        let snap = discovery.snapshot(wl(), State::Mirror(worklist), now(), next_order());
         let gathered = gather::gather(
             dir.path(),
             &registry,
@@ -1206,7 +1207,7 @@ pub(crate) struct Request {
     /// The `repos` query, decoded and split; `None` when none was sent.
     pub(crate) repos: Option<Vec<String>>,
     /// `If-None-Match`, when sent.
-    if_none_match: Option<String>,
+    pub(crate) if_none_match: Option<String>,
 }
 
 /// `n` distinct repos, `acme/repo-000` on: sorted as they are named.
@@ -1216,7 +1217,7 @@ fn many(n: usize) -> Vec<String> {
 
 /// A worklist body vouching for every slug in `slugs`: each `ok`, reconciled
 /// a minute ago, one open issue `number`.
-fn vouched(slugs: &[String], number: u64) -> Value {
+pub(crate) fn vouched(slugs: &[String], number: u64) -> Value {
     let repos: serde_json::Map<String, Value> = slugs
         .iter()
         .map(|slug| {
@@ -1608,7 +1609,7 @@ fn slow_batches_share_one_deadline_and_their_repos_fall_back() {
     let d = Discovery::unseeded(BACKSTOP);
     let calls = Arc::new(AtomicU64::new(0));
     let snap = d
-        .snapshot(wl(), State::Mirror(worklist), now())
+        .snapshot(wl(), State::Mirror(worklist), now(), next_order())
         .with_lister(counting(calls.clone()));
     for slug in &[&all[0], &all[127], &all[128], &all[255]] {
         assert_eq!(snap.repo(&target(slug)).unwrap().tier, Tier::Gateway, "{slug}");
@@ -1802,7 +1803,7 @@ fn only_the_step_tick_and_its_reporting_name_the_snapshot() {
 fn a_repo_on_another_forge_is_never_served_the_same_named_github_repo() {
     let github = target("acme/widgets");
     let foreign = Target {
-        off_mirror: Some("git.enterprise.example".into()),
+        off_mirror: Some(OffMirror::Host("git.enterprise.example".into())),
         ..target("Acme/Widgets")
     };
     assert_eq!(foreign.key(), "git.enterprise.example/acme/widgets");
@@ -1838,61 +1839,169 @@ fn a_repo_on_another_forge_is_never_served_the_same_named_github_repo() {
     }
 }
 
-/// #18139: a repo is the mirror's only when the listing that would otherwise
-/// read it goes to `github.com`, whatever its slug.
+const ENTERPRISE: &str = "git.enterprise.example";
+
+fn on_enterprise() -> Option<OffMirror> {
+    Some(OffMirror::Host(ENTERPRISE.into()))
+}
+
+fn placed(root: &published::test_support::MirrorRoot, slug: &str) -> Target {
+    Target {
+        slug: slug.into(),
+        gh_bin: root.gh.clone(),
+        root_dir: root.path().to_path_buf(),
+        off_mirror: None,
+    }
+    .checked_for_mirror()
+}
+
+/// #18139: a repo is the mirror's only when its forge, `GH_HOST` and the
+/// remote it was named from all place it on `github.com`.
 #[test]
 #[serial]
-fn a_repo_listed_on_another_host_is_off_the_mirror() {
+fn a_repo_on_another_host_is_off_the_mirror() {
     use super::published::test_support::MirrorRoot;
     use crate::env_test_support::EnvGuard;
-    const ENTERPRISE: &str = "git.enterprise.example";
 
     let _env = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
-    let at = |root: &MirrorRoot, slug: &str| {
-        Target {
-            slug: slug.into(),
-            gh_bin: root.gh.clone(),
-            root_dir: root.path().to_path_buf(),
-            off_mirror: None,
-        }
-        .checked_for_mirror()
-    };
     let root = MirrorRoot::new("acme/one");
-    let host = |slug: &str| at(&root, slug).off_mirror;
-    assert_eq!(host("acme/one"), None);
-    assert_eq!(host("acme/one,acme/two").as_deref(), Some("github.com"), "not a slug");
+    let off = |slug: &str| placed(&root, slug).off_mirror;
+    assert_eq!(off("acme/one"), None);
+    assert!(off("acme/one,acme/two").is_some(), "not a slug");
+    assert!(
+        matches!(off("acme/elsewhere"), Some(OffMirror::Unverified(_))),
+        "no remote names it, so its host is unknown"
+    );
     {
         let _gh_host = EnvGuard::set("GH_HOST", ENTERPRISE);
-        assert_eq!(host("acme/one").as_deref(), Some(ENTERPRISE));
+        assert_eq!(off("acme/one"), on_enterprise());
         let _repo = EnvGuard::set("LOOM_REPO", "acme/one");
-        assert_eq!(host("acme/one").as_deref(), Some(ENTERPRISE));
+        assert_eq!(off("acme/one"), on_enterprise());
     }
     {
         let _gitea = EnvGuard::set("LOOM_FORGE_TYPE", "gitea");
-        assert_eq!(host("acme/one").as_deref(), Some("gitea"));
+        assert_eq!(off("acme/one"), Some(OffMirror::Unverified("gitea".into())));
     }
-    let root = MirrorRoot::new("acme/one");
-    let out = std::process::Command::new("git")
-        .args(["remote", "set-url", "origin"])
-        .arg(format!("https://{ENTERPRISE}/acme/one"))
-        .current_dir(root.path())
-        .status()
-        .unwrap();
-    assert!(out.success());
-    let target = at(&root, "acme/one");
-    assert_eq!(target.off_mirror.as_deref(), Some(ENTERPRISE), "the slug came from that remote");
+}
 
-    // Its fallback listing names that host: a bare slug would be read from
-    // the `github.com` repo of the same name.
-    let reads = AtomicU64::new(0);
-    let listed = direct::read_repo(&target, &reads, Tier::Gateway);
-    assert!(listed.is_err(), "the fixture's gh fails");
-    let calls = root.gh_calls();
-    assert!(!calls.is_empty());
-    assert!(
-        calls
-            .lines()
-            .all(|l| l.contains(&format!("--hostname {ENTERPRISE}"))),
-        "{calls}"
-    );
+/// #18139: the host is that of the remote `gh` names the repo from, which is
+/// not always `origin`, and the fallback listing goes to that host.
+#[test]
+#[serial]
+fn a_repo_is_placed_by_the_remote_gh_chose() {
+    use super::published::test_support::MirrorRoot;
+    use crate::env_test_support::EnvGuard;
+
+    let _env = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let ent = |slug: &str| format!("https://{ENTERPRISE}/{slug}");
+    let pin = ["config", "remote.upstream.gh-resolved", "base"];
+
+    // A `github.com` origin, and an enterprise upstream pinned as the default.
+    let github_origin = MirrorRoot::new("acme/fork");
+    github_origin.git(&["remote", "add", "upstream", &ent("acme/app")]);
+    github_origin.git(&pin);
+    // The same with equal slugs, where only the pin tells them apart.
+    let same_slug = MirrorRoot::new("acme/app");
+    same_slug.git(&["remote", "add", "upstream", &ent("acme/app")]);
+    same_slug.git(&pin);
+    // No origin.
+    let no_origin = MirrorRoot::new("acme/fork");
+    no_origin.git(&["remote", "remove", "origin"]);
+    no_origin.git(&["remote", "add", "upstream", &ent("acme/app")]);
+    // An enterprise origin naming another fork.
+    let enterprise_origin = MirrorRoot::new("acme/fork");
+    enterprise_origin.git(&["remote", "set-url", "origin", &ent("me/app")]);
+    enterprise_origin.git(&["remote", "add", "upstream", &ent("acme/app")]);
+    enterprise_origin.git(&pin);
+    // A URL that only looks like `github.com`.
+    let rewritten = MirrorRoot::new("acme/app");
+    let instead = format!("url.https://{ENTERPRISE}/.insteadOf");
+    rewritten.git(&["config", &instead, "https://github.com/"]);
+
+    for (name, root) in [
+        ("github origin", &github_origin),
+        ("same slug", &same_slug),
+        ("no origin", &no_origin),
+        ("enterprise origin", &enterprise_origin),
+        ("rewritten", &rewritten),
+    ] {
+        let target = placed(root, "acme/app");
+        assert_eq!(target.off_mirror, on_enterprise(), "{name}");
+        assert_eq!(crate::forge_mirror::resolve_repo(root.path()), None, "{name}");
+        assert!(direct::read_repo(&target, &AtomicU64::new(0), Tier::Gateway).is_err());
+        let calls = root.gh_calls();
+        assert!(!calls.is_empty(), "{name}");
+        for call in calls.lines() {
+            assert!(
+                call.contains(&format!("--hostname {ENTERPRISE}"))
+                    && call.contains("repos/acme/app/"),
+                "{name}: {call}"
+            );
+        }
+    }
+
+    // A `github.com` upstream is the mirror's, and is what every reader names.
+    let fork = MirrorRoot::new("me/app");
+    fork.git(&["remote", "add", "upstream", "https://github.com/Acme/App"]);
+    assert_eq!(placed(&fork, "Acme/App").off_mirror, None);
+    assert_eq!(crate::forge_mirror::resolve_repo(fork.path()).as_deref(), Some("acme/app"));
+
+    // Unpinned remotes naming one slug on two hosts: gh's choice is unknown.
+    let torn = MirrorRoot::new("acme/app");
+    torn.git(&["remote", "add", "mirror", &ent("acme/app")]);
+    assert!(matches!(placed(&torn, "acme/app").off_mirror, Some(OffMirror::Unverified(_))));
+}
+
+fn mirror_as(base: &str, key: &str) -> crate::forge_mirror::Active {
+    crate::forge_mirror::Active::with_key(
+        base.to_string(),
+        key.to_string(),
+        Duration::from_secs(600),
+        Duration::from_secs(30),
+    )
+}
+
+/// #18139: an ETag goes back only to the mirror and key that gave it. The two
+/// servers give one batch the same ETag, so a carried one would get a `304`.
+#[test]
+fn a_validator_is_not_sent_to_another_mirror_or_under_another_key() {
+    let (first, seen_first) = strict_mirror(|_| Duration::ZERO);
+    let (second, seen_second) = strict_mirror(|_| Duration::ZERO);
+    let mut backend = mirror::MirrorBackend::default();
+    let mut not_modified =
+        |base: &str, key: &str| backend.fetch_from(&mirror_as(base, key), BOTH).not_modified;
+
+    assert!(!not_modified(&first, "key-a"));
+    assert!(not_modified(&first, "key-a"), "the same mirror and key revalidate");
+    assert!(!not_modified(&second, "key-a"), "another mirror");
+    assert!(!not_modified(&second, "key-b"), "another key");
+    assert!(not_modified(&second, "key-b"));
+    assert!(!not_modified(&first, "key-b"), "back again, with nothing kept");
+
+    let sent = |seen: &Arc<Mutex<Vec<Request>>>| -> Vec<bool> {
+        let seen = seen.lock().unwrap();
+        seen.iter().map(|r| r.if_none_match.is_some()).collect()
+    };
+    assert_eq!(sent(&seen_first), [false, true, false]);
+    assert_eq!(sent(&seen_second), [false, false, true]);
+}
+
+/// #18139: a `304` naming another ETag than the one sent confirms nothing, so
+/// its batch fails. `W/` alone is no difference.
+#[test]
+fn a_304_that_names_another_etag_is_a_failed_request() {
+    let (base, _) = serve(vec![
+        (200, Some("\"revision1\""), worklist_body().to_string()),
+        (304, Some("W/\"revision1\""), String::new()),
+        (304, Some("\"revision2\""), String::new()),
+    ]);
+    let active = mirror_as(&base, "key");
+    let mut backend = mirror::MirrorBackend::default();
+    let mut read = || {
+        let tick = backend.fetch_from(&active, BOTH);
+        (tick.outcome(), tick.error_class(), tick.repo("acme/widgets", now()).is_ok())
+    };
+    assert_eq!(read(), ("ok", None, true));
+    assert_eq!(read(), ("not_modified", None, true));
+    assert_eq!(read(), ("error", Some("malformed"), false));
 }

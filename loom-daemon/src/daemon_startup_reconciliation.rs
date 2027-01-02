@@ -296,8 +296,8 @@ fn run_startup_quarantine_pass(fallback_root: &Path) {
     }
     let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-    // No tick has run yet: name every root to the mirror in one round
-    // (#18139), and hold its answer until the last root is done.
+    // No tick has run yet: the first root read names every root to the
+    // mirror in one round (#18139), whose answer serves the rest.
     let primed = crate::quarantine_reconciliation::forge::prime_listing(&roots);
     let crate::quarantine_reconciliation::deferred::Sweep {
         checked: total_checked,

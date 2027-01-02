@@ -21,9 +21,9 @@ use std::path::Path;
 
 const BLOCKED_LABEL: &str = "loom:blocked";
 
-/// Ask the mirror for every root of the startup pass at once (#18139), so
-/// each root's [`list_blocked`] is served from one round of requests. A no-op
-/// off the mirror's worklist.
+/// Ask the mirror for every root of the startup pass at once (#18139), when
+/// the first root's [`list_blocked`] needs it, so they are all served from one
+/// round of requests. Asks nothing off the mirror's worklist.
 pub(super) fn prime(roots: &[std::path::PathBuf]) -> Primed {
     crate::discovery::published::prime(roots)
 }

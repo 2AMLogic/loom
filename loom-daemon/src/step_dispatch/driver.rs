@@ -426,7 +426,7 @@ impl SpawnContext {
         let Some(repo) = self
             .roots
             .get(idx)
-            .and_then(|root| crate::forge_mirror::resolve_repo(Some(root), None))
+            .and_then(|root| crate::forge_mirror::resolve_repo(root))
         else {
             return;
         };

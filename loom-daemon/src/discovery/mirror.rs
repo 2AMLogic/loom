@@ -8,7 +8,7 @@
 //! per batch, keyed by the exact slugs the request named ([`Identity`]):
 //! only a request naming the same repos again may revalidate with that ETag
 //! and, on a `304`, reuse that body. A `200` replaces its batch's entry; the
-//! cache is dropped on restart, never merged with change-stream events and
+//! cache is dropped when the mirror's origin or key changes and on restart, never merged with change-stream events and
 //! never persisted.
 //!
 //! A failed request reuses nothing: only that batch's repos fall to the next
@@ -39,11 +39,10 @@ pub const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 pub const MAX_REPOS_PER_REQUEST: usize = 128;
 
 impl super::Target {
-    /// This target with [`Self::off_mirror`] decided: the host its listing
-    /// reads when that is not `github.com`.
+    /// This target with [`Self::off_mirror`] decided.
     #[must_use]
     pub fn checked_for_mirror(mut self) -> Self {
-        self.off_mirror = crate::forge_mirror::off_mirror_host(&self.root_dir, &self.slug);
+        self.off_mirror = crate::forge_mirror::off_mirror(&self.root_dir, &self.slug);
         self
     }
 }
@@ -139,10 +138,14 @@ struct Cached {
     worklist: Arc<Worklist>,
 }
 
-/// The last good worklist and its ETag per batch identity, across ticks.
+/// The last good worklist and its ETag per batch identity, across ticks. An
+/// ETag means something only to the mirror that gave it and for the key it
+/// answered, so the cache is emptied when either changes (#18139).
 #[derive(Default)]
 pub struct MirrorBackend {
     cache: BTreeMap<Identity, Cached>,
+    /// The mirror and key `cache` was read with.
+    reader: Option<crate::forge_mirror::Active>,
 }
 
 /// One request the tick made, and what it answered.
@@ -270,8 +273,8 @@ impl MirrorBackend {
     }
 
     /// [`Self::fetch`] against a mirror the caller holds (its own URL and
-    /// key), not the process-global one. The cache and its ETags are this
-    /// backend's, so a caller keeps one backend per mirror.
+    /// key), not the process-global one. The cache and its ETags hold for one
+    /// mirror at a time, so a caller keeps one backend per mirror.
     pub fn fetch_from<T: AsRef<str>>(
         &mut self,
         active: &crate::forge_mirror::Active,
@@ -297,6 +300,7 @@ impl MirrorBackend {
         targets: impl IntoIterator<Item = T>,
         deadline: Duration,
     ) -> TickWorklist {
+        self.read_as(active);
         let asks = batches(targets);
         let gets = asks.iter().map(|id| self.get(id)).collect::<Vec<_>>();
         let answers = request(active, gets, deadline);
@@ -307,6 +311,7 @@ impl MirrorBackend {
     /// every repo the key reads. Unbatched, and conditional on the ETag of
     /// the last bare read.
     pub fn fetch_all_from(&mut self, active: &crate::forge_mirror::Active) -> TickWorklist {
+        self.read_as(active);
         let gets = vec![self.get(&Identity::Bare)];
         let answers = request(active, gets, REQUEST_DEADLINE);
         self.collect(vec![Identity::Bare], answers, active.max_staleness)
@@ -335,6 +340,14 @@ impl MirrorBackend {
         let etag = self.etag(&Identity::Bare);
         let answers = vec![send(etag.as_deref())];
         self.collect(vec![Identity::Bare], answers, default_max_staleness())
+    }
+
+    /// Forget what another mirror or key answered before reading `active`.
+    fn read_as(&mut self, active: &crate::forge_mirror::Active) {
+        if !self.reader.as_ref().is_some_and(|r| r.same_reader(active)) {
+            self.cache.clear();
+            self.reader = Some(active.clone());
+        }
     }
 
     fn etag(&self, id: &Identity) -> Option<String> {

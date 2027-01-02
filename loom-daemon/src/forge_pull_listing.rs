@@ -262,6 +262,22 @@ fn list_open_pulls_with_refresh(
     list_open_pulls_at(site, gh_bin, cwd, repo_override, max_pages, refresh)
 }
 
+/// [`list_open_pulls_cached_as`] for exactly `target`, host included
+/// (#18139). No credential refresh: the App's tokens are for `github.com`.
+///
+/// # Errors
+/// As [`list_open_pulls_cached_as`].
+pub(crate) fn list_open_pulls_pinned(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    target: &store::Target,
+    max_pages: usize,
+) -> Result<Vec<RestPull>> {
+    let site = store::ConditionalRead::new(caller, PR_LIST_OPEN);
+    list_open_pulls_of(site, gh_bin, cwd, target, max_pages, &|_| false)
+}
+
 /// The listing walk behind [`list_open_pulls_cached_within`], each page read
 /// as `site`.
 fn list_open_pulls_at(
@@ -273,12 +289,23 @@ fn list_open_pulls_at(
     refresh: &dyn Fn(&Path) -> bool,
 ) -> Result<Vec<RestPull>> {
     let target = resolve(cwd, repo_override);
+    list_open_pulls_of(site, gh_bin, cwd, &target, max_pages, refresh)
+}
+
+fn list_open_pulls_of(
+    site: store::ConditionalRead,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    target: &store::Target,
+    max_pages: usize,
+    refresh: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<RestPull>> {
     let read = |page: usize| -> Result<Vec<RestPull>> {
         let url = match site.shape {
             store::Shape::GitHub => build_pulls_url(target.repo.as_deref(), page),
             _ => build_gitea_pulls_url(target.repo.as_deref(), page),
         };
-        let get = || conditional_get(site, gh_bin, cwd, &target, &url, Kind::Listing);
+        let get = || conditional_get(site, gh_bin, cwd, target, &url, Kind::Listing);
         let body = retry_404_once(cwd, &url, refresh, get)?;
         parse_rest_pulls(&body).with_context(|| format!("parse REST pulls JSON from {url}"))
     };

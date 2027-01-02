@@ -367,9 +367,9 @@ pub mod forge {
         Ok(())
     }
 
-    /// Before a pass over `roots`: read their listings together where the
-    /// discovery chain can (#18139). The pass holds the result for its
-    /// [`reconcile_workspace_primed`] calls.
+    /// Before a pass over `roots`: have their listings read together where
+    /// the discovery chain can (#18139), once the first one is needed. The
+    /// pass holds the result for its [`reconcile_workspace_primed`] calls.
     #[must_use]
     pub fn prime_listing(roots: &[std::path::PathBuf]) -> super::listing::Primed {
         super::listing::prime(roots)

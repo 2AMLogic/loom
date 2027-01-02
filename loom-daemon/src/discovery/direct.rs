@@ -11,6 +11,8 @@ use anyhow::Result;
 use super::chain::Tier;
 use super::snapshot::RepoStatus;
 use super::{RepoSnapshot, Source, Target};
+use crate::forge_mirror::OffMirror;
+use crate::forge_pull_listing as pulls;
 use crate::step_dispatch::gather::PULL_PAGES;
 use crate::step_dispatch::listing::{self, CALLER};
 
@@ -51,23 +53,30 @@ pub fn list_repo(
     reads: &AtomicU64,
     tier: Tier,
 ) -> Result<RepoSnapshot> {
-    // `gh` sends a bare slug to its default host. A repo on its remote's own
-    // GitHub host is read through that remote, which names the host (#18139).
-    let repo = (!(forge == crate::forge_cmd::ForgeType::GitHub && on_own_remote(target)))
-        .then_some(target.slug.as_str());
+    let (gh, root) = (&target.gh_bin, Some(target.root_dir.as_path()));
+    // `gh` sends a bare slug to its default host, so a repo known to be on
+    // another GitHub host is listed there by name, in both reads (#18139).
+    let pinned = match &target.off_mirror {
+        Some(OffMirror::Host(host)) if forge == crate::forge_cmd::ForgeType::GitHub => {
+            Some(crate::forge_etag_store::Target {
+                repo: Some(target.slug.clone()),
+                host: Some(host.clone()),
+            })
+        }
+        _ => None,
+    };
     reads.fetch_add(1, Ordering::Relaxed);
-    let rows = listing::list_all_open_on(forge, &target.gh_bin, Some(&target.root_dir), repo)?;
+    let rows = match &pinned {
+        Some(at) => listing::list_all_open_at(gh, root, at)?,
+        None => listing::list_all_open_on(forge, gh, root, Some(&target.slug))?,
+    };
     // As the gather always did, the open-PR listing is read only once the
     // item listing answered.
     reads.fetch_add(1, Ordering::Relaxed);
-    let pulls = crate::forge_pull_listing::list_open_pulls_on(
-        forge,
-        CALLER,
-        &target.gh_bin,
-        Some(&target.root_dir),
-        repo,
-        PULL_PAGES,
-    );
+    let pulls = match &pinned {
+        Some(at) => pulls::list_open_pulls_pinned(CALLER, gh, root, at, PULL_PAGES),
+        None => pulls::list_open_pulls_on(forge, CALLER, gh, root, Some(&target.slug), PULL_PAGES),
+    };
     Ok(RepoSnapshot {
         slug: target.slug.clone(),
         source: Source::Listing,
@@ -77,16 +86,6 @@ pub fn list_repo(
         pulls: pulls.ok(),
         extras: BTreeMap::new(),
         watermark: None,
-    })
-}
-
-/// Whether `target` is off the mirror because its checkout's own remote names
-/// this repo on another host ([`Target::off_mirror`]).
-fn on_own_remote(target: &Target) -> bool {
-    target.off_mirror.as_deref().is_some_and(|off| {
-        crate::forge_etag_store::remote_identity(&target.root_dir).is_some_and(|(host, repo)| {
-            host.eq_ignore_ascii_case(off) && repo.eq_ignore_ascii_case(&target.slug)
-        })
     })
 }
 

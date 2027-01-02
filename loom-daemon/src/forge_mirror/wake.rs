@@ -264,7 +264,7 @@ fn served_repos(workspace_root: &Path, pool: &crate::workspace_pool::WorkspacePo
     }
     let set: BTreeSet<String> = roots
         .iter()
-        .filter_map(|r| super::resolve_repo(Some(r), None))
+        .filter_map(|r| super::resolve_repo(r))
         .collect();
     set.into_iter().collect()
 }
