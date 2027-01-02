@@ -336,6 +336,7 @@ impl<R: ContainerRunner> ClaudeSeatLifecycle<R> {
         let name = account.id.name.as_str();
         let container = container_name(name);
         let requested = workspace.map_or_else(|| self.workspace.clone(), Path::to_path_buf);
+        super::session_mount_gate::check_host_volumes([home_dir(&self.seat_root, name).as_path()])?;
         seat::start_container(&self.runner, &KIND, name, &container, &requested, || {
             session_image::verify_configured_image(
                 self.session_config.as_ref(),

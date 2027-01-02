@@ -318,6 +318,41 @@ pub use crate::repo_root::find_repo_root;
 pub struct SystemEnv;
 
 impl SystemEnv {
+    /// Keep configured passthrough values out of argv and pane capture.
+    /// tmux source-file reads the command on stdin. Octal escapes in a
+    /// double-quoted tmux word carry arbitrary bytes as data, including
+    /// quotes, newlines, dollar signs and command separators.
+    fn new_session_with_env(args: &[&str]) -> Option<CmdOutput> {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let mut script = String::from("new-session");
+        for arg in args {
+            script.push_str(" \"");
+            for byte in arg.bytes() {
+                write!(script, "\\{byte:03o}").ok()?;
+            }
+            script.push('"');
+        }
+        script.push('\n');
+        let mut child = Command::new("tmux")
+            .args(["-L", TMUX_SOCKET, "start-server", ";", "source-file", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let sent = child.stdin.take()?.write_all(script.as_bytes());
+        let status = child.wait().ok()?;
+        sent.ok()?;
+        Some(if status.success() {
+            CmdOutput::ok("")
+        } else {
+            CmdOutput::fail()
+        })
+    }
+
     fn run(program: &str, args: &[&str]) -> Option<CmdOutput> {
         let out = Command::new(program).args(args).output().ok()?;
         Some(CmdOutput {
@@ -330,6 +365,11 @@ impl SystemEnv {
 
 impl AgentEnv for SystemEnv {
     fn tmux(&self, args: &[&str]) -> Option<CmdOutput> {
+        if let ["new-session", rest @ ..] = args {
+            if rest.contains(&"-e") {
+                return Self::new_session_with_env(rest);
+            }
+        }
         let mut full = vec!["-L", TMUX_SOCKET];
         full.extend_from_slice(args);
         Self::run("tmux", &full)

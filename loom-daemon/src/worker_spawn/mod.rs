@@ -1451,6 +1451,13 @@ fn prepare_worker<'a>(
                 opencode_seat::exec_command(&daemon, root, &selection, &args.args, &|name| {
                     nonempty_env(name).is_some()
                 });
+            // The item scope of the host's `accounts.session.seatEnv`, which
+            // the seat's exec forwards by name. No host secret path: the
+            // session runs in the seat container.
+            crate::seat_env::apply_to_launch(&mut command, root, &runtime, &args.args, false)
+                .map_err(|error| {
+                    LaunchError::config(format!("seat environment refused: {error:#}"))
+                })?;
             let mut log = attach_log(&mut command, options.log.as_deref())
                 .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
             opencode_seat::write_launch_log(&mut log, &name, attempt.map(|span| span.context()))
@@ -1986,6 +1993,22 @@ fn prepare_worker<'a>(
         launch_account.as_deref(),
     );
     command.env("LOOM_RUNTIME", &runtime);
+    // The host's `accounts.session.seatEnv`: the item this launch works
+    // (`LOOM_REPO` / `LOOM_ISSUE`) and, for a session that runs on the host
+    // itself, its seat class's own secret file path. A copy re-executed in a
+    // container keeps what its seat was created with: a host path means
+    // nothing there. Nothing is set without the block.
+    // Replay keeps the repository its proof bound.
+    if replay_proof.is_none() {
+        // Selection::apply sets the descriptor only for a private clone.
+        // Read the child's environment so a caller's existing lease counts
+        // too, while a shared Codex profile still gets host validation.
+        let private_codex = runtime == "codex"
+            && child_env(&command, "LOOM_PRIVATE_LEASE_FD").is_some_and(|fd| !fd.is_empty());
+        let host_native = !private_codex && nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_none();
+        crate::seat_env::apply_to_launch(&mut command, root, &runtime, &args.args, host_native)
+            .map_err(|error| LaunchError::config(format!("seat environment refused: {error:#}")))?;
+    }
     // #10607: the same sink variables every tmux session gets (W5,
     // `agent_session::isolation`), so the worker's `gh` front books into this
     // host's sink whatever TMPDIR its runtime pins. An absent directory is
@@ -2323,6 +2346,63 @@ mod launch_rejection_tests {
 
 #[cfg(test)]
 mod codex_adapter_tests {
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(loom_config_env)]
+    fn private_codex_workers_use_the_seats_bind_for_new_and_inherited_leases() {
+        use crate::env_test_support::EnvGuard;
+        use crate::seat_env::{DIR_ENV, ISSUE_ENV, REPO_ENV};
+        use crate::tokens_pool::private_workspace::with_mixed_codex_profiles;
+
+        const LEASE: &str = "LOOM_PRIVATE_LEASE_FD";
+        const KEY: &str = "EXAMPLE_SERVICE_KEY_FILE";
+        let _env = EnvGuard::clear(&[
+            "LOOM_ROLE",
+            "LOOM_SPAWN_CONTAINERIZED",
+            "RUSTC_WRAPPER",
+            LEASE,
+            KEY,
+        ])
+        .and_set("LOOM_RUNTIME", Some("codex".as_ref()))
+        .and_set(REPO_ENV, Some("parent/repo".as_ref()));
+        with_mixed_codex_profiles(|root| {
+            // A missing host source exposes any accidental host validation,
+            // even on runners whose uid matches the seat's uid.
+            let dir = tempfile::tempdir().unwrap();
+            let defaults = dir.path().join("defaults.json");
+            let tier = serde_json::json!({"accounts":{"session":{"seatEnv":{"secretFile":{
+                "variable": KEY, "classes":{"codex": dir.path().join("missing.key")}
+            }}}}});
+            std::fs::write(&defaults, tier.to_string()).unwrap();
+            let _config = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", defaults)
+                .and_set(DIR_ENV, Some(dir.path().as_os_str()));
+            std::fs::write(root.join("spawn-codex.sh"), "").unwrap();
+            let prepare = |profile: &str| {
+                let _profile = EnvGuard::set("LOOM_CODEX_PROFILE", profile);
+                let args = super::WorkerArgs {
+                    scripts_dir: Some(root.to_owned()),
+                    args: vec!["-p".into(), "/loom:judge 42".into()],
+                };
+                super::prepare_worker(args, root, None, None, None, &mut None, None)
+            };
+            let error = prepare("host").err().expect("host must validate its file");
+            assert!(error.message.contains("missing.key"), "{error:?}");
+
+            let fresh = prepare("alice").unwrap();
+            assert!(fresh._private_selection.is_some());
+            let fd = super::child_env(&fresh.command, LEASE).expect("new private lease");
+            let _lease = EnvGuard::set(LEASE, fd);
+            let inherited = prepare("alice").unwrap();
+            assert!(inherited._private_selection.is_none());
+            for worker in [&fresh, &inherited] {
+                let value = |key| super::child_env(&worker.command, key);
+                assert!(value(KEY).is_none());
+                assert_eq!(value(REPO_ENV).unwrap(), "a/b");
+                assert_eq!(value(ISSUE_ENV).unwrap(), "42");
+            }
+        });
+    }
+
     #[test]
     fn codex_launch_store_records_only_the_archive_location_the_adapter_will_use() {
         let mut cmd = std::process::Command::new("codex");

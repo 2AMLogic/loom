@@ -18,6 +18,8 @@ mod control;
 mod dispatch;
 #[path = "private_workspace_docker/recovery.rs"]
 mod recovery;
+#[path = "private_workspace_docker/seat_env.rs"]
+mod seat_env;
 
 #[track_caller]
 fn checked(output: Output) -> String {

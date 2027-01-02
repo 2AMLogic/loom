@@ -649,6 +649,7 @@ fn start_batch(
             profile,
             gh_config,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -722,12 +723,31 @@ fn start_batch(
         {
             config.gh_gateway = None;
         }
-        check_extra_mounts(workspace, &config)?;
+        check_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
         }
         mirror::ensure_bound(workspace, &config)?;
     } else if state.is_none() {
+        if existed {
+            // A roll that died left this seat's stopped original under its
+            // backup name. Recomputing the record here would leave one that
+            // matches neither side of that roll, and its recovery would then
+            // refuse for good; the create below refuses the backup as a peer
+            // in any case. Leave the record alone. An operator's hold is
+            // still lifted, so the reconcile pass is free to finish or undo
+            // the roll, which is what this start asked for.
+            if let Some(backup) = image_roll::pending_backup(&config.container)? {
+                if unattended.is_none() {
+                    session_hold::lift_holds(std::slice::from_ref(&config.profile))?;
+                }
+                bail!(
+                    "an interrupted image roll left this session's original stopped as {backup}; \
+                     its record was left unchanged so the reconcile pass can finish or undo the \
+                     roll (start again once it has)"
+                );
+            }
+        }
         let configured = super::super::session_image::read_session_image_config(workspace)?;
         let configured_image = configured.image.clone();
         let inherited_pin = configured_image.is_some();
@@ -752,6 +772,10 @@ fn start_batch(
         };
         config.extra_mounts = configured.extra_mounts;
         config.gh_gateway = resolve_gh_gateway(workspace);
+        // The Codex seat class's secret file, from the host tier alone. A
+        // refused source refuses the creation: a seat made without it would
+        // run every job without the file the host configured, silently.
+        config.seat_secret = resolve_seat_secret()?;
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -774,8 +798,14 @@ fn start_batch(
         } else {
             Vec::new()
         };
-    } else if image.is_none() {
-        warn_if_config_drifted(workspace, &config);
+        // Only now is the full set of host sources known. Refuse before
+        // recording the config, lifting a hold or provisioning the profile.
+        docker::check_bind_sources(&config)?;
+    } else {
+        check_mounts(workspace, &config)?;
+        if image.is_none() {
+            warn_if_config_drifted(workspace, &config);
+        }
     }
     // An existing container already serves the recorded repositories, so the
     // added registrations are persisted only after preparation and the control
@@ -818,7 +848,7 @@ fn start_batch(
             docker::create(&config, image)?;
         }
         Some(state) if state["State"]["Running"] != true => {
-            docker::command(&["start", &config.container])?;
+            docker::start(&config, &config.container)?;
         }
         Some(_) => {}
     }
@@ -975,6 +1005,21 @@ fn daemon_owned_gh_config(workspace: &Path, primary_root: Option<&Path>, path: &
         })
 }
 
+/// The Codex seat class's secret file a newly created or rolled private
+/// session binds read-only at [`crate::seat_env::IN_SEAT_PATH`], from the
+/// host's `accounts.session.seatEnv`. `None` without the setting or when the
+/// class has no file.
+fn resolve_seat_secret() -> Result<Option<crate::seat_env::SecretBind>> {
+    let Some(configured) = crate::seat_env::read_host()? else {
+        return Ok(None);
+    };
+    configured.container_bind(
+        crate::seat_env::SeatClass::Codex,
+        crate::seat_env::secrets_dir().as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
 /// The host's published gateway read-profile directory
 /// (`<root>/.loom/gh-config-gateway`) a newly created or rolled private
 /// session binds read-only at [`GH_GATEWAY`], or `None` when no trusted
@@ -1049,13 +1094,21 @@ pub fn recover(
 ) -> Result<Status> {
     let (mut config, dir) = resolve(workspace, name)?;
     let lease = lease::Lease::acquire(&dir)?;
+    if load(&dir)? != config {
+        return Err(lease::AccountBusy(ROLL_CHANGED).into());
+    }
+    let profile = config.profile.clone();
     let held = || -> Result<()> {
-        if session_hold::held_across(std::slice::from_ref(&config.profile)) {
+        if session_hold::held_across(std::slice::from_ref(&profile)) {
             return Err(OperatorHeld.into());
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held, None)?;
+    let recovered = image_roll::recover_interrupted(workspace, &dir, &config, &held, None)?;
+    if let Some(recovered) = recovered {
+        config = recovered;
+    }
+    check_mounts(workspace, &config)?;
     let state = docker::inspect(&config.container)?;
     if let Some(state) = &state {
         docker::validate(&config, state)?;
@@ -1068,7 +1121,7 @@ pub fn recover(
         Some(state) if state["State"]["Running"] == true => {}
         Some(_) => {
             held()?;
-            docker::command(&["start", &config.container])?;
+            docker::start(&config, &config.container)?;
         }
         None => {
             // `create` would silently make an empty volume; recovery must not.
@@ -1095,7 +1148,6 @@ pub fn recover(
             if config.session_image.is_some() {
                 docker::verify_image(image)?;
             }
-            check_extra_mounts(workspace, &config)?;
             held()?;
             if config
                 .gh_gateway
@@ -1362,7 +1414,8 @@ fn roll_under_lease(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(config, &held, Some(image))?;
+    let recovered = image_roll::recover_interrupted(workspace, dir, config, &held, Some(image))?;
+    let config = recovered.as_ref().unwrap_or(config);
     let state = docker::inspect(&config.container)?;
     let Some(state) = state.filter(|state| reports_running(Some(state))) else {
         // Stopped, restarting or missing: `recover` brings it back in place,
@@ -1453,15 +1506,17 @@ fn roll_under_lease(
     held()?;
     let mut target_config = config.clone();
     target_config.gh_gateway = resolve_gh_gateway(workspace);
+    // The original must be safe to restart on rollback. Never substitute
+    // a stale recorded bind for a refused replacement.
+    docker::check_bind_sources(config)?;
+    target_config.seat_secret = resolve_seat_secret()?;
+    docker::check_bind_sources(&target_config)?;
     if onto_pin {
         // From here the seat runs the pin: a later recovery recreates it
         // from the same image.
         target_config.session_image = Some(image.to_owned());
     }
-    let checks = image_roll::replace(config, &target_config, &now, image)?;
-    if target_config != *config {
-        save(&dir.join("workspace.json"), &target_config)?;
-    }
+    let checks = image_roll::replace(workspace, dir, config, &target_config, &now, image)?;
     log::warn!(
         "private session {}: ran {}; recreated it from {} against its existing volume, clones \
          and profile",
@@ -1471,6 +1526,25 @@ fn roll_under_lease(
     );
     notes.rolled(RollReason::ImageRoll, checks);
     Ok(Rolled::Recreated)
+}
+
+/// Docker reports the requested bind paths, even after an independent
+/// restart. Check their current host targets before admitting work. Keep
+/// plain inventory validation available for status and stop.
+pub(super) fn validate_for_work(
+    workspace: &Path,
+    config: &Config,
+    state: &serde_json::Value,
+) -> Result<()> {
+    check_mounts(workspace, config)?;
+    docker::validate(config, state)
+}
+
+/// Both the current host sources and the full extra-mount policy must
+/// still hold when a recorded seat is reused.
+pub(super) fn check_mounts(workspace: &Path, config: &Config) -> Result<()> {
+    docker::check_bind_sources(config)?;
+    check_extra_mounts(workspace, config)
 }
 
 /// Refuse the recorded extra read-only mounts a private session must never
@@ -1487,6 +1561,8 @@ fn check_extra_mounts(workspace: &Path, config: &Config) -> Result<()> {
         PathBuf::from(PROFILE),
         PathBuf::from(GH_CONFIG),
         PathBuf::from(GH_GATEWAY),
+        // The seat class's secret file: an extra mount must never shadow it.
+        PathBuf::from(crate::seat_env::IN_SEAT_PATH),
         // The origin mirror bind namespace (#14680): an operator extra mount
         // must never squat on a mirror's `MIRRORS/<slug>/objects` path.
         PathBuf::from(MIRRORS),
@@ -1511,6 +1587,16 @@ fn warn_if_config_drifted(workspace: &Path, config: &Config) {
         log::warn!(
             "private session {}: accounts.session image/extraMounts differ from the running \
              container's; they apply after `accounts session stop` and a new `start`",
+            config.account
+        );
+    }
+    // Same for the seat class's secret file: a container keeps the bind it
+    // was created with.
+    if resolve_seat_secret().is_ok_and(|bind| bind != config.seat_secret) {
+        log::warn!(
+            "private session {}: accounts.session.seatEnv secret file differs from the running \
+             container's; it applies after `accounts session stop` and a new `start`, or at the \
+             next image roll",
             config.account
         );
     }
@@ -2068,6 +2154,14 @@ pub fn stop(workspace: &Path, name: &str, force: bool) -> Result<Status> {
 /// CLI-process entry point: session-exec installs cancellation handlers.
 /// Daemon integration must launch this command as a child, not call it in-process.
 pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
+    run_job_with(workspace, args, crate::session_exec::run_host)
+}
+
+pub(super) fn run_job_with(
+    workspace: &Path,
+    args: JobArgs,
+    run: impl FnOnce(crate::session_exec::HostArgs) -> Result<i32>,
+) -> Result<i32> {
     if args.owner.is_empty() || args.owner.chars().any(char::is_control) {
         bail!("job owner must be a nonempty, printable identity");
     }
@@ -2083,7 +2177,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
-    docker::validate(&config, &state)?;
+    validate_for_work(workspace, &config, &state)?;
     lease.recover(&config, Some(&state))?;
     if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
         bail!("private session is not running and idle; refuse job admission");
@@ -2146,7 +2240,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         child_env.push((name.to_owned(), slug));
     }
     docker::recheck_control(&config, id, &job.control)?;
-    let exec = crate::session_exec::HostArgs {
+    let mut exec = crate::session_exec::HostArgs {
         owner_pid: None,
         container: config.container.clone(),
         workdir: target.path.clone(),
@@ -2156,6 +2250,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         codex_stdout_id: None,
         command: args.command,
     };
+    crate::seat_env::extend_job_env(&mut exec, &target.repository, job.issue);
     // The job's token is renewed while it runs, and not after (#17933).
     let code = super::job_token::supervise(
         exec,
@@ -2164,7 +2259,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         &target.repository,
         &lease.dir,
         &job,
-        crate::session_exec::run_host,
+        run,
     )?;
     let after =
         docker::inspect(&config.container)?.context("session disappeared before lease release")?;
@@ -2284,7 +2379,7 @@ fn seat_reclaim_one(
         .map_err(|e| SeatSkip::failed(SeatFailure::Inspect, e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
     *image = state["Config"]["Image"].as_str().map(str::to_owned);
-    docker::validate(config, &state)
+    validate_for_work(workspace, config, &state)
         .map_err(|e| SeatSkip::failed(SeatFailure::Containment, e.to_string()))?;
     lease
         .recover(config, Some(&state))

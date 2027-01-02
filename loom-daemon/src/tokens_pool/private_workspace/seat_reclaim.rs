@@ -7276,6 +7276,7 @@ mod tests {
             profile: PathBuf::from("/external/alice"),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

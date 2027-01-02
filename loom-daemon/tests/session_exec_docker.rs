@@ -20,6 +20,10 @@ fn docker(args: &[&str]) -> Output {
 struct Fixture {
     name: String,
     root: tempfile::TempDir,
+    /// The adapter's home directory, outside `root`. The default seat
+    /// secrets directory sits under the home, and a session whose workspace
+    /// mount contains that directory is refused.
+    home: tempfile::TempDir,
     host_bin: PathBuf,
 }
 
@@ -150,6 +154,7 @@ esac
         Self {
             name,
             root,
+            home: tempfile::tempdir().unwrap(),
             host_bin,
         }
     }
@@ -186,7 +191,7 @@ esac
             .env("LOOM_CODEX_SANDBOX", "read-only")
             .env("LOOM_ROLE", "curator")
             .env("LOOM_SWEEP_NICE", "0")
-            .env("HOME", &root)
+            .env("HOME", self.home.path())
             .env_remove("LOOM_PICK_JOURNAL")
             .env_remove("CODEX_HOME")
             .env_remove("LOOM_CODEX_PROFILE")

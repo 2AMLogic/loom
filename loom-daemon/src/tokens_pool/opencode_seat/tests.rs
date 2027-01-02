@@ -461,6 +461,26 @@ fn start_rejects_a_name_docker_could_not_carry() {
 }
 
 #[test]
+#[serial_test::serial]
+fn seat_secrets_cannot_overlap_either_opencode_home() {
+    for home in [data_dir, config_dir] {
+        let (workspace, root) = fixture();
+        let lifecycle = lifecycle(workspace.path(), root.path(), None);
+        let keys = home(root.path(), "alice").join("secrets");
+        let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, keys);
+        assert!(lifecycle.start("alice", None).is_err());
+        assert!(lifecycle.runner.creates.lock().unwrap().is_empty());
+        for running in [false, true] {
+            lifecycle
+                .runner
+                .seed(&container_name("alice"), running, workspace.path());
+            assert!(lifecycle.start("alice", None).is_err());
+        }
+        assert!(lifecycle.runner.starts.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn restart_of_a_running_seat_is_idempotent_and_resumes_a_stopped_one() {
     let (workspace, root) = fixture();
     let lifecycle = lifecycle(workspace.path(), root.path(), None);

@@ -32,6 +32,9 @@ enum ReplacementFailure {
     Start,
     Control,
     RemoveOriginal,
+    CrashAfterCreate,
+    CrashBeforeRemove,
+    CrashAfterRemove,
 }
 
 /// One fake engine: containers and volumes as `docker inspect` would report
@@ -277,6 +280,9 @@ impl Engine {
                     bail!("Docker run failed (fake: container created but failed to start)");
                 }
                 self.processes.insert(name, idle_processes());
+                if self.replacement_failure == Some(ReplacementFailure::CrashAfterCreate) {
+                    panic!("interrupted after creating the replacement");
+                }
                 Ok(id)
             }
             ["exec", .., "private-workspace", "setup"] => {
@@ -358,6 +364,9 @@ impl Engine {
                 Ok(String::new())
             }
             ["rm", container] | ["rm", "-f", container] => {
+                if self.replacement_failure == Some(ReplacementFailure::CrashBeforeRemove) {
+                    panic!("interrupted before removing the backup");
+                }
                 if self.replacement_failure == Some(ReplacementFailure::RemoveOriginal)
                     && self
                         .find(container)
@@ -368,6 +377,9 @@ impl Engine {
                 let name = self.find_name(container).context("no such container")?;
                 self.containers.remove(&name);
                 self.processes.remove(&name);
+                if self.replacement_failure == Some(ReplacementFailure::CrashAfterRemove) {
+                    panic!("interrupted after removing the backup");
+                }
                 Ok(String::new())
             }
             other => bail!("fake Docker: unexpected call {other:?}"),
@@ -471,6 +483,7 @@ fn volume_json(name: &str, labels: &BTreeMap<String, String>) -> Value {
 /// What a `docker run` asked for, enough to answer `docker inspect` for it.
 struct Run {
     name: String,
+    env: Vec<String>,
     user: String,
     read_only: bool,
     cap_drop: Vec<String>,
@@ -492,6 +505,7 @@ impl Run {
             "ExecIDs": null,
             "Config": {
                 "Image": self.image,
+                "Env": self.env,
                 "User": self.user,
                 "Entrypoint": [self.entrypoint],
                 "Cmd": self.cmd,
@@ -532,6 +546,7 @@ fn parse_mount(spec: &str) -> Value {
 fn parse_run(args: &[&str]) -> Run {
     let mut run = Run {
         name: String::new(),
+        env: vec![],
         user: String::new(),
         read_only: false,
         cap_drop: vec![],
@@ -574,8 +589,13 @@ fn parse_run(args: &[&str]) -> Run {
                 run.labels.insert(k.into(), v.into());
                 i += 2;
             }
-            "--tmpfs" | "--env" | "--network" | "--cap-add" | "--restart" | "--memory"
-            | "--memory-swap" => i += 2,
+            "--env" => {
+                run.env.push(args[i + 1].into());
+                i += 2;
+            }
+            "--tmpfs" | "--network" | "--cap-add" | "--restart" | "--memory" | "--memory-swap" => {
+                i += 2
+            }
             "--entrypoint" => {
                 run.entrypoint = args[i + 1].into();
                 i += 2;
@@ -610,6 +630,12 @@ fn session_container(config: &Config, id: &str, running: bool, image: &str) -> V
             "RW": false,
         }));
     }
+    if let Some(bind) = &config.seat_secret {
+        mounts.push(json!({
+            "Destination": crate::seat_env::IN_SEAT_PATH,
+            "Type": "bind", "Source": bind.source, "RW": false,
+        }));
+    }
     for extra in &config.extra_mounts {
         mounts.push(json!({
             "Destination": extra.container,
@@ -633,6 +659,11 @@ fn session_container(config: &Config, id: &str, running: bool, image: &str) -> V
     }
     Run {
         name: config.container.clone(),
+        env: config
+            .seat_secret
+            .iter()
+            .map(|bind| bind.env_assignment())
+            .collect(),
         user: "1000:1000".into(),
         read_only: true,
         cap_drop: vec!["ALL".into()],
@@ -777,6 +808,7 @@ fn setup_for_repository(repository: &str) -> Env {
         profile: profile.clone(),
         gh_config: None,
         gh_gateway: None,
+        seat_secret: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -923,6 +955,209 @@ fn an_updated_host_reclaims_the_legacy_uv_venv_before_preparing_a_reused_seat() 
     assert!(selection.lease().is_some());
     assert!(std::fs::symlink_metadata(&legacy).unwrap().is_symlink());
     assert!(sentinel.exists());
+}
+
+#[test]
+#[serial]
+fn seat_secrets_inside_the_writable_profile_refuse_provisioning_and_reuse() {
+    let env = setup();
+    let secrets = env.config.profile.join("seat-secrets");
+    std::fs::create_dir(&secrets).unwrap();
+    let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &secrets);
+    env.seed_volume();
+    // Even a seat without a dedicated bind must not see the other classes.
+    for running in [false, true] {
+        if running {
+            env.seed_container(CONTAINER_ID, true);
+        }
+        let error = operator_start(&env, None).unwrap_err();
+        assert!(message(&error).contains(&secrets.display().to_string()), "{error:#}");
+        assert!(env.mutations().is_empty(), "{:?}", env.mutations());
+    }
+}
+
+#[test]
+#[serial]
+fn private_dispatch_rechecks_seat_secrets_before_preparing_work() {
+    admission(
+        None,
+        |_| {},
+        |env| {
+            let secrets = env.config.profile.join("seat-secrets");
+            let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &secrets);
+            let error = prepare(env.workspace.path(), &env.config)
+                .err()
+                .expect("dispatch must refuse an overlapping profile");
+            assert!(message(&error).contains("protected host path"), "{error:#}");
+            assert!(env.mutations().is_empty(), "{:?}", env.mutations());
+        },
+    );
+}
+
+#[test]
+#[serial]
+fn seat_secrets_are_checked_before_finishing_or_undoing_an_interrupted_roll() {
+    use std::os::unix::fs::symlink;
+
+    for replacement in [false, true] {
+        let mut env = setup();
+        let safe = tempfile::tempdir().unwrap();
+        let secrets = tempfile::tempdir().unwrap();
+        let _guard =
+            crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, secrets.path());
+        let alias = env.workspace.path().join("data");
+        symlink(safe.path(), &alias).unwrap();
+        env.config
+            .extra_mounts
+            .push(crate::tokens_pool::session_image::ExtraMount {
+                host: alias.clone(),
+                container: "/data".into(),
+            });
+        save(&env.dir.join("workspace.json"), &env.config).unwrap();
+        env.seed_volume();
+        env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+        interrupt_roll(&env, replacement);
+        let before = env.mutations();
+        std::fs::remove_file(&alias).unwrap();
+        symlink(secrets.path(), &alias).unwrap();
+        for error in [
+            env.recover(None).unwrap_err(),
+            env.roll_to(&release()).unwrap_err(),
+        ] {
+            assert!(message(&error).contains("protected host path"), "{error:#}");
+            assert_eq!(env.mutations(), before);
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn seat_secret_mode_change_refuses_restart_recovery_and_roll_before_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &dir);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = dir.join("codex.key");
+    std::fs::write(&source, "fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for running in [None, Some(false), Some(true)] {
+        let mut env = setup();
+        env.config.seat_secret = Some(crate::seat_env::SecretBind {
+            source: source.clone(),
+            variable: "EXAMPLE_KEY_FILE".into(),
+        });
+        save(&env.dir.join("workspace.json"), &env.config).unwrap();
+        env.seed_volume();
+        if let Some(running) = running {
+            env.seed_container_on(CONTAINER_ID, running, LEGACY_LATEST);
+        }
+        let error = if running == Some(true) {
+            for error in [
+                operator_start(&env, None).unwrap_err(),
+                env.recover(Some(IMAGE)).unwrap_err(),
+                lifecycle::run_job_with(
+                    env.workspace.path(),
+                    JobArgs {
+                        name: "alice".into(),
+                        kind: JobKind::Role,
+                        owner: "test".into(),
+                        issue: Some(42),
+                        branch: None,
+                        repository: None,
+                        command: vec!["true".into()],
+                    },
+                    |_| panic!("an unsafe seat admitted a job"),
+                )
+                .unwrap_err(),
+            ] {
+                assert!(message(&error).contains("0644"), "{error:#}");
+            }
+            env.with(|e| e.images.push(release()));
+            env.roll_to(&release()).unwrap_err()
+        } else {
+            if running == Some(false) {
+                let error = operator_start(&env, None).unwrap_err();
+                assert!(message(&error).contains("0644"), "{error:#}");
+            }
+            env.recover(Some(IMAGE)).unwrap_err()
+        };
+        assert!(message(&error).contains("0644"), "{error:#}");
+        assert!(env.mutations().is_empty(), "{:?}", env.mutations());
+        if running == Some(true) {
+            assert!(status(env.workspace.path(), "alice").unwrap().running);
+            assert!(!stop(env.workspace.path(), "alice", false).unwrap().running);
+        }
+    }
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn invalid_host_defaults_cannot_remove_a_seat_secret_during_a_roll() {
+    use crate::env_test_support::EnvGuard;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut env = setup();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = dir.join("codex.key");
+    std::fs::write(&source, "fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let _guard = EnvGuard::set(crate::seat_env::DIR_ENV, &dir);
+    // Only the seat uid can provide a valid recorded file on Linux. Always
+    // exercise the refusal to silently roll with unreadable host settings.
+    if !cfg!(target_os = "linux") || unsafe { libc::geteuid() } == 1000 {
+        env.config.seat_secret = Some(crate::seat_env::SecretBind {
+            source,
+            variable: "EXAMPLE_KEY_FILE".into(),
+        });
+        save(&env.dir.join("workspace.json"), &env.config).unwrap();
+    }
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.images.push(release()));
+    let defaults = env.workspace.path().join("defaults.json");
+    let _tier = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults);
+    for text in ["{", "[]", r#"{"accounts":{"session":false}}"#] {
+        std::fs::write(&defaults, text).unwrap();
+        let error = env.roll_to(&release()).unwrap_err();
+        assert!(message(&error).contains("defaults.json"), "{error:#}");
+        assert!(env.mutations().is_empty(), "{:?}", env.mutations());
+        assert_eq!(recorded(&env), env.config);
+    }
+    std::fs::remove_file(&defaults).unwrap();
+    assert_eq!(crate::seat_env::read_host().unwrap(), None);
+    std::os::unix::fs::symlink("missing", &defaults).unwrap();
+    assert!(env.roll_to(&release()).is_err());
+    let _bad = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", env.workspace.path());
+    assert!(env.roll_to(&release()).is_err());
+    assert!(env.mutations().is_empty());
+    assert_eq!(recorded(&env), env.config);
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn refused_seat_secret_refresh_never_stops_the_healthy_seat() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.images.push(release()));
+    let root = tempfile::tempdir().unwrap();
+    let defaults = root.path().join("defaults.json");
+    let block = json!({"accounts":{"session":{"seatEnv":{"secretFile":{
+        "variable":"EXAMPLE_KEY_FILE", "classes":{"codex":root.path().join("missing")}
+    }}}}});
+    std::fs::write(&defaults, block.to_string()).unwrap();
+    let _dir = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, root.path());
+    let _tier = crate::env_test_support::EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults);
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(message(&error).contains("missing"), "{error:#}");
+    assert!(env.mutations().is_empty(), "{:?}", env.mutations());
+    assert_eq!(env.engine().containers[&env.config.container]["State"]["Running"], true);
 }
 
 #[test]
@@ -2470,6 +2705,58 @@ fn two_clone_recovery_session() -> (Env, RepoId) {
     (env, second)
 }
 
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn supervised_job_forwards_seat_env_for_the_selected_clone_and_issue_only() {
+    use crate::env_test_support::EnvGuard;
+    use crate::seat_env::{ISSUE_ENV, REPO_ENV};
+
+    const URL: &str = "EXAMPLE_SERVICE_URL";
+    let (env, second) = two_clone_recovery_session();
+    let defaults = env.workspace.path().join("defaults.json");
+    let tier = json!({"accounts":{"session":{"seatEnv":{
+        "passthrough":[URL],
+        "secretFile":{"variable":"EXAMPLE_KEY_FILE","classes":{}}
+    }}}});
+    std::fs::write(&defaults, tier.to_string()).unwrap();
+    let _tier = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults);
+    let _url = EnvGuard::set(URL, "https://service.invalid");
+    let _parent = EnvGuard::set(REPO_ENV, "other/repo")
+        .and_set(ISSUE_ENV, Some("7".as_ref()))
+        .and_set("EXAMPLE_KEY_FILE", Some("/host/other.key".as_ref()));
+    for issue in [Some(42), None] {
+        let args = JobArgs {
+            name: "alice".into(),
+            kind: JobKind::Role,
+            owner: "test".into(),
+            issue,
+            branch: None,
+            repository: Some(second.url.clone()),
+            command: vec!["true".into()],
+        };
+        let code = lifecycle::run_job_with(env.workspace.path(), args, |exec| {
+            let cmd = crate::session_exec::exec_command(&exec, "fixture");
+            let argv: Vec<_> = cmd.get_args().filter_map(|arg| arg.to_str()).collect();
+            let forwarded = |name| argv.windows(2).any(|pair| pair == ["--env", name]);
+            assert!(forwarded(URL));
+            assert!(!forwarded("EXAMPLE_KEY_FILE"));
+            assert!(!argv.iter().any(|arg| arg.contains("service.invalid")));
+            for (name, expected) in [(REPO_ENV, "a/c"), (ISSUE_ENV, "42")] {
+                assert_eq!(forwarded(name), issue.is_some());
+                let value = cmd
+                    .get_envs()
+                    .find(|(k, _)| *k == name)
+                    .and_then(|(_, v)| v?.to_str());
+                assert_eq!(value, issue.map(|_| expected));
+            }
+            Ok(0)
+        })
+        .unwrap();
+        assert_eq!(code, 0);
+    }
+}
+
 /// #17868: a session image older than the host. Its "owns nothing" answer
 /// moves no removal to the clone beside it, and its refusal text is not shown.
 #[test]
@@ -3966,6 +4253,232 @@ fn assert_sole_usable_owner(env: &Env) -> Value {
     assert_eq!(state["State"]["Running"], true);
     docker::validate_settings(&env.config, &state).unwrap();
     state
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_changed_seat_secret_survives_interruption_on_both_sides_of_backup_removal() {
+    use crate::env_test_support::EnvGuard;
+    use crate::seat_env::{SecretBind, DIR_ENV};
+    use std::os::unix::fs::PermissionsExt;
+    use ReplacementFailure::*;
+
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 1000 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = dir.join("codex.key");
+    std::fs::write(&source, "fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let _dir = EnvGuard::set(DIR_ENV, &dir);
+    let bind = SecretBind {
+        source,
+        variable: "NEW_KEY_FILE".into(),
+    };
+    for failure in [
+        CrashAfterCreate,
+        CrashBeforeRemove,
+        CrashAfterRemove,
+        RemoveOriginal,
+    ] {
+        let mut env = setup();
+        if failure != CrashAfterRemove {
+            // A variable-only change leaves the exact same mount.
+            env.config.seat_secret = Some(SecretBind {
+                variable: "OLD_KEY_FILE".into(),
+                ..bind.clone()
+            });
+            save(&env.dir.join("workspace.json"), &env.config).unwrap();
+        }
+        let defaults = env.workspace.path().join("defaults.json");
+        let _tier = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults);
+        std::fs::write(
+            &defaults,
+            json!({"accounts":{"session":{"seatEnv":{"secretFile":{
+                "variable": bind.variable, "classes":{"codex": bind.source}
+            }}}}})
+            .to_string(),
+        )
+        .unwrap();
+        env.seed_volume();
+        env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+        env.with(|e| e.replacement_failure = Some(failure));
+        if failure == RemoveOriginal {
+            let error = env.roll_to(&release()).unwrap_err();
+            assert!(message(&error).contains("Docker rm failed"), "{error:#}");
+            assert_eq!(recorded(&env), env.config);
+            assert_eq!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+            continue;
+        }
+        let lost =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.roll_to(&release())));
+        assert!(lost.is_err());
+        env.with(|e| e.replacement_failure = None);
+        assert_eq!(env.engine().containers.len(), if failure == CrashAfterRemove { 1 } else { 2 });
+        if failure == CrashAfterCreate {
+            assert_eq!(recorded(&env), env.config);
+        } else {
+            assert_eq!(recorded(&env).seat_secret.as_ref(), Some(&bind));
+        }
+        // Defaults may have changed since the crash. Recover the actual
+        // replacement and its planned settings, without consulting them.
+        std::fs::write(&defaults, "{}").unwrap();
+        assert!(env.recover(None).unwrap().running);
+        env.config.seat_secret = Some(bind.clone());
+        assert_eq!(recorded(&env), env.config);
+        assert_ne!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+        assert!(status(env.workspace.path(), "alice").unwrap().running);
+        assert!(operator_start(&env, None).unwrap().running);
+        assert!(!stop(env.workspace.path(), "alice", true).unwrap().running);
+    }
+}
+
+#[test]
+#[serial]
+fn a_missing_seat_variable_refuses_recovery_and_supervised_jobs() {
+    use crate::seat_env::{SecretBind, DIR_ENV};
+    use std::os::unix::fs::PermissionsExt;
+
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 1000 {
+        return;
+    }
+    let mut env = setup();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let _dir = crate::env_test_support::EnvGuard::set(DIR_ENV, &dir);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = dir.join("codex.key");
+    std::fs::write(&source, "fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    env.config.seat_secret = Some(SecretBind {
+        source,
+        variable: "EXAMPLE_KEY_FILE".into(),
+    });
+    save(&env.dir.join("workspace.json"), &env.config).unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.containers.get_mut(&env.config.container).unwrap()["Config"]["Env"] =
+            json!(["EXAMPLE_KEY_FILE=/missing"]);
+    });
+    let job = JobArgs {
+        name: "alice".into(),
+        kind: JobKind::Role,
+        owner: "test".into(),
+        issue: Some(42),
+        branch: None,
+        repository: None,
+        command: vec!["true".into()],
+    };
+    for error in [
+        env.recover(None).unwrap_err(),
+        lifecycle::run_job_with(env.workspace.path(), job, |_| panic!("admitted drifted seat"))
+            .unwrap_err(),
+    ] {
+        assert!(message(&error).contains("seat secret variable"), "{error:#}");
+    }
+    assert!(env.mutations().is_empty());
+}
+
+/// Leave the seat as a journaled roll onto the release image left it when its
+/// process died at `failure`.
+fn crash_roll(env: &Env, failure: ReplacementFailure) {
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.replacement_failure = Some(failure));
+    let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.roll_to(&release())));
+    assert!(lost.is_err());
+    env.with(|e| e.replacement_failure = None);
+    assert_eq!(env.engine().containers.len(), 2);
+}
+
+/// Mark alice's seat as following the pin. A git fork in another test can
+/// hold the lease a moment past its release (the transient `Env::recover`
+/// retries for), which the mark reports as busy without changing anything.
+fn mark_followed() {
+    let mut attempt = 0;
+    loop {
+        let marked = follow_all().unwrap();
+        if attempt < 20 && marked == vec![seat("alice", FollowOutcome::Busy)] {
+            attempt += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        assert_eq!(marked, vec![seat("alice", FollowOutcome::Marked)]);
+        return;
+    }
+}
+
+/// Marking a seat as following the pin rewrites its record under the lease
+/// without looking for an interrupted roll. The record then equals neither
+/// side of the roll's journal, and recovery must still finish the roll and
+/// keep the mark.
+#[test]
+#[serial]
+fn a_seat_marked_between_a_crash_and_its_recovery_still_recovers_and_keeps_the_mark() {
+    use ReplacementFailure::*;
+    for failure in [CrashAfterCreate, CrashBeforeRemove] {
+        let mut env = setup();
+        crash_roll(&env, failure);
+        assert_eq!(recorded(&env).image_choice, None);
+        mark_followed();
+        assert!(env.recover(None).unwrap().running);
+        env.config.image_choice = Some(ImageChoice::Pin);
+        assert_eq!(recorded(&env), env.config);
+        assert_ne!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+    }
+    // The same when recovery undoes the roll: the replacement is gone.
+    let mut env = setup();
+    crash_roll(&env, CrashAfterCreate);
+    env.with(|e| {
+        e.containers.remove(&env.config.container);
+        e.processes.remove(&env.config.container);
+    });
+    mark_followed();
+    assert!(env.recover(None).unwrap().running);
+    env.config.image_choice = Some(ImageChoice::Pin);
+    assert_eq!(recorded(&env), env.config);
+    assert_eq!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+}
+
+/// An operator start that finds the session name free recomputes the record
+/// before it creates a container. While an interrupted roll's original waits
+/// under its backup name that record would match neither side of the roll,
+/// so the start changes nothing but the hold and recovery still works.
+#[test]
+#[serial]
+fn an_operator_start_leaves_the_record_to_an_interrupted_rolls_recovery() {
+    let env = setup();
+    crash_roll(&env, ReplacementFailure::CrashAfterCreate);
+    env.with(|e| {
+        e.containers.remove(&env.config.container);
+        e.processes.remove(&env.config.container);
+    });
+    session_hold::write_hold(&env.config.profile, session_hold::now_unix_ms()).unwrap();
+    let before = recorded(&env);
+    let mutations = env.mutations();
+    // An explicit image would otherwise be recorded as the operator's choice.
+    let refused = || operator_start(&env, Some(&release())).unwrap_err();
+    let mut error = refused();
+    // The lease the crashed roll dropped can read as busy for a moment.
+    for _ in 0..20 {
+        if !message(&error).contains("busy") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        error = refused();
+    }
+    assert!(message(&error).contains("interrupted image roll"), "{error:#}");
+    assert_eq!(recorded(&env), before);
+    assert_eq!(env.mutations(), mutations);
+    assert!(!env.held(), "the start still lifts the hold, so the reconcile pass can recover");
+    assert!(env.recover(None).unwrap().running);
+    assert_eq!(recorded(&env), before);
+    assert_eq!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+    assert!(operator_start(&env, None).unwrap().running);
 }
 
 #[test]
@@ -5532,6 +6045,7 @@ fn seed_seat(env: &Env, name: &str, id: &str, trusted: bool) -> Seat {
         profile: profile.clone(),
         gh_config: None,
         gh_gateway: None,
+        seat_secret: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -8546,6 +9060,23 @@ fn admission(window: Option<u64>, seed: impl FnOnce(&Env), body: impl FnOnce(&En
     env.seed_container(CONTAINER_ID, true);
     seed(&env);
     body(&env);
+}
+
+/// A private clone on the fake engine and a shared profile in the same
+/// inventory, for testing the worker's real Codex selection path.
+pub(crate) fn with_mixed_codex_profiles(body: impl FnOnce(&Path)) {
+    admission(
+        None,
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            AccountLifecycle::new(root, ProcessCodexRunner)
+                .unwrap()
+                .import_with_email("host", &env.config.profile.join("auth.json"), None)
+                .unwrap();
+            body(root);
+        },
+    );
 }
 
 /// AC (#17486): with the setting absent a job admission takes no turn — no

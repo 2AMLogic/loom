@@ -473,6 +473,9 @@ pub(super) fn seat_context_env() -> Vec<String> {
             env.push(name.to_owned());
         }
     }
+    // The host's `accounts.session.seatEnv`: its passthrough names and the
+    // item scope, by name like everything above.
+    crate::seat_env::extend_exec_env(&mut env);
     env
 }
 
@@ -659,6 +662,12 @@ fn run_supervised(
     // binds at their own paths.
     let relay = match preflight {
         Preflight::Ready(state) => {
+            if state["Config"]["Labels"]["loom.workspace-mode"]
+                != crate::tokens_pool::private_workspace::MODE
+                && state["Mounts"].is_array()
+            {
+                crate::tokens_pool::session_mount_gate::check_host_binds(&state["Mounts"])?;
+            }
             if let Some(seat) = seat {
                 seat.bind_launch(&mut args, &state)?;
             }

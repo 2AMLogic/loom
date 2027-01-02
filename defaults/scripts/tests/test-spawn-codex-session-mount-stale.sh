@@ -116,7 +116,7 @@ fake_docker() {
 #!/usr/bin/env bash
 echo "\$1" >>"$WORK/docker-calls"
 [[ "\$1" == inspect ]] || exit 1
-echo '[{"State":{"Running":true},"Config":{"Labels":{"loom.workspace":"$WORK"}},"Mounts":[{"Type":"bind","Destination":"$1","RW":true}]}]'
+echo '[{"State":{"Running":true},"Config":{"Labels":{"loom.workspace":"$WORK"}},"Mounts":[{"Type":"bind","Source":"$1","Destination":"$1","RW":true}]}]'
 DOCKER
 }
 real_host() {
@@ -166,7 +166,7 @@ if [[ "$(uname -s)" == Linux ]]; then
     cat >"$WORK/bin/docker" <<'DOCKER'
 #!/usr/bin/env bash
 if [[ "$1" == inspect ]]; then
-    printf '[{"State":{"Running":true},"Mounts":[{"Type":"bind","Destination":"%s","RW":true}]}]\n' "$WORK/ws"
+    printf '[{"State":{"Running":true},"Mounts":[{"Type":"bind","Source":"%s","Destination":"%s","RW":true}]}]\n' "$WORK/ws" "$WORK/ws"
     exit 0
 fi
 worker_env=()

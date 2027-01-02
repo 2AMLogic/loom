@@ -415,6 +415,10 @@ impl<R: ContainerRunner> OpenCodeSeatLifecycle<R> {
         let name = validate_seat_name(reference)?;
         let container = container_name(name);
         let requested = workspace.map_or_else(|| self.workspace.clone(), Path::to_path_buf);
+        super::session_mount_gate::check_host_volumes([
+            data_dir(&self.seat_root, name).as_path(),
+            config_dir(&self.seat_root, name).as_path(),
+        ])?;
         seat::start_container(&self.runner, &KIND, name, &container, &requested, || {
             session_image::verify_configured_image(
                 self.session_config.as_ref(),

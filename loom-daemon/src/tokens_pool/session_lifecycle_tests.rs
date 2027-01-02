@@ -261,6 +261,74 @@ fn start_creates_a_fresh_container_and_adopts_the_profile() {
 
 #[test]
 #[serial]
+fn host_seat_secrets_are_disjoint_on_create_restart_and_reuse() {
+    use crate::env_test_support::EnvGuard;
+    use crate::seat_env::{checked_source, DIR_ENV};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (workspace, root, _env) = setup();
+    import_account(workspace.path(), root.path(), "alice");
+    let profile = root.path().join("alice");
+    let secrets = profile.join("seat-secrets");
+    std::fs::create_dir(&secrets).unwrap();
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = secrets.join("claude.key");
+    std::fs::write(&key, "fixture").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    checked_source(&secrets, None, &key).unwrap();
+    let separate = tempfile::tempdir().unwrap();
+    let _dir = EnvGuard::set(DIR_ENV, &secrets);
+    let lifecycle = SessionLifecycle::new(workspace.path(), FakeRunner::default(), None);
+    let name = container_name("alice");
+    for running in [None, Some(false), Some(true)] {
+        if let Some(running) = running {
+            lifecycle.runner.seed_running(&name);
+            lifecycle
+                .runner
+                .containers
+                .lock()
+                .unwrap()
+                .get_mut(&name)
+                .unwrap()
+                .running = running;
+        }
+        let error = lifecycle.start("alice").unwrap_err();
+        assert!(error.to_string().contains("protected host path"), "{error:#}");
+        assert_eq!(lifecycle.runner.inspect(&name).unwrap().map(|s| s.running), running);
+        let _safe = EnvGuard::set(DIR_ENV, separate.path());
+        assert!(lifecycle.start("alice").unwrap().running);
+    }
+    // A control is a separate read-only bind whose symlink target may
+    // escape the otherwise disjoint profile.
+    let _safe = EnvGuard::set(DIR_ENV, separate.path());
+    let control = profile.join(PROFILE_CONTROLS[0]);
+    std::fs::remove_file(&control).unwrap();
+    let outside = separate.path().join("claude.key");
+    std::fs::write(&outside, "fixture").unwrap();
+    symlink(outside, control).unwrap();
+    assert!(lifecycle.start("alice").is_err());
+}
+
+#[test]
+#[serial]
+fn host_seat_reuse_checks_actual_binds_even_if_configuration_changed() {
+    use super::super::session_mount_gate::check_host_binds;
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let secrets = root.path().join("keys");
+    std::fs::create_dir(&secrets).unwrap();
+    let _dir = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &secrets);
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&secrets, &alias).unwrap();
+    for source in [root.path(), &alias, &alias.join("claude.key")] {
+        let mounts = json!([{"Type":"bind","Source":source,"Destination":"/data","RW":false}]);
+        assert!(check_host_binds(&mounts).is_err());
+    }
+    assert!(check_host_binds(&json!([{"Type":"bind"}])).is_err());
+    check_host_binds(&json!([{"Type":"bind","Source":root.path().join("keys-other")}])).unwrap();
+}
+
+#[test]
+#[serial]
 fn start_is_idempotent_when_already_running() {
     let (workspace, root, _env) = setup();
     import_account(workspace.path(), root.path(), "alice");
@@ -1584,6 +1652,9 @@ fn extra_mount_sources_overlapping_home_credentials_are_refused() {
         (".aws/config", ".aws"),
         (".config/gh", ".config/gh"),
         (".config", ".config/gh"),
+        (".local/share/loom", ".local/share/loom/seat-secrets"),
+        (".local/share/loom/seat-secrets", ".local/share/loom/seat-secrets"),
+        (".local/share/loom/seat-secrets/claude.key", ".local/share/loom/seat-secrets"),
     ] {
         let source = home.join(source);
         let mount = ExtraMount {
@@ -1599,6 +1670,52 @@ fn extra_mount_sources_overlapping_home_credentials_are_refused() {
         );
         assert!(check_mount_denials(&[source], Some(home), &[]).is_ok());
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn extra_mounts_cannot_expose_the_seat_secrets_override_through_aliases() {
+    use crate::tokens_pool::session_mount_gate::{check_extra_mounts, check_private_extra_mounts};
+
+    let (tmp, _profiles, _profile_env) = setup();
+    let parent = tmp.path().join("private");
+    let secrets = parent.join("keys");
+    let file = secrets.join("claude.key");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(&file, "fixture").unwrap();
+    let alias = tmp.path().join("alias");
+    let file_alias = tmp.path().join("file-alias");
+    std::os::unix::fs::symlink(&secrets, &alias).unwrap();
+    std::os::unix::fs::symlink(&file, &file_alias).unwrap();
+    let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &alias);
+    let shield = format!("protected host path {}", alias.display());
+    for host in [
+        parent,
+        secrets,
+        file,
+        file_alias,
+        alias.join("codex.key"),
+        alias,
+    ] {
+        let mounts = [ExtraMount {
+            host,
+            container: "/data".into(),
+        }];
+        for result in [
+            check_extra_mounts(&mounts, tmp.path(), &[], &[]),
+            check_private_extra_mounts(&mounts, tmp.path(), &[]),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(&shield), "{err}");
+        }
+    }
+    let safe = [ExtraMount {
+        host: tmp.path().join("private/keys-other"),
+        container: "/data".into(),
+    }];
+    check_extra_mounts(&safe, tmp.path(), &[], &[]).unwrap();
+    check_private_extra_mounts(&safe, tmp.path(), &[]).unwrap();
 }
 
 #[cfg(unix)]
@@ -1620,6 +1737,19 @@ fn extra_mount_sources_resolve_aliases_without_a_home() {
             .unwrap_err()
             .to_string();
     assert!(err.contains(&format!("protected host path {}", shield.display())), "{err}");
+}
+
+#[test]
+fn extra_mount_paths_must_be_single_docker_fields() {
+    use crate::tokens_pool::session_mount_gate::check_extra_mount_denials;
+    for (host, container) in [("/data,other", "/data"), ("/data", "/data,other")] {
+        let mount = ExtraMount {
+            host: host.into(),
+            container: container.into(),
+        };
+        let error = check_extra_mount_denials(&[mount], None, &[], &[], &[], &[]).unwrap_err();
+        assert!(error.to_string().contains("Docker path"));
+    }
 }
 
 #[test]

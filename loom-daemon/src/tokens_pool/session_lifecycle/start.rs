@@ -92,7 +92,12 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.workspace.clone());
         let is_held = || held.is_some_and(|(held, _)| held());
-        match self.runner.inspect(&container)? {
+        super::super::session_mount_gate::check_codex_home(&profile)?;
+        let existing = self.runner.inspect(&container)?;
+        if let Some(state) = &existing {
+            self.runner.check_existing_mounts(state)?;
+        }
+        match existing {
             Some(state) if state.running => {
                 // Already running: reuse it (idempotent `start`).
                 Self::check_workspace_match(name, &state, &requested_workspace)?;

@@ -39,8 +39,10 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
             bail!("a private account lease was inherited but this session is not a configured private clone; refusing a non-private launch");
         }
         if let Some((root, config)) = session_for_container(&roots, &args.container) {
+            lifecycle::check_mounts(&root, &config)?;
             authorize_unleased(&mut args, &root, &config, &forge_auth::ExecAuth::resolve);
         }
+        crate::seat_env::extend_exec_env(&mut args.env);
         run_with_admission(args, admission)
     };
     let (Some(root), Some(name)) = (root, name) else {
@@ -104,7 +106,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     }
     let state =
         docker::inspect(&config.container)?.context("private session disappeared before launch")?;
-    docker::validate(&config, &state)?;
+    lifecycle::validate_for_work(&root, &config, &state)?;
     if state["Id"] != job.container_id || args.container != config.container {
         bail!("private session identity changed before spawn");
     }
@@ -124,6 +126,12 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     args.env
         .extend(crate::session_exec::seat_target::host_env(&root));
     args.child_env = auth.child_env();
+    // The prompt already selected the issue (or cleared it for a set).
+    // Pair it with this lease's clone, even for an inherited descriptor.
+    let issue = std::env::var(crate::seat_env::ISSUE_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok());
+    crate::seat_env::extend_job_env(&mut args, &target.repository, issue);
     carry_standing_authorizations(&mut args, &root);
     carry_writer_login(&mut args, &root, &auth);
     // Resolve hooks on the worker, using its private installed bridge. Never
@@ -444,6 +452,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -519,6 +528,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -862,6 +872,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -908,6 +919,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -1055,6 +1067,7 @@ mod tests {
             profile: "/host/profile".into(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

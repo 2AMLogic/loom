@@ -596,13 +596,21 @@ pub fn resolve_working_dir(worktree: &str, repo_root: &Path) -> PathBuf {
 /// Create the tmux session and start the agent inside it.
 pub fn spawn_agent(env: &dyn AgentEnv, opts: &SpawnOptions, repo_root: &Path) -> SpawnResult {
     let session = session_name(&opts.name);
+    let working_dir = resolve_working_dir(&opts.worktree, repo_root);
+    let role_cmd = role_command(&opts.role, &opts.args);
+    let seat_env = match crate::seat_env::claude_pane(&working_dir, &role_cmd) {
+        Ok(plan) => plan,
+        Err(error) => {
+            log_error(format!("Claude seat environment refused: {error:#}"));
+            return SpawnResult::error(&opts.name, "seat_environment_refused");
+        }
+    };
     let log_dir = repo_root.join(".loom").join("logs");
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         log_error(format!("Could not create log directory: {e}"));
         return SpawnResult::error(&opts.name, "log_dir_failed");
     }
     let log_file = log_dir.join(format!("{session}.log"));
-    let working_dir = resolve_working_dir(&opts.worktree, repo_root);
 
     // Rotate the previous log so each spawn starts from a clean file.
     if log_file.is_file() {
@@ -637,14 +645,18 @@ pub fn spawn_agent(env: &dyn AgentEnv, opts: &SpawnOptions, repo_root: &Path) ->
     log_info(format!("Working directory: {}", working_dir.display()));
     log_info(format!("Log file: {}", log_file.display()));
 
-    let created = env.tmux(&[
-        "new-session",
-        "-d",
-        "-s",
-        &session,
-        "-c",
-        &working_dir.to_string_lossy(),
-    ]);
+    // set-environment after new-session cannot change the already-running
+    // shell. Override stale server values before that shell starts.
+    let cwd = working_dir.to_string_lossy();
+    let mut create = vec!["new-session", "-d", "-s", &session, "-c", &cwd];
+    let assignments: Vec<_> = seat_env
+        .iter()
+        .map(|(key, value)| format!("{key}={}", value.as_deref().unwrap_or_default()))
+        .collect();
+    for assignment in &assignments {
+        create.extend(["-e", assignment]);
+    }
+    let created = env.tmux(&create);
     if !created.is_some_and(|o| o.success()) {
         log_error(format!("Failed to create tmux session: {session}"));
         return SpawnResult::error(&opts.name, "session_create_failed");
@@ -723,8 +735,6 @@ pub fn spawn_agent(env: &dyn AgentEnv, opts: &SpawnOptions, repo_root: &Path) ->
         set_session_env(env, &session, "LOOM_WORKTREE_PATH", &working_dir.to_string_lossy());
     }
 
-    let role_cmd = role_command(&opts.role, &opts.args);
-
     // OAuth token rotation (issue #3236). An explicit caller-supplied token
     // always wins; otherwise select from the native pool. When neither is
     // available we inject nothing and Claude Code falls back to the per-agent
@@ -757,7 +767,7 @@ pub fn spawn_agent(env: &dyn AgentEnv, opts: &SpawnOptions, repo_root: &Path) ->
         None
     };
 
-    let claude_cmd = build_claude_command(&ClaudeCommand {
+    let mut claude_cmd = build_claude_command(&ClaudeCommand {
         token: token.as_deref(),
         pythonpath: pythonpath_value.as_deref(),
         worktree_path: in_worktree.then_some(working_dir.as_path()),
@@ -769,6 +779,18 @@ pub fn spawn_agent(env: &dyn AgentEnv, opts: &SpawnOptions, repo_root: &Path) ->
         wrapper,
         role_cmd: &role_cmd,
     });
+
+    // An empty tmux override shields the server's value. Remove the name
+    // entirely for both Claude launch forms, even after shell startup.
+    let mut unset = String::new();
+    for (name, value) in &seat_env {
+        if value.is_none() {
+            unset.push_str(&format!(" -u {name}"));
+        }
+    }
+    if !unset.is_empty() {
+        claude_cmd = format!("env{unset} {claude_cmd}");
+    }
 
     log_info(format!("Starting Claude CLI with command: {role_cmd}"));
     send_keys(env, &session, &[&claude_cmd, "C-m"]);
@@ -1525,6 +1547,76 @@ mod tests {
     }
 
     // --- spawn_agent end-to-end (scripted tmux) ---------------------------
+
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(loom_config_env)]
+    fn seat_env_reaches_the_first_pane_with_or_without_the_claude_wrapper() {
+        use crate::env_test_support::EnvGuard;
+        use crate::seat_env::{DIR_ENV, REPO_ENV};
+        use std::os::unix::fs::PermissionsExt;
+
+        const KEY: &str = "EXAMPLE_SERVICE_KEY_FILE";
+        let secrets = tempfile::tempdir().unwrap();
+        let dir = secrets.path().canonicalize().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key = dir.join("claude's key");
+        let defaults = dir.join("defaults.json");
+        let _env = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults)
+            .and_set(DIR_ENV, Some(dir.as_os_str()))
+            .and_set(KEY, Some("/other/codex.key".as_ref()))
+            .and_set("EXAMPLE_SERVICE_URL", Some("https://fixture.invalid".as_ref()))
+            .and_set(REPO_ENV, Some("parent/repo".as_ref()));
+        let configure = |classes: serde_json::Value| {
+            let settings = serde_json::json!({"accounts":{"session":{"seatEnv":{
+                "passthrough":["EXAMPLE_SERVICE_URL"],
+                "secretFile":{"variable":KEY,"classes":classes}
+            }}}});
+            std::fs::write(&defaults, settings.to_string()).unwrap();
+        };
+        let mut opts = spawn_opts("builder-1");
+        opts.args = "42".into();
+        for wrapper in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = repo(&tmp);
+            if !wrapper {
+                std::fs::remove_file(root.join(".loom/scripts/claude-wrapper.sh")).unwrap();
+            }
+            configure(serde_json::json!({"claude":dir.join("absent")}));
+            let env = ready_env();
+            assert_eq!(spawn_agent(&env, &opts, &root).error, "seat_environment_refused");
+            assert!(!env.saw("new-session"));
+
+            std::fs::write(&key, "synthetic-file-content").unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            for configured in [true, false] {
+                configure(if configured {
+                    serde_json::json!({"claude": key})
+                } else {
+                    serde_json::json!({"codex": dir.join("codex.key")})
+                });
+                let env = ready_env();
+                assert_eq!(spawn_agent(&env, &opts, &root).status, "spawned");
+                let calls = env.calls.borrow();
+                let first = calls.iter().find(|call| call[0] == "new-session").unwrap();
+                let has = |entry: &str| first.windows(2).any(|pair| pair == ["-e", entry]);
+                assert!(has("LOOM_REPO=parent/repo") && has("LOOM_ISSUE=42"));
+                assert!(has("EXAMPLE_SERVICE_URL=https://fixture.invalid"));
+                let path = if configured {
+                    key.to_str().unwrap()
+                } else {
+                    ""
+                };
+                assert!(has(&format!("{KEY}={path}")));
+                let command = env.sent_command().unwrap();
+                assert_eq!(command.contains("claude-wrapper.sh"), wrapper);
+                assert_eq!(command.contains(&format!("-u {KEY} ")), !configured);
+                assert!(!command.contains("fixture.invalid"));
+                assert!(!env.saw("/other/codex.key"));
+                assert!(!env.saw("synthetic-file-content"));
+            }
+        }
+    }
 
     #[test]
     fn test_spawn_agent_clears_claudecode_env() {

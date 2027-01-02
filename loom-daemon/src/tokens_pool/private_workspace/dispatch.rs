@@ -359,6 +359,7 @@ impl Selection {
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -957,7 +958,7 @@ impl Selection {
         let lease = lease::Lease::acquire(&dir)?;
         let state = docker::inspect(&config.container)?
             .context("private account session is unavailable (container stopped or missing)")?;
-        docker::validate(&config, &state)?;
+        lifecycle::validate_for_work(root, &config, &state)?;
         lease.recover(&config, Some(&state))?;
         if state["State"]["Running"] != true {
             bail!("private account session is not running; workspace was not claimed");
@@ -1105,7 +1106,7 @@ impl Selection {
             bail!("{}", containment::UNPREPARED);
         }
         let state = docker::inspect_id(&job.container_id)?.context(containment::DRIFTED)?;
-        docker::validate(&config, &state)?;
+        lifecycle::validate_for_work(root, &config, &state)?;
         if state["Id"] != job.container_id.as_str() || state["State"]["Running"] != true {
             bail!("{}", containment::DRIFTED);
         }
@@ -1335,6 +1336,7 @@ mod tests {
             profile: profile.canonicalize().unwrap(),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -1807,6 +1809,7 @@ mod tests {
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
             gh_gateway: None,
+            seat_secret: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

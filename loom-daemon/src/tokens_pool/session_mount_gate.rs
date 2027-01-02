@@ -70,6 +70,7 @@ impl Denials {
 pub fn accepted_roots(workspace: &Path, registered: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let roots = workspace_mount_roots(workspace, registered)?;
     Denials::load(workspace)?.check(&roots)?;
+    check_host_volumes(roots.iter().map(PathBuf::as_path))?;
     Ok(roots)
 }
 
@@ -89,6 +90,9 @@ pub fn create_roots(workspace: &Path) -> Result<Vec<PathBuf>> {
 /// Compare host paths in the same namespace even when a credential directory
 /// or a child of a symlinked directory has not been created yet.
 fn normalize_source(path: &Path) -> Result<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
     let mut resolved = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         if component == std::path::Component::ParentDir {
@@ -99,6 +103,110 @@ fn normalize_source(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+fn seat_secret_dirs(home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+    // An override doesn't make the old default safe to mount.
+    home.map(|home| home.join(crate::seat_env::DEFAULT_DIR_REL))
+        .into_iter()
+        .chain(crate::seat_env::secrets_dir())
+}
+
+fn check_protected_sources(
+    sources: &[PathBuf],
+    protected: impl IntoIterator<Item = PathBuf>,
+    kind: &str,
+) -> Result<()> {
+    for shield in protected {
+        let shield_path = normalize_source(&shield)?;
+        for source in sources {
+            if source.starts_with(&shield_path) || shield_path.starts_with(source) {
+                bail!(
+                    "refusing the {kind} from {}: it overlaps protected host path {}",
+                    source.display(),
+                    shield.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A regular bind must not provide a second path to any seat's file.
+/// This applies even to a seat that has no dedicated secret bind.
+pub(super) fn check_seat_secret_sources<'a>(
+    sources: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    let sources = sources
+        .into_iter()
+        .map(normalize_source)
+        .collect::<Result<Vec<_>>>()?;
+    check_protected_sources(
+        &sources,
+        seat_secret_dirs(dirs::home_dir().as_deref()),
+        "session mount",
+    )
+}
+
+/// Host-mode workspace, credentials and runtime homes use Docker's
+/// `-v source:destination[:ro]` syntax. Check the same path Docker will see.
+pub(super) fn check_host_volumes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    let paths: Vec<_> = paths.into_iter().collect();
+    for path in &paths {
+        if path.to_str().is_none_or(|s| s.contains(':')) {
+            bail!("refusing an ambiguous Docker volume path: {}", path.display());
+        }
+    }
+    check_seat_secret_sources(paths)
+}
+
+pub(super) fn check_codex_home(profile: &Path) -> Result<()> {
+    check_host_volumes([profile])?;
+    let controls = super::session_lifecycle::PROFILE_CONTROLS.map(|name| profile.join(name));
+    for path in &controls {
+        check_mount_path(path)?;
+    }
+    check_seat_secret_sources(controls.iter().map(PathBuf::as_path))
+}
+
+/// Reuse checks the actual bind inventory. The current registry and labels
+/// need not describe what Docker will reopen on an in-place restart.
+pub(crate) fn check_host_binds(mounts: &serde_json::Value) -> Result<()> {
+    use anyhow::Context;
+    let mut sources = Vec::new();
+    for mount in mounts
+        .as_array()
+        .context("missing session mount inventory")?
+    {
+        if mount["Type"] == "bind" {
+            let source = mount["Source"]
+                .as_str()
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+                .context("missing session bind source")?;
+            sources.push(source);
+            // Docker Desktop can report the Linux VM's name for a Mac path.
+            #[cfg(target_os = "macos")]
+            if let Some(host) = source.to_str().and_then(|s| s.strip_prefix("/host_mnt")) {
+                if host.starts_with('/') {
+                    sources.push(Path::new(host));
+                }
+            }
+        }
+    }
+    check_seat_secret_sources(sources)
+}
+
+/// Docker parses --mount as comma-separated fields. The engine must see
+/// exactly the paths checked here, even when a host path is an alias.
+pub(crate) fn check_mount_path(path: &Path) -> Result<()> {
+    if path
+        .to_str()
+        .is_none_or(|s| s.contains([',', '"', '\r', '\n']))
+    {
+        bail!("refusing an ambiguous Docker path: {}", path.display());
+    }
+    Ok(())
 }
 
 /// Refuse the configured extra read-only mounts (issue #14019) a session
@@ -130,26 +238,20 @@ pub fn check_extra_mount_denials(
     credential_dirs: &[PathBuf],
 ) -> Result<()> {
     let normalize = crate::workspace_registry::normalize_path;
+    for mount in mounts {
+        check_mount_path(&mount.host)?;
+        check_mount_path(&mount.container)?;
+    }
     let mut protected = account_sources.to_vec();
     if let Some(home) = home {
         protected.extend([".ssh", ".aws", ".config/gh"].map(|dir| home.join(dir)));
     }
+    protected.extend(seat_secret_dirs(home));
     let sources = mounts
         .iter()
         .map(|mount| normalize_source(&mount.host))
         .collect::<Result<Vec<_>>>()?;
-    for shield in &protected {
-        let shield_path = normalize_source(shield)?;
-        for source in &sources {
-            if source.starts_with(&shield_path) || shield_path.starts_with(source) {
-                bail!(
-                    "refusing the extra read-only mount from {}: it overlaps protected host path {}",
-                    source.display(),
-                    shield.display()
-                );
-            }
-        }
-    }
+    check_protected_sources(&sources, protected, "extra read-only mount")?;
     check_mount_denials(&sources, home, firewalled)?;
     let mut forbidden: Vec<PathBuf> = workspace_roots
         .iter()
