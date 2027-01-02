@@ -1065,12 +1065,13 @@ fn a_volume_holding_only_the_seats_own_cache_is_prepared_and_keeps_it() {
 #[test]
 fn a_cache_that_is_not_a_lone_real_directory_still_refuses_an_unidentified_volume() {
     use std::os::unix::fs::symlink;
+    type Fill<'a> = &'a dyn Fn(&Path);
     let _fork = fork_guard();
     let real_cache = |root: &Path| {
         std::fs::create_dir(root.join("cache")).unwrap();
         std::fs::write(root.join("cache/kept"), "kept").unwrap();
     };
-    let cases: [(&str, &dyn Fn(&Path)); 6] = [
+    let cases: [(&str, Fill); 6] = [
         ("symlink to a directory", &|root| {
             let target = root.parent().unwrap().join("elsewhere");
             std::fs::create_dir(&target).unwrap();
