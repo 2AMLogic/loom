@@ -26,9 +26,10 @@ always produces the same verdict, and nothing but the file list can change it.
 
 ## Why the operator's release is the label's ABSENCE (#9016)
 
-The hold's whole purpose is "a human merges this one by hand". Until #9016 that
-path did not work, for a reason that is worth recording because the fix had two
-plausible shapes and only one was safe:
+The hold's whole purpose is "a human decides this one". The decision used to
+end in a hand merge (#18013 made the merge after a release Champion's own), and
+until #9016 even that path did not work, for a reason that is worth recording
+because the fix had two plausible shapes and only one was safe:
 
 The hold keeps `loom:pr` (Judge really did approve) and adds the hold label
 (`loom:operator` until #11861, `loom:blocked` since).
@@ -177,33 +178,43 @@ comment carrying two further markers:
 No marker comment is ever rewritten or deleted. A cleared notice ends an episode;
 a later FAIL is a fresh episode, never a permanent exemption.
 
-## Queue-mode handoff for a released PR (#13321)
+## Handoff for a released PR (#13321, #18013)
 
-The release is the operator's decision; on a `merge-queue` repo the merge itself is
-not the operator's to finish. `merge-pr.sh` holds (exit 5) for lack of the
+The release is the operator's decision; the merge is mechanical. A released PR
+that nobody merges is a stall whose only record is a comment on the PR. On
+2026-12-28 four approved, green, mergeable PRs across the fleet had waited up
+to ten days after a release: on a `merge-queue` repo the operator cannot even
+finish the merge (`merge-pr.sh` holds, exit 5, for lack of the
 `loom/merge-authorization` context that only the queue handoff posts, and
-`forge merge-queue step` needs the status-posting credential, which lives on fleet
-hosts by design. Left alone, a released PR sat green and approved forever, and the only
-exit was disabling the ruleset by hand.
+`forge merge-queue step` needs the status-posting credential, which lives on
+fleet hosts by design); on a direct-mode repo the rule said "releasing hands the
+merge to the operator", the release acknowledgement said `merge-pr.sh <N>`, and
+nobody came back. The issue was found by hand (#18013).
 
 So when the tick finds `loom-daemon forge merge-queue mode` answering a literal
-`mode=queue`, a **released** PR is handed to the queue by Champion, exactly as an
-ordinary approved PR is: the tick prints `CF-RELEASED-HANDOFF pr=N head=<sha>`,
-`critical-files` is treated as passed for that pass, the other criteria run as usual,
-and Step 3 calls `forge merge-queue step --approved-sha <sha>` with the released head.
-No new marker, flag or config key: the existing release record is the evidence.
+`mode=queue` or `mode=direct`, a **released** PR is merged by Champion, exactly
+as an ordinary approved PR is: the tick prints
+`CF-RELEASED-HANDOFF pr=N head=<sha> mode=<queue|direct>`, `critical-files` is
+treated as passed for that pass, the other criteria run as usual, and Step 3
+merges pinned to the released head — `forge merge-queue step --approved-sha <sha>`
+hands a queue repo to the queue; a `DIRECT` answer falls through to
+`merge-pr.sh --auto --expected-head <sha>`. Step 2's critical-file bullet records
+the release (`champion:critical-file-release head=<sha>`) instead of claiming
+no critical file was modified. No new flag or config key: the existing release
+record is the evidence.
 
 The handoff is gated, each leg failing closed:
 
 | Case | Result |
 |---|---|
-| `released` at the current head (or carried there by #9416/#13114 equivalence), trusted record, `loom:blocked` absent | handoff |
+| `released` at the current head (or carried there by #9416/#13114 equivalence), trusted record, `loom:blocked` absent, the release comment names no standing authorization | handoff |
 | `held`, `none`, `stands`, `rearm`, `defer` (untrusted or unreadable marker read) | no handoff |
 | `loom:blocked` present (it is shared with the `merge-risk` hold) | no handoff |
 | head moved after the release and not provably equivalent | re-armed hold, no handoff; Step 3 also re-reads the head and refuses a mismatch |
+| no operator instruction (a bare removal), or one naming a standing authorization no class confirms | no handoff; acknowledged as *waiting for a person* (#18013, below) |
 | the step draw's Champion re-evaluation ladder: a `champion_merge` rung not yet due, for the evaluated head | no Champion step is dispatched, so no row above runs: no handoff and no comment. The daemon log names the PR, its head and the due time, once per rung: `champion_merge not drawn at head <sha>: re-evaluation ladder rung <n> holds until <time> (#16798)` |
 | a rung for an earlier head | the draw checks the remaining gates. Its log names the blocking reason, or records dispatch when Champion receives the PR |
-| direct mode, an older daemon, an unreadable `mode` answer | no handoff; the operator merges with `merge-pr.sh`, as before |
+| an older daemon, an unreadable `mode` answer | no handoff; the operator merges with `merge-pr.sh`, as before. Step 3 never takes an older daemon's compat path for a handoff |
 
 The two ladder rows are a gate **before** the tick: nothing in `champion-critical-file-hold.md` runs until the step draw dispatches the PR. Every Champion step that ends `held` writes its next rung into the PR body, beside the park record: `<!-- loom:reeval step=champion_merge rung=<n> next=<time> head=<sha> -->`, 1 h doubling to 7 d. Before #16798, a PR on rung 7 waited until the next day even after approval at a new head and an operator release. Champion reports the commit it evaluated on its final `held` line. A later push lifts that rung and its local mirror. Other cooldowns and queue checks still apply. An outcome or marker without a head keeps its time-based delay. A release at the same head lifts the rung at once, and once: the rung records the release it evaluated.
 
@@ -218,8 +229,80 @@ A second release at the same head (#17697). The first release can end `held` aga
 
 One release still buys one run. A removal that leaves nothing new on the PR has nothing to be told apart by, and waits for `next` and for the captain's timer; a release comment with the removal is what makes it seen. A claim whose inputs could not be completed (CI, the base tip or the formal reviews unread, or a comment listing that does not match the row's comment count) carries the step and the head alone, with no thread: a first release is still granted on those, and a second is not read as new. Bookkeeping comments (lease, claim and stand-down records) never count.
 
-Step 3 never merges a handed-off PR directly: a `DIRECT` answer from `merge-queue step`
-is not a merge for it. Who may release and the hold criteria are unchanged.
+Step 3 merges a handed-off PR only on the protocol's own answer for the released
+head: the queue on a queue outcome, `merge-pr.sh --expected-head <sha>` on a proven
+`DIRECT`, and never an older daemon's compat path. Who may release and the hold
+criteria are unchanged. A released PR that fails a remaining criterion (CI pending,
+for instance) is re-evaluated next pass like any other approved PR; the release does
+not expire.
+
+### A release that names a standing authorization (#18013)
+
+Two of the four PRs above were released by a `/fleet:decide` round under `--yolo`:
+it removed `loom:blocked` and posted, under the operator's own account, a comment
+opening `clear the hold — the standing authorization \`locked-deps-only\` … covers
+this critical-file hold`, marked *auto-selected, not an operator ruling*. The class
+did not cover either PR (each added registry packages to `Cargo.lock`), Champion's
+acknowledgement said so in a correction paragraph, and then recorded "Released by
+Operator … your release". The label's absence was read as a person's decision
+because the comment's author is a person; the stated basis said otherwise.
+
+A release is evidenced only by the **latest** `loom:blocked` transition: a person's
+removal after the hold notice. An earlier removal does not outlive a re-applied
+label. The label alone does not say who decided, and an automated release may
+remove it before, or without, stating its basis. So a bare removal is
+`unconfirmed`: it waits for an operator's own instruction, with no timer.
+
+So the tick reads the basis, mechanically. Of the non-bot, non-Champion comments
+on the trusted thread posted after the latest hold notice, the latest **release
+instruction** decides. "Instruction" is the merge-risk precheck's question-aware
+predicate (`RELEASE_DEFS`: "OK to merge?" is none). It makes the basis
+`authorization` when it says `standing authorization`, names a configured class
+id (matched literally), or says it was auto-selected (`--yolo`, "not an operator
+ruling"); otherwise it makes it `decision`, but only from an account with operator
+authority (`isOperator`, the daemon's `TrustPolicy::is_operator`; a trusted
+service account's instruction is ignored). No instruction makes it `unconfirmed`.
+If the class set or the operator flag cannot be read, nothing is acknowledged and
+nothing hands off. A waiting notice records the instruction it assessed
+(`champion:release-assessed at=`), so only a later one changes the answer, wherever
+it sits in the thread, and retiring the named class changes nothing. The census
+derives its answer from the same rule (`release_state`), not from which
+acknowledgement was posted last. On a FAIL no class covers the PR — otherwise this
+criterion would have passed — so an `authorization` release names something that
+does not apply. Anything but `decision` gets:
+
+- no handoff, so no merge by Champion, in either mode;
+- the acknowledgement is **Champion: Critical-File Hold Released — Waiting for a
+  Person**, opening `<!-- champion:critical-file-release-waiting -->`
+  beside the usual `hold-state` record (so the episode stays `released` at that
+  head and the label is never re-added), asking the person for a comment of their
+  own opening `clear the hold — <why>` (see below) and quoting the evaluator's
+  `STANDING_AUTH_WHY` when the shell has it;
+- the Held-PR Census lists the PR, while no operator has decided, on its
+  `Released holds waiting on a person`
+  line (and the pinned digest's **Released, waiting on a person** row), copied
+  into every Champion completion report — the one released population with no
+  automated exit.
+
+An acknowledgement written before this rule says "released"; the tick
+records the wait once at that head (`none` row), so the two live PRs surface without
+another release. A later release instruction that names no authorization is a
+person's decision: it gets the ordinary acknowledgement (which the daemon's queue
+clear gate reads; the waiting one is not a clear), hands off (in direct and queue
+repos) and leaves the census line. That comment is the supported personal release here, because
+`merge-pr.sh --release-hold` requires `loom:blocked` and so refuses while the
+label is off. A question that merely mentions an
+authorization is not a release instruction; a bot's or an outsider's comment is
+nobody's basis; the queue's clear gate reads the waiting notice as the hold
+still standing, over any earlier release acknowledgement; and a re-armed hold opens a new episode whose window starts at
+its own notice. A release that cites a class which *does* cover the PR never
+reaches the tick: `standing_auth_eval` passes the criterion and the ordinary
+PASS row closes the episode.
+
+**A release needs evidence.** The handoff also requires a person's removal of
+`loom:blocked` after the latest hold notice, read from the PR's events: the notice
+posts before the label add and a failed add is silent. A hold whose label is off
+with no removal on record is asserted again; an unread events list changes nothing.
 
 ## Workflow files need the `workflow` token scope (#10539)
 
@@ -228,3 +311,10 @@ GitHub 403s that merge unless the operator's `gh` token has the `workflow` scope
 (see `github-authentication.md`). The hold comment therefore appends the fix
 (`gh auth refresh -h github.com -s workflow`) for such PRs, and only for them;
 `merge-pr.sh` also refuses up front with the same command.
+
+## Where the release decision binds (#18013)
+
+- **Without the label.** `champion-hold classify` answers `champion-hold detail=critical-file` for a `loom:pr` PR whose latest critical-file record is a hold or waiting notice, or an acknowledgement that has no decision basis, names another head, or predates a re-apply of `loom:blocked`. The default Champion profile and Step 3 both merge only on `clear`.
+- **One label episode.** Re-applying `loom:blocked` expires earlier decisions, in the tick and in the census.
+- **Scope.** Only an operator's `release-scope:` line carries a changed diff.
+- **Audited release.** An operator's `merge-pr.sh --release-hold` record for the current head is a decision, so a merge that failed after it is retried.

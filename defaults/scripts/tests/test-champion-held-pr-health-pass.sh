@@ -1501,7 +1501,7 @@ assert_doc_contains "$CHAMPION_MD" \
     "the released-holds census enumerates open loom:pr candidates via bounded, paginated REST pages (#16698)"
 
 assert_doc_contains "$CHAMPION_MD" \
-    'if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then' \
+    'if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" --gh-shape </dev/null); then' \
     "the released-holds census reads each surviving PR's trusted comments across all pages via forge trusted-comments (#16698)"
 
 assert_doc_contains "$CHAMPION_MD" \

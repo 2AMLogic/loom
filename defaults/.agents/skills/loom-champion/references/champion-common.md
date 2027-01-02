@@ -37,6 +37,7 @@ After evaluating both queues:
 6. **Report the merge-risk hold census** — always, including when it is zero (#6720)
 7. **Persist the per-PR merge-risk hold digest** — durably, across passes, not just in this transcript (#6851)
 8. **Report the aged bare sequencing hold count** — always, including when it is zero or `unreadable` (#17035)
+9. **Report released holds waiting on a person** — always, including when it is none (#18013)
 
 **Merge-risk hold census (mandatory line, #6720).** A held PR does not merge and
 does not report itself; without a standing count, a pile grows unseen. On
@@ -61,6 +62,15 @@ closed, or whose base branch was force-pushed during the hold.
 included. When the scan failed it prints `unreadable (…)` instead: copy that
 verbatim, never as zero. A non-zero count is a human's queue — each hold is
 theirs to lift or keep, and nothing releases it automatically.
+
+Emit `Released holds waiting on a person: <list>` on the line below it, also
+every pass (#18013): the Held-PR Census's line of that name, copied verbatim
+(`none` included). A released critical-file hold is merged by Champion's next
+pass on its own; one on this line had a release comment naming a standing
+authorization no class confirms, so Champion merges nothing and a person must,
+for each: comment `clear the hold — <why>` (naming no authorization). It is the one
+released population with no automated exit, so a silent `none` is never
+assumed — read it from this pass's census.
 
 **Per-PR digest (mandatory, #6851) — additive to the census line above, not a
 replacement for it.** The aggregate line is a transcript-only summary: it
@@ -99,6 +109,7 @@ Capped-PR Recovery (2):
 
 Merge-risk holds: 3 open PR(s) — 2 conflicting, 1 out at Doctor, oldest 6d
 Aged bare sequencing holds: 1 open PR(s)
+Released holds waiting on a person: #4560
 Merge-risk hold digest updated: https://github.com/owner/repo/issues/6900
 
 Rejected:

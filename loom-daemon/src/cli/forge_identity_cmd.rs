@@ -270,7 +270,13 @@ pub(crate) fn trusted_comments(
     let policy = crate::comment_trust::TrustPolicy::for_root(&root).with_self_login(self_login);
     match input.and_then(|i| crate::comment_trust::filter_document(&policy, &i)) {
         Some(Value::Array(items)) if gh_shape => {
-            println!("{}", Value::Array(items.iter().map(gh_comment).collect()));
+            // `isOperator` (#18013): narrower than the trust that admitted the item.
+            let shaped = items.iter().map(|c| {
+                let mut out = gh_comment(c);
+                out["isOperator"] = policy.is_operator_json(c).into();
+                out
+            });
+            println!("{}", Value::Array(shaped.collect()));
             Ok(())
         }
         Some(out) => {

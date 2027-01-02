@@ -69,8 +69,9 @@ extract_block() {
 PRECHECK="$(extract_block '**Run this precheck before judging the axes**')"
 HOLD_BEHAVIOR="$(extract_block '**Hold behavior** — name the')"
 # End-marker range, not a fixed -A<N> window (#14078, #16698): starts at the
-# top-level RELEASED="" init and stops at the echoed summary line.
-CENSUS_RELEASED="$(awk -v m='RELEASED=""' -v e='echo "Released holds, not yet merged:' '
+# top-level RELEASED="" init and stops at the last echoed summary line
+# (#18013: the waiting-on-a-person line follows the released one).
+CENSUS_RELEASED="$(awk -v m='RELEASED=""' -v e='echo "Released holds waiting on a person:' '
     f == 0 && $0 == m      { f = 1 }
     f == 1                 { print }
     f == 1 && index($0, e) { exit }
@@ -122,6 +123,7 @@ loom-daemon() {
     # #12933/#14833: the standing-authorization digest read; DIGEST_STUB
     # simulates the configured digest (empty = none configured). TIER_STUB is the
     # tier the --json form reports (#17695).
+    [[ "$1 $2 $3 ${4:-}" == "config get champion.standingAuthorizations --json" && "${CLASSES_FAIL:-0}" == 1 ]] && return 1
     [[ "$1 $2 $3 ${4:-}" == "config get champion.standingAuthorizations --json" ]] && { printf '{"found":true,"value":[],"tier":"%s"}\n' "${TIER_STUB:-fleet-repo}"; return 0; }
     [[ "$1 $2 $3" == "config get champion.standingAuthorizations" ]] && { printf '%s\n' "${DIGEST_STUB:-}"; return 0; }
     [[ "$1 $2 $3" == "forge trusted-comments --fetch" ]] || { echo "unexpected loom-daemon: $*" >&2; return 99; }
@@ -231,6 +233,7 @@ echo "Test 0: the shipped blocks are extractable (this suite RUNS them, it does 
 assert_contains "$PRECHECK" 'MERGE_BLOCKED_BY_HOLD=false' "precheck block extracted"
 assert_contains "$HOLD_BEHAVIOR" 'CONCERN_BULLET=' "Hold behavior block extracted"
 assert_contains "$CENSUS_RELEASED" 'Released holds, not yet merged' "census RELEASED line extracted"
+assert_contains "$CENSUS_RELEASED" 'Released holds waiting on a person' "census waiting-on-a-person line extracted (#18013)"
 echo
 
 echo "Test 1: the merge-risk criterion narrowed — claim/label machinery is not red by itself; the kept set is listed (#11416)"
@@ -722,13 +725,25 @@ printf '[%s]\n[%s]\n' \
     "$(c_trusted '<!-- champion:ratification-release-respected -->')" \
     "$(c_trusted $'<!-- champion:ratification-hold -->\nre-armed')" >"$CENSUS_DIR/pr-9011.json"
 # Page 2 PR #9012: critical-file hold on page 1, critical-file-release-respected on page 2 -> latest cf-hold family marker is still hold -> listed.
+# It carries an operator's own instruction, so it is not waiting on a person.
+printf '[%s]\n[%s]\n' \
+    "$(c_trusted '<!-- champion:critical-file-hold -->'),$(jq -cn '{author: {login: "rjwalters"}, author_association: "OWNER", isOperator: true, createdAt: "2026-10-10T00:00:00Z", body: "clear the hold — reviewed."}')" \
+    "$(c_trusted '<!-- champion:critical-file-release-respected -->')" >"$CENSUS_DIR/pr-9012.json"
+# Page 2 PR #9013 (#18013): the same, but the release acknowledgement carries the
+# authorization-uncovered basis marker -> listed, and listed as waiting on a person.
 printf '[%s]\n[%s]\n' \
     "$(c_trusted '<!-- champion:critical-file-hold -->')" \
-    "$(c_trusted '<!-- champion:critical-file-release-respected -->')" >"$CENSUS_DIR/pr-9012.json"
+    "$(c_trusted $'<!-- champion:critical-file-release-waiting -->\n<!-- champion:hold-state head=abc -->')" >"$CENSUS_DIR/pr-9013.json"
+# Page 2 PR #9014 (#18013): an UNTRUSTED comment quoting the basis marker beside a
+# trusted release -> listed, not waiting: the marker is trusted evidence only.
+printf '[%s]\n[%s]\n[%s]\n' \
+    "$(c_trusted '<!-- champion:critical-file-hold -->')" \
+    "$(c_trusted '<!-- champion:critical-file-release-respected -->')" \
+    "$(c_untrusted '<!-- champion:critical-file-release-waiting -->')" >"$CENSUS_DIR/pr-9014.json"
 
 # Build a 2-page REST /issues?state=open&labels=loom:pr listing:
 # Page 1 has 100 items (13 named items + 87 ordinary filler issues), Page 2 has
-# duplicate #10280 plus #9010, #9011, #9012.
+# duplicate #10280 plus #9010..#9014.
 FIX_CENSUS_ISSUES=$(jq -n '
   [
     {number: 10280, pull_request: {}, labels: [{name: "loom:pr"}]},
@@ -750,7 +765,9 @@ FIX_CENSUS_ISSUES=$(jq -n '
     {number: 10280, pull_request: {}, labels: [{name: "loom:pr"}]},
     {number: 9010,  pull_request: {}, labels: [{name: "loom:pr"}]},
     {number: 9011,  pull_request: {}, labels: [{name: "loom:pr"}]},
-    {number: 9012,  pull_request: {}, labels: [{name: "loom:pr"}]}
+    {number: 9012,  pull_request: {}, labels: [{name: "loom:pr"}]},
+    {number: 9013,  pull_request: {}, labels: [{name: "loom:pr"}]},
+    {number: 9014,  pull_request: {}, labels: [{name: "loom:pr"}]}
   ]
 ')
 
@@ -770,8 +787,10 @@ run_census_released() {
 
 FIX_CENSUS_FAIL_PAGE=""
 OUT=$(run_census_released)
-assert_contains "$OUT" "Released holds, not yet merged: #10280 #9001 #9005 #9010 #9012" \
+assert_contains "$OUT" "Released holds, not yet merged: #10280 #9001 #9005 #9010 #9012 #9013 #9014" \
     "multi-page candidates deduped, later-page clear/release honored, untrusted markers ignored (#16698)"
+assert_contains "$OUT" "Released holds waiting on a person: #9001 #9013 #9014" \
+    "a released critical-file hold with no operator instruction waits on a person; one with it does not (#18013)"
 assert_contains "$OUT" "DEGRADED=0" "successful multi-page scan does not flag HELD_STRUCTURAL_UNAVAILABLE"
 READ_LOG=$(cat "$WORK/census-read.log")
 assert_contains "$READ_LOG" "API_ISSUES page=1" "candidate page 1 fetched via REST /issues"
@@ -782,6 +801,10 @@ for skip_n in 8001 8002 8003 8004; do
     assert_lacks "$READ_LOG" "COMMENTS pr=$skip_n" "ordinary issue / excluded-label PR #$skip_n filtered before reading comments"
 done
 assert_eq "" "$(cat "$WORK/census-write.log")" "census only reads PRs (no writes)"
+OUT=$(CLASSES_FAIL=1 run_census_released)
+assert_contains "$OUT" "Released holds waiting on a person: unavailable (standing-authorization classes unread)" \
+    "an unread class set never under-reports the waiting line (#18013)"
+assert_contains "$OUT" "Released holds, not yet merged: #10280" "the released list itself does not depend on the class set (#18013)"
 echo
 
 echo "Test 12b: successful empty scan prints none and keeps HELD_STRUCTURAL_UNAVAILABLE=0"
@@ -789,6 +812,7 @@ FIX_CENSUS_ISSUES='[]'
 FIX_CENSUS_FAIL_PAGE=""
 OUT=$(run_census_released)
 assert_contains "$OUT" "Released holds, not yet merged: none" "empty listing prints existing none line"
+assert_contains "$OUT" "Released holds waiting on a person: none" "empty listing prints the waiting line as none too (#18013)"
 assert_contains "$OUT" "DEGRADED=0" "empty listing is not degraded"
 assert_eq "" "$(cat "$WORK/census-write.log")" "empty scan performs no writes"
 
@@ -796,6 +820,7 @@ assert_eq "" "$(cat "$WORK/census-write.log")" "empty scan performs no writes"
 FIX_CENSUS_ISSUES='[{"number":8001,"labels":[{"name":"loom:pr"}]},{"number":8002,"pull_request":{},"labels":[{"name":"loom:pr"},{"name":"loom:blocked"}]}]'
 OUT=$(run_census_released)
 assert_contains "$OUT" "Released holds, not yet merged: none" "filtered-to-empty scan prints existing none line"
+assert_contains "$OUT" "Released holds waiting on a person: none" "filtered-to-empty scan prints the waiting line as none (#18013)"
 assert_contains "$OUT" "DEGRADED=0" "filtered-to-empty scan is not degraded"
 assert_lacks "$(cat "$WORK/census-read.log")" "COMMENTS pr=" "filtered-to-empty scan reads zero PR comments"
 echo
@@ -809,6 +834,7 @@ FIX_CENSUS_ISSUES=$(jq -n '
 FIX_CENSUS_FAIL_PAGE=2
 OUT=$(run_census_released)
 assert_contains "$OUT" "Released holds, not yet merged: none" "partial candidate list discarded on page 2 failure"
+assert_contains "$OUT" "Released holds waiting on a person: unavailable (released-hold scan failed)" "a failed scan reports the waiting list unavailable (#18013)"
 assert_lacks "$OUT" "#10280" "page 1 matching candidate #10280 is not echoed when page 2 fails"
 assert_contains "$OUT" "DEGRADED=1" "candidate page 2 failure sets HELD_STRUCTURAL_UNAVAILABLE=1"
 assert_contains "$(cat "$WORK/census-read.log")" "API_ISSUES page=1" "page 1 succeeded before page 2 failed"
@@ -827,6 +853,7 @@ FIX_CENSUS_ISSUES='[
 OUT=$(run_census_released)
 rm -f "$CENSUS_DIR/pr-9001.fail"
 assert_contains "$OUT" "Released holds, not yet merged: none" "partial released list discarded when a later PR's comment page fails"
+assert_contains "$OUT" "Released holds waiting on a person: unavailable (released-hold scan failed)" "and a failed comment page too (#18013)"
 assert_lacks "$OUT" "#10280" "already-matched #10280 is discarded when #9001 comment fetch fails"
 assert_contains "$OUT" "DEGRADED=1" "comment page failure sets HELD_STRUCTURAL_UNAVAILABLE=1"
 assert_contains "$(cat "$WORK/census-read.log")" "COMMENTS pr=10280" "earlier candidate #10280 comments succeeded before #9001 failed"

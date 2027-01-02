@@ -59,7 +59,7 @@
 
 use serde_json::Value;
 
-use super::{capped_routing::routing_stands, standing_hold, Comment, HoldKind};
+use super::{capped_routing::routing_stands, release_bound, standing_hold, Comment, HoldKind};
 use crate::work_finder::OPERATOR_HOLD_LABEL;
 
 /// The first token of every `champion-hold classify` stdout line.
@@ -149,8 +149,9 @@ pub fn needs_comments<L: AsRef<str>>(labels: &[L]) -> bool {
 }
 
 /// Classify a PR from its labels and its **trusted** comment bodies, oldest
-/// first (`comment_trust`, #9548). `trusted` is read only when
-/// [`needs_comments`]; a caller that could not read it must not call this
+/// first (`comment_trust`, #9548). `trusted` is read when [`needs_comments`]
+/// or the PR is `loom:pr` (an unreleased critical-file episode binds with the
+/// label off, #18013); a caller that could not read it must not call this
 /// for such a PR (an unknown owner is not a foreign park, nor a hold).
 #[must_use]
 pub fn classify<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trusted: &[C]) -> PrClass {
@@ -168,7 +169,11 @@ pub fn classify<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trusted: &[C]) -> Pr
             return PrClass::Contradiction(label);
         }
     }
-    hold.map_or(PrClass::Clear, PrClass::ChampionHold)
+    // #18013: with the label off, an unreleased critical-file episode binds.
+    let unlabeled =
+        (hold.is_none() && release_bound::unreleased(trusted)).then_some(HoldKind::CriticalFile);
+    hold.or(unlabeled)
+        .map_or(PrClass::Clear, PrClass::ChampionHold)
 }
 
 /// Who added the `loom:operator` standing on a PR (#11970).
@@ -241,6 +246,14 @@ pub fn operator_adder(events: &[Value], is_fleet: impl Fn(&str) -> bool) -> Opti
 /// read failed or no event names an actor.
 #[must_use]
 pub fn fetch_operator_adder(repo: &str, pr: u64, root: &std::path::Path) -> Option<OperatorAdder> {
+    let events = fetch_label_events(repo, pr, root)?;
+    let fleet = crate::forge_identity::FleetLogins::for_root(root);
+    operator_adder(&events, |login| fleet.contains(login))
+}
+
+/// The PR's REST issue events (every page), `None` when the read failed.
+#[must_use]
+pub fn fetch_label_events(repo: &str, pr: u64, root: &std::path::Path) -> Option<Vec<Value>> {
     use crate::claim_reconciliation::gh_call;
     let path = format!("repos/{repo}/issues/{pr}/events?per_page=100");
     let gh = std::path::Path::new("gh");
@@ -249,9 +262,7 @@ pub fn fetch_operator_adder(repo: &str, pr: u64, root: &std::path::Path) -> Opti
         &path,
         "--paginate",
     ]))?;
-    let events = crate::comment_trust::parse_listing(&out)?;
-    let fleet = crate::forge_identity::FleetLogins::for_root(root);
-    operator_adder(&events, |login| fleet.contains(login))
+    crate::comment_trust::parse_listing(&out)
 }
 
 /// [`classify`], then (#11970) a Champion hold whose `loom:operator` the fleet

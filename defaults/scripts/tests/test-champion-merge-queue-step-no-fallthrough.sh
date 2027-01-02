@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# test-champion-merge-queue-step-no-fallthrough.sh - Regression for #10256 (B3)
-# and #10628.
+# test-champion-merge-queue-step-no-fallthrough.sh - Regression for #10256 (B3),
+# #10628 and the released-critical-file handoff (#13321, #18013).
 #
 # FAILURE MODES:
 #  1. (#10256) champion-pr-merge.md Step 3 treated `unrecognized subcommand`
@@ -10,12 +10,18 @@
 #  2. (#10628) The fix for 1 blocked EVERY direct-mode merge on a host whose
 #     loom-daemon predates `step` (prompts resync independently of the binary),
 #     silently: stderr was discarded and nothing reached the forge.
+#  3. (#18013) The #13321 handoff was queue-only: on a direct-mode repo a
+#     released critical-file PR printed CHAMPION-HANDOFF-NOT-QUEUE and merged
+#     nothing, so four released PRs sat approved and green for days.
 #
 # Contract pinned here: only a DIRECT first stdout line + rc 0 falls through,
 # EXCEPT an anchored clap "unrecognized subcommand" error whose direct mode is
 # proven (the binary's own `mode` says direct, or it has no `merge-queue` verb
 # at all) - logged as LOOM-MERGE-QUEUE-COMPAT. Every other non-queue result is
 # a surfaced stall: CHAMPION-MERGE-QUEUE-STALL + one PR notice per head.
+# A handoff (CF_HANDOFF=1 CF_HANDOFF_SHA=<sha>) takes the protocol's own answer
+# pinned to the released head - the queue on a queue outcome, merge-pr.sh
+# --expected-head <sha> on a proven DIRECT - and never the compat path.
 # Hermetic: extracts the shipped Step 3 block and runs it with stubs.
 
 set -uo pipefail
@@ -34,7 +40,7 @@ has()    { [[ "$out" == *"$1"* ]]; }
 hasnt()  { [[ "$out" != *"$1"* ]]; }
 ncomments() { grep -c 'champion:merge-queue-stall' "$TMP/comments" 2>/dev/null || true; }
 
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"; FACTS=""; trap 'rm -rf "$TMP" ${FACTS:+"$FACTS"}' EXIT
 mkdir -p "$TMP/bin" "$TMP/.loom/scripts"
 
 # Step 3 block = the bash fence containing the `merge-queue step` call.
@@ -42,12 +48,14 @@ awk '/^```bash$/{buf="";inb=1;next} /^```$/{if(inb&&buf~/merge-queue step/){prin
 [[ -s "$TMP/step3.sh" ]] || { echo "FAIL: could not extract Step 3 block"; exit 1; }
 bash -n "$TMP/step3.sh" || { echo "FAIL: Step 3 block is not valid bash"; exit 1; }
 
-cat > "$TMP/bin/git" <<'S'
+cat > "$TMP/bin/git" <<S
 #!/usr/bin/env bash
 # Step 3 refuses to merge when it cannot resolve the repository (#17033).
-[ "$*" = "rev-parse --path-format=absolute --git-common-dir" ] && echo /fixture/.git
+[ "\$*" = "rev-parse --path-format=absolute --git-common-dir" ] && echo /fixture/.git
 exit 0
 S
+# The pass's PR facts (the evaluated head) live under the stubbed repo's key.
+FACTS="/tmp/loom-champion/$(echo /fixture/.git | sha256sum | cut -c1-12)"
 # gh: head read prints $FAKE_HEAD; `pr comment` appends to $TMP/comments;
 # `pr view --json comments` returns what was posted (for the dedup check).
 cat > "$TMP/bin/gh" <<S
@@ -62,7 +70,7 @@ exit 0
 S
 cat > "$TMP/.loom/scripts/merge-pr.sh" <<'S'
 #!/usr/bin/env bash
-echo DIRECT_MERGE_CALLED
+echo "DIRECT_MERGE_CALLED $*"
 exit 0
 S
 chmod +x "$TMP"/bin/* "$TMP/.loom/scripts/merge-pr.sh"
@@ -89,6 +97,25 @@ S
   out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 2>&1 )
 }
 reset_comments() { rm -f "$TMP/comments"; }
+# run_handoff <step stdout> <step stderr> <step rc> [<live head> [<mode stdout> <mode rc>]]
+#   -> the block as the tick's consumer runs it: CF_HANDOFF=1, pinned to $HANDOFF_SHA.
+run_handoff() {
+  printf '%s' "$1" > "$TMP/step.out"; printf '%s' "$2" > "$TMP/step.err"
+  printf '%s' "${5-}" > "$TMP/mode.out"
+  cat > "$TMP/bin/loom-daemon" <<S
+#!/usr/bin/env bash
+case "\$*" in
+  "forge merge-queue step "*) [ "\$6" = "$HANDOFF_SHA" ] || { echo "handoff not pinned: \$*" >&2; exit 99; }
+                             cat "$TMP/step.out"; cat "$TMP/step.err" >&2; exit $3 ;;
+  "forge merge-queue mode") cat "$TMP/mode.out"; exit ${6:-0} ;;
+  "champion-hold classify "*) echo "LOOM-CHAMPION-HOLD state=clear pr=42 detail=-"; exit 0 ;;
+esac
+echo "unexpected loom-daemon \$*" >&2; exit 99
+S
+  chmod +x "$TMP/bin/loom-daemon"
+  mkdir -p "$FACTS"; printf '{"headRefOid":"%s"}' "${EVAL_HEAD-$HANDOFF_SHA}" > "$FACTS/facts-pr-42.json"
+  out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" CF_HANDOFF=1 CF_HANDOFF_SHA="$HANDOFF_SHA" FAKE_HEAD="${4-$HANDOFF_SHA}" bash "$TMP/step3.sh" 42 2>&1 )
+}
 
 echo "--- direct and queue-protocol outcomes ---"
 reset_comments
@@ -190,6 +217,66 @@ run_case "$UND" '' 3
 check "new head -> a fresh notice" \
   eval '[[ $(ncomments) -eq 2 ]] && grep -q "sha=cafef00d" "$TMP/comments"'
 unset FAKE_HEAD
+
+echo "--- #13321/#18013: a released critical-file handoff, pinned to the released head ---"
+HANDOFF_SHA=0123456789abcdef0123456789abcdef01234567
+reset_comments
+run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "DIRECT on a handoff -> merge-pr.sh --auto --expected-head <released head>, silent" \
+  eval 'has "DIRECT_MERGE_CALLED 42 --auto --expected-head $HANDOFF_SHA" && hasnt STALL && hasnt COMPAT && hasnt NOT-QUEUE && [[ $(ncomments) -eq 0 ]] && has "CHAMPION-MERGE-OUTCOME pr=42 rc=0"'
+
+run_handoff $'LOOM-MERGE-QUEUE-QUEUED pr=42 head='"$HANDOFF_SHA"$'\n' '' 7
+check "QUEUED on a handoff -> no direct merge, silent (the queue merges it)" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt STALL && has "CHAMPION-MERGE-OUTCOME pr=42 rc=7"'
+
+run_handoff $'LOOM-MERGE-QUEUE-HANDED-OFF pr=42 head='"$HANDOFF_SHA"$'\n' '' 7
+check "HANDED-OFF on a handoff -> no direct merge, silent" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt STALL'
+
+run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0 cafef00d
+check "DIRECT but the head moved since the tick -> nothing merged, rc=9" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: head != $HANDOFF_SHA; not merged" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9" && hasnt STALL && [[ $(ncomments) -eq 0 ]]'
+
+reset_comments
+run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 2
+check "DIRECT with nonzero rc on a handoff -> no merge, surfaced stall" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has CHAMPION-MERGE-QUEUE-STALL'
+
+reset_comments
+run_handoff '' "$CLAP_STEP" 2 "$HANDOFF_SHA" 'merge-queue: mode=direct source=default execution=dormant' 0
+check "no 'step' (own mode direct) -> a handoff NEVER takes the compat merge" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt COMPAT && has CHAMPION-MERGE-QUEUE-STALL && [[ $(ncomments) -eq 1 ]]'
+
+reset_comments
+run_handoff '' "$CLAP_MQ" 2
+check "binary predates merge modes -> a handoff NEVER takes the compat merge" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt COMPAT && has CHAMPION-MERGE-QUEUE-STALL'
+
+run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0 ""
+check "head unreadable on a handoff -> nothing merged, rc=9 (fail closed)" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42"'
+
+# #18013: the pass evaluated A, the tick carried the release to B (live = B).
+EVAL_HEAD=cafef00d run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "evaluated head differs from the released head -> nothing merged or queued, rc=9" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: evaluated head" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
+EVAL_HEAD='' run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "evaluated head unreadable -> nothing merged (fail closed)" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42"'
+# Batch pass, no pin: EXPECTED_HEAD carries the released head, the facts are A's.
+EVAL_HEAD=cafef00d EXPECTED_HEAD="$HANDOFF_SHA" run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "batch facts from another head, EXPECTED_HEAD populated -> nothing merged or queued, rc=9" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: evaluated head" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
+# A live target pin for A with a handoff SHA for B: the pin check passes A.
+mkdir -p "$FACTS"; echo cafef00d > "$FACTS/pin-pr-42"
+EXPECTED_HEAD=cafef00d run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "live target pin and a different handoff SHA -> nothing merged or queued" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: evaluated head"'
+rm -f "$FACTS/pin-pr-42"
+
+# A handoff merges ONLY on the protocol's DIRECT answer: the retired guard
+# ("goes ONLY to the queue") must not come back, and neither may the compat path.
+grep -q 'CHAMPION-HANDOFF-NOT-QUEUE' "$TMP/step3.sh" && { fail "Step 3 still refuses a direct handoff (#18013)"; } || ok "Step 3 no longer refuses a direct-mode handoff (#18013)"
 
 echo "Results: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

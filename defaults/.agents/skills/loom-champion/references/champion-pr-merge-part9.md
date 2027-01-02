@@ -8,168 +8,13 @@
 
 > **Part 9 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
-### Step 2: Add Pre-Merge Comment
-
-Before merging, add a comment documenting why the PR is safe to auto-merge.
-
-**This comment is the merge's provenance record, and posting it is a
-precondition of Step 3 — not a courtesy.** Every fleet agent acts under the
-operator's forge identity, so `mergedBy` cannot tell a Champion merge from a
-human one, and `merge-pr.sh` is shared, identity-agnostic infrastructure that
-posts nothing naming an actor. The one durable signal is this comment. Therefore:
-
-- **Never call `merge-pr.sh` in a pass where this comment did not post
-  successfully.** If `post-comment.sh` fails, skip the PR and retry next tick — an
-  un-narrated merge is worse than a late one.
-- **A merged PR with no `*Automated by Champion role*` pre-merge comment was not
-  merged by Champion.** That inference is only sound if this step is
-  unconditional, which is why it has no skip path.
-- **If the PR ever carried a merge-risk hold** (`PRIOR_HOLD=true` from criterion
-  `merge-risk`'s sticky-hold precheck), this comment must additionally carry the
-  `HOLD_REVERSAL_BLOCK` built there. That block is never suppressed by the
-  hold-notice idempotency guard — see "Sticky holds" (#4742).
-- **If the PR cleared `merge-risk` via self-release** (`SELF_RELEASE=true`,
-  #12950/#16697), `SELF_RELEASE_BLOCK` must contain the standalone marker and
-  this decision’s score and threshold. Calibration reads the first confidence
-  line in `PRE_MERGE_BODY`, so put the current block before the reversal and
-  verify that the assembled comment reports the same line before posting.
-  A failed check holds the PR before posting or merging. Only a self-release
-  may post a standalone self-release marker.
-
-**Every bullet below is a claim about a specific criterion's result, not
-boilerplate praise — only write it if that criterion's check-loop actually ran
-in Step 1 of *this* pass and produced that result.** In particular, "No
-critical files modified" must only appear if the `critical-files` criterion's `for file in
-$FILES` loop (paginated file list) just executed to completion with zero
-matches, and "No merge conflicts" only if the `mergeable` criterion's `mergeable` check
-just returned `MERGEABLE` — never restate either from memory, from a stale
-prior pass, or as a template fill-in. This is a direct regression guard for
-#4613 (PR #4611 incident): a Champion pass claimed "no critical-file changes"
-in a comment without the check having actually run against the full file
-list.
-
-```bash
-PR_NUMBER=$1
-
-# "0. PR facts", NOT "$GH_READ": each bullet below claims a result from THIS
-# pass; a cached answer is restating from memory (#4613, "Cached forge reads").
-CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
-PR_DATA=$(cat "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json")
-ADDITIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.additions')
-DELETIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.deletions')
-TOTAL_LINES=$((ADDITIONS + DELETIONS))
-
-UPDATED_AT=$(printf '%s\n' "$PR_DATA" | jq -r '.updatedAt')
-UPDATED_TS=$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$UPDATED_AT" +%s 2>/dev/null || \
-             date -d "$UPDATED_AT" +%s 2>/dev/null)
-NOW_TS=$(date +%s)
-HOURS_AGO=$(( (NOW_TS - UPDATED_TS) / 3600 ))
-
-# CI re-read fresh, never the ci-green criterion's result reused. read_ci_checks() is ci-green's:
-# NO_CHECKS is "true" only on the confirmed no-checks signature (#6211).
-read_ci_checks "$PR_NUMBER"
-if [ "$NO_CHECKS" = "true" ]; then
-  CI_STATUS="No CI checks required"
-elif [ "$NO_CHECKS" = "unknown" ]; then
-  # Unreachable (ci-green already SKIPs an ambiguous read); fail closed regardless.
-  echo "ERROR: CI status re-read came back ambiguous after the ci-green criterion already passed — do not merge this pass; skip and retry next tick" >&2
-  exit 1
-else
-  CI_STATUS="All CI checks passing"
-fi
-
-# Critical-file bullet (#13031): from the `critical-files` criterion's CRITERION3_WAIVER_* only.
-# A waiver names the class, scope and files and carries a greppable marker; no
-# waiver keeps the unchanged text. Never write "No critical files modified" when
-# CRITERION3_WAIVER_ID is set.
-if [ -n "${CRITERION3_WAIVER_ID:-}" ]; then
-  CRITICAL_BULLET="Critical-file check (#3) waived by standing authorization class \`$CRITERION3_WAIVER_ID\` (scope: $CRITERION3_WAIVER_SCOPE) — waived files: $CRITERION3_WAIVED_FILES
-<!-- champion:critical-file-waiver class=$CRITERION3_WAIVER_ID -->"
-elif [ -n "${CRITERION3_PROTECTED_FILES:-}" ]; then
-  # #16712: admitted by the protected-merge safeguards, not waived by a class.
-  CRITICAL_BULLET="Critical-file check (#3) passed by the protected-merge safeguards (#16712) — files: $CRITERION3_PROTECTED_FILES"
-else
-  CRITICAL_BULLET="No critical files modified"
-fi
-
-# Resync waiver bullet (#13096): only when resync_waiver_eval returned ELIGIBLE in this pass.
-RESYNC_BULLET=""
-if [ "${RESYNC_WAIVER_RESULT:-}" = "ELIGIBLE" ]; then
-  RESYNC_BULLET="- Kept-set hold waived (#13096, #13435): resync / Repo Skills bump PR, every kept-set file byte-matches upstream tag \`$RESYNC_WAIVER_TAG\` (blob SHAs):
-$(printf '%s' "$RESYNC_WAIVER_RECORD" | sed 's/^/  - /')
-<!-- champion:resync-waiver tag=$RESYNC_WAIVER_TAG -->"
-fi
-
-# $HOLD_REVERSAL_BLOCK (the merge-risk criterion's sticky-hold precheck): empty when never
-# held, mandatory when this merge reverses a prior hold (#4742).
-# $SELF_RELEASE_BLOCK (the `merge-risk` criterion's "Self-release", #12950): empty unless
-# Champion cleared the merge-risk judgment on its own confidence.
-# $PROTECTED_MERGE_BLOCK (#16712): empty unless the protected-merge safeguards admitted a
-# kept-set or critical-file PR; it names the evidence and the post-merge revert watch.
-PRE_MERGE_BODY=$(cat <<EOF
-**Champion Auto-Merge**
-
-This PR meets all safety criteria for automatic merging:
-
-- Judge approved (\`loom:pr\` label)
-- Merge-risk judgment passed: <ONE_LINE_RATIONALE — e.g. "diff is tests plus one self-contained module; no high-blast-radius surface; fully revertable">
-- Diff size: $TOTAL_LINES lines (+$ADDITIONS/-$DELETIONS) — informational, not a gate
-- $CRITICAL_BULLET
-${RESYNC_BULLET:+$RESYNC_BULLET
-}- No merge conflicts
-- Updated recently ($HOURS_AGO hours ago)
-- $CI_STATUS
-
-${SELF_RELEASE_BLOCK:-}
-$HOLD_REVERSAL_BLOCK
-${PROTECTED_MERGE_BLOCK:-}
-**Proceeding with merge...** If this was merged in error, you can revert with:
-\`git revert -m 1 <merge-sha>\`
-
----
-*Automated by Champion role*
-EOF
-)
-
-# A quoted prior assessment must never supply the current release record (#16697).
-if ! jq -Rse -L ./.loom/scripts/lib --arg self_release "${SELF_RELEASE:-false}" --arg block "${SELF_RELEASE_BLOCK:-}" \
-    'include "champion-self-release-record"; can_post($self_release; $block)' \
-    <<<"$PRE_MERGE_BODY" >/dev/null; then
-  echo "Self-release record incomplete or unauthorized for #$PR_NUMBER — holding, NOT posting or merging" >&2
-  exit 1
-fi
-
-./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$PRE_MERGE_BODY" || {
-  # Provenance is a precondition, not a courtesy: no comment, no merge.
-  # In a batch loop: `continue`. In a single-PR invocation: exit without merging.
-  echo "Pre-merge comment failed for #$PR_NUMBER — NOT merging this pass"
-  exit 1
-}
-
-# loom:blocked removal (#5502, #11861), the reversal companion to criterion
-# merge-risk's hold label add. Gated on the SAME $HOLD_REVERSAL_BLOCK just posted
-# (non-empty only on a genuine release), so it fires exactly in the
-# reversal-comment pass. merge-pr.sh refuses loom:pr + loom:blocked (#8112),
-# so the label must be off before Step 3. The park record stays in the body.
-if [ -n "$HOLD_REVERSAL_BLOCK" ]; then
-  if gh pr edit "$PR_NUMBER" --remove-label "loom:blocked" 2>/dev/null; then
-    RELEASE_FAILED=""
-  else
-    RELEASE_FAILED="--failed"
-  fi
-  # #12665: journal the release as a `hold.transition` (no forge write; a no-op
-  # outside a role tick). $HOLD_AT is the hold's own timestamp from the precheck.
-  loom-daemon park-record released --pr "$PR_NUMBER" --entered-at "${HOLD_AT:-}" \
-    $RELEASE_FAILED >/dev/null 2>&1 || true
-fi
-"$GH_READ" --clear-cache   # your own write must not be masked by your own cache
-```
-
 ### Step 3: Merge the PR
 
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
+
+**Released critical-file handoff (#13321, #18013)**: when the tick printed `CF-RELEASED-HANDOFF pr=N head=<sha> mode=<queue|direct>`, prefix this block with `CF_HANDOFF=1 CF_HANDOFF_SHA=<sha>` (without them the handoff guards below are inert). The operator released *that* head: the block pins both the queue handoff and the direct merge to it, refuses a head that moved since the tick, and never takes an older daemon's compat path. In `queue` mode only the queue merges it; in `direct` mode `merge-pr.sh --expected-head <sha>` does.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
 it (#4742).
 
@@ -194,8 +39,10 @@ if [ -z "$CHAMPION_GIT_DIR" ] || [ -z "$CHAMPION_KEY" ]; then MERGE_RC=9; echo "
 elif [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
-# #13321: a released critical-file handoff is pinned to the released head; a moved or unreadable head enqueues nothing.
-elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not enqueued"; else
+# #18013: the head this pass evaluated (its pin, else its PR facts) must be the released one.
+elif [ "${CF_HANDOFF:-0}" = 1 ] && { [ "${EXPECTED_HEAD:-${CF_HANDOFF_SHA:-unset}}" != "${CF_HANDOFF_SHA:-unset}" ] || [ "$(jq -r '.headRefOid // ""' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json" 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; }; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: evaluated head != ${CF_HANDOFF_SHA:-unset}; not merged"
+# #13321/#18013: a released critical-file handoff is pinned to the released head; a moved or unreadable head merges nothing.
+elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not merged"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.
 HEAD_SHA=${EXPECTED_HEAD:-$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)}
 [ "${CF_HANDOFF:-0}" = 1 ] && HEAD_SHA=$CF_HANDOFF_SHA   # #13321: the released head, nothing else
@@ -204,10 +51,9 @@ QE=$(mktemp); QOUT=$(loom-daemon forge merge-queue step "$PR_NUMBER" \
 if [ -f "$QE" ]; then rm -- "$QE"; fi
 MERGE_RC=0; QCOMPAT=
 case "${QOUT%%$'\n'*}" in LOOM-MERGE-QUEUE-DIRECT*) [ "$QRC" -eq 0 ] || MERGE_RC=7 ;; *) MERGE_RC=7 ;; esac
-# #13321: a released critical-file PR (CF_HANDOFF=1, pinned to CF_HANDOFF_SHA) goes ONLY to the queue; direct/compat never merges it.
-if [ "${CF_HANDOFF:-0}" = 1 ]; then
-  case "${QOUT%%$'\n'*}" in LOOM-MERGE-QUEUE-DIRECT*) MERGE_RC=7; echo "CHAMPION-HANDOFF-NOT-QUEUE pr=$PR_NUMBER: critical-file release is the operator's merge in direct mode" ;; esac
-fi
+# #13321/#18013: a released critical-file PR (CF_HANDOFF=1, pinned to CF_HANDOFF_SHA) takes
+# only the protocol's own answer: the queue merges it on a queue outcome, `merge-pr.sh
+# --expected-head` below on a proven DIRECT. An older daemon's compat path never merges it.
 # #10628: a daemon without `step` merges directly only on PROVEN direct mode:
 # its own `mode` says direct, or it predates merge modes (no `merge-queue`).
 case "$QRC|$QOUT|$QWHY" in
@@ -232,6 +78,8 @@ esac
 fi
 
 # Forge-API merge: one call, head-SHA precondition (#5579). No wait, no re-date (#12063): GitHub gates required checks.
+# #18013: a direct handoff merges pinned to the released head, nothing else (the same pin `--approved-sha` took above).
+[ "${CF_HANDOFF:-0}" != 1 ] || EXPECTED_HEAD=$CF_HANDOFF_SHA
 [ "$MERGE_RC" -eq 0 ] && { \
   ./.loom/scripts/merge-pr.sh "$PR_NUMBER" --auto ${EXPECTED_HEAD:+--expected-head "$EXPECTED_HEAD"} || MERGE_RC=$?; }
 

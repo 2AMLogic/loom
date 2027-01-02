@@ -2306,7 +2306,7 @@ fi
 
 The concern must be **specific and falsifiable**. Good: *"touches `merge-pr.sh`'s ordering guard — a regression there can delete a worktree branch before the merge lands"*. Bad: *"large PR"*, *"seems risky"*, *"too many lines changed"*.
 
-**`loom:auto-merge-ok` override**: this label is an explicit human/Judge statement that the PR is safe to auto-merge. It **overrides a merge-risk hold on this criterion only** — it does **not** waive the `critical-files` criterion (critical file exclusion), nor any of the `judge-approval`, `mergeable`, `recency` and `ci-green` criteria. A human who wants a critical-file PR merged should merge it themselves.
+**`loom:auto-merge-ok` override**: this label is an explicit human/Judge statement that the PR is safe to auto-merge. It **overrides a merge-risk hold on this criterion only** — it does **not** waive the `critical-files` criterion (critical file exclusion), nor any of the `judge-approval`, `mergeable`, `recency` and `ci-green` criteria. A human who wants a critical-file PR merged releases its hold (`./.loom/scripts/merge-pr.sh <N> --release-hold` merges it at once; a bare release is merged by Champion's next pass, #18013).
 
 ```bash
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
@@ -2597,7 +2597,7 @@ filenames and exactly a version-string line change.
 
 Run [`champion-critical-file-hold.md`](champion-critical-file-hold.md)'s tick immediately after the check-loop above, passing its verdict as `$CRITICAL_FILES_RESULT` (`"FAIL"` if it printed `FAIL: Critical file modified: ...` and would have exited 1; `"PASS"` otherwise), plus `$CRITERION3_SUSPECT_LINE` / `$CRITERION3_SUSPECT_SECTION` when the FAIL named a suspect line, and `$CRITERION3_PROTECTED_RESULT` / `$PROTECTED_MERGE_WHY` when the check-loop asked the protected-merge safeguards (#16712). That file owns the whole state machine: the `loom:blocked` label and its reason-only park record (#11861, was `loom:operator`), the hold / release-respected / cleared markers, the head-scoped operator release (#9016 — a hand-removed `loom:blocked` at the held head is a durable release Champion does not override on the next tick, which is what makes the documented `./.loom/scripts/merge-pr.sh <N>` human-merge path actually work against the #8112 contradiction guard), and the automatic clear when a later push narrows the diff.
 
-A FAIL skips Steps 2-3 for this PR this pass in **every** one of those states, including a released one — releasing the hold hands the merge to the operator, never back to Champion — and `loom:auto-merge-ok` does not release it (that override is scoped to the `merge-risk` criterion). **One exception (#13321)**: when the tick prints `CF-RELEASED-HANDOFF pr=N head=<sha>` (`CF_HANDOFF=1`: a trusted release record at the current head, `loom:blocked` absent, merge-queue mode proven), the PR continues to the remaining criteria and, if they all pass, to Step 3 with `CF_HANDOFF_SHA` as its `EXPECTED_HEAD`. Step 3 is a separate shell, so prefix its block with `CF_HANDOFF=1 CF_HANDOFF_SHA=<sha>` (the tick's variables do not carry over; without them the queue-only guards below are inert); Step 3 then only ever hands it to the merge queue and never merges it directly. Every other state (`held`, `defer`, `stands`, `rearm`, an untrusted marker, direct mode) skips Steps 2-3 exactly as before.
+A FAIL skips Steps 2-3 for this PR this pass in **every** one of those states, including a released one whose comment named a standing authorization no class confirms (#18013: that release waits for a person), and `loom:auto-merge-ok` does not release it (that override is scoped to the `merge-risk` criterion). **One exception (#13321, #18013)**: when the tick prints `CF-RELEASED-HANDOFF pr=N head=<sha> mode=<queue|direct>` (`CF_HANDOFF=1`: a trusted release record at the current head, `loom:blocked` absent, a person's decision — no authorization named — and a merge mode the daemon answers literally), the PR continues to the remaining criteria and, if they all pass, to Steps 2 and 3 with `CF_HANDOFF_SHA` as Step 3's `EXPECTED_HEAD`. Steps 2 and 3 are separate shells, so prefix each block with `CF_HANDOFF=1 CF_HANDOFF_SHA=<sha>` (the tick's variables do not carry over; without them the handoff guards are inert). Step 2's critical-file bullet then records the release instead of claiming no critical file was modified, and Step 3 merges pinned to the released head: through the merge queue in `queue` mode, directly in `direct` mode. A released PR that fails a remaining criterion (CI pending, say) is re-evaluated next pass like any other approved PR; nothing about the release expires. Every other state (`held`, `defer`, `stands`, `rearm`, an untrusted marker, an unproven mode) skips Steps 2-3 exactly as before.
 
 ### `ratification`: Ratification Hold (#12992)
 - [ ] No spec/decision file in the PR declares that merging it ratifies it
@@ -3020,9 +3020,12 @@ A pre-#11861 hold still on `loom:operator` (not yet migrated by `labels migrate
 
 **A hand-released hold is listed, not dropped (#11416).** A merge-risk hold
 whose `loom:blocked` a human removed is released (precheck (e)) and merges
-next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one waits for the
-protected-merge safeguards, or for the operator when `forge grant-widening` finds a grant widening
-(`champion-critical-file-hold.md`, #9016, #16712); a ratification
+next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one merges
+next tick too, pinned to the released head (#13321, #18013) — unless its release
+comment named a standing authorization no class confirms, in which case it
+**waits for a person** and is listed on the `Released holds waiting on a person`
+line (#18013), keyed on the `champion:critical-file-release-waiting`
+marker its acknowledgement carries; a ratification
 one is released when the trusted keys pass the gate at the current head, or when a trusted person posts the `clear the hold —` instruction
 (`champion-ratification-hold.md`, #12992) — the label's absence never releases
 it, so `RELEASED` keys on its latest marker being
@@ -3114,6 +3117,7 @@ echo "Merge-risk holds: $HELD_COUNT open PR(s) — $HELD_CONFLICTING conflicting
 # failed candidate or comment page discards the partial list and raises
 # HELD_STRUCTURAL_UNAVAILABLE (#14011).
 RELEASED=""
+RELEASED_WAITING=""   # #18013: of RELEASED, the ones whose release named a standing authorization no class confirms — Champion merges none of them
 RELEASED_OK=1
 RELEASED_CANDIDATES=""
 RELEASED_PAGE=1
@@ -3143,9 +3147,61 @@ while :; do
   RELEASED_PAGE=$((RELEASED_PAGE + 1))
 done
 if [ "$RELEASED_OK" = 1 ]; then
+  RELEASE_DEFS='
+  def lead: sub("^[[:space:]]+"; "") | split("\n")[0]
+    | match("^[^.?!]*[.?!]?").string
+    | sub("^@[A-Za-z0-9_-]+[[:space:]]+"; "")
+    | sub("^please[[:space:]]*,?[[:space:]]*"; ""; "i");
+  def is_release_instruction: lead as $l
+    | ($l | test("\\?[[:space:]]*$") | not)
+    and ($l | test("^(clear|clearing|cleared|lift|lifting|lifted|override|overriding)([[:space:]]+(this[[:space:]]+|the[[:space:]]+)?hold\\b|[[:space:]]*[:,.—-]|[[:space:]]*$)|^merge[[:space:]]+(it[[:space:]]+)?anyway\\b|^ok[[:space:]]+to[[:space:]]+merge\\b|^proceed[[:space:]]+with[[:space:]]+(the[[:space:]]+)?merge\\b"; "i"));
+'
+# `release_basis`: what one comment says about who decided (#18013). "" unless it is a
+# release instruction on the trusted thread by neither a bot nor Champion; `authorization`
+# when it cites a standing authorization, names a configured class ($classes, matched
+# literally), or says it was auto-selected; else `decision`, only from an operator
+# (`isOperator`, the daemon's authority test: a trusted service account decides nothing).
+# `release_state`: the episode's answer, the one rule the tick and the census share.
+# A waiting notice records the instruction it assessed (`release-assessed at=`), so
+# only LATER instructions can change it, wherever they sit in the thread. No
+# instruction at all is `unconfirmed`.
+BASIS_DEFS='
+  def release_basis($classes):
+    select(((.author.login // "") | test("\\[bot\\]$") | not)
+      and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
+    | . as $m | .body | select(is_release_instruction) | . as $b
+    | if test("standing[ -]?authorization|auto[ -]?selected|not an operator ruling|--yolo"; "i")
+         or any($classes[]; . as $id | ($b | split($id)) as $p
+              | any(range(1; $p | length); . as $n
+                  | ($p[$n - 1] | test("[A-Za-z0-9_-]$") | not) and ($p[$n] | test("^[A-Za-z0-9_-]") | not)))
+      then "authorization"
+      elif $m.isOperator == true then "decision"
+      elif $m.isOperator == false then empty
+      else error("operator authority unread") end;
+  # `$head` is the current head, `$since` the latest re-apply of the label: an
+  # older decision or acknowledgement belongs to an earlier label episode.
+  def audited($head):
+    .isOperator == true and (.body | startswith("**Champion hold released by operator** @")
+      and contains("<!-- champion:hold-released-by-operator head=" + $head + " -->"));
+  def release_state($classes; $head; $since):
+    . as $c
+    | ([range(0; $c | length) | select($c[.].body | startswith("<!-- champion:critical-file-hold -->"))] | last // -1) as $i
+    | ([$c[($i + 1):][] | select($since == "" or (.createdAt // "") > $since)] ) as $ep
+    | ([$ep[].body | select(startswith("<!-- champion:critical-file-release-waiting -->"))] | last) as $w
+    | ((($w // "") | [capture("champion:release-assessed at=(?<a>[^ ]*) ")][0].a) // "") as $seen
+    | ([$ep[] | select($w == null or (.createdAt // "") > $seen) | . as $m
+        | (if audited($head) then "decision" else release_basis($classes) end)
+        | {state: ., at: ($m.createdAt // "")}] | last)
+      // {state: (if (($w // "") | contains("release-basis state=authorization-uncovered")) then "authorization" else "unconfirmed" end), at: $seen};
+'
+# The configured class ids. A failed read, or a seat that does not know the set
+# (`tier=unresolved`, which still exits 0), leaves this empty, never `[]`.
+CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
+  | jq -c --arg private "${LOOM_PRIVATE_WORKSPACE:-}" 'if .tier == "unresolved" or ($private == "1" and .tier != "dispatcher") then empty
+      else [(.value // [])[] | .id // empty | tostring | select(length > 0)] end' 2>/dev/null)
   RELEASED_CANDIDATES=$(printf '%s' "$RELEASED_CANDIDATES" | awk 'NF && !seen[$0]++')
   for RELEASED_PR in $RELEASED_CANDIDATES; do
-    if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then
+    if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" --gh-shape </dev/null); then
       RELEASED_OK=0
       break
     fi
@@ -3160,26 +3216,62 @@ if [ "$RELEASED_OK" = 1 ]; then
       break
     fi
     case "$RELEASED_MATCH" in
-      true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR" ;;
+      true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR"
+             # #18013: does it still wait for a person? In an open episode, anything but
+             # an operator's decision (`release_state`, the tick's own rule) does,
+             # whatever an older acknowledgement says. With the class set or the
+             # operator flag unread the line is unavailable, never `none`.
+             # The same boundary as the tick: the current head, and the latest re-apply of the label.
+             if [ -z "$CF_CLASSES" ]; then
+               RELEASED_WAITING_UNREAD="standing-authorization classes unread"
+             elif ! RELEASED_HEAD=$(gh pr view "$RELEASED_PR" --json headRefOid -q .headRefOid </dev/null) \
+               || ! RELEASED_SINCE=$(gh api "repos/{owner}/{repo}/issues/$RELEASED_PR/events" --paginate --jq \
+                 '.[] | select(.event == "labeled" and .label.name == "loom:blocked") | .created_at' </dev/null); then
+               RELEASED_WAITING_UNREAD="head or label events unread"
+             elif RELEASED_SINCE=$(tail -n1 <<<"$RELEASED_SINCE")
+               RELEASED_HOLD_AT=$(jq -r '[.[] | select(.body | startswith("<!-- champion:critical-file-hold -->"))] | last | .createdAt // ""' <<<"$RELEASED_COMMENTS" 2>/dev/null)
+               [[ "$RELEASED_SINCE" > "$RELEASED_HOLD_AT" ]] || RELEASED_SINCE=""
+               ! RELEASED_WAITS=$(printf '%s\n' "$RELEASED_COMMENTS" | jq -r --argjson classes "$CF_CLASSES" --arg head "$RELEASED_HEAD" --arg since "$RELEASED_SINCE" "$RELEASE_DEFS$BASIS_DEFS"'
+               ([.[].body | select(startswith("<!-- champion:critical-file-hold -->") or startswith("<!-- champion:critical-file-hold-cleared -->"))]
+                 | last // "" | startswith("<!-- champion:critical-file-hold -->"))
+                 and (release_state($classes; $head; $since).state != "decision")' 2>/dev/null); then
+               RELEASED_WAITING_UNREAD="operator authority unread"
+             elif [ "$RELEASED_WAITS" = true ]; then
+               RELEASED_WAITING="${RELEASED_WAITING:+$RELEASED_WAITING }#$RELEASED_PR"
+             fi ;;
       false) ;;
       *)     RELEASED_OK=0; break ;;
     esac
   done
 fi
+[ -z "${RELEASED_WAITING_UNREAD:-}" ] || RELEASED_WAITING="unavailable ($RELEASED_WAITING_UNREAD)"
 if [ "$RELEASED_OK" != 1 ]; then
   HELD_STRUCTURAL_UNAVAILABLE=1   # a candidate or comment page failed (#14011, #16698) — "none" below may be an artifact, not a fact
   RELEASED=""   # never echo a failed read's partial list
+  RELEASED_WAITING="unavailable (released-hold scan failed)"
 fi
 echo "Released holds, not yet merged: ${RELEASED:-none}"
+echo "Released holds waiting on a person: ${RELEASED_WAITING:-none}"
 ```
 
 **Report it even when it is zero** — the command above already emits
 `Merge-risk holds: 0 open PR(s) — 0 conflicting, 0 out at Doctor, oldest 0d` for
-an empty set (and `Released holds, not yet merged: none`); copy both verbatim rather than omitting them. A line that
+an empty set (and `Released holds, not yet merged: none`, `Released holds
+waiting on a person: none`); copy them verbatim rather than omitting them. A line that
 only appears when something is wrong is a line nobody learns to read; the point
 is that a *growing* pile shows up in the ordinary summary. Never state these
 numbers from memory or a previous pass — run the query in the pass you report
 it in.
+
+**A released critical-file PR merges by itself (#18013).** Since the handoff
+covers direct-mode repositories, a release at the current head is merged by
+Champion's next pass; the two `Released` lines are what is left. `not yet
+merged` names a PR whose merge is still pending (a queue, or a remaining
+criterion not yet green); `waiting on a person` names one Champion will never
+merge on its own — a release with no operator instruction, or one citing a
+standing authorization that does not cover the PR — and is the operator's queue: each needs a comment of
+their own opening `clear the hold — <why>` (naming no authorization), or a
+re-applied `loom:blocked`.
 
 ### Per-PR Digest (durable across passes, #6851)
 
@@ -3508,6 +3600,7 @@ to, and it is **not a work item**: do not curate, build, or promote it.
 **Last updated**: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 **Aggregate**: Merge-risk holds: $HELD_COUNT open PR(s) — $HELD_CONFLICTING conflicting ($HELD_ROTTING rotting >=${ROT_THRESHOLD_DAYS}d, $HELD_CONFLICTING_CLEAN clean), $HELD_AT_DOCTOR out at Doctor, oldest ${OLDEST_DAYS}d${HELD_NOTE}
 **Released, not yet merged**: ${RELEASED:-none}
+**Released, waiting on a person**: ${RELEASED_WAITING:-none}
 ${DIGEST_DEGRADED_NOTE:+
 $DIGEST_DEGRADED_NOTE
 }
@@ -3681,6 +3774,11 @@ if [ -n "${CRITERION3_WAIVER_ID:-}" ]; then
 elif [ -n "${CRITERION3_PROTECTED_FILES:-}" ]; then
   # #16712: admitted by the protected-merge safeguards, not waived by a class.
   CRITICAL_BULLET="Critical-file check (#3) passed by the protected-merge safeguards (#16712) — files: $CRITERION3_PROTECTED_FILES"
+elif [ "${CF_HANDOFF:-0}" = 1 ]; then
+  # #18013: a critical-file FAIL the operator released at this head. The release is
+  # the record; never claim "No critical files modified" for a PR the criterion held.
+  CRITICAL_BULLET="Critical-file check (#3) FAILED, hold released by the operator at \`$CF_HANDOFF_SHA\` (#9016) — merging pinned to that head (#18013)
+<!-- champion:critical-file-release head=$CF_HANDOFF_SHA -->"
 else
   CRITICAL_BULLET="No critical files modified"
 fi
@@ -3763,6 +3861,8 @@ fi
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
+
+**Released critical-file handoff (#13321, #18013)**: when the tick printed `CF-RELEASED-HANDOFF pr=N head=<sha> mode=<queue|direct>`, prefix this block with `CF_HANDOFF=1 CF_HANDOFF_SHA=<sha>` (without them the handoff guards below are inert). The operator released *that* head: the block pins both the queue handoff and the direct merge to it, refuses a head that moved since the tick, and never takes an older daemon's compat path. In `queue` mode only the queue merges it; in `direct` mode `merge-pr.sh --expected-head <sha>` does.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
 it (#4742).
 
@@ -3787,8 +3887,10 @@ if [ -z "$CHAMPION_GIT_DIR" ] || [ -z "$CHAMPION_KEY" ]; then MERGE_RC=9; echo "
 elif [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
-# #13321: a released critical-file handoff is pinned to the released head; a moved or unreadable head enqueues nothing.
-elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not enqueued"; else
+# #18013: the head this pass evaluated (its pin, else its PR facts) must be the released one.
+elif [ "${CF_HANDOFF:-0}" = 1 ] && { [ "${EXPECTED_HEAD:-${CF_HANDOFF_SHA:-unset}}" != "${CF_HANDOFF_SHA:-unset}" ] || [ "$(jq -r '.headRefOid // ""' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json" 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; }; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: evaluated head != ${CF_HANDOFF_SHA:-unset}; not merged"
+# #13321/#18013: a released critical-file handoff is pinned to the released head; a moved or unreadable head merges nothing.
+elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not merged"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.
 HEAD_SHA=${EXPECTED_HEAD:-$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)}
 [ "${CF_HANDOFF:-0}" = 1 ] && HEAD_SHA=$CF_HANDOFF_SHA   # #13321: the released head, nothing else
@@ -3797,10 +3899,9 @@ QE=$(mktemp); QOUT=$(loom-daemon forge merge-queue step "$PR_NUMBER" \
 if [ -f "$QE" ]; then rm -- "$QE"; fi
 MERGE_RC=0; QCOMPAT=
 case "${QOUT%%$'\n'*}" in LOOM-MERGE-QUEUE-DIRECT*) [ "$QRC" -eq 0 ] || MERGE_RC=7 ;; *) MERGE_RC=7 ;; esac
-# #13321: a released critical-file PR (CF_HANDOFF=1, pinned to CF_HANDOFF_SHA) goes ONLY to the queue; direct/compat never merges it.
-if [ "${CF_HANDOFF:-0}" = 1 ]; then
-  case "${QOUT%%$'\n'*}" in LOOM-MERGE-QUEUE-DIRECT*) MERGE_RC=7; echo "CHAMPION-HANDOFF-NOT-QUEUE pr=$PR_NUMBER: critical-file release is the operator's merge in direct mode" ;; esac
-fi
+# #13321/#18013: a released critical-file PR (CF_HANDOFF=1, pinned to CF_HANDOFF_SHA) takes
+# only the protocol's own answer: the queue merges it on a queue outcome, `merge-pr.sh
+# --expected-head` below on a proven DIRECT. An older daemon's compat path never merges it.
 # #10628: a daemon without `step` merges directly only on PROVEN direct mode:
 # its own `mode` says direct, or it predates merge modes (no `merge-queue`).
 case "$QRC|$QOUT|$QWHY" in
@@ -3825,6 +3926,8 @@ esac
 fi
 
 # Forge-API merge: one call, head-SHA precondition (#5579). No wait, no re-date (#12063): GitHub gates required checks.
+# #18013: a direct handoff merges pinned to the released head, nothing else (the same pin `--approved-sha` took above).
+[ "${CF_HANDOFF:-0}" != 1 ] || EXPECTED_HEAD=$CF_HANDOFF_SHA
 [ "$MERGE_RC" -eq 0 ] && { \
   ./.loom/scripts/merge-pr.sh "$PR_NUMBER" --auto ${EXPECTED_HEAD:+--expected-head "$EXPECTED_HEAD"} || MERGE_RC=$?; }
 
@@ -4426,7 +4529,7 @@ If ANY safety criterion fails, do NOT merge. How the failure is handled depends 
 
 **Merge-risk holds** keep `loom:pr` like a transient failure, but comment **once** behind the `<!-- champion:merge-risk-hold -->` idempotency marker because the condition does not clear on its own, and additionally carry `loom:blocked` with a reason-only park record (#11861; `loom:operator` before, #5502), added alongside the marker and removed alongside its reversal. Beside `loom:pr` with the marker it is the one allowed approval + park pair, which `pr-queue --role champion` keeps serving so the hold is re-evaluated (see [`.loom/docs/label-state-machine.md`](../../../.loom/docs/label-state-machine.md)). Unlike a transient failure, the hold is **sticky**: later ticks re-check it against the release conditions (`loom:auto-merge-ok`, an explicit operator clearing comment, a new push, a new Judge review) rather than re-deriving it from a fresh axis read, and any merge that reverses one carries a mandatory reversal comment (#4742). The exact commands live with the criterion itself — see "Safety Criteria → 2. Merge-Risk Judgment → Sticky holds / Hold behavior"; do not duplicate them here.
 
-**Critical-file holds** work the same way (#6879): a FAIL keeps `loom:pr`, comments once behind `<!-- champion:critical-file-hold -->` (distinct from `champion:merge-risk-hold`), and carries `loom:blocked` with a reason-only park record (#11861). No sticky-hold precheck (the file-pattern match is deterministic); it releases when the diff leaves every critical-file pattern, or (#9016) the operator hand-removes `loom:blocked` at the held head — durable, which is what lets the `merge-pr.sh` human-merge path pass the #8112 guard. `loom:auto-merge-ok` does **not** release it (the `merge-risk` criterion only). Commands: [`champion-critical-file-hold.md`](champion-critical-file-hold.md); do not duplicate them here.
+**Critical-file holds** work the same way (#6879): a FAIL keeps `loom:pr`, comments once behind `<!-- champion:critical-file-hold -->` (distinct from `champion:merge-risk-hold`), and carries `loom:blocked` with a reason-only park record (#11861). No sticky-hold precheck (the file-pattern match is deterministic); it releases when the diff leaves every critical-file pattern, or (#9016) the operator hand-removes `loom:blocked` at the held head — durable, which is what lets the `merge-pr.sh` human-merge path pass the #8112 guard. A released PR is then merged by Champion's next pass, pinned to the released head (#13321, #18013), unless the release comment named a standing authorization no class confirms: that one waits for a person. `loom:auto-merge-ok` does **not** release it (the `merge-risk` criterion only). Commands: [`champion-critical-file-hold.md`](champion-critical-file-hold.md); do not duplicate them here.
 
 ### Transient failures — keep `loom:pr`, retry next tick
 
