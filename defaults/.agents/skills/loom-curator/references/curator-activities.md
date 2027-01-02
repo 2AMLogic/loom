@@ -21,8 +21,16 @@ An issue whose body has `<!-- loom:tracker -->` alone on a line (outside a code 
 ### The premise gate runs BEFORE enrichment (#8396)
 
 ```bash
-./.loom/scripts/premise-check.sh --issue <number>
+./.loom/scripts/premise-check.sh --issue <number> --no-cache
 ```
+
+On `11` with `HERMIT-REVIEW=required`, follow “Hermit review before routing”
+in `.loom/docs/premise-gate.md` **before** applying the table, including on
+`loom:triage`. Check rule 1 independently against current `origin/main`. Only
+if confirmed, append the trusted evidence and superseding `verdict=clear`
+record, rerun the live gate with `--no-cache` and require `0` with that latest
+record. Verify an existing Hermit clearance without reposting. Leave any
+operator decision or resolution on the #14399 path.
 
 On exit `0`, enrich as usual with one exception. If `RESOLUTION=approved`
 and the current body still contains the fenced `decision` block, post **all
@@ -39,7 +47,7 @@ Fail closed: `1` (the gate could not run) is handled as `10`, never as `0`.
 | Exit | Instead of enriching |
 |---|---|
 | `10`/`12` | Do the premise check now and post the record its `REASON=`/`EVIDENCE-CANDIDATE=` lines point at; re-run. |
-| `11` | Read `RESOLUTION=`. `pending`: route it as a ranked decision via `loom-daemon operator-decision apply` per "Routing to a human" below. `stale`/`conflict`/`malformed`: the operator's recorded choice no longer matches the text; re-ask with the original premise record kept (never rewrite it to `verdict=clear`). `unreadable`: read `RESOLUTION-REASON=` — a block replaced by an operator ruling is recovered from the body's edit history automatically (#15108); when the reason names a missing block with no recoverable history, the fix is re-publishing the decision with `operator-decision apply` (never ask the operator to run `resolve`: without a readable block it cannot succeed); a block that fails the contract goes through the `loom:decision-malformed` repair. `rejected`/`deferred`/`rescope`: not an approval to proceed. Never treat an un-park or an approval-sounding comment as the choice: only exit `0` with `RESOLUTION=approved` (a verified `loom-daemon operator-decision resolve`, #14399) lets a deliberate reversal be enriched. |
+| `11` | Read `RESOLUTION=`. `pending`: route it as a ranked decision via `loom-daemon operator-decision apply` per "Routing to a human" below. `stale`/`conflict`/`malformed`: the operator's recorded choice no longer matches the text; re-ask with the original premise record kept (never rewrite it to `verdict=clear`). `unreadable`: read `RESOLUTION-REASON=` — a block replaced by an operator ruling is recovered from the body's edit history automatically (#15108); when the reason names a missing block with no recoverable history, the fix is re-publishing the decision with `operator-decision apply` (never ask the operator to run `resolve`: without a readable block it cannot succeed); a block that fails the contract goes through the `loom:decision-malformed` repair. `rejected`/`deferred`/`rescope`: not an approval to proceed. Never treat an un-park or an approval-sounding comment as the choice: only exit `0` with `RESOLUTION=approved` (a verified `loom-daemon operator-decision resolve`, #14399) lets a still-routed deliberate reversal be enriched. |
 | `13` | Premise false — close or rescope per "Issues Are Suggestions" above. |
 
 Record format, scoped population, and why the gate sits one stage before you:

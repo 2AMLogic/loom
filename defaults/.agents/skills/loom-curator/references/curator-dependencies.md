@@ -421,8 +421,9 @@ loom-daemon forge trusted-comments --fetch <N> --gh-shape | jq -r '.[].body' | g
 ```
 
 Claim an unanswered send-back (`loom:curating`) and read the findings in the trusted comment's first bullet list.
-If the body contains a fenced `decision` block, run `./.loom/scripts/premise-check.sh --issue <N>`
-before revising and follow the premise gate's non-zero exits above. Other send-backs skip that gate.
+For `loom:hermit` or a fenced `decision` block, run `./.loom/scripts/premise-check.sh --issue <N> --no-cache`
+before revising. Follow the premise gate in [curator-activities.md](./curator-activities.md),
+including `HERMIT-REVIEW=required` before routing. Other send-backs skip that gate.
 
 - **Revise within a verified approval.** On exit `0` with `RESOLUTION=approved` and the block still present,
   first check the requested change against the approved scope. A material change takes the ranked decision

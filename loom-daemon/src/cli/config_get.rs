@@ -122,7 +122,13 @@ fn lookup(repo_root: &Path, key: &str) -> Result<Value> {
     if key.is_empty() || key.split('.').any(str::is_empty) {
         bail!("invalid config key {key:?}");
     }
-    let effective = resolve_effective_config(repo_root);
+    // Hermit files from this lookup. Match the premise gate when a broken
+    // override would otherwise silently expose a permissive fleet default.
+    let effective = if key == crate::premise_check::ReversalPolicy::KEY {
+        crate::config_resolver::resolve_effective_config_checked(repo_root)?
+    } else {
+        resolve_effective_config(repo_root)
+    };
     let value = get_path(&effective, key).filter(|v| !v.is_null());
     let source = value.and_then(|_| source_of(repo_root, key));
     Ok(json!({

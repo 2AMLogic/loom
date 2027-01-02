@@ -69,8 +69,8 @@ fn evaluate(opts: &Options) -> Result<i32, i32> {
         .or_else(crate::repo_root::find_worktree_root_from_cwd)
         .unwrap_or_else(|| repo_root.clone());
 
-    let inputs = match (&opts.body_file, opts.issue) {
-        (Some(path), _) => hermetic_inputs(opts, path)?,
+    let (inputs, open_without_decision) = match (&opts.body_file, opts.issue) {
+        (Some(path), _) => (hermetic_inputs(opts, path)?, false),
         (None, Some(n)) => forge_inputs(opts, n, &repo_root)?,
         (None, None) => {
             err("usage: premise-check --issue <N> [--repo <owner/repo>] | --body-file <path>");
@@ -78,9 +78,14 @@ fn evaluate(opts: &Options) -> Result<i32, i32> {
         }
     };
 
-    let effective = crate::config_resolver::resolve_effective_config(&repo_root);
+    // An unreadable higher tier must not expose a more permissive default.
+    let effective = crate::config_resolver::resolve_effective_config_checked(&repo_root)
+        .unwrap_or_else(|e| {
+            eprintln!("premise-check: using always for Hermit reversals: {e}");
+            serde_json::Value::Null
+        });
     let policy = record::ReversalPolicy::from_config(
-        crate::config_resolver::get_path(&effective, "hermit.reversalNeedsOperator")
+        crate::config_resolver::get_path(&effective, record::ReversalPolicy::KEY)
             .and_then(serde_json::Value::as_str),
     );
     let decision = decide_with(&inputs, &content_root, policy);
@@ -128,6 +133,24 @@ fn evaluate(opts: &Options) -> Result<i32, i32> {
                 Verdict::OperatorDecision => "operator-decision",
             }
         );
+        // #18151: invite an independent review, never change the exit code.
+        // The gate cannot establish that the code is unused or unprotected.
+        if opts.no_cache
+            && open_without_decision
+            && policy == record::ReversalPolicy::ProtectedOnly
+            && decision.exit_code == exit::ROUTE_OPERATOR
+            && inputs.labels.iter().any(|l| l == "loom:hermit")
+            && review_unheld(&inputs.labels, opts.issue)
+            && rec.exists == Exists::Yes
+            && rec.deliberate
+            && rec.reversal
+            && rec
+                .protected
+                .as_deref()
+                .is_some_and(record::is_none_attestation)
+        {
+            println!("HERMIT-REVIEW=required");
+        }
     }
 
     if let Some(a) = &decision.resolution {
@@ -150,6 +173,23 @@ fn evaluate(opts: &Options) -> Result<i32, i32> {
     }
 
     Ok(decision.exit_code)
+}
+
+/// A daemon-dispatched sweep can still carry its own claim while triaging.
+/// That claim never exempts a hold or another worker's issue.
+fn review_unheld(labels: &[String], issue: Option<i64>) -> bool {
+    use crate::forge_check_claim::{OwnedClaim, CLAIM_OWNED_ENV};
+    use crate::work_finder::{restore_veto, BUILDING_LABEL};
+    if restore_veto(labels, &[]).is_some() {
+        return false;
+    }
+    !labels.iter().any(|l| l == BUILDING_LABEL)
+        || issue
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(|n| {
+                OwnedClaim::from_marker(std::env::var(CLAIM_OWNED_ENV).ok().as_deref(), n, None)
+            })
+            .is_some()
 }
 
 fn yesno(b: bool) -> &'static str {
@@ -226,7 +266,10 @@ fn hermetic_inputs(opts: &Options, body_file: &Path) -> Result<Inputs, i32> {
     })
 }
 
-fn forge_inputs(opts: &Options, issue: i64, repo_root: &Path) -> Result<Inputs, i32> {
+/// The second value is positive evidence of an open issue without a decision.
+/// A failed history lookup and an empty history both yield an unreadable
+/// resolution, but only the latter permits a Hermit review.
+fn forge_inputs(opts: &Options, issue: i64, repo_root: &Path) -> Result<(Inputs, bool), i32> {
     if issue <= 0 {
         err(&format!("--issue must be a positive number (got: {issue})"));
         return Err(exit::ERROR);
@@ -241,6 +284,8 @@ fn forge_inputs(opts: &Options, issue: i64, repo_root: &Path) -> Result<Inputs, 
 
     #[derive(serde::Deserialize)]
     struct View {
+        #[serde(default)]
+        state: String,
         #[serde(default)]
         title: String,
         #[serde(default)]
@@ -262,7 +307,7 @@ fn forge_inputs(opts: &Options, issue: i64, repo_root: &Path) -> Result<Inputs, 
             "--repo",
             &repo,
             "--json",
-            "title,body,labels",
+            "title,body,labels,state",
         ],
         repo_root,
         !opts.no_cache,
@@ -299,11 +344,12 @@ fn forge_inputs(opts: &Options, issue: i64, repo_root: &Path) -> Result<Inputs, 
     let labels = v.labels.into_iter().map(|l| l.name).collect();
     let inputs = match (listing, object) {
         (Some(listing), Some(object)) => {
-            let evidence =
-                resolution_evidence(&policy, &repo, issue, repo_root, &v.title, &v.body, &listing);
+            let (evidence, no_decision) =
+                resolution_evidence(&policy, &repo, issue, repo_root, &v.title, &v.body, &listing)
+                    .unzip();
             trusted_inputs(&policy, v.title, v.body, labels, &listing, &object).map(|mut i| {
                 i.resolution = evidence;
-                i
+                (i, v.state == "OPEN" && no_decision == Some(true))
             })
         }
         _ => None,
@@ -436,13 +482,15 @@ fn resolution_evidence(
     title: &str,
     raw_body: &str,
     listing: &[u8],
-) -> Option<crate::operator_decision::resolution::Evidence> {
+) -> Option<(crate::operator_decision::resolution::Evidence, bool)> {
+    use crate::operator_decision::render::has_decision_block;
     use crate::operator_decision::resolution::{
-        candidates, current, current_with_history, Evidence,
+        candidates, current, current_with_history, Evidence, MARKER,
     };
     let items = crate::comment_trust::parse_listing(listing)?;
     let candidates = candidates(policy, &items);
     let n = u64::try_from(issue).ok()?;
+    let mut no_decision = false;
     let current = match current(repo, n, title, raw_body) {
         Ok(c) => Ok(c),
         Err(why) => {
@@ -450,7 +498,13 @@ fn resolution_evidence(
                 Err(why)
             } else {
                 match graphql_body_history(repo, issue, repo_root) {
-                    Some(history) => {
+                    Some((history, complete)) => {
+                        no_decision = complete
+                            && !has_decision_block(raw_body)
+                            && !history.iter().any(|edit| has_decision_block(&edit.body))
+                            && !candidates
+                                .iter()
+                                .any(|c| c.operator && c.body.trim_start().starts_with(MARKER));
                         current_with_history(repo, n, title, raw_body, &history, policy, |login| {
                             crate::cli::collaborator_permission(
                                 "premise.permission",
@@ -470,10 +524,13 @@ fn resolution_evidence(
             }
         }
     };
-    Some(Evidence {
-        current,
-        candidates,
-    })
+    Some((
+        Evidence {
+            current,
+            candidates,
+        },
+        no_decision,
+    ))
 }
 
 /// The issue body's edit history over GraphQL (#15108 fallback): the same
@@ -484,7 +541,7 @@ fn graphql_body_history(
     repo: &str,
     number: i64,
     repo_root: &Path,
-) -> Option<Vec<crate::operator_decision::resolution::BodyEdit>> {
+) -> Option<(Vec<crate::operator_decision::resolution::BodyEdit>, bool)> {
     let (owner, name) = repo.split_once('/')?;
     let query = crate::operator_decision::resolution::body_history_query();
     let f_owner = format!("owner={owner}");
@@ -507,7 +564,7 @@ fn graphql_body_history(
         repo_root,
         repo,
     );
-    crate::operator_decision::resolution::parse_body_history(&out.ok_output()?.stdout)
+    crate::operator_decision::resolution::parse_body_history_with_coverage(&out.ok_output()?.stdout)
 }
 
 /// An untrusted body with every `loom:premise-check` marker line removed, so

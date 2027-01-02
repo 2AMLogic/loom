@@ -94,9 +94,9 @@ of author; `label` and `incident-report` stay scoped to their populations.
 
 ## The record
 
-A gated issue proceeds only once a **premise record** exists in its body or one
-of its comments. The latest marker opener wins. An unterminated latest
-marker makes the record malformed.
+A gated issue needs a **premise record**. In forge mode the latest marker
+opener in the trusted body and trusted comments (oldest first) wins.
+An unterminated latest marker makes the record malformed.
 
 ```text
 <!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->
@@ -130,24 +130,39 @@ marker in that body or comment starts a new record with its own lines.
 Only the **permissive** direction is constrained. Routing an issue to a human
 is always allowed; *declining* to route is what needs a consistent story.
 
-1. **`deliberate=yes reversal=yes` ⇒ `verdict` MUST be `operator-decision`.**
-   This is the whole gate. #7855's Curator wrote, in prose, "it reverses the
-   documented report-only design … the filing is the ruling" and proceeded. In
-   this format that sentence does not parse.
+1. **By default, `deliberate=yes reversal=yes` requires
+   `verdict=operator-decision`.** On #7855, Curator treated the filing itself
+   as permission to reverse a documented decision. The gate requires a
+   verified ruling for that reversal.
 
-   **Opt-in exception (#13620).** `hermit.reversalNeedsOperator` in
-   `.loom/config.json` (or the fleet tier) is `"always"` (default) or
-   `"protected-only"`; any other value fails closed to `always`. Under
-   `protected-only`, and only for issues labelled `loom:hermit`, a record may be
-   `deliberate=yes reversal=yes verdict=clear` when it carries
-   `premise-protected: none` — the Hermit's attestation that no in-tree caller
-   exists and the target is outside the protected classes: attested/tier
-   evidence and append-only sim/measurement records; provenance or vendoring
-   attestations; the public API of a published package; infra state (IaC state,
-   moved/removed blocks); product-direction features. A record naming a class
-   in `premise-protected:` with `verdict=clear` is malformed (exit `12`), and a
-   missing line is unchanged. The class check is prose-attested, like
-   deliberateness itself; the parser cannot detect callers or classes.
+   **Opt-in exception (#13620).** Before filing or reviewing a `loom:hermit`
+   removal, run `loom-daemon config get hermit.reversalNeedsOperator` in the
+   target workspace. Require exit `0`, `found: true` and JSON `.value` exactly
+   `protected-only`. Machine defaults count. A repo setting of `always`
+   overrides those defaults. Missing, unknown or failed reads mean `always`.
+   Other roles' proposals retain the ordinary rule.
+
+   Check each item against freshly fetched `origin/main`. Record the SHA,
+   paths, checks and results.
+
+   - Read every cited comment, ADR or test. Confirm the target exists and the
+     only intent being reversed is retention for possible later use.
+   - Establish that nothing uses it. Check direct callers, configured consumers
+     (workflows, registries, plugins) and conventions (test discovery, naming,
+     package exports), including known external consumers. A name search alone
+     cannot establish this.
+   - Exclude **each** protected class — attested or tier evidence and append-only
+     simulation or measurement records, provenance or vendoring attestations,
+     public APIs of published packages, infrastructure state (including IaC
+     moved/removed blocks), and product-direction features. Check for any
+     independent product or authority choice.
+
+   Only a confirmed unused, unprotected removal qualifies. Name any protected
+   class in `premise-protected:` and route it to the operator, even if a prior
+   writer claimed `none`. A caller, contradictory evidence or uncertainty
+   prevents clearance. The gate checks citations and record consistency.
+   The reviewer establishes what the code does. A reversal marked `clear`
+   with a missing attestation or a named class (even alongside `none`) exits `12`.
 2. **`deliberate=yes` ⇒ at least one `premise-evidence:` citation that resolves
    against the tree.** A deliberateness claim with no locator is not evidence.
    #8310 was closed `premise-false` for exactly the citation half of this: a
@@ -195,31 +210,66 @@ premise-evidence: loom-daemon/src/watchdog/mod.rs:902 — "No automatic kill/res
 premise-extends: this adds a report-only diagnostic; the no-auto-restart posture is untouched
 ```
 
-A record that arrives with the proposal exits `0` at the Curator boundary, so
-nothing about the gate's wiring changes — the boundary check still runs, and
-still catches the two triggers no proposing role can cover (an incident report
-has no proposing role; a human-filed `reversal-claim` has no filing agent). The
-proposing roles verify their own filing the same way any other caller does:
+Verify the live issue after filing. A consistent `clear` record for an
+existing behaviour exits `0`. A routed record still requires review.
+The pre-Curator gate also checks incident reports and human reversal claims.
 
 ```bash
-./.loom/scripts/premise-check.sh --issue "$N"   # 0 ⇒ ready for Curator
+./.loom/scripts/premise-check.sh --issue "$N" --no-cache
 ```
 
-**Rule 1 is not relaxed for the author.** A proposing role that writes
-`deliberate=yes reversal=yes` must write `verdict=operator-decision`: it may
-route its own proposal to a human, it may never self-clear one. That is the
-same constraint the parser enforces on every other writer (exit `12`), and it
-is the reason filing-time emission cannot become self-approval — the most a
-proposal can say about itself is "a human must rule on this".
+**Rule 1 applies at filing.** Use `verdict=operator-decision` for a deliberate
+reversal unless the Hermit removal passes every check in rule 1. In that case
+include the evidence and the `clear` record shown below. A proposal alone
+never supplies an operator ruling.
 
-The three role prompts are covered by the Role Prompt Prefix Ratchet and the
-Markdown Token Ratchet, so each carries only a compact block — the marker
-template, which citation line each `deliberate` value needs (rules 2 and 3),
-rule 1, and the verify command — and cites this section for the rest. The prose
-each added was offset by trimming duplicated text from the *same* file, so no
-baseline moved. Hermit's and Auditor's copy-paste filing templates each carry a
-placeholder line for the record too: the failure to design against is a role
-that reads the rule, then files from a template that never mentions it.
+### Hermit review before routing (#18151)
+
+Champion at promotion, sweep before Curator dispatch, and Curator before
+enrichment run `./.loom/scripts/premise-check.sh --issue "$N" --no-cache`.
+Use `SUMMARY=` for the latest trusted verdict. To read its evidence, run
+`loom-daemon forge trusted-comments --fetch "$N" --with-body` and locate the
+last marker and its companion lines. The original body can still contain a
+superseded verdict. Stop on unreadable or inconsistent inputs.
+
+1. **On exit `11` with `HERMIT-REVIEW=required`**, review before routing.
+   This signal requires an open, unheld `loom:hermit` issue, including one
+   with `loom:triage`, effective `protected-only`, and a valid
+   `exists=yes deliberate=yes reversal=yes verdict=operator-decision` record
+   with `premise-protected: none`. The gate found no decision in the body or
+   complete edit history and no operator resolution. Both absent decisions
+   and failed reads can report `RESOLUTION=unreadable`. Never infer eligibility
+   from that status, exit `11`, a bare `none`, or an offline reproduction.
+   Respect holds and claims. If any ruling or pending decision exists, keep
+   the original record and follow #14399 below.
+2. Independently repeat **all of rule 1**, including the effective lookup.
+   If any check fails, keep the operator route. A protected hit or independent
+   choice needs a ranked decision. Check already `clear` Hermit reversals
+   against the same evidence before relying on them. If disproved, record
+   the findings with `verdict=operator-decision` and name any protected class.
+   Never post a second clearance for an already clear record.
+3. If confirmed, recheck the live gate, labels, claim where applicable,
+   proposal and reviewed SHA immediately before writing. Stop on change.
+   Append **one trusted comment** via
+   `./.loom/scripts/post-comment.sh "$N" --body-file "$REVIEW"`. Preserve
+   the body and earlier records. Include the concrete findings and all
+   resolving citations in the same comment, for example
+
+   ```text
+   Reviewed origin/main at <SHA> under protected-only (<tier>).
+   <Caller, configuration, discovery and protected-class checks and results>
+   <!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=clear -->
+   premise-evidence: src/cache.rs:42 — kept only for possible future use
+   premise-protected: none
+   ```
+
+4. Rerun `./.loom/scripts/premise-check.sh --issue "$N" --no-cache` on the
+   live issue. Require exit `0`, `VERDICT=proceed` and the superseding
+   `verdict=clear` in `SUMMARY=`. Stop if a hold or decision appeared.
+   On a failed or uncertain write, reread before retrying.
+   Only a verified correction resumes normal dispatch,
+   curation or evaluation of **all** promotion criteria. A “kept for later”
+   note alone then needs no operator hold.
 
 ## Exit codes
 
@@ -241,7 +291,7 @@ routed to the operator it also prints `RESOLUTION=` (`approved`, `pending`,
 
 ## After the operator chooses: the verified resolution (#14399)
 
-`deliberate=yes reversal=yes verdict=operator-decision` exits `11` until the
+While the latest record is `deliberate=yes reversal=yes verdict=operator-decision`, the gate exits `11` until the
 operator's explicit choice is on the issue **and verifies**. The record is never
 rewritten; the gate reads the resolution beside it:
 
@@ -296,7 +346,8 @@ rules; the gate result is an input, not a promotion.
    The `EVIDENCE-CANDIDATE=` lines the gate prints are the starting list.
 3. Post the record as a comment. Re-run the gate.
 
-**`11` — route it, do not enrich.** First read `RESOLUTION=`: `pending` means
+**`11` — do not enrich.** Handle `HERMIT-REVIEW=required` as above first.
+If still routed, read `RESOLUTION=`. `pending` means
 route it as below; `stale` or `conflict` means the operator's choice no longer
 matches the text (a ruled issue's body rewrite does not cause this, see above), so the decision is re-asked (or the stale comment deleted) with
 the original decision and record preserved, not requested twice for the same text.

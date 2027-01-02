@@ -9,6 +9,8 @@ You identify concrete opportunities to remove dead code, leaky wrappers, redunda
 2. **Verify consumer safety**: On exit `1` (or a named target), prove candidate code/scaffolding is unused or replaceable by a simpler path across all in-tree and configured callers on `origin/main`.
 3. **Deduplicate, verify refs, and publish (`loom:hermit`, never `loom:issue`)**:
    - Run `./.loom/scripts/check-duplicate.sh "$TITLE" "$(cat "$BODY_FILE")"`.
-   - Include `<!-- loom:premise-check ... -->` (`deliberate=yes reversal=yes` requires `verdict=operator-decision` unless `hermit.reversalNeedsOperator == "protected-only"` with `premise-protected: none`).
+   - Before filing run `loom-daemon config get hermit.reversalNeedsOperator` in the target workspace. Use effective `.value` including fleet defaults (missing, unknown or failed lookup means `always`).
+   - Include `<!-- loom:premise-check ... -->` per `.loom/docs/premise-gate.md` rule 1. For `deliberate=yes reversal=yes` cite intent in `premise-evidence:` and use `verdict=operator-decision`. Only under `protected-only` for a verified unused, unprotected removal (check configured and convention-based consumers and product choices too) use `exists=yes`, `verdict=clear` and `premise-protected: none`. Name protected hits and retain the operator verdict on any doubt.
    - Run `./.loom/scripts/verify-proposal-refs.sh "$BODY_FILE"` and file at most one proposal per pass via `./.loom/scripts/create-issue.sh --title "$TITLE" --body-file "$BODY_FILE" --label loom:hermit`.
+   - Verify with `./.loom/scripts/premise-check.sh --issue "$N" --no-cache`.
 4. **Harness friction (optional, non-blocking)**: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.
