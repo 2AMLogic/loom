@@ -710,6 +710,25 @@ assert_contains "$(read_comment_body 215)" "214:OPEN" \
   "The notice reports the open blocker"
 assert_no_view "T18"
 
+# T19 (#18133): retracting the middle of three consecutive records used
+# single backticks even when the reason itself contained one.
+reset_fixtures
+cat > "$STUB_DIR/issue-list.json" <<'EOF'
+[{"number":1048,"title":"Middle park withdrawn"}]
+EOF
+echo '{"state":"CLOSED"}' > "$STUB_DIR/issue-1049.json"
+echo '{"state":"OPEN"}' > "$STUB_DIR/issue-1051.json"
+cat > "$STUB_DIR/issue-1048.json" <<'EOF'
+{"body":"<!-- loom:park Blocked by: #1049 by=curator reason=\"support for the ` character\" -->\n`<!-- loom:park Blocked by: #1050 by=curator reason=\"support for the ` character\" -->`\n<!-- loom:park Blocked by: #1051 by=curator reason=\"support for the ` character\" -->\n\nPark withdrawn: #1050 — by=guide reason=\"retired\"\n"}
+EOF
+FORGE_CLOSE_TARGETS="1049"
+run_notify
+assert_not_contains "$(read_log)" "issue edit 1048" \
+  "The open blocker following a withdrawn record keeps the issue parked"
+assert_contains "$(read_comment_body 1048)" "1049:CLOSED, 1051:OPEN" \
+  "The notice reports both live blockers and omits the withdrawn one"
+assert_no_view "T19"
+
 # --- Invariant guard: merge-pr.sh actually wires this pass in at the
 # confirmed-merge choke point, right after the loom:building cleanup ---
 echo ""

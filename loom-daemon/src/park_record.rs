@@ -306,32 +306,28 @@ fn markers(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
         .collect()
 }
 
+/// Complete park markers, including examples and withdrawn records.
+fn raw_markers(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    marker_re().find_iter(text).filter_map(|found| {
+        // A quoted bare sentinel makes the match run on to the end of a later
+        // record. A comment cannot contain `<!--`, so the last one opens it.
+        let start = found.start() + found.as_str().rfind("<!--").unwrap_or(0);
+        let range = start..found.end();
+        (start == found.start() || marker_re().is_match(&text[range.clone()])).then_some(range)
+    })
+}
+
 /// Keep quoted park records (including retractions) out of prose dependency
-/// scans: each record that opens inside code loses its code bytes and its whole
-/// reason. Live records and the prose grammar outside records are unchanged
-/// (#18133).
+/// scans. Live records and the prose outside records are unchanged (#18133).
 ///
 /// Call this on the text as written. Blanking other lines first can make a live
 /// indented marker look like code.
 pub(crate) fn mask_quoted_markers(text: &str) -> Cow<'_, str> {
     let visible = std::cell::LazyCell::new(|| code::blank(text));
     let mut out = Cow::Borrowed(text);
-    for found in marker_re().find_iter(text) {
-        // A quoted bare sentinel makes the match run on to the end of a later
-        // record. A comment cannot contain `<!--`, so the last one opens it.
-        let start = found.start() + found.as_str().rfind("<!--").unwrap_or(0);
-        let range = start..found.end();
-        let record = &text[range.clone()];
-        if !marker_re().is_match(record) || visible[start..].starts_with('<') {
-            continue;
-        }
-        let out = out.to_mut();
-        out.replace_range(range.clone(), &visible[range]);
-        // A backtick in the reason ends the code span around the record early,
-        // which would leave the rest of the reason visible as prose.
-        for reason in reason_re().find_iter(record) {
-            let range = start + reason.start()..start + reason.end();
-            out.replace_range(range, &code::spaces(reason.as_str()));
+    for range in raw_markers(text) {
+        if !visible[range.start..].starts_with('<') {
+            out.to_mut().replace_range(range.clone(), &visible[range]);
         }
     }
     out
@@ -488,13 +484,18 @@ pub fn demote_blocker(text: &str, target: &BlockerRef) -> Result<(String, usize)
     }
     let count = wrap.len();
     let mut out = text.to_string();
-    // Later offsets first: every insert shifts everything after it by one
-    // byte. `r.end` is one past the marker's final `>`, so the closing
-    // backtick lands on the marker's own line; both insert points are ASCII,
-    // so they stay on char boundaries.
+    // Later offsets first so insertions do not shift the remaining ranges.
+    // Use a longer delimiter than any backtick run inside the marker so
+    // Markdown renders the entire withdrawal as a single code span.
     for r in wrap.iter().rev() {
-        out.insert(r.end, '`');
-        out.insert(r.start, '`');
+        let longest = text[r.clone()]
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        let delimiter = "`".repeat(longest + 1);
+        out.insert_str(r.end, &delimiter);
+        out.insert_str(r.start, &delimiter);
     }
     Ok((out, count))
 }

@@ -950,6 +950,36 @@ fn a_retracted_park_contributes_nothing_from_a_reason_with_backticks() {
     }
 }
 
+/// The renderer puts all three records in one paragraph. A backtick inside
+/// the withdrawn record must not pair with one in its live neighbour.
+#[test]
+fn retracting_the_middle_park_keeps_both_adjacent_blockers_visible() {
+    use crate::park_record::{apply::compose_retract_body, blockers, render_park, BlockerRef};
+
+    let refs = [1049, 1050, 1051].map(BlockerRef::local);
+    let body = render_park(&refs, Some("curator"), None, Some("support for the ` character"));
+    let retracted =
+        compose_retract_body(&body, &refs[1], Some("guide"), "2027-01-01T12:00:00Z", "retired")
+            .unwrap()
+            .expect("middle marker withdrawn");
+    assert_eq!(blockers(&retracted), [refs[0].clone(), refs[2].clone()]);
+
+    let mut fake = Fake {
+        rows: vec![issue(1048, &retracted)],
+        states: HashMap::from([
+            ((None, 1049), state("CLOSED")),
+            ((None, 1051), state("OPEN")),
+        ]),
+        ..Fake::default()
+    };
+    let (out, _) = run(&mut fake);
+    assert_eq!(fake.state_calls, vec![(None, 1049), (None, 1051)]);
+    assert_eq!(
+        verdict_of(find(&out, 1048)),
+        Verdict::Stale(vec!["a cited blocker is no longer open: 1049:CLOSED, 1051:OPEN".into()])
+    );
+}
+
 /// Blanking the checklist line above an indented marker must not turn it into
 /// indented code: its open blocker is what keeps the issue parked.
 #[test]
@@ -970,7 +1000,10 @@ fn a_live_park_indented_under_a_checklist_item_is_still_looked_up() {
     assert_eq!(fake.state_calls, vec![(None, 1049), (None, 1051)]);
     assert_eq!(
         verdict_of(find(&out, 1048)),
-        Verdict::Stale(vec!["a cited blocker is no longer open: 1049:CLOSED, 1051:OPEN".into()])
+        Verdict::Stale(vec![
+            "every `## Dependencies` checklist entry is ticked: 7:checked".into(),
+            "a cited blocker is no longer open: 1049:CLOSED, 1051:OPEN".into(),
+        ])
     );
 }
 

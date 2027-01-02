@@ -563,7 +563,17 @@ fn a_demoted_marker_whose_reason_holds_a_backtick_stays_hidden() {
     let (out, count) = demote_blocker(&body, &BlockerRef::local(11)).unwrap();
     assert_eq!(count, 1);
     assert_eq!(blockers(&out), Vec::<BlockerRef>::new(), "{out}");
-    assert!(out.contains(&marker), "{out}");
+    assert_eq!(out, format!("``{marker}``\n"));
+}
+
+#[test]
+fn legacy_single_backtick_retractions_do_not_hide_the_next_park() {
+    for reason in ["the ` flag", "a `` run and a `", "see `Blocked by #11`"] {
+        let marker = |number| render_park(&n(&[number]), Some("curator"), None, Some(reason));
+        let body = format!("`{}`\n{}", marker(11), marker(12));
+        assert_eq!(blockers(&body), n(&[12]), "{body}");
+        assert_eq!(parse(&body)[0].reason.as_deref(), Some(reason));
+    }
 }
 
 #[test]

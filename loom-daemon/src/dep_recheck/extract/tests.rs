@@ -79,6 +79,7 @@ fn masking_a_quoted_record_keeps_the_citations_around_it() {
     // live record after it, or the prose between them.
     let live = "<!-- loom:park Blocked by: #7 reason=\"Requires #8\" -->";
     assert_eq!(refs(&format!("`<!-- loom:park ` Requires #6\n\n{live}"), vec![]), "6 7 8");
+    assert_eq!(refs("`<!-- loom:park ` Requires #6 ` -->`", vec![]), "6");
 }
 
 #[test]

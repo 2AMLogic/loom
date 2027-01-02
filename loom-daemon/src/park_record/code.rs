@@ -271,7 +271,7 @@ fn flush(para: &mut String, out: &mut String, scope: Scope) {
 }
 
 /// Every byte of `s` as a space, newlines kept.
-pub(super) fn spaces(s: &str) -> String {
+fn spaces(s: &str) -> String {
     s.bytes()
         .map(|b| if b == b'\n' { '\n' } else { ' ' })
         .collect()
@@ -281,7 +281,21 @@ pub(super) fn spaces(s: &str) -> String {
 /// opens a span closed by the next run of exactly `n`; an unmatched run is
 /// literal.
 fn blank_inline(line: &str) -> String {
-    let bytes = line.as_bytes();
+    // Older retractions used single backticks even when a reason contained
+    // one. Hide reasons from the delimiter scan so the closing backtick
+    // cannot open a span over the next park. Keep the original for output.
+    // Only protect reasons: two separately quoted sentinels can enclose prose.
+    let mut bytes = std::borrow::Cow::Borrowed(line.as_bytes());
+    if line.contains('`') && line.contains("reason=\"") {
+        for range in super::raw_markers(line) {
+            for reason in super::reason_re().find_iter(&line[range.clone()]) {
+                if reason.as_str().contains('`') {
+                    bytes.to_mut()[range.start + reason.start()..range.start + reason.end()]
+                        .fill(b' ');
+                }
+            }
+        }
+    }
     let mut out = String::with_capacity(line.len());
     let (mut i, mut last) = (0, 0);
     while i < bytes.len() {
