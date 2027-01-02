@@ -1262,7 +1262,12 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         .flat_map(|set| &set.steps)
                         .map(|(_, step)| step.clone())
                         .collect(),
-                    free_slots: *free_slots,
+                    // #18036: the cached count can predate the hold.
+                    free_slots: if crate::disk_floor::is_held() {
+                        0
+                    } else {
+                        *free_slots
+                    },
                     roles_ok: roles_ok.clone(),
                     codex_holds: None,
                     codex_releases: None,

@@ -284,6 +284,8 @@ pub mod pre_launch {
         "paused-for-roll",
         "launch refused: the daemon is pausing every agent for a version roll",
     );
+    pub const HELD_FOR_DISK: PreLaunch =
+        site("held-for-disk", "launch refused: a volume is below the disk admission floor");
 
     /// Every pre-launch site, for the contract tests.
     pub const ALL: &[PreLaunch] = &[
@@ -296,6 +298,7 @@ pub mod pre_launch {
         LOG_OPEN_FAILED,
         LOG_HANDLE_FAILED,
         PAUSED_FOR_ROLL,
+        HELD_FOR_DISK,
     ];
 
     /// Note `site` as the cause of the in-flight tick's failure.

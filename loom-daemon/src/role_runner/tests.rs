@@ -357,6 +357,40 @@ fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
     );
 }
 
+/// #18036: a hold that engages after admission still stops the child, and the
+/// refusal reads as pre-launch so reservations are released.
+#[test]
+#[serial]
+fn a_disk_floor_hold_refuses_the_launch_itself() {
+    use crate::disk_floor::test_override::{pin, volume};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let script = dir.path().join("spawn.sh");
+    fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let ws = crate::write_scope_test_support::WritableRoot::register(dir.path());
+    let mut runner = ScriptRoleInvocationRunner::new(dir.path().to_path_buf())
+        .with_spawn_bin(script)
+        .with_gh_bin(ws.gh.clone())
+        .with_timeout(Duration::from_secs(5));
+    let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+    assert!(crate::disk_floor::evaluate(dir.path()));
+
+    let outcome = runner.invoke("curator", "/loom:curator");
+
+    assert!(matches!(outcome, RoleTickOutcome::Failure(_)), "{outcome:?}");
+    assert!(!ran.exists(), "no child may start below the floor");
+    assert_eq!(
+        runner
+            .unlaunched_failure()
+            .map(|failure| failure.class().to_string())
+            .as_deref(),
+        Some("held-for-disk")
+    );
+}
+
 /// Runs `invoke("curator", …)` through the real admission path described on
 /// `invoke_sets_loom_role_env_on_admitted_spawn` — `spawn_bin` unset, so
 /// `resolve_spawn_bin()` falls through to the on-disk
@@ -1930,6 +1964,55 @@ async fn test_drain_stops_role_ticks_from_starting() {
 
     // Clearing the drain resumes dispatch — proving the gate, not a dead loop.
     drain.store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_for_calls(&calls, 1, Duration::from_secs(2)).await;
+
+    handle.abort();
+}
+
+/// #18036: the disk admission floor stops role ticks from starting, as a drain
+/// does, and they resume once the volume recovers. The pin is per thread and
+/// this runtime is single-threaded, so the loop sees it.
+#[tokio::test]
+#[serial]
+async fn test_disk_floor_stops_role_ticks_from_starting() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
+    // The hold's pass must not reclaim anything on the host running the test.
+    write_config(
+        ws.path(),
+        r#"{"autonomous":{"roleRunner":{"enabled":true},
+            "worktreeReaper":{"eagerReclaim":{"enabled":false}}}}"#,
+    );
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spec = RoleSpec {
+        name: "champion",
+        prompt: "/loom:champion",
+        default_interval_secs: 1,
+        interval_default: true,
+    };
+    let pinned = pin(vec![volume("/", 1, 2, 200)]);
+    let handle = spawn_multi_role_task_with(
+        spec,
+        ws.path().to_path_buf(),
+        Duration::from_millis(20),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        new_in_progress_guard(),
+        None,
+        fake_runner_factory(vec![RoleTickOutcome::Success; 3], calls.clone()),
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no role tick may start below the disk floor"
+    );
+    // No work finder runs here: the role loop takes the reclaim request.
+    assert!(!crate::disk_floor::take_reclaim_request());
+
+    drop(pinned);
     wait_for_calls(&calls, 1, Duration::from_secs(2)).await;
 
     handle.abort();

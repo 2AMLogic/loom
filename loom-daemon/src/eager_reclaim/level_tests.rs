@@ -148,6 +148,7 @@ impl Sim {
             };
             let stub_scratch_roots = |_: &Path| false;
             let passes = SubPasses {
+                hold_engaged: &|_| false,
                 reap_worktrees: &reap,
                 deep_clean: &deep,
                 docker: &docker,
@@ -219,6 +220,15 @@ fn run_tiered_with_scratch(
     probes: &[Option<u64>],
     schedule: &dyn Fn(&Path) -> bool,
 ) -> (EagerReclaimReport, Vec<&'static str>) {
+    run_tiered_from(probes, schedule, PassLedger::default(), &|_| false)
+}
+
+fn run_tiered_from(
+    probes: &[Option<u64>],
+    schedule: &dyn Fn(&Path) -> bool,
+    ledger: PassLedger,
+    hold_engaged: &dyn Fn(&Path) -> bool,
+) -> (EagerReclaimReport, Vec<&'static str>) {
     let order = RefCell::new(Vec::new());
     let queue = RefCell::new(probes.iter().copied().collect::<VecDeque<_>>());
     let now = t(0);
@@ -265,6 +275,7 @@ fn run_tiered_with_scratch(
         docker_report(now)
     };
     let passes = SubPasses {
+        hold_engaged,
         reap_worktrees: &reap,
         deep_clean: &deep,
         docker: &docker,
@@ -279,7 +290,7 @@ fn run_tiered_with_scratch(
     let inputs = EagerReclaimInputs {
         enabled: true,
         min_interval_secs: COOLDOWN,
-        ledger: PassLedger::default(),
+        ledger,
         floor_gb: FLOOR,
         now,
     };
@@ -534,4 +545,96 @@ fn test_log_line_names_the_trigger_and_the_tier() {
     assert!(line.starts_with("eager_reclaim:"), "{line}");
     assert!(line.contains("free space is below the floor"), "{line}");
     assert!(line.contains("tier 3 of 3"), "{line}");
+}
+
+// ===================================================================
+// The disk admission hold (#18036)
+// ===================================================================
+
+/// A pass ran a moment ago and the last ones came back empty.
+fn cooling_down() -> PassLedger {
+    PassLedger {
+        last_run: Some(t(-1)),
+        last_worktree_reap: Some(t(-1)),
+        empty_streak: 3,
+        ..PassLedger::default()
+    }
+}
+
+#[test]
+fn a_held_volume_escalates_every_tier_with_the_worktree_volume_healthy() {
+    let (report, called) =
+        run_tiered_from(&[Some(197)], &|_| false, PassLedger::default(), &|_| true);
+    assert_eq!(report.tiers_run, 3);
+    let mut want = TIER1.to_vec();
+    want.extend(["idle_targets", "deep", "docker"]);
+    assert_eq!(called, want);
+    assert!(report
+        .log_line()
+        .contains("free space is below the floor on another volume"));
+}
+
+#[test]
+fn escalation_stops_once_the_hold_is_no_longer_warranted() {
+    let asked = Cell::new(0);
+    let held_once = |_: &Path| {
+        asked.set(asked.get() + 1);
+        asked.get() == 1
+    };
+    let (report, _) = run_tiered_from(&[Some(197)], &|_| false, PassLedger::default(), &held_once);
+    assert_eq!(report.tiers_run, 2);
+}
+
+#[test]
+fn entering_the_hold_runs_a_pass_inside_the_cooldown_and_backoff() {
+    let level = gating_ledger(cooling_down(), false);
+    let (skipped, called) = run_tiered_from(&[Some(15)], &|_| false, level, &|_| true);
+    assert!(skipped.skipped.is_some() && called.is_empty(), "staying held waits its turn");
+
+    let entry = gating_ledger(cooling_down(), true);
+    let (report, called) = run_tiered_from(&[Some(15)], &|_| false, entry, &|_| true);
+    assert!(report.skipped.is_none());
+    assert!(report.worktree_reap_ran && called.contains(&"worktrees"));
+}
+
+#[test]
+#[serial]
+fn only_one_reclaim_pass_runs_at_a_time() {
+    let running = lock_reclaim_pass();
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_for_with(dir.path(), true);
+    assert_eq!(report.skipped.as_deref(), Some(super::single_flight::PASS_RUNNING));
+    assert_eq!(report.tiers_run, 0, "no sub-pass started beside the running one");
+    drop(running);
+    assert!(super::single_flight::try_reclaim_pass().is_some());
+}
+
+/// The production tick end to end, short of the sub-passes: with the reclaim
+/// guard taken, a hold entry asks for a pass, finds one running and keeps the
+/// request for the next tick.
+#[tokio::test]
+#[serial]
+#[allow(clippy::await_holding_lock)]
+async fn a_hold_entry_that_finds_a_pass_running_keeps_its_request() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let dir = tempfile::tempdir().unwrap();
+    let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+    let running = lock_reclaim_pass();
+    let report = tick(dir.path()).await.expect("a held tick asks for a pass");
+    assert_eq!(report.skipped.as_deref(), Some(super::single_flight::PASS_RUNNING));
+    assert!(crate::disk_floor::is_held());
+    assert!(crate::disk_floor::take_reclaim_request());
+    drop(running);
+}
+
+/// #18036: the hold can engage between a tick's healthy check and its take of
+/// the request; the taken request must still get its pass.
+#[test]
+fn a_taken_hold_entry_request_runs_a_pass_even_on_a_healthy_reading() {
+    use super::level_trigger::wants_pass;
+    let healthy = reading(Some(500));
+    assert!(wants_pass(false, true, &healthy));
+    assert!(wants_pass(true, false, &healthy));
+    assert!(!wants_pass(false, false, &healthy));
 }

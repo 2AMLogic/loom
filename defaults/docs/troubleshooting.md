@@ -3663,9 +3663,13 @@ outcome) even though the identity changed.
 fail, and sweeps on that host error out. On the 2026-10-08 incident a worker's
 worktree volume reached 0 GB.
 
-**What the daemon does by itself.** The daemon does not halt dispatch on low
-disk; the old disk-full halt and the host-distress breaker were removed by
-#12406. Admission is capped only by `autonomous.workFinder.maxConcurrent`.
+**What the daemon does by itself.** Admission is capped only by
+`autonomous.workFinder.maxConcurrent` (the old disk caps and the
+host-distress breaker were removed by #12406). Below a low hard floor
+(`autonomous.diskAdmissionFloorGb`, 10 GiB) on the worktree root, `/`, `/tmp`
+or Docker's data root, new steps and role ticks pause until space returns
+(#18036; grep the daemon log for `disk_floor:`; the hold names the volumes).
+Running work continues.
 When free space on the worktree-root volume falls below the floor
 (`autonomous.worktreeReaper.diskWarnFreeGb`), the eager reclaim pass (#7512)
 runs and frees Loom-managed space. Grep the daemon log for `eager_reclaim:`

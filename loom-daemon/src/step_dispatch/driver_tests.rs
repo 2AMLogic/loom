@@ -803,6 +803,31 @@ fn an_attempt_in_flight_holds_its_slot_and_its_workspace_until_it_settles() {
     assert_eq!(report.passes.as_ref().unwrap().budget, 2);
 }
 
+/// #18036: a host held by the disk admission floor claims nothing, tells the
+/// captain it has no free slot, and reports the hold by name.
+#[test]
+#[serial_test::serial]
+fn a_disk_floor_hold_claims_nothing_and_offers_no_slot() {
+    use crate::fleet_dispatch::{proto, worker};
+
+    let case = FleetCapacityCase {
+        halted: [true, true],
+        causes: [Some(HaltCause::DiskFloor); 2],
+        ..FleetCapacityCase::default()
+    };
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    let report = fixture.tick(&case, 1, None);
+    worker::on_reaper_tick(&fixture.roots[0], &[]);
+    let heartbeats = fixture.captain.wait_for(proto::HEARTBEAT_PATH, 1);
+    let heartbeat: HeartbeatRequest = serde_json::from_value(heartbeats[0].clone()).unwrap();
+
+    assert_eq!(heartbeat.free_slots, 0);
+    assert!(fixture.captain.requests_to(proto::CLAIM_PATH).is_empty());
+    assert_eq!(report.dispatched, 0);
+    assert_eq!(report.halt_causes, [HaltCause::DiskFloor]);
+    assert_eq!(crate::observability::ops::dispatch::tick_result(&report), "halted_disk_floor");
+}
+
 /// #17721: a workspace an exhausted account pool holds is never listed, so
 /// its candidates reach no `loom.dispatch.decisions` reason at all. The hold
 /// is the signal: `loom.dispatch.held{reason="token_pool"}` on every tick it
@@ -1674,4 +1699,36 @@ fn an_adopted_run_counts_through_the_daemons_step_sampler() {
     assert!(RoleRunGuard::admit(Arc::clone(&budget), role, "guide")
         .into_guard()
         .is_some());
+}
+
+/// #18036: a hold that engages after the tick read its halt causes still
+/// stops the draw before any claim.
+#[test]
+#[serial_test::serial]
+fn a_disk_floor_hold_engaged_during_the_gather_claims_nothing() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let case = FleetCapacityCase::default();
+    let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    let root = fixture.roots[0].clone();
+    let on_listed = move |_: &TickReport| {
+        assert!(crate::disk_floor::evaluate(&root));
+    };
+    let report = fixture.tick(&case, 1, Some(&on_listed));
+    let claims = fixture
+        .captain
+        .requests_to(crate::fleet_dispatch::proto::CLAIM_PATH);
+    assert!(claims.is_empty());
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+    assert_eq!(report.spawn_hold.as_deref(), Some(crate::step_dispatch::tick::HOLD_DISK_FLOOR));
+    use crate::observability::ops::dispatch::{tick_points, tick_result};
+    use crate::telemetry::ops::{MetricName, MetricValue};
+    assert_eq!(tick_result(&report), "halted_disk_floor");
+    assert_eq!(report.held_roots, fixture.roots.len());
+    assert!(tick_points(&report, 1).iter().any(|point| {
+        point.name == MetricName::DispatchHeld
+            && point.labels["reason"] == "disk_floor"
+            && point.value == MetricValue::Int(1)
+    }));
 }

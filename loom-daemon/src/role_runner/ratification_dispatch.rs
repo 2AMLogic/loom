@@ -682,6 +682,11 @@ impl ReviewTarget<'_> {
                     key == Key::Market && self.src.repo_is_private(self.repo) != Some(true);
                 let prompt = build_prompt(key, &text, self.pr_ref, public_only, &rubric.note());
                 let started_at = chrono::Utc::now();
+                // #18036: the reads above take time, so ask again. Nothing is
+                // reserved yet and no outcome is recorded.
+                if crate::disk_floor::is_held() {
+                    return Ok(());
+                }
                 admit()?;
                 // #15911: this lane runs the session's close pass itself, so
                 // the invocation journals the usage it is owed before its root

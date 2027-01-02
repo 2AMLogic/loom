@@ -152,6 +152,7 @@ pub fn halted_result(causes: &[HaltCause]) -> &'static str {
             HaltCause::MaintainOnly => "halted_maintain_only",
             HaltCause::WeightZero => "halted_weight_zero",
             HaltCause::LinkRootMissing => "halted_link_root_missing",
+            HaltCause::DiskFloor => "halted_disk_floor",
         },
         _ => "halted",
     }

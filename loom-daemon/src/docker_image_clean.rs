@@ -195,6 +195,15 @@ fn docker_bin() -> PathBuf {
         .unwrap_or_else(|error| PathBuf::from(format!("/nonexistent/docker ({error})")))
 }
 
+/// A `docker` invocation, pinned to the engine at `host` when one is given.
+fn docker(host: Option<&str>) -> Command {
+    let mut command = Command::new(docker_bin());
+    if let Some(host) = host {
+        command.args(["--host", host]);
+    }
+    command
+}
+
 /// Inventory stage labels (#14679) — the operation a failed evaluation names
 /// in its one WARN summary. Every stage of [`list_images`] that can fail
 /// produces a [`DockerInventoryError`] carrying one of these, so "retention
@@ -209,10 +218,6 @@ const STAGE_CONTAINER_INSPECT: &str = "`docker inspect --format {{.Image}}` (con
 const STAGE_IMAGE_INSPECT: &str = "`docker image inspect`";
 /// Stage label for parsing that fetch's JSON.
 const STAGE_IMAGE_INSPECT_PARSE: &str = "parsing `docker image inspect` JSON";
-
-/// Default Docker data root; its nearest existing ancestor's filesystem is the
-/// volume the free-space floor is measured against (#11195).
-const DOCKER_DATA_ROOT: &str = "/var/lib/docker";
 
 // ============================================================================
 // Config (.loom/config.json → autonomous.dockerImageRetention)
@@ -714,8 +719,8 @@ fn failure_detail(out: &std::process::Output) -> String {
 /// treated by [`run_pass`] as "docker unqueryable, zero removals", never as
 /// "zero images" (the same unknown-!=-zero discipline
 /// [`crate::deep_clean::evaluate`] applies to an unmeasurable `df`).
-pub fn list_images() -> Result<Vec<DockerImageRecord>, DockerInventoryError> {
-    let ids_output = Command::new(docker_bin())
+pub fn list_images(host: Option<&str>) -> Result<Vec<DockerImageRecord>, DockerInventoryError> {
+    let ids_output = docker(host)
         .args(["image", "ls", "-aq", "--no-trunc"])
         .output()
         .map_err(|e| DockerInventoryError {
@@ -740,9 +745,9 @@ pub fn list_images() -> Result<Vec<DockerImageRecord>, DockerInventoryError> {
         return Ok(Vec::new());
     }
 
-    let in_use_ids = list_container_image_ids()?;
+    let in_use_ids = list_container_image_ids(host)?;
 
-    let mut cmd = Command::new(docker_bin());
+    let mut cmd = docker(host);
     cmd.arg("image").arg("inspect");
     cmd.args(&ids);
     let inspect_output = cmd.output().map_err(|e| DockerInventoryError {
@@ -781,8 +786,10 @@ pub fn list_images() -> Result<Vec<DockerImageRecord>, DockerInventoryError> {
 /// Image IDs referenced by any container, running **or** stopped (#11195).
 /// `Err` names the failed stage — unknown must never read as "no container
 /// uses it".
-fn list_container_image_ids() -> Result<std::collections::BTreeSet<String>, DockerInventoryError> {
-    let ps = Command::new(docker_bin())
+fn list_container_image_ids(
+    host: Option<&str>,
+) -> Result<std::collections::BTreeSet<String>, DockerInventoryError> {
+    let ps = docker(host)
         .args(["ps", "-aq", "--no-trunc"])
         .output()
         .map_err(|e| DockerInventoryError {
@@ -804,7 +811,7 @@ fn list_container_image_ids() -> Result<std::collections::BTreeSet<String>, Dock
     if containers.is_empty() {
         return Ok(std::collections::BTreeSet::new());
     }
-    let inspect = Command::new(docker_bin())
+    let inspect = docker(host)
         .args(["inspect", "--format", "{{.Image}}"])
         .args(&containers)
         .output()
@@ -831,8 +838,8 @@ fn list_container_image_ids() -> Result<std::collections::BTreeSet<String>, Dock
 /// requirement. A failure (most commonly: the image backs a running
 /// container) is logged and treated as a soft per-image failure, not fatal to
 /// the rest of the pass.
-pub fn remove_image(id: &str) -> bool {
-    match Command::new(docker_bin()).args(["rmi", id]).output() {
+pub fn remove_image(host: Option<&str>, id: &str) -> bool {
+    match docker(host).args(["rmi", id]).output() {
         Ok(out) if out.status.success() => true,
         Ok(out) => {
             log::warn!(
@@ -1191,6 +1198,13 @@ pub fn record_evaluated_for_test(now: DateTime<Utc>) {
 /// The early return is what makes the eager trigger safe: an eagerly-triggered
 /// call inside the window costs one clock read and never reaches `docker`.
 pub fn run_for(repo_root: &Path) -> DockerRetentionReport {
+    run_with_engine(repo_root, crate::disk_floor::local_engine)
+}
+
+pub(crate) fn run_with_engine(
+    repo_root: &Path,
+    discover: impl FnOnce() -> Option<crate::disk_floor::LocalEngine>,
+) -> DockerRetentionReport {
     let config = read_docker_retention_config(repo_root);
     let enabled = resolve_enabled(&config);
     let now = Utc::now();
@@ -1215,14 +1229,21 @@ pub fn run_for(repo_root: &Path) -> DockerRetentionReport {
     // no pressure rule (unknown != low).
     let reaper_config = crate::worktree_reaper::read_worktree_reaper_config(repo_root);
     let floor_gb = crate::worktree_reaper::resolve_disk_warn_free_gb(&reaper_config);
-    let pressure = crate::disk_headroom::path_free_gb(Path::new(DOCKER_DATA_ROOT)).map(|free_gb| {
-        PressurePolicy {
+    // #18036: `docker info`'s data root, so a split Docker volume is the one
+    // measured.
+    // A disabled pass never queries the engine.
+    let engine = enabled.then(discover).flatten();
+    // The inventory and removals go to the engine that was measured.
+    let host = engine.as_ref().map(|engine| engine.endpoint.as_str());
+    let pressure = engine
+        .as_ref()
+        .and_then(|e| e.free_gb)
+        .map(|free_gb| PressurePolicy {
             free_gb,
             floor_gb,
             unused_max_age_days: resolve_unused_max_age_days(&config),
             now,
-        }
-    });
+        });
 
     let inputs = DockerRetentionInputs {
         enabled,
@@ -1232,7 +1253,12 @@ pub fn run_for(repo_root: &Path) -> DockerRetentionReport {
         now,
         pressure,
     };
-    let report = run_pass(&inputs, &list_images, &remove_image, &production_with_build_slot);
+    let report = run_pass(
+        &inputs,
+        &|| list_images(host),
+        &|id| remove_image(host, id),
+        &production_with_build_slot,
+    );
     if enabled {
         record_evaluated(now);
     }

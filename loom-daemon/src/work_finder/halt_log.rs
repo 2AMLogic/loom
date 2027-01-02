@@ -35,6 +35,8 @@ pub struct HaltTally {
     pub preflight: usize,
     /// An auto-update drain is armed.
     pub drain: bool,
+    /// The disk admission floor is engaged (#18036). Set by the caller.
+    pub disk_floor: bool,
 }
 
 /// Tally the per-cause counts from the same inputs the tick's `halted` fold
@@ -59,6 +61,7 @@ pub fn tally(
             .count(),
         preflight: preflight_held.iter().filter(|&&h| h).count(),
         drain,
+        disk_floor: false,
     }
 }
 
@@ -79,6 +82,9 @@ impl HaltTally {
         }
         if self.drain {
             causes.push("auto-update drain".to_string());
+        }
+        if self.disk_floor {
+            causes.push("disk admission floor".to_string());
         }
         let causes = if causes.is_empty() {
             "cause unknown".to_string()

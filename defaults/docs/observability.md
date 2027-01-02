@@ -911,7 +911,8 @@ the closed-vocabulary `work_finder::halt_cause` token (#9017) — `main_red`,
 `gate_pending`, `token_pool`, `preflight_advisory`, `drain`,
 `write_scope` (#9548), `install_incompatible`, `daemon_too_old`,
 `maintain_only`, `weight_zero`, `link_root_missing` (#16408: the checkout is
-a linked install whose link root is missing on this host) (`breaker` and
+a linked install whose link root is missing on this host), `disk_floor`
+(#18036: a volume is below the disk admission floor) (`breaker` and
 `disk_reservation` were removed
 by #12406) — so
 "which hold is this repo under" is filterable straight from the span, no

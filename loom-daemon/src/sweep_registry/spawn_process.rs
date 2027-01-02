@@ -483,6 +483,17 @@ impl SweepRegistry {
             &mut cmd,
             matches!(kind, SweepKind::Step { .. }) && standard_worker,
         );
+        // PR metadata and session setup can block after the launch stagger.
+        // Refuse a fresh step through the usual claim and grant unwind path.
+        if matches!(kind, SweepKind::Step { .. }) && crate::disk_floor::is_held() {
+            crate::observability::lifecycle::finish_execution(
+                &self.config.workspace_root,
+                sweep_id,
+                "held_for_disk",
+                Default::default(),
+            );
+            return Err(super::step_spawn::disk_floor_refusal().into());
+        }
         let child = crate::observability::lifecycle::spawn_child(
             &mut cmd,
             &self.config.workspace_root,

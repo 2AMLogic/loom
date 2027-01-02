@@ -197,6 +197,10 @@ pub const HOLD_RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
 /// and the tick span's `loom.dispatch.spawn_hold`.
 pub const HOLD_HOST_BUDGET: &str = "host_budget";
 
+/// The spawn hold of the disk admission floor (#18036): a hold that engaged
+/// after the tick read its halt causes.
+pub const HOLD_DISK_FLOOR: &str = "disk_floor";
+
 /// The [`CapacityWait`] a spawn hold names (#17721): the breaker's is a rate
 /// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`,
 /// the shared budget's a full cap (a role run or a newer step holds the
@@ -207,6 +211,7 @@ fn wait_of_hold(hold: &str) -> CapacityWait {
         HOLD_RATE_LIMIT_BREAKER => CapacityWait::RateLimited,
         HOLD_SPAWN_WAIT => CapacityWait::SpawnWait,
         HOLD_HOST_BUDGET => CapacityWait::Slots,
+        HOLD_DISK_FLOOR => CapacityWait::DrawStopped,
         other => {
             log::error!("work_finder: unclassified spawn hold {other:?}");
             CapacityWait::DrawStopped
@@ -214,12 +219,11 @@ fn wait_of_hold(hold: &str) -> CapacityWait {
     }
 }
 
-/// Record a spawn refused by the shared budget (#17548): the row waits for a
-/// later tick, named by the hold, which stops the tick's draws.
-fn note_budget_held(report: &mut TickReport, key: &PriorityCandidate) {
-    resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(HOLD_HOST_BUDGET.to_string()));
-    report.defer(CapacityWait::Slots);
-    report.spawn_hold = Some(HOLD_HOST_BUDGET.to_string());
+/// A host hold can engage during a spawn, after the pre-batch check.
+fn note_spawn_hold(report: &mut TickReport, key: &PriorityCandidate, hold: &str) {
+    resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(hold.to_string()));
+    report.defer(wait_of_hold(hold));
+    report.spawn_hold = Some(hold.to_string());
 }
 
 /// The steps serialised behind a repo's Champion merge (design §6).
@@ -657,6 +661,7 @@ pub fn disposition_of(reason: &str) -> Qd {
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
         // #17548: the shared budget filled since the tick counted its slots.
         HOLD_HOST_BUDGET => Qd::DeferredCapacity,
+        HOLD_DISK_FLOOR => Qd::DeferredCapacity,
         // #16802: a Builder draw escalated to Codex that found no Codex seat
         // waits for headroom; it never falls back to Claude.
         crate::step_dispatch::glm_escalation::WAIT_REASON => Qd::DeferredCapacity,
@@ -1183,8 +1188,8 @@ pub(crate) fn run_with_role_holds(
                 pending += 1;
             }
             SpawnResult::Refused(reason) => {
-                if reason == HOLD_HOST_BUDGET {
-                    note_budget_held(&mut report, &key);
+                if matches!(reason.as_str(), HOLD_HOST_BUDGET | HOLD_DISK_FLOOR) {
+                    note_spawn_hold(&mut report, &key, &reason);
                     break;
                 }
                 let disposition = disposition_of(&reason);
@@ -1248,7 +1253,6 @@ pub(crate) fn run_with_role_holds(
     let mut free_ci_pending = 0u32;
     let mut free_runtime_excluded = 0u32;
     let mut captain_capped = false;
-    let mut budget_held = false;
     let mut gave_up = 0usize;
     let mut opened = 0usize;
     let mut carry: Option<DrawRecord> = None;
@@ -1257,7 +1261,7 @@ pub(crate) fn run_with_role_holds(
             open.push((0, 0));
             opened += 1;
         }
-        if open.is_empty() || passes >= MAX_PASSES_PER_TICK {
+        if report.spawn_hold.is_some() || open.is_empty() || passes >= MAX_PASSES_PER_TICK {
             break;
         }
         let mut batch: Vec<Pending> = Vec::new();
@@ -1465,13 +1469,11 @@ pub(crate) fn run_with_role_holds(
                     pending += 1;
                 }
                 SpawnResult::Refused(reason) => {
-                    // #17548: a role run took the slot between the tick's
-                    // count and this claim. The budget is full, so the rest
-                    // of the batch and the tick's draws wait for a later tick.
-                    if reason == HOLD_HOST_BUDGET {
-                        note_budget_held(&mut report, &key);
+                    // A role took the last slot or disk admission closed
+                    // between the batch check and the launch.
+                    if matches!(reason.as_str(), HOLD_HOST_BUDGET | HOLD_DISK_FLOOR) {
+                        note_spawn_hold(&mut report, &key, &reason);
                         done.insert(p.slot);
-                        budget_held = true;
                         continue;
                     }
                     let disposition = disposition_of(&reason);
@@ -1583,7 +1585,7 @@ pub(crate) fn run_with_role_holds(
             slot += 1;
             keep
         });
-        if exhausted || budget_held {
+        if exhausted {
             break;
         }
     }

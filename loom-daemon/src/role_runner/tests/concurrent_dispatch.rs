@@ -1861,3 +1861,19 @@ mod usage_owed {
         assert!(exported.missing_reasons(&attempt).is_empty());
     }
 }
+
+/// #18036: the hold is read at the admission itself, so one that engaged after
+/// the tick's own check takes no slot.
+#[test]
+fn a_disk_floor_hold_admits_no_role_run() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    let root = workspace(ENABLED);
+    let in_progress = new_in_progress_guard();
+    let config = read_role_runner_config(root.path());
+    let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+    assert!(crate::disk_floor::evaluate(root.path()));
+    let judge = admit_root_tick(root.path(), "judge", "/loom:judge".into(), &in_progress, &config);
+    assert!(matches!(judge, RootTickDecision::Skip));
+    assert_eq!(active_run_count(&in_progress), 0);
+}

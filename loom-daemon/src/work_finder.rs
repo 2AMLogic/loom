@@ -37,11 +37,13 @@
 //! clamped hosts that had room. The operator steers the cap from fleet config
 //! and watches host pressure from outside, through the exported `loom.host.*`
 //! disk, RAM and load metrics. What remains are pauses, not caps: the
-//! main-health halt, the scheduled drain and roll pauses, the GitHub
+//! main-health halt, the scheduled drain and roll pauses, the disk admission
+//! floor ([`crate::disk_floor`], #18036: below a low free-space floor on any
+//! volume the daemon writes to, nothing new starts), the GitHub
 //! rate-limit breaker (it protects the API budget), the host-wide launch gap
 //! and `spawnConcurrency`, and the one-Champion-merge-per-repo rule. Disk
-//! hygiene still runs: the eager reclaim pass fires below the free-disk floor
-//! ([`crate::eager_reclaim::tick`]).
+//! hygiene still runs: the eager reclaim pass fires below the free-disk floor,
+//! and while the admission floor holds ([`crate::eager_reclaim::tick`]).
 //!
 //! # Idempotency & fail-safe
 //!
@@ -840,8 +842,9 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             // only, never gates dispatch; see `tmpfs_warning`'s module doc.
             tmpfs_warning::check_and_warn(&fallback_root);
             // Eager, out-of-cycle reclaim (#7512, #11192) for `fallback_root`,
-            // due while free space is below the floor (#12406). Hygiene, not
-            // admission: it never changes the cap.
+            // due while free space is below the floor (#12406). It never
+            // changes the cap; it also judges the disk admission floor, which
+            // pauses dispatch below (#18036).
             // Read the filtered CPU idle (#12114) — **observational only**
             // since #4512 (see the single-workspace loop above). It feeds the
             // `observed_idle=` figure in the axis line and `loom-daemon status`
@@ -937,6 +940,10 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             let now_tick = chrono::Utc::now();
             let (preflight_held, preflight_causes, preflight_probe_roots) =
                 pool_preflight::preflight_held_causes_per_root(&pool, &roots, now_tick);
+            // #18036: the disk admission floor, as the eager tick above judged
+            // it. Daemon-global like the drain: no step, fix lane or idle role
+            // starts while it holds.
+            let disk_held = crate::disk_floor::is_held();
             // Derive dispatch holds from the same causes recorded in the tick's rows.
             let halt_causes = halt_cause::causes_per_root(
                 &health_states,
@@ -945,6 +952,7 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 &preflight_causes,
                 draining,
             );
+            let halt_causes = halt_cause::apply_disk_floor(halt_causes, disk_held);
             // #11564: the result is recorded with its start for `fleet.state`.
             let halt_causes = halt_cause::publish(halt_causes, &roots);
             let halted: Vec<bool> = halt_causes.iter().map(Option::is_some).collect();
@@ -988,7 +996,7 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 &roots,
                 suppress_dispatch_during_gate,
                 &preflight_held,
-                draining,
+                draining || disk_held,
             );
 
             let axis_line = format!(
@@ -1080,7 +1088,9 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             if report.halted && !was_halted {
                 // #9591: name the hold(s) actually active — a drain is not a red main.
                 let flags = (suppress_dispatch_during_gate, draining);
-                let t = halt_log::tally(&halted, &health_states, &roots, &preflight_held, flags);
+                let mut t =
+                    halt_log::tally(&halted, &health_states, &roots, &preflight_held, flags);
+                t.disk_floor = disk_held;
                 log::warn!("{}", t.warn_line());
             } else if !report.halted && was_halted {
                 log::info!("work_finder: dispatch hold cleared — resuming dispatch");
@@ -1132,7 +1142,8 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                     &role_in_progress,
                     root,
                     idle_now,
-                    draining,
+                    // Read again: a hold can engage during the step tick.
+                    draining || disk_held || crate::disk_floor::is_held(),
                 );
             }
             // #12222: time from daemon start to the first completed tick.

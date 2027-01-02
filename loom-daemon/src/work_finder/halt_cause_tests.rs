@@ -188,3 +188,15 @@ fn a_hold_covering_every_root_with_work_names_the_tick() {
     assert_eq!((report.halted, report.held_roots, report.halt_partial), (false, 0, false));
     assert_eq!(tick_result(&report), "no_eligible_work");
 }
+
+#[test]
+fn the_disk_floor_holds_every_root_over_any_other_cause() {
+    let causes = vec![None, Some(HaltCause::MainRed), Some(HaltCause::Drain)];
+    assert_eq!(super::apply_disk_floor(causes.clone(), false), causes);
+    assert_eq!(super::apply_disk_floor(causes, true), [Some(HaltCause::DiskFloor); 3]);
+    assert_eq!(HaltCause::from_wire("disk_floor"), Some(HaltCause::DiskFloor));
+    assert_eq!(
+        crate::observability::ops::dispatch::halted_result(&[HaltCause::DiskFloor]),
+        "halted_disk_floor"
+    );
+}

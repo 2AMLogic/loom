@@ -307,6 +307,9 @@ fn refusal_reason(e: &anyhow::Error) -> String {
 
 impl StepSpawner for RegistrySpawner {
     fn held(&mut self) -> Option<&'static str> {
+        if crate::disk_floor::is_held() {
+            return Some(tick::HOLD_DISK_FLOOR);
+        }
         let now = Utc::now();
         if crate::rate_limit_breaker::global()
             .is_some_and(|rl| rl.skip_if_suppressed("work_finder", now))
@@ -445,6 +448,10 @@ impl SpawnContext {
         let Some(registry) = self.registries.get(idx) else {
             return (SpawnResult::Refused("spawn_failed".to_string()), parts);
         };
+        // #18036: the tick's snapshot can predate the hold.
+        if crate::disk_floor::is_held() {
+            return (SpawnResult::Refused(tick::HOLD_DISK_FLOOR.to_string()), parts);
+        }
         // #17548: the spawn's final admission, under the shared budget's one
         // lock, against the steps the registries run now, the spawns still
         // pending and the role runs — never the tick's earlier count. The
@@ -1165,7 +1172,14 @@ impl StepDriver {
         // normally, outside the gather's read deadline (#12074).
         let _spawning = crate::gh_invocation::read_deadline::suspend();
         let draw_started = Instant::now();
-        let free_slots = input.max_concurrent.saturating_sub(total);
+        // #18036: a host held for low disk asks a captain for no work.
+        let disk_held =
+            input.halt_causes.contains(&Some(HaltCause::DiskFloor)) || crate::disk_floor::is_held();
+        let free_slots = if disk_held {
+            0
+        } else {
+            input.max_concurrent.saturating_sub(total)
+        };
         crate::fleet_dispatch::worker::note_capacity(free_slots, &host_roles);
         let offers = self.request_work(input.roots.first(), free_slots, &host_roles);
         // #12450: a host in fleet-dispatch fallback draws one round, with no
@@ -1219,6 +1233,14 @@ impl StepDriver {
         }
         let draw_total = draw_started.elapsed();
         let mut report = result.report;
+        // The host hold can engage after on_listed recorded the root snapshot.
+        // Export the hold that stopped this draw, even if the latch has cleared.
+        if report.spawn_hold.as_deref() == Some(tick::HOLD_DISK_FLOOR) {
+            report.halted = true;
+            report.held_roots = input.roots.len();
+            report.halt_partial = false;
+            report.halt_causes = vec![HaltCause::DiskFloor];
+        }
         for row in &report.queue {
             if row.step.map(StepRole::from) != Some(StepRole::ChampionMerge) {
                 continue;

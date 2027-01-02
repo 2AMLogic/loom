@@ -448,6 +448,14 @@ pub(super) fn run_role_with_timeout(
                 .to_string(),
         );
     };
+    // #18036: the disk hold can engage after admission, during the preflights
+    // and the launch stagger. A pre-launch refusal releases the reservations.
+    if crate::disk_floor::is_held() {
+        pre_launch::note(pre_launch::HELD_FOR_DISK);
+        return RoleTickOutcome::Failure(
+            "role launch refused: below the disk admission floor (#18036)".to_string(),
+        );
+    }
     let spawned_at = chrono::Utc::now();
     // #11453: from here on every failure note also feeds the tap's
     // launch-failure streak; a pre-spawn refusal above never counts.

@@ -1903,6 +1903,24 @@ fn a_deferring_claim_carries_the_captains_deferral_on_its_grant() {
     assert!(offered.grant.lease_deferred());
 }
 
+/// #18036: the heartbeat offers no slot under a hold that engaged after the
+/// step tick noted its capacity.
+#[test]
+#[serial]
+fn a_disk_floor_hold_zeroes_the_cached_free_slots() {
+    use crate::disk_floor::test_override::{pin, volume};
+
+    reset_for_test();
+    let repo = tempdir().unwrap();
+    let server = granting();
+    enable(repo.path(), &server.url(), true);
+    note_capacity(3, &roles_ok(&BTreeSet::new()));
+    let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+    assert!(crate::disk_floor::evaluate(repo.path()));
+    on_reaper_tick(repo.path(), &[]);
+    assert_eq!(server.wait_for(proto::HEARTBEAT_PATH, 1)[0]["free_slots"], 0);
+}
+
 /// #18047: a reader's `held` read carries the captain's answer back — a
 /// row with its host, step and state, an outright free, or a captain still
 /// rebuilding — and asks nothing else. It feeds no hysteresis: three reads

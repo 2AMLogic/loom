@@ -57,6 +57,18 @@
 //! walk is in flight host-wide, and the walk's verdict is folded into the
 //! originating root's ledger on completion.
 //!
+//! # The disk admission hold (#18036)
+//!
+//! [`crate::disk_floor`] holds new dispatch while any probed volume is below
+//! its floor. A pass is then due on every tick too, whatever the worktree
+//! volume reads, and the tiers escalate while the hold stands, so a full `/`
+//! or Docker data root reaches the later tiers. **Entering** the hold runs a
+//! pass at once: it bypasses this pass's own cooldown and the empty-pass
+//! backoff, once. Every sub-pass still keeps its own cooldown. Only one pass
+//! runs at a time, the scheduled reaper's included
+//! ([`lock_reclaim_pass`]): a request that finds one running is kept for the
+//! next tick.
+//!
 //! # Tiers, safest first (#11192)
 //!
 //! [`run_pass`] escalates through three tiers and re-probes free space
@@ -139,12 +151,14 @@ use crate::worktree_reaper::ReclaimReport;
 
 mod idle_schedule;
 mod level_trigger;
+mod single_flight;
 
 pub use idle_schedule::{
     idle_pass_due, reset_idle_state_for_test, run_idle_targets_if_due, scheduled_idle_pass_with,
     scheduled_pressure_tier,
 };
 pub use level_trigger::{pass_due, tick, TickReading};
+pub(crate) use single_flight::lock_reclaim_pass;
 
 #[cfg(test)]
 mod level_tests;
@@ -308,6 +322,30 @@ fn gb_or_unknown(free_gb: Option<u64>) -> String {
 }
 
 impl EagerReclaimReport {
+    /// A report in which nothing has run yet.
+    fn empty(repo_root: &Path, floor_gb: u64, at: DateTime<Utc>) -> Self {
+        Self {
+            repo_root: repo_root.to_path_buf(),
+            skipped: None,
+            floor_gb,
+            free_gb_before: None,
+            free_gb_after: None,
+            tiers_run: 0,
+            worktree_reap_ran: false,
+            worktrees_removed: 0,
+            deep_clean: None,
+            docker: None,
+            scratch: None,
+            scratch_roots_pending: false,
+            seats: None,
+            seats_pending: false,
+            target_orphans: None,
+            at,
+            git_tmp: None,
+            idle_targets: None,
+        }
+    }
+
     /// Whether any sub-pass removed anything (#11192). Counts removals, not
     /// the free-space delta, because in-flight builds grow while a pass runs.
     #[must_use]
@@ -334,6 +372,16 @@ impl EagerReclaimReport {
                 .as_ref()
                 .is_some_and(|r| !r.reclaimed.is_empty())
             || self.docker.as_ref().is_some_and(|r| !r.removed.is_empty())
+    }
+
+    /// [`TRIGGER_PHRASE`], saying so when it is not this volume that is short:
+    /// the pass was asked for by the disk admission hold (#18036).
+    fn trigger(&self) -> String {
+        if self.free_gb_before.is_some_and(|gb| gb >= self.floor_gb) {
+            format!("{TRIGGER_PHRASE} on another volume (disk admission hold, #18036)")
+        } else {
+            TRIGGER_PHRASE.to_string()
+        }
     }
 
     /// One human-readable line naming what every sub-pass did and the
@@ -408,7 +456,7 @@ impl EagerReclaimReport {
              cargo-target orphans {target_orphans}, idle worktree targets {idle}, deep-clean \
              {deep}, docker {docker} — now {} free vs. floor {}G (#7512, #11192)",
             self.repo_root.display(),
-            TRIGGER_PHRASE,
+            self.trigger(),
             gb_or_unknown(self.free_gb_before),
             self.tiers_run,
             gb_or_unknown(self.free_gb_after),
@@ -440,7 +488,7 @@ impl EagerReclaimReport {
              floor {}G).",
             self.repo_root.display(),
             ledger.empty_streak,
-            TRIGGER_PHRASE,
+            self.trigger(),
             gb_or_unknown(self.free_gb_before),
             gb_or_unknown(self.free_gb_after),
             self.floor_gb,
@@ -518,6 +566,10 @@ pub struct SubPasses<'a> {
     pub free_gb: &'a dyn Fn(&Path) -> Option<u64>,
     /// [`crate::git_tmp_reclaim::run_for`] (#10995).
     pub git_tmp: &'a dyn Fn(&Path) -> GitTmpReclaimReport,
+    /// Whether the disk admission hold is still warranted
+    /// ([`crate::disk_floor::still_held`], #18036): it keeps the tiers
+    /// escalating even when the worktree volume is above the floor.
+    pub hold_engaged: &'a dyn Fn(&Path) -> bool,
     /// [`crate::worktree_reaper::reclaim_idle_targets_below_floor`], curried
     /// with the floor (#11071) and gated by the window it shares with the
     /// scheduled reaper ([`run_idle_targets_if_due`], #11192). `None` when
@@ -609,7 +661,8 @@ pub fn worktree_reap_due(ledger: &PassLedger, now: DateTime<Utc>, min_interval_s
 
 /// Run one eager pass over `repo_root`, escalating through the three tiers
 /// in the module docs: tier 1 always, each later tier only while a fresh
-/// probe still reads free space below the floor (or unmeasurable).
+/// probe still reads free space below the floor (or unmeasurable), or the
+/// disk admission hold still stands.
 ///
 /// Within the tiers the order is inherited from
 /// [`crate::worktree_reaper::reap_repo`]: the cheap sweeps run first so that
@@ -627,26 +680,7 @@ pub fn run_pass(
     inputs: &EagerReclaimInputs,
     passes: &SubPasses<'_>,
 ) -> EagerReclaimReport {
-    let mut report = EagerReclaimReport {
-        repo_root: repo_root.to_path_buf(),
-        skipped: None,
-        floor_gb: inputs.floor_gb,
-        free_gb_before: None,
-        free_gb_after: None,
-        tiers_run: 0,
-        worktree_reap_ran: false,
-        worktrees_removed: 0,
-        deep_clean: None,
-        docker: None,
-        scratch: None,
-        scratch_roots_pending: false,
-        seats: None,
-        seats_pending: false,
-        target_orphans: None,
-        at: inputs.now,
-        git_tmp: None,
-        idle_targets: None,
-    };
+    let mut report = EagerReclaimReport::empty(repo_root, inputs.floor_gb, inputs.now);
 
     if !inputs.enabled {
         report.skipped = Some(
@@ -669,7 +703,9 @@ pub fn run_pass(
         }
     }
 
-    let still_short = |free: Option<u64>| free.is_none_or(|gb| gb < inputs.floor_gb);
+    let still_short = |free: Option<u64>| {
+        free.is_none_or(|gb| gb < inputs.floor_gb) || (passes.hold_engaged)(repo_root)
+    };
     report.free_gb_before = (passes.free_gb)(repo_root);
 
     // Tier 1: Loom debris nobody is using.
@@ -817,6 +853,26 @@ pub fn reset_state_for_test() {
 /// `spawn_blocking(move || reap_repo(..))`. The dispatch loop `await`s it
 /// through [`tick`].
 pub fn run_for(repo_root: &Path) -> EagerReclaimReport {
+    run_for_with(repo_root, false)
+}
+
+/// The ledger one pass is gated on: entering the disk admission hold ignores
+/// the pass cooldown and the empty-pass backoff, once (#18036).
+fn gating_ledger(recorded: PassLedger, hold_entry: bool) -> PassLedger {
+    if hold_entry {
+        PassLedger {
+            last_run: None,
+            empty_streak: 0,
+            ..recorded
+        }
+    } else {
+        recorded
+    }
+}
+
+/// [`run_for`], as the pass requested on entering the disk admission hold when
+/// `hold_entry` is set.
+fn run_for_with(repo_root: &Path, hold_entry: bool) -> EagerReclaimReport {
     let config = read_eager_reclaim_config(repo_root);
     let reaper_config = crate::worktree_reaper::read_worktree_reaper_config(repo_root);
     let floor_gb = crate::worktree_reaper::resolve_disk_warn_free_gb(&reaper_config);
@@ -824,9 +880,14 @@ pub fn run_for(repo_root: &Path) -> EagerReclaimReport {
     let inputs = EagerReclaimInputs {
         enabled: resolve_enabled(&config),
         min_interval_secs,
-        ledger: ledger_for(repo_root),
+        ledger: gating_ledger(ledger_for(repo_root), hold_entry),
         floor_gb,
         now: Utc::now(),
+    };
+    let Some(_running) = single_flight::try_reclaim_pass() else {
+        let mut busy = EagerReclaimReport::empty(repo_root, floor_gb, inputs.now);
+        busy.skipped = Some(single_flight::PASS_RUNNING.to_string());
+        return busy;
     };
 
     let reap_worktrees = |root: &Path| {
@@ -864,6 +925,7 @@ pub fn run_for(repo_root: &Path) -> EagerReclaimReport {
         free_gb: &free_gb,
         git_tmp: &git_tmp,
         idle_targets: &idle_targets,
+        hold_engaged: &|_| crate::disk_floor::still_held(),
     };
 
     let report = run_pass(repo_root, &inputs, &passes);
@@ -1016,6 +1078,7 @@ mod tests {
             )
         };
         let passes = SubPasses {
+            hold_engaged: &|_| false,
             reap_worktrees: &reap,
             deep_clean: &deep,
             docker: &docker,
@@ -1125,6 +1188,7 @@ mod tests {
         let git_tmp = |root: &Path| stub_git_tmp_report(root, now);
         let idle_targets = |_: &Path| None;
         let passes = SubPasses {
+            hold_engaged: &|_| false,
             reap_worktrees: &reap,
             deep_clean: &deep,
             docker: &docker,
@@ -1510,6 +1574,7 @@ mod tests {
         let idle_targets = |_: &Path| Some(ReclaimReport::default());
         let scratch_roots_stub = |_: &Path| false;
         let passes = SubPasses {
+            hold_engaged: &|_| false,
             reap_worktrees: &reap,
             deep_clean: &deep,
             docker: &docker,

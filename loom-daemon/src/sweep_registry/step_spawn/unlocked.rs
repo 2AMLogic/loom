@@ -340,6 +340,10 @@ impl SweepRegistry {
                     reg.roll_gate
                         .admit(&kind)
                         .map_err(|e| StepRefusal::new("roll_paused", e))?;
+                    // #18036: so can the disk hold.
+                    if crate::disk_floor::is_held() {
+                        return Err(super::disk_floor_refusal());
+                    }
                     if role == StepRole::Builder {
                         lap(&mut timings.launch);
                         let result = reg.pre_claim_builder_step(item, &sweep_id);
@@ -393,6 +397,35 @@ mod tests {
     use crate::sweep_registry::test_support::{assert_child_wrote, fixture_registry};
     use serial_test::serial;
     use tempfile::tempdir;
+
+    /// #18036: a hold that engages after the claim still stops the child.
+    #[test]
+    #[serial]
+    fn a_disk_floor_hold_refuses_the_step_at_the_launch_itself() {
+        use crate::disk_floor::test_override::{pin, volume};
+
+        let dir = tempdir().unwrap();
+        let (reg, record) = fixture_registry(dir.path());
+        let registry = Arc::new(Mutex::new(reg));
+        let request = StepSpawnRequest::new(9_202, StepRole::Doctor);
+        let _pinned = pin(vec![volume("/", 1, 2, 200)]);
+        crate::sweep_registry::step_issue::ON_PR_READ.set(Some(|root| {
+            assert!(crate::disk_floor::evaluate(root));
+        }));
+        assert!(!crate::disk_floor::is_held());
+
+        let refused = SweepRegistry::spawn_step_unlocked(&registry, &request)
+            .unwrap_err()
+            .downcast::<StepRefusal>()
+            .unwrap();
+
+        assert!(crate::disk_floor::is_held(), "the PR read engaged the hold");
+        assert_eq!(refused.reason, crate::step_dispatch::tick::HOLD_DISK_FLOOR);
+        assert!(!record.exists(), "no child may start below the floor");
+        let registry = locked(&registry);
+        assert!(registry.entries.is_empty());
+        registry.acquire_pr_lock(request.item, "retry").unwrap();
+    }
 
     /// Launch and track a step, then refuse a separate item whose lock is held.
     #[test]
