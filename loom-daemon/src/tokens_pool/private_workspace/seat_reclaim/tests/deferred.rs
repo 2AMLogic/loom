@@ -78,7 +78,63 @@ fn a_checkout_that_needs_a_fetch_is_removed_after_those_that_do_not() {
     );
     assert_eq!((outcome.worktrees_scanned, outcome.worktrees_removed), (2, 2));
     assert!(outcome.checkouts.is_empty(), "{outcome:?}");
-    assert_eq!(asked.get(), 2, "the second look reuses the forge's answer");
+    assert_eq!(asked.get(), 3, "the retry checks the branch again");
+}
+
+/// The branch can acquire a new PR while its local name and tip stay put.
+#[test]
+fn a_deferred_removal_requires_fresh_branch_evidence_inside_the_budget() {
+    use crate::gh_invocation::read_deadline;
+
+    let _fork = super::super::super::tests::fork_guard();
+    for (fresh, reason) in [
+        (PrAtHead::Open, "PR still open"),
+        (PrAtHead::Unknown, "PR status unknown"),
+    ] {
+        let volume = Volume::new();
+        let (behind, head, ready) = behind_listed_before_ready(&volume);
+        let tip = raw_git(&behind, &["rev-parse", "HEAD"]);
+        let budget = Budget::parse(Some("30000"));
+        let reused = Cell::new(false);
+        let refreshed = Cell::new(false);
+        let lookup = |_: &Path, _: &str, branch: &str, at: &str| match branch {
+            "feature/issue-a" => {
+                assert_eq!(at, tip);
+                if !reused.get() {
+                    return beyond(30, &head);
+                }
+                assert!(!ready.exists());
+                assert_eq!(
+                    read_deadline::budget_at(budget.0.unwrap()),
+                    read_deadline::Budget::Passed
+                );
+                refreshed.set(true);
+                fresh.clone()
+            }
+            "feature/issue-z" => {
+                raw_git(&volume.remote, &["checkout", "-q", "feature/issue-a"]);
+                raw_git(&volume.remote, &["commit", "-q", "--allow-empty", "-m", "new PR"]);
+                reused.set(true);
+                PrAtHead::Merged(merged_days_ago(30))
+            }
+            _ => panic!("unexpected branch {branch}"),
+        };
+        let outcome = seat_reclaim_with(
+            &volume.root,
+            &args(0, 3600),
+            &lookup,
+            &no_pr,
+            Utc::now(),
+            &budget,
+            &|_| Some(false),
+        )
+        .unwrap();
+
+        assert!(refreshed.get(), "{outcome:?}");
+        assert!(behind.exists() && !ready.exists(), "{outcome:?}");
+        assert_eq!(outcome.preserved, [reason]);
+        assert_eq!(outcome.worktrees_removed, 1);
+    }
 }
 
 fn expire_during_measurement(volume: &Volume, head: &str, nth: usize) -> SeatReclaimOutcome {
@@ -339,6 +395,16 @@ fn enable_lazy_fetch(volume: &Volume) {
     }
 }
 
+fn point_tracking_ref_at_missing_tip(volume: &Volume, name: &str, head: &str) {
+    // Only update-ref may see the object. The tracking ref survives without it.
+    let tracking = format!("refs/remotes/origin/{name}");
+    assert!(git_command(&volume.repo(), &["update-ref", &tracking, head])
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", volume.remote.join(".git/objects"))
+        .status()
+        .unwrap()
+        .success());
+}
+
 #[test]
 fn a_missing_tracking_tip_never_fetches_ahead_of_a_ready_sibling() {
     let _fork = super::super::super::tests::fork_guard();
@@ -346,19 +412,15 @@ fn a_missing_tracking_tip_never_fetches_ahead_of_a_ready_sibling() {
     let repo = volume.repo();
     let (behind, head, ready) = behind_listed_before_ready(&volume);
     let unpublished = volume.worktree("issue-b", false);
-    // Only update-ref may see the object. The tracking ref survives in a
-    // partial clone that would normally fetch its tip during rev-list.
-    assert!(git_command(&repo, &["update-ref", "refs/remotes/origin/newer", &head])
-        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", volume.remote.join(".git/objects"))
-        .status()
-        .unwrap()
-        .success());
+    point_tracking_ref_at_missing_tip(&volume, "newer", &head);
     enable_lazy_fetch(&volume);
     // A missing positive input must still fail the reachability check.
     assert!(repository::ahead_of_origin(&repo, &head).is_err());
     assert!(!stores(&repo, &head));
     let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
-        assert!(!stores(&repo, &head), "lazy fetch before looking up {branch}");
+        if ready.exists() {
+            assert!(!stores(&repo, &head), "lazy fetch before looking up {branch}");
+        }
         match branch {
             "feature/issue-a" => beyond(30, &head),
             "feature/issue-z" => PrAtHead::Merged(merged_days_ago(30)),
@@ -374,6 +436,133 @@ fn a_missing_tracking_tip_never_fetches_ahead_of_a_ready_sibling() {
     assert!(stores(&repo, &head));
     assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/issue-z");
     assert_eq!(outcome.removed[1].path, "repo/.loom/worktrees/issue-a");
+}
+
+#[test]
+fn a_missing_tracking_tip_can_be_the_only_proof_that_head_was_pushed() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let repo = volume.repo();
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
+    // The first retry gets the missing object, but it cannot clear this draft.
+    let unpublished = volume.worktree("issue-0", false);
+    point_tracking_ref_at_missing_tip(&volume, "feature/issue-a", &head);
+    enable_lazy_fetch(&volume);
+    assert_eq!(repository::ahead_of_origin(&behind, "HEAD").unwrap(), 1);
+    let lookup = |_: &Path, _: &str, branch: &str, _: &str| match branch {
+        "feature/issue-z" => {
+            assert!(!stores(&repo, &head));
+            PrAtHead::Merged(merged_days_ago(30))
+        }
+        "feature/issue-a" => {
+            assert!(!ready.exists() && stores(&repo, &head));
+            beyond(30, &head)
+        }
+        _ => panic!("unpublished checkout reached the forge"),
+    };
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    assert!(!behind.exists() && !ready.exists(), "{outcome:?}");
+    assert!(unpublished.exists());
+    assert_eq!(outcome.preserved, ["unpushed commits on HEAD"]);
+    assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/issue-z");
+    assert_eq!(outcome.removed[1].path, "repo/.loom/worktrees/issue-a");
+}
+
+#[test]
+fn a_failed_tracking_tip_fetch_cannot_clear_the_checkout() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
+    point_tracking_ref_at_missing_tip(&volume, "feature/issue-a", &head);
+    std::fs::rename(&volume.remote, volume.remote.with_extension("offline")).unwrap();
+    let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
+        assert_eq!(branch, "feature/issue-z");
+        PrAtHead::Merged(merged_days_ago(30))
+    };
+
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    assert!(behind.exists() && !ready.exists(), "{outcome:?}");
+    assert_eq!(outcome.preserved, ["unpushed commits on HEAD"]);
+    assert!(!stores(&volume.repo(), &head));
+}
+
+#[test]
+fn an_unfetched_main_can_publish_both_head_and_orig_head() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let repo = volume.repo();
+    let ready = volume.worktree("issue-z", true);
+    let (behind, merge) = orig_head_behind_an_unfetched_merge(&volume);
+    raw_git(&volume.remote, &["branch", "-D", "feature/issue-a"]);
+    raw_git(&repo, &["branch", "-dr", "origin/feature/issue-a"]);
+    point_tracking_ref_at_missing_tip(&volume, "main", &merge);
+    assert_eq!(repository::ahead_of_origin(&behind, "HEAD").unwrap(), 1);
+    let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
+        if branch == "feature/issue-z" {
+            assert!(!stores(&repo, &merge));
+        }
+        PrAtHead::Merged(merged_days_ago(30))
+    };
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    assert!(!behind.exists() && !ready.exists(), "{outcome:?}");
+    assert!(stores(&repo, &merge));
+    assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/issue-z");
+    assert_eq!(outcome.removed[1].path, "repo/.loom/worktrees/issue-a");
+}
+
+#[test]
+fn an_open_pr_accounts_for_the_bytes_even_when_orig_head_may_be_published() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (path, merge) = orig_head_behind_an_unfetched_merge(&volume);
+    let outcome = seat_reclaim(
+        &volume.root,
+        &args(0, 3600),
+        &|_, _, _, _| PrAtHead::Open,
+        &no_pr,
+        Utc::now(),
+    )
+    .unwrap();
+
+    assert!(path.exists() && !stores(&volume.repo(), &merge));
+    assert_eq!(outcome.preserved, ["PR still open"]);
+    let bytes = crate::fs_util::dir_size_bytes(&path).unwrap();
+    assert_eq!(kept_by_reason([&outcome])["PR still open"], held(1, bytes, 0));
+}
+
+#[test]
+fn a_missing_rename_blob_keeps_the_dirty_checkout_without_stopping_the_pass() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let ready = volume.worktree("issue-z", true);
+    let dirty = volume.worktree("issue-a", true);
+    // B exists only on the origin. Staging a similar C and moving HEAD to the
+    // published commit makes rename detection need B's contents.
+    raw_git(&volume.remote, &["checkout", "-q", "feature/issue-a"]);
+    std::fs::write(volume.remote.join("b"), "one\ntwo\nthree\nfour\nold\n").unwrap();
+    raw_git(&volume.remote, &["add", "b"]);
+    raw_git(&volume.remote, &["commit", "-q", "-m", "add b"]);
+    let blob = raw_git(&volume.remote, &["rev-parse", "HEAD:b"]);
+    enable_lazy_fetch(&volume);
+    raw_git(&dirty, &["fetch", "-q", "--filter=blob:none", "origin"]);
+    std::fs::write(dirty.join("c"), "one\ntwo\nthree\nfour\nnew\n").unwrap();
+    raw_git(&dirty, &["add", "c"]);
+    raw_git(&dirty, &["reset", "--soft", "origin/feature/issue-a"]);
+    assert!(!stores(&dirty, &blob));
+    let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
+        assert_eq!(branch, "feature/issue-z");
+        PrAtHead::Merged(merged_days_ago(30))
+    };
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+    assert!(dirty.exists() && !ready.exists(), "{outcome:?}");
+    assert_eq!(outcome.preserved, ["uncommitted changes in worktree"]);
+    assert_eq!(repository::worktree_status(&dirty).unwrap(), ["D  b", "A  c"]);
+    assert!(!stores(&dirty, &blob));
 }
 
 #[test]

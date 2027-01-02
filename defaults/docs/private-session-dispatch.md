@@ -541,16 +541,18 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   Git repository (<path>)`; a directory the search cannot read keeps it as
   `nested Git repository check incomplete (<path>: <error>)`. The path is
   relative to the clone.
-- **The seat pass's second look** (#18062): a checkout that only a fetch
-  could clear (a merged PR head the clone lacks, or saved work in `ORIG_HEAD`,
-  a root ref or a reflog that nothing local proves published) is inspected
-  again after every removal that needs no fetch. A partial clone uses only
-  local objects to check publication. A missing origin-tracking tip supplies
-  no evidence and triggers no lazy fetch. Every gate runs again, and the forge is
-  asked again unless the checkout is still on the same branch (or PR number)
-  and commit. The fetch reads objects from the clone's verified origin and
-  writes no ref. A failed fetch keeps the checkout and the pass goes on. A
-  commit in no advertised ref and no merged PR history still stays (#17513).
+- **The seat pass's second look** (#18062) runs after every removal that
+  needs no fetch. The first look uses local objects only, even in a partial
+  clone. It disables rename detection so a missing blob cannot prevent Git
+  from reporting a staged deletion and addition. If Git counts the checkout
+  as ahead while an origin-tracking tip is missing, the second look fetches
+  the missing tips and checks publication again. It also retries missing
+  merged PR heads and publication checks for root refs and reflogs.
+  Fetches read objects from the verified origin and update no refs.
+  The first look's merge evidence identifies objects to fetch. The second
+  look asks the forge again even if the local branch and commit are unchanged.
+  An open PR or an inconclusive answer keeps the checkout. A commit in no
+  advertised ref and no merged PR history still stays (#17513).
   On both looks the pass checks the admission budget again after scanning
   the checkout, immediately before asking Git to remove it.
 - **What a walk keeps is sized** (#18062): after the removals, each kept
@@ -562,9 +564,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   checkout reported by an older session image. Checkouts a spent budget left
   unevaluated are not listed. Sizing takes at most 90s a seat. Neither
   fetching nor sizing starts more than 420s into the pass or after an
-  admission's budget is spent, and the second look's listing of the origin's
-  refs is cut off at the same limits, so the report reaches the host inside
-  the exec's 600s limit.
+  admission's budget is spent. The same limits apply to the second look's
+  origin listing and forge reads, leaving time for the report before the
+  host ends the exec at 600s.
 - **Idle Cargo output** (#17678). The same pass frees `.fingerprint`, `build`,
   `deps` and `incremental` under `target/debug` and `target/release` of a
   checkout it keeps, a clone's own or a linked worktree. Everything else in

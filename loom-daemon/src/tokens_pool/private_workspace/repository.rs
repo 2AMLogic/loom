@@ -2299,6 +2299,39 @@ impl<'a> LiveOrigin<'a> {
         self.relay
     }
 
+    /// Git can count a published commit as ahead when it skips a missing
+    /// origin-tracking tip (#18062). Only then can a fetch change the answer.
+    /// Fetch the missing objects by ID from the owning clone's verified
+    /// origin, without advancing any tracking ref. Only a new walk can then
+    /// establish publication, even when the fetch succeeded.
+    pub(super) fn head_publication(&self, path: &Path, tip: &str) -> Result<HeadPublication> {
+        if ahead_of_origin(path, tip)? == 0 {
+            return Ok(HeadPublication::Published);
+        }
+        let refs =
+            git_local(self.repo, &["for-each-ref", "--format=%(objectname)", ORIGIN_TRACKING])?;
+        let tips: Vec<_> = refs.lines().map(str::to_owned).collect();
+        let missing = missing_commits(self.repo, &tips)?;
+        if missing.is_empty() {
+            return Ok(HeadPublication::Unpublished);
+        }
+        let Some(window) = self.fetch_window else {
+            return Ok(HeadPublication::MissingTrackingTips);
+        };
+        let ids: Vec<_> = missing.iter().map(String::as_str).collect();
+        for chunk in ids.chunks(128) {
+            let Some(timeout) = window(SEAT_RECLAIM_FETCH_TIMEOUT) else {
+                break;
+            };
+            fetch_objects_bounded(self.repo, self.expected, chunk, self.relay, timeout);
+        }
+        Ok(if ahead_of_origin(path, tip)? == 0 {
+            HeadPublication::Published
+        } else {
+            HeadPublication::Unpublished
+        })
+    }
+
     /// Every advertised object ID, or `Err` while the origin does not answer.
     fn advertised(&mut self) -> Result<&[String], ()> {
         let advertised = self.advertised.get_or_insert_with(|| {
@@ -2396,6 +2429,15 @@ impl<'a> LiveOrigin<'a> {
         }
         fetched_any
     }
+}
+
+/// Whether origin's tracking refs prove publication of the checked-out tip.
+pub(super) enum HeadPublication {
+    Published,
+    /// The local history still cannot prove publication after any fetch.
+    Unpublished,
+    /// On the first look a fetch might change the answer.
+    MissingTrackingTips,
 }
 
 /// Whether the objects a checkout names outside `refs/` are all published.
@@ -4198,6 +4240,9 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
             "core.quotePath=true",
             "status",
             "--porcelain=v1",
+            // A delete and an add both count as dirty. Similarity scoring
+            // could require a blob absent from a partial clone (#18062).
+            "--no-renames",
             "--untracked-files=all",
         ],
     )?;

@@ -219,7 +219,7 @@ mod deferred;
 mod kept_bytes;
 mod scratch;
 
-use deferred::{ForgeAnswer, Inspected, Look, PrTarget, Retry};
+use deferred::{Inspected, Look, MissingHeads, PrTarget, Retry};
 use kept_bytes::{describe_kept, kept_by_reason};
 
 // ============================================================================
@@ -1634,19 +1634,23 @@ fn inspect_entry(
         }
     }
 
-    let keep_or = |outcome: &mut SeatReclaimOutcome, fallback: &str| {
-        preserve(outcome, id, deferred_root_work.as_deref().unwrap_or(fallback));
-    };
-
+    // A root ref or reflog may still be cleared by a fetch. Attribute the
+    // hold to any gate that independently rules out removal.
     let target = if let Some(branch) = branch.as_deref() {
-        match repository::ahead_of_origin(path, &tip) {
-            Ok(0) => {}
-            Ok(_) => {
-                keep_or(outcome, "unpushed commits on HEAD");
+        match origin.head_publication(path, &tip) {
+            Ok(repository::HeadPublication::Published) => {}
+            Ok(repository::HeadPublication::MissingTrackingTips) => {
+                let reason = deferred_root_work
+                    .as_deref()
+                    .unwrap_or("unpushed commits on HEAD");
+                return Ok(deferred::keep_or_defer(look, outcome, id, reason, None));
+            }
+            Ok(repository::HeadPublication::Unpublished) => {
+                preserve(outcome, id, "unpushed commits on HEAD");
                 return Ok(Inspected::Kept);
             }
             Err(_) => {
-                keep_or(outcome, "worktree history unreadable");
+                preserve(outcome, id, "worktree history unreadable");
                 return Ok(Inspected::Kept);
             }
         }
@@ -1665,45 +1669,64 @@ fn inspect_entry(
         PrTarget::Number(pr)
     };
     if let Some(reason) = misdirected_reason(canonical) {
-        keep_or(outcome, reason);
+        preserve(outcome, id, reason);
         return Ok(Inspected::Kept);
     }
     if !repository::worktree_status(path)?.is_empty() {
-        keep_or(outcome, "uncommitted changes in worktree");
+        preserve(outcome, id, "uncommitted changes in worktree");
         return Ok(Inspected::Kept);
     }
     if repository::index_hides_tracked_paths(path)? {
-        keep_or(outcome, INDEX_FLAGS_REASON);
+        preserve(outcome, id, INDEX_FLAGS_REASON);
         return Ok(Inspected::Kept);
     }
-    // The second look reuses the first's answer while the checkout stands for
-    // the pull request, and at the commit, it was asked about.
-    let state = match (look.answer_for(&target, &tip), &target) {
-        (Some(state), _) => state,
-        (None, PrTarget::Branch(branch)) => pr_at_head(repo, clone.repository, branch, &tip),
-        (None, PrTarget::Number(pr)) => pr_by_number(repo, clone.repository, *pr, &tip),
+    // Use the immutable head IDs to fetch before refreshing the branch.
+    // Even at the same local tip, another PR may have opened meanwhile.
+    let fetch = |missing: &[String]| {
+        let pr_hint = match target {
+            PrTarget::Number(pr) => Some(pr),
+            PrTarget::Branch(_) => None,
+        };
+        repository::fetch_merged_heads(
+            repo,
+            clone.repository,
+            missing,
+            pr_hint,
+            origin.relay(),
+            &fetch_window,
+        )
+    };
+    let attempted = look.missing_for(&target, &tip);
+    if !attempted.is_empty() {
+        fetch(attempted);
+    }
+    if let Look::Fetching { first, .. } = look {
+        if fetch_window(Duration::MAX).is_none() {
+            preserve(outcome, id, &first.reason);
+            return Ok(Inspected::Kept);
+        }
+    }
+    let state = match &target {
+        PrTarget::Branch(branch) => pr_at_head(repo, clone.repository, branch, &tip),
+        PrTarget::Number(pr) => pr_by_number(repo, clone.repository, *pr, &tip),
     };
     // A merge at the tip is confirmed as it stands. A merge beyond it
     // (#17893) names its final head, and Git must prove that history reaches
     // the checkout before any removal: a commit beside it is work the PR did
     // not take, published or not.
-    let answer = ForgeAnswer {
-        target: target.clone(),
-        tip: tip.clone(),
-        state: state.clone(),
-    };
     let merges = match state {
         PrAtHead::Open => {
-            keep_or(outcome, "PR still open");
+            preserve(outcome, id, "PR still open");
             return Ok(Inspected::Kept);
         }
         PrAtHead::ClosedNoMerge => {
-            keep_or(outcome, "PR closed without merging (not merged)");
+            preserve(outcome, id, "PR closed without merging (not merged)");
             return Ok(Inspected::Kept);
         }
         PrAtHead::NoPr => {
-            keep_or(
+            preserve(
                 outcome,
+                id,
                 if matches!(target, PrTarget::Number(_)) {
                     "no merged PR at this commit"
                 } else {
@@ -1713,7 +1736,7 @@ fn inspect_entry(
             return Ok(Inspected::Kept);
         }
         PrAtHead::Unknown => {
-            keep_or(outcome, "PR status unknown");
+            preserve(outcome, id, "PR status unknown");
             return Ok(Inspected::Kept);
         }
         PrAtHead::Merged(merged_at) => vec![MergedPr {
@@ -1723,37 +1746,30 @@ fn inspect_entry(
         PrAtHead::MergedBeyond(merges) => merges,
     };
     let mut reason = unmerged_reason(path, &tip, &merges, args.grace_secs, now);
-    if reason.is_some() {
-        let missing = past_grace_missing_heads(path, &tip, &merges, args.grace_secs, now);
+    if let Some(fallback) = reason {
+        let mut missing = past_grace_missing_heads(path, &tip, &merges, args.grace_secs, now);
+        // A different checkout or a first look blocked on publication may
+        // have given us no fetch inputs. Do not retry a failed fetch twice.
+        missing.retain(|head| !attempted.contains(head));
         if !missing.is_empty() {
             if matches!(look, Look::Local) {
-                let reason = deferred_root_work
-                    .as_deref()
-                    .unwrap_or(reason.unwrap_or_default());
-                return Ok(deferred::keep_or_defer(look, outcome, id, reason, Some(answer)));
+                let reason = deferred_root_work.as_deref().unwrap_or(fallback);
+                let heads = MissingHeads {
+                    target,
+                    tip,
+                    heads: missing,
+                };
+                return Ok(deferred::keep_or_defer(look, outcome, id, reason, Some(heads)));
             }
-            let pr_hint = match target {
-                PrTarget::Number(pr) => Some(pr),
-                PrTarget::Branch(_) => None,
-            };
-            if repository::fetch_merged_heads(
-                repo,
-                clone.repository,
-                &missing,
-                pr_hint,
-                origin.relay(),
-                &fetch_window,
-            ) {
+            if fetch(&missing) {
                 reason = unmerged_reason(path, &tip, &merges, args.grace_secs, now);
-            } else if budget.exhausted() {
-                outcome.budget_exhausted = true;
             }
         }
     }
     if let Some(reason) = reason {
         // A checkout the pass cannot place is kept on its own: the pass goes
         // on to the next one.
-        keep_or(outcome, reason);
+        preserve(outcome, id, reason);
         return Ok(Inspected::Kept);
     }
     if let Some(root_reason) = &deferred_root_work {
@@ -1762,7 +1778,7 @@ fn inspect_entry(
         if repository::unpublished_root_work_with_anchors(path, &admin_dir, &anchors, &mut origin)?
             .is_some()
         {
-            return Ok(deferred::keep_or_defer(look, outcome, id, root_reason, Some(answer)));
+            return Ok(deferred::keep_or_defer(look, outcome, id, root_reason, None));
         }
     }
     // A fetch may have spent what was left of an admission's budget: no

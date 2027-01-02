@@ -16,7 +16,6 @@ use super::{
     PrNumberLookup, RegisteredCheckout, SeatReclaimArgs, SeatReclaimOutcome,
 };
 use crate::tokens_pool::private_workspace::repository::WorktreeEntry;
-use crate::worktree_ops::clean_owner::PrAtHead;
 
 /// Fetching and sizing start only this long after the pass began. The host
 /// cuts the whole exec off at
@@ -43,19 +42,19 @@ pub(super) enum PrTarget {
     Number(u64),
 }
 
-/// What the forge said about `target` for a checkout standing at `tip`.
-pub(super) struct ForgeAnswer {
+/// Immutable fetch inputs only. No first-look answer can establish that
+/// the branch is still clear of open PRs when the retry runs (#17893).
+pub(super) struct MissingHeads {
     pub(super) target: PrTarget,
     pub(super) tip: String,
-    pub(super) state: PrAtHead,
+    pub(super) heads: Vec<String>,
 }
 
 /// A checkout the first look left unrecorded.
 pub(super) struct Deferred {
     /// Why it stays if the second look never runs.
     pub(super) reason: String,
-    /// `None` when the first look did not get as far as asking the forge.
-    answer: Option<ForgeAnswer>,
+    missing: Option<MissingHeads>,
 }
 
 /// Which look [`inspect_entry`] is taking.
@@ -67,18 +66,16 @@ pub(super) enum Look<'a> {
     Fetching { first: &'a Deferred, until: Instant },
 }
 
-impl Look<'_> {
-    /// The first look's forge answer, while the checkout still stands for the
-    /// same pull request at the same tip: another branch at that commit has a
-    /// merge record of its own (#17893).
-    pub(super) fn answer_for(self, target: &PrTarget, tip: &str) -> Option<PrAtHead> {
+impl<'a> Look<'a> {
+    /// Only prefetch for the checkout the first look asked about.
+    pub(super) fn missing_for(self, target: &PrTarget, tip: &str) -> &'a [String] {
         match self {
-            Self::Local => None,
+            Self::Local => &[],
             Self::Fetching { first, .. } => first
-                .answer
+                .missing
                 .as_ref()
-                .filter(|answer| answer.target == *target && answer.tip == tip)
-                .map(|answer| answer.state.clone()),
+                .filter(|item| item.target == *target && item.tip == tip)
+                .map_or(&[], |item| &item.heads),
         }
     }
 }
@@ -99,12 +96,12 @@ pub(super) fn keep_or_defer(
     outcome: &mut SeatReclaimOutcome,
     id: &str,
     reason: &str,
-    answer: Option<ForgeAnswer>,
+    missing: Option<MissingHeads>,
 ) -> Inspected {
     match look {
         Look::Local => Inspected::Deferred(Deferred {
             reason: reason.to_owned(),
-            answer,
+            missing,
         }),
         Look::Fetching { .. } => {
             preserve(outcome, id, reason);
@@ -155,6 +152,13 @@ pub(super) struct Pass<'a> {
 /// lacks what a gate asks about. Each ends up removed or recorded, including
 /// those the pass has no time left for.
 pub(super) fn second_look(pass: &Pass<'_>, retries: Vec<Retry>, outcome: &mut SeatReclaimOutcome) {
+    if retries.is_empty() {
+        return;
+    }
+    // The forge facade clamps each read to this deadline, including any
+    // transport retry. A timeout yields an unknown PR state.
+    let until = pass.budget.0.map_or(pass.until, |end| end.min(pass.until));
+    let _reads = crate::gh_invocation::read_deadline::enter(until);
     // Only a checkout that contains no registered worktree was deferred, and
     // the pass's registrations do not change under it.
     let checkout_ancestors = BTreeSet::new();
