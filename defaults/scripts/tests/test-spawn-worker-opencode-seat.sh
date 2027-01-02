@@ -18,7 +18,9 @@ unset LOOM_SPAWN_CONTAINERIZED LOOM_ROLE LOOM_ACCOUNT_NAME LOOM_ACCOUNT_PROVIDER
     LOOM_NATIVE_AUTH_FILE LOOM_OPENCODE_SEAT_ACTIVE ZAI_API_KEY
 mkdir -p "$LOOM_WORKSPACE/.loom" "$HOME" bin
 # An existing shared pool directory is shielded even while empty; the
-# `pool-mounted` case below mounts the home directory over it.
+# `pool-mounted` case below mounts its parent over it. Only that: the whole
+# home directory also holds the seat secrets directory, whose own refusal
+# would answer first and leave the pool's untested.
 mkdir -p "$HOME/.loom/tokens"
 git -C "$LOOM_WORKSPACE" init -q
 ln -s "$scripts" "$LOOM_WORKSPACE/.loom/scripts"
@@ -56,7 +58,7 @@ if args[0] == 'inspect':
                          'Destination': '/home/loom/.loom-opencode-seat/config'},
                         {'Type': 'bind', 'Source': os.getcwd(), 'Destination': os.getcwd(), 'RW': True}]}
     if (seat / 'pool-mounted').exists():
-        state['Mounts'].append({'Type': 'bind', 'Source': os.environ['HOME'],
+        state['Mounts'].append({'Type': 'bind', 'Source': os.environ['HOME'] + '/.loom',
                                 'Destination': '/extra', 'RW': False})
     print(json.dumps([state]))
     sys.exit(0)
