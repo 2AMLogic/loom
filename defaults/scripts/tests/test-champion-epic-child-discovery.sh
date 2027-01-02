@@ -39,7 +39,8 @@ awk '/^discover_epic_children\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$COMMON" > 
 [[ -s "$TMP/fn.sh" ]] || { echo "FAIL: discover_epic_children not found in $COMMON"; exit 1; }
 
 # Stub gh. Scenario knobs (env): FAIL_LIST=1 (issue list fails), FAIL_VIEW=<n>
-# (view of that issue fails), BIG_TASKLIST=1 (epic body has 120 task refs),
+# (view of that issue fails), NATIVE_REPLY (sub-issues scenario, default 404),
+# BIG_TASKLIST=1 (epic body has 120 task refs),
 # BIG_PAGE=1 (full 500-row loom:epic-phase page), PHASE_FIXTURE=<json file>
 # (`loom:epic-phase` rows [{number,state,body,title,labels}], served the way gh
 # serves a real list: --label keeps only rows carrying that label, --json
@@ -60,7 +61,25 @@ jqexpr=""; prev=""
 for a in "$@"; do [[ "$prev" == "--jq" ]] && jqexpr="$a"; prev="$a"; done
 emit() { if [[ -n "$jqexpr" ]]; then printf '%s' "$1" | jq -rc "$jqexpr"; else printf '%s' "$1"; fi; }
 case "$1 $2" in
-  "api repos/o/r/issues/23/sub_issues") echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api repos/o/r/issues/23/sub_issues")
+    case "${NATIVE_REPLY:-not-found}" in
+      not-found|partial-404)
+        if [[ "${NATIVE_REPLY:-}" == partial-404 ]]; then emit '[{"repository_url":"https://api.github.com/repos/o/r","number":61,"state":"closed"}]'; fi
+        # gh prints the error body on stdout even with --jq.
+        echo '{"message":"Not Found","status":"404"}'
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1 ;;
+      timeout) exit 124 ;;
+      pages)
+        emit '[{"repository_url":"https://api.github.com/repos/o/r","number":61,"state":"closed"}]'
+        emit '[{"repository_url":"https://api.github.com/repos/o/r","number":62,"state":"open"}]' ;;
+      other-phase) emit '[{"repository_url":"https://api.github.com/repos/o/other","number":60,"state":"open"}]' ;;
+      other-parent) emit '[{"repository_url":"https://api.github.com/repos/o/other","number":23,"state":"open"}]' ;;
+      reopened) emit '[{"repository_url":"https://api.github.com/repos/O/R","number":60,"state":"open"}]' ;;
+      same-closed) emit '[{"repository_url":"https://api.github.com/repos/O/R","number":60,"state":"closed"}]' ;;
+      missing-repo) emit '[{"number":60,"state":"closed"}]' ;;
+      invalid-state) emit '[{"repository_url":"https://api.github.com/repos/o/r","number":62,"state":"unknown"}]' ;;
+    esac ;;
   "issue close")
     [[ -n "${GH_WRITE_LOG:-}" ]] && echo "gh issue close $3" >> "$GH_WRITE_LOG"
     exit 0 ;;
@@ -138,12 +157,59 @@ eq "task-list #24 + park-record #50 counted closed" "$closed" "2"
 eq "discovery complete" "$complete" "yes"
 [[ "$srcs" == *parent-marker* ]] && pass "parent-marker listed as source" || fail "parent-marker not in sources ($srcs)"
 [[ "$out" != *99* ]] && pass "table-cell #99 not promoted" || fail "table-cell ref promoted"
+eq "both native pages contribute countable children" "$(run EMPTY_CONTAINMENT=1 NATIVE_REPLY=pages)" "1 1 yes sub-issues"
 
 echo "Test 2: failed reads are not 'no children'"
 read -r _ _ complete _ <<<"$(run FAIL_LIST=1)"
 eq "failed issue-list read marks discovery incomplete" "$complete" "no"
 read -r _ closed complete _ <<<"$(run FAIL_VIEW=24)"
 eq "failed per-ref read marks discovery incomplete" "$complete" "no"
+read -r _ _ complete _ <<<"$(run NATIVE_REPLY=timeout)"
+eq "silent native failure marks discovery incomplete for Step 0" "$complete" "no"
+
+echo "Test 2b: Step 2 never releases a dependent on a partial read (#10935)"
+# Run the real classification block: blocker o/r#23 is an open epic.
+awk '/^### Step 2 — classify/{s=1} s&&/^```bash$/{f=1;next} f&&/^```$/{exit} f' "$COMMON" > "$TMP/step2.sh"
+[[ -s "$TMP/step2.sh" ]] || fail "Step 2 block not found in $COMMON"
+cat > "$TMP/gh-epic" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *"--json state,labels,comments"* ]]; then
+    echo '{"state":"OPEN","labels":[{"name":"loom:epic"}],"comments":[]}'
+else exec gh "$@"; fi
+STUB
+chmod +x "$TMP/gh-epic"
+classify() { # classify <env assignments...> -> prints EPIC_BLOCK_STATE
+    env PATH="$TMP:$PATH" GH_READ="$TMP/gh-epic" "$@" bash -c '
+        source "${DISCOVERY_FIXTURE:-$1}"; BLOCKER_REPO=o/r; BLOCKER_NUM=23; source "$2"; echo "$EPIC_BLOCK_STATE"
+    ' _ "$TMP/fn.sh" "$TMP/step2.sh" 2>/dev/null
+}
+printf '%s' '[{"number":60,"state":"CLOSED","body":"<!-- loom:epic:23:phase:1 -->","title":"t","labels":["loom:epic-phase"]}]' \
+    > "$TMP/one-closed-phase.json"
+eq "native 404 with a JSON body, open child from another source: keeps blocking" "$(classify)" "blocked-in-progress"
+eq "native 404 with a JSON body, only closed children: releases" \
+    "$(classify EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "epic-complete-unpromoted"
+eq "native 404, no children anywhere: undecomposed" "$(classify EMPTY_CONTAINMENT=1)" "blocked-not-started"
+# A closed phase alone would release the dependent. A later native page can still have an open child.
+for reply in pages timeout partial-404 invalid-state missing-repo other-phase other-parent reopened; do
+    eq "native response $reply, one closed phase: keeps blocking" \
+        "$(classify NATIVE_REPLY="$reply" EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "blocked-in-progress"
+done
+eq "same closed child in two sources counts once regardless of repository case" \
+    "$(run NATIVE_REPLY=same-closed EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "0 1 yes phase-marker,sub-issues"
+eq "conflicting observations count the child once as open" \
+    "$(run NATIVE_REPLY=reopened EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "1 0 yes phase-marker,sub-issues"
+# Exercise the decision itself if discovery cannot produce a count.
+echo 'discover_epic_children() { EPIC_CHILD_CONTAINMENT_COMPLETE=yes; }' > "$TMP/counts.sh"
+eq "missing open count, one closed: keeps blocking" \
+    "$(classify DISCOVERY_FIXTURE="$TMP/counts.sh" EPIC_CHILD_STRONG_OPEN= EPIC_CHILD_STRONG_CLOSED=1)" "blocked-in-progress"
+eq "zero open, unreadable closed count: keeps blocking" \
+    "$(classify DISCOVERY_FIXTURE="$TMP/counts.sh" EPIC_CHILD_STRONG_OPEN=0 EPIC_CHILD_STRONG_CLOSED=unreadable)" "blocked-in-progress"
+# The failed list reads hide open child #103, leaving open=0 closed=2.
+eq "failed list reads, only closed children seen: keeps blocking" \
+    "$(classify FAIL_LIST=1)" "blocked-in-progress"
+# The weak search (d) claims no containment, so its truncation never blocks.
+eq "full weak-reference page, containment read in full: releases" \
+    "$(classify EMPTY_CONTAINMENT=1 BIG_PAGE_D=1 PHASE_FIXTURE="$TMP/one-closed-phase.json")" "epic-complete-unpromoted"
 
 echo "Test 3: long task list is not truncated silently"
 read -r _ _ complete _ <<<"$(run BIG_TASKLIST=1)"
@@ -251,6 +317,10 @@ cat > "$TMP/unlabeled.json" <<'FX'
   {"number":24,"state":"CLOSED","title":"task-list child","body":"Part of Epic #23","labels":[]}
 ]
 FX
+echo '[{"number":60,"state":"OPEN","title":"Epic #23","body":""}]' > "$TMP/local-mention.json"
+eq "a foreign native child cannot hide a local weak reference with the same number" \
+    "$(run_weak EMPTY_CONTAINMENT=1 NATIVE_REPLY=other-phase WEAK_FIXTURE="$TMP/local-mention.json")" \
+    "1 0 1 0 yes sub-issues,prose-reference|#60"
 out_weak="$(run_weak WEAK_FIXTURE="$TMP/unlabeled.json")"
 read -r wopen wclosed sopen sclosed complete srcs <<<"${out_weak%%|*}"
 wnums="${out_weak#*|}"
@@ -544,6 +614,23 @@ run_step0c open-containment
 eq "0c (open containment child #103): 0a classified it open-containment" \
     "$(outcome open-containment)" "open-containment"
 eq "0c (open containment child #103): produces zero writes" "$(writes open-containment)" "0"
+
+# The phase and sub-issues reads saw local child #60 closed. The subsequent
+# title/body search saw the same child open.
+reopened_child=(EMPTY_CONTAINMENT=1 NATIVE_REPLY=same-closed
+    PHASE_FIXTURE="$TMP/one-closed-phase.json" WEAK_FIXTURE="$TMP/local-mention.json")
+run_step0c reopened-child "${reopened_child[@]}"
+eq "0a: a reopened containment child routes to open-containment" \
+    "$(outcome reopened-child)" "open-containment"
+eq "0c: a reopened containment child prevents the epic close" \
+    "$(cat "$TMP/writes-reopened-child.log")" ""
+eq "the reopened child counts once as strong-open" \
+    "$(run_weak "${reopened_child[@]}")" "0 0 1 0 yes phase-marker,sub-issues|"
+eq "Step 2 keeps the dependent blocked on the reopened child" \
+    "$(classify "${reopened_child[@]}")" "blocked-in-progress"
+eq "Step 2 releases when only an unrelated weak reference is open" \
+    "$(classify EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/one-closed-phase.json" WEAK_FIXTURE="$TMP/only-weak-open.json")" \
+    "epic-complete-unpromoted"
 
 # Case H: STEP0A_OUTCOME unset — 0a's block did not run in this shell. Fail
 # closed: no writes, whatever the counts say.
