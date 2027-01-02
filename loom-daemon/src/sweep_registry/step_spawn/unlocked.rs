@@ -115,7 +115,7 @@ impl SweepRegistry {
         timings: &mut StepSpawnTimings,
         host_gate: bool,
     ) -> Result<DispatchOutcome> {
-        Self::spawn_step_with_refusal(registry, request, timings, host_gate, |_| {
+        Self::spawn_step_with_refusal(registry, request, timings, host_gate, None, |_| {
             locked(registry).relaunch_wait_secs(request.item, request.role)
         })
     }
@@ -127,10 +127,11 @@ impl SweepRegistry {
         request: &StepSpawnRequest,
         timings: &mut StepSpawnTimings,
         host_gate: bool,
+        listed: Option<&ListedRepo>,
         on_refusal: impl FnOnce(Option<&StepRefusal>) -> Option<u64>,
     ) -> Result<DispatchOutcome> {
         let grant = std::cell::OnceCell::new();
-        let result = Self::try_spawn_step(registry, request, timings, host_gate, &grant);
+        let result = Self::try_spawn_step(registry, request, timings, host_gate, listed, &grant);
         if let Err(error) = &result {
             let refusal = error.downcast_ref::<StepRefusal>();
             let relaunch_in_s = on_refusal(refusal);
@@ -147,6 +148,7 @@ impl SweepRegistry {
         request: &StepSpawnRequest,
         timings: &mut StepSpawnTimings,
         host_gate: bool,
+        listed: Option<&ListedRepo>,
         grant: &std::cell::OnceCell<crate::fleet_dispatch::worker::Grant>,
     ) -> Result<DispatchOutcome> {
         let mut mark = Instant::now();
@@ -215,7 +217,7 @@ impl SweepRegistry {
         let defer_lease = crate::fleet_dispatch::proto::defers_lease(role.as_str())
             && request.cycle_grant.is_none();
         match blocking(|| {
-            captain_claim(&config.workspace_root, item, role, inputs.as_ref(), defer_lease)
+            captain_claim(&config.workspace_root, listed, item, role, inputs.as_ref(), defer_lease)
         }) {
             Ok(Some(granted)) => {
                 let _ = grant.set(granted);
@@ -229,10 +231,13 @@ impl SweepRegistry {
         // An offered grant may carry a deferral this step cannot honour.
         let lease_deferred = defer_lease && grant.get().is_some_and(|g| g.lease_deferred());
         lap(&mut timings.claim);
-        // After the captain: resolving the listing target can ask the forge.
-        let target = (role == StepRole::Builder)
-            .then(|| locked(registry).open_pr_listing_target())
-            .flatten();
+        // The worklist already resolved the target. Other launches resolve
+        // it only after the captain, since doing so can ask the forge.
+        let listing_target = || match listed {
+            Some(repo) => Some(repo.target.clone()),
+            None => locked(registry).open_pr_listing_target(),
+        };
+        let target = (role == StepRole::Builder).then(listing_target).flatten();
         let landed = target
             .as_ref()
             .and_then(|t| blocking(|| landed_at_spawn(t, item)));
@@ -278,9 +283,10 @@ impl SweepRegistry {
         // after the launch admission (a busy seat makes no forge call), before
         // any lock, claim or session.
         let ci_gate = (role == StepRole::Judge).then(|| {
-            let target = locked(registry).open_pr_listing_target();
+            let target = listing_target();
+            let host = listed.and_then(|repo| repo.host.as_deref());
             Box::new(blocking(|| {
-                target.map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, item))
+                target.map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, host, item))
             }))
         });
         if let Some(head) = ci_gate.as_ref().and_then(|reading| reading.pending_head()) {
@@ -324,10 +330,7 @@ impl SweepRegistry {
             }
         }
         lap(&mut timings.claim);
-        let target = request
-            .cycle_grant
-            .as_ref()
-            .and_then(|_| locked(registry).open_pr_listing_target());
+        let target = request.cycle_grant.as_ref().and_then(|_| listing_target());
         let mut claimed = role != StepRole::Builder;
         let spawned = blocking(|| {
             request.launch_claimed(

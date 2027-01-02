@@ -125,7 +125,11 @@ fn own_write_read_backs_take_the_reader_route() {
     std::env::remove_var("LOOM_REPO");
     let dir = tempdir().unwrap();
     let (registry, _) = crate::sweep_registry::test_support::fixture_registry(dir.path());
-    *registry.owner_repo_cache.lock().unwrap() = Some(("acme".into(), "widget".into()));
+    *registry.owner_repo_cache.lock().unwrap() =
+        Some(crate::sweep_registry::guards::CachedOwnerRepo {
+            pair: ("acme".into(), "widget".into()),
+            legacy_config: None,
+        });
     let _g = install(TestRouting {
         decision: RouteDecision::Reader {
             dir: dir.path().join("reader"),

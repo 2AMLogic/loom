@@ -172,6 +172,14 @@ pub struct StepDrawTerms {
     pub in_flight_repo: usize,
 }
 
+/// The worklist draw's live forge address. No snapshot data is used to
+/// claim or to check CI. The captain accepts only the owner/name.
+#[derive(Debug, Clone)]
+pub(crate) struct ListedRepo {
+    pub target: (PathBuf, PathBuf, String),
+    pub host: Option<String>,
+}
+
 /// One step the engine asks to spawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepSpawnRequest {
@@ -394,13 +402,15 @@ impl StepRefusal {
 /// usable answer), or the refusal.
 pub(crate) fn captain_claim(
     root: &Path,
+    listed: Option<&ListedRepo>,
     item: u32,
     role: StepRole,
     inputs: Option<&crate::fleet_dispatch::table::Inputs>,
     defer_lease: bool,
 ) -> std::result::Result<Option<crate::fleet_dispatch::worker::Grant>, StepRefusal> {
     use crate::fleet_dispatch::worker::Ask;
-    match crate::fleet_dispatch::worker::claim(root, item, role, inputs, defer_lease) {
+    let slug = listed.map(|repo| repo.target.2.as_str());
+    match crate::fleet_dispatch::worker::claim_for(root, slug, item, role, inputs, defer_lease) {
         Ask::Off | Ask::FailOpen => Ok(None),
         Ask::Granted(grant) => Ok(Some(grant)),
         Ask::Refused(reason, refusal) => Err(StepRefusal::captain(reason, refusal)),
@@ -809,9 +819,13 @@ pub const CI_PENDING_REASON: &str = "ci_pending";
 /// [`landed_at_spawn`]'s, where the draw's per-tick hold is budgeted. What
 /// was read rides to the step's span (#16728). `target` is the registry's
 /// `(gh, root, slug)`.
-pub(crate) fn ci_pending_at_spawn(target: &(PathBuf, PathBuf, String), item: u32) -> CiGateReading {
-    let (gh_bin, root, _) = target;
-    crate::pr_planning::ci_pending_head(root, gh_bin, item)
+pub(crate) fn ci_pending_at_spawn(
+    target: &(PathBuf, PathBuf, String),
+    host: Option<&str>,
+    item: u32,
+) -> CiGateReading {
+    let (gh_bin, root, slug) = target;
+    crate::pr_planning::ci_pending_head_on(root, gh_bin, host, slug, item)
 }
 
 /// The refusal of a Judge step on PR `item` whose `head` has CI running.

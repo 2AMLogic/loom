@@ -377,6 +377,31 @@ pub fn list_open_issues_on(
     repo_override: Option<&str>,
     class: crate::forge_identity::ReadClass,
 ) -> Result<Vec<RestIssue>> {
+    let repo = ListingRepo::Resolve(repo_override);
+    list_open_issues_of(forge, caller, gh_bin, cwd, repo, class)
+}
+
+/// [`list_open_issues_on`] GitHub for exactly `target`, host included
+/// (#18139).
+pub(crate) fn list_open_issues_pinned(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    target: &store::Target,
+    class: crate::forge_identity::ReadClass,
+) -> Result<Vec<RestIssue>> {
+    let forge = crate::forge_cmd::ForgeType::GitHub;
+    list_open_issues_of(forge, caller, gh_bin, cwd, ListingRepo::Pinned(target), class)
+}
+
+fn list_open_issues_of(
+    forge: crate::forge_cmd::ForgeType,
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo: ListingRepo<'_>,
+    class: crate::forge_identity::ReadClass,
+) -> Result<Vec<RestIssue>> {
     let mut all = Vec::new();
     for &shape in store::Shape::for_forge(forge) {
         let site = issue_list(caller).deferrable(class).shaped(shape);
@@ -386,7 +411,7 @@ pub fn list_open_issues_on(
             site,
             gh_bin,
             cwd,
-            ListingRepo::Resolve(repo_override),
+            repo,
             ("", "open"),
             max_pages,
             Snapshot::Membership,

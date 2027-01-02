@@ -11,6 +11,7 @@ use anyhow::Result;
 use super::chain::Tier;
 use super::snapshot::RepoStatus;
 use super::{RepoSnapshot, Source, Target};
+use crate::forge_pull_listing as pulls;
 use crate::step_dispatch::gather::PULL_PAGES;
 use crate::step_dispatch::listing::{self, CALLER};
 
@@ -44,31 +45,41 @@ pub fn read_repo_fleet(target: &Target, reads: &AtomicU64, tier: Tier) -> Result
 ///
 /// # Errors
 ///
-/// As [`read_repo`].
+/// As [`read_repo`], and for a repo whose host cannot be told
+/// ([`Target::is_ambiguous`]), which is not read.
 pub fn list_repo(
     forge: crate::forge_cmd::ForgeType,
     target: &Target,
     reads: &AtomicU64,
     tier: Tier,
 ) -> Result<RepoSnapshot> {
+    if target.is_ambiguous() {
+        anyhow::bail!(
+            "{} has remotes on several hosts and it is unknown which one {} is on; \
+             pin one as the default repo (see forge-events.md)",
+            target.root_dir.display(),
+            target.slug
+        );
+    }
+    let (gh, root) = (&target.gh_bin, Some(target.root_dir.as_path()));
+    // `gh` sends a bare slug to its default host, so a repo known to be on
+    // another GitHub host is listed there by name, in both reads (#18139).
+    let pinned = target
+        .host()
+        .filter(|_| forge == crate::forge_cmd::ForgeType::GitHub)
+        .map(|host| crate::forge_etag_store::Target::on_host(&target.slug, host));
     reads.fetch_add(1, Ordering::Relaxed);
-    let rows = listing::list_all_open_on(
-        forge,
-        &target.gh_bin,
-        Some(&target.root_dir),
-        Some(&target.slug),
-    )?;
+    let rows = match &pinned {
+        Some(at) => listing::list_all_open_at(gh, root, at)?,
+        None => listing::list_all_open_on(forge, gh, root, Some(&target.slug))?,
+    };
     // As the gather always did, the open-PR listing is read only once the
     // item listing answered.
     reads.fetch_add(1, Ordering::Relaxed);
-    let pulls = crate::forge_pull_listing::list_open_pulls_on(
-        forge,
-        CALLER,
-        &target.gh_bin,
-        Some(&target.root_dir),
-        Some(&target.slug),
-        PULL_PAGES,
-    );
+    let pulls = match &pinned {
+        Some(at) => pulls::list_open_pulls_pinned(CALLER, gh, root, at, PULL_PAGES),
+        None => pulls::list_open_pulls_on(forge, CALLER, gh, root, Some(&target.slug), PULL_PAGES),
+    };
     Ok(RepoSnapshot {
         slug: target.slug.clone(),
         source: Source::Listing,

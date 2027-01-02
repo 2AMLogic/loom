@@ -261,7 +261,9 @@ fn the_heartbeat_and_the_release_reach_the_server() {
     on_reaper_tick(a.path(), &[]);
     assert!(server.requests().is_empty(), "no heartbeat before the tick noted capacity");
 
-    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None, false) else {
+    let Ask::Granted(grant) =
+        claim_for(a.path(), Some("acme/upstream"), 7, StepRole::Judge, None, false)
+    else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-7-1", grant);
@@ -294,9 +296,9 @@ fn the_heartbeat_and_the_release_reach_the_server() {
     let beats = server.wait_for(proto::HEARTBEAT_PATH, 2);
     let live = beats[1]["live"].as_array().unwrap();
     assert_eq!(live.len(), 2);
-    assert!(live
-        .iter()
-        .any(|s| s["assignment_id"] == "a-1" && s["step"] == "judge"));
+    assert!(live.iter().any(|s| s["assignment_id"] == "a-1"
+        && s["step"] == "judge"
+        && s["repo"] == "acme/upstream"));
 
     release("step-judge-7-1", "verdict", None);
     let released = server.wait_for(proto::RELEASE_PATH, 1);

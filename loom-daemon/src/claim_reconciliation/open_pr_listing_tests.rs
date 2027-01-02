@@ -400,3 +400,92 @@ fn mirror_mode_reads_the_snapshot_and_lists_nothing() {
     assert_eq!(fixture.gh_calls(), "", "mirror mode made a listing call");
     set(Vec::new());
 }
+
+/// #18139: the snapshot's rows are the repo `gh` works on, and the passes'
+/// own reads go to `origin`. When those are two repos the listing fails, so no
+/// pass reads PR 7 of one as PR 7 of the other. A renamed origin is one repo.
+#[test]
+#[serial]
+fn mirror_rows_are_not_served_when_the_passes_would_read_another_repo() {
+    use crate::discovery::published::test_support::{repo, set, MirrorRoot};
+    use crate::env_test_support::EnvGuard;
+    use crate::forge_repo_facts::test_support::{Env, Forge};
+    use crate::forge_repo_facts::{
+        advance_test_clock, canonical_with, observe, own_reads_reach, remembered_slug, GhRepoEnv,
+        VERIFY_TTL_DEFAULT_SECS,
+    };
+
+    let _env = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let snapshot = |slug: &str| {
+        let mut snapshot = repo(slug);
+        snapshot.pulls = Some(
+            crate::forge_pull_listing::parse_rest_pulls(&listing(&[row(7, &["loom:pr"])])).unwrap(),
+        );
+        snapshot
+    };
+    set(vec![snapshot("acme/app"), snapshot("acme/renamed")]);
+    let config = tempfile::tempdir().unwrap();
+    let ssh = crate::forge_repo_facts::test_support::ssh_config(config.path());
+    let _ssh = EnvGuard::set("LOOM_TEST_SSH_CONFIG", ssh);
+    for origin in [
+        "https://github.com/acme/app",
+        "git@gh-work:acme/app.git",
+        "ssh://git@ssh.github.com:443/acme/app.git",
+    ] {
+        let own = MirrorRoot::new("acme/app");
+        own.git(&["remote", "set-url", "origin", origin]);
+        own.git(&["remote", "add", "upstream", "https://github.com/acme/app"]);
+        assert_eq!(list_open_prs(&own.gh, own.path()).unwrap().len(), 1, "{origin}");
+        assert_eq!(own.gh_calls(), "", "{origin}");
+        let _ = mergeable_of(&own.gh, own.path(), 7, None);
+        let log = own.gh_calls();
+        assert!(
+            log.contains("repos/acme/app/pulls/7") && log.contains("--hostname github.com"),
+            "{origin}: {log}"
+        );
+    }
+    for origin in [
+        "https://git.enterprise.example/acme/app",
+        "git@corp:acme/app.git",
+        "git@unknown-alias:acme/app.git",
+        "https://github.com/me/app",
+    ] {
+        let fixture = MirrorRoot::new("acme/app");
+        fixture.git(&["remote", "set-url", "origin", origin]);
+        fixture.git(&["remote", "add", "upstream", "https://github.com/acme/app"]);
+        fixture.git(&["config", "remote.upstream.gh-resolved", "base"]);
+        assert!(list_open_prs(&fixture.gh, fixture.path()).is_err(), "{origin}");
+        assert_eq!(fixture.gh_calls(), "", "{origin}");
+    }
+
+    let facts = Env::new(&[]);
+    let forge = Forge::new(facts.tmp.path(), "acme/renamed");
+    let known = facts.repo("known", &[("origin", "https://github.com/acme/old")]);
+    let verify = || {
+        let _ = canonical_with(&forge.gh, &known, GhRepoEnv::Ignore);
+    };
+    let renamed = MirrorRoot::new("acme/old");
+    let resolved = || remembered_slug(renamed.path());
+    let used = |why: &str| {
+        assert_eq!(list_open_prs(&renamed.gh, renamed.path()).unwrap().len(), 1, "{why}");
+        assert_eq!(resolved().as_deref(), Some("acme/renamed"), "{why}");
+    };
+    // A rename that may no longer hold is not followed: PR 7 of the other repo
+    // is not served, and the configured name is what is asked for.
+    let refused = |why: &str| {
+        assert!(!own_reads_reach(renamed.path(), "acme/renamed"), "{why}");
+        assert!(list_open_prs(&renamed.gh, renamed.path()).is_err(), "{why}");
+        assert_eq!(resolved().as_deref(), Some("acme/old"), "{why}");
+    };
+    verify();
+    used("verified");
+    let later = chrono::Utc::now().timestamp() + 1;
+    observe("github.com", "acme/old", "acme/old", later);
+    refused("contradicted");
+    verify();
+    used("verified again");
+    advance_test_clock(VERIFY_TTL_DEFAULT_SECS + 1);
+    refused("expired");
+    advance_test_clock(-(VERIFY_TTL_DEFAULT_SECS + 1));
+    set(Vec::new());
+}

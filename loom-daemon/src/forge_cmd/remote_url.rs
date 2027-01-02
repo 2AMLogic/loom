@@ -21,6 +21,12 @@ pub(crate) fn get_remote_url(cwd: &Path) -> Option<String> {
     crate::git_utils::origin_url_bounded(cwd, FORGE_CMD_TIMEOUT)
 }
 
+/// Whether a URL accepted by [`parse_remote_url`] uses SSH (including the
+/// scheme-less scp spelling). Only these hosts can be SSH config aliases.
+pub(crate) fn uses_ssh(url: &str) -> bool {
+    matches!(url.trim().split_once("://"), None | Some(("ssh" | "git+ssh", _)))
+}
+
 /// Parse a git remote URL into `(host, owner/repo)`.
 ///
 /// The one `(host, owner/repo)` remote-URL parser the daemon shares (#15624).

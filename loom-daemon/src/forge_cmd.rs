@@ -209,7 +209,7 @@ pub(crate) fn parse_host(url: &str) -> Option<String> {
 }
 
 mod remote_url;
-pub(crate) use remote_url::{get_remote_url, parse_remote_url};
+pub(crate) use remote_url::{get_remote_url, parse_remote_url, uses_ssh};
 
 /// Determine forge type from a hostname, consulting the configured Gitea URL.
 fn detect_from_host(host: &str, forge_config: &Value) -> ForgeType {

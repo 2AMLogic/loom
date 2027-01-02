@@ -347,7 +347,7 @@ fn tailscale_status() -> Value {
 /// `ssh [-F <config>] -G <host>`'s resolved `hostname` (no connection is
 /// made). A missing or unreadable `-F` file makes `ssh` fail, which yields
 /// `None`: the lookup then falls back to the host's spelling, never an extra allow.
-fn ssh_resolved_hostname(host: &str, ssh_config: Option<&Path>) -> Option<String> {
+pub(crate) fn ssh_resolved_hostname(host: &str, ssh_config: Option<&Path>) -> Option<String> {
     if host.starts_with('-') {
         return None;
     }

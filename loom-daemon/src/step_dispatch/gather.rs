@@ -96,7 +96,7 @@ use chrono::{DateTime, Utc};
 
 use super::input_fingerprint::StepInputSkip;
 use super::item_draw::DrawInput;
-use super::stage_entry::{GhEventsReader, StageEntry, StageEntryProvider};
+use super::stage_entry::{GhEventsOn, GhEventsReader, StageEntry, StageEntryProvider};
 use crate::discovery::{Target, TickSnapshot};
 use crate::forge_listing::RestIssue;
 use crate::forge_merge_queue::{
@@ -280,6 +280,19 @@ fn last_good_pulls() -> &'static Mutex<LastGoodPulls> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Each PR's head, as its listing names it.
+fn heads_of(pulls: &[RestPull]) -> HashMap<u32, String> {
+    pulls
+        .iter()
+        .filter_map(|p| {
+            p.head_sha
+                .as_ref()
+                .filter(|sha| !sha.is_empty())
+                .map(|sha| (p.number, sha.clone()))
+        })
+        .collect()
+}
+
 /// Keep the last good rows for discovery after a failed listing. Only a
 /// successful listing supplies verified heads, including a valid empty map.
 fn pulls_or_last_good(
@@ -291,15 +304,7 @@ fn pulls_or_last_good(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match listing {
         Some(pulls) => {
-            let heads = pulls
-                .iter()
-                .filter_map(|p| {
-                    p.head_sha
-                        .as_ref()
-                        .filter(|sha| !sha.is_empty())
-                        .map(|sha| (p.number, sha.clone()))
-                })
-                .collect();
+            let heads = heads_of(&pulls);
             cache.insert(slug.to_string(), (Instant::now(), pulls.clone()));
             (pulls, Some(heads))
         }
@@ -1401,7 +1406,7 @@ fn pull_markers(
     (out, (MAX_MARKER_READS - budget.get()) as u64)
 }
 
-type GateCache = HashMap<(String, u32), (Option<String>, Vec<crate::promotion_author::Stamp>)>;
+type GateCache = HashMap<(ForgeRepo, u32), (Option<String>, Vec<crate::promotion_author::Stamp>)>;
 
 fn gate_cache() -> &'static Mutex<GateCache> {
     static CACHE: OnceLock<Mutex<GateCache>> = OnceLock::new();
@@ -1413,7 +1418,7 @@ fn gate_cache() -> &'static Mutex<GateCache> {
 /// most [`MAX_MARKER_READS`] reads per tick. An issue whose comments cannot
 /// be read, or are past the budget, is absent: it is drawn.
 fn gate_stamps(
-    slug: &str,
+    repo: &ForgeRepo,
     root: &Path,
     rows: &[RestIssue],
     numbers: &[u32],
@@ -1432,7 +1437,7 @@ fn gate_stamps(
         .iter()
         .filter(|r| numbers.contains(&r.number) && r.comments != Some(0))
     {
-        let key = (slug.to_string(), row.number);
+        let key = (repo.clone(), row.number);
         let cached = cache()
             .get(&key)
             .filter(|(at, _)| *at == row.updated_at)
@@ -1445,12 +1450,12 @@ fn gate_stamps(
             continue;
         }
         reads += 1;
-        let Some(trusted) = crate::comment_trust::records::fetch_trusted_comments(
-            slug,
-            &row.number.to_string(),
-            root,
-            true,
-        ) else {
+        use crate::comment_trust::records::{fetch_trusted_comments, fetch_trusted_comments_on};
+        let number = row.number.to_string();
+        let Some(trusted) = (match repo.elsewhere() {
+            Some(host) => fetch_trusted_comments_on(host, &repo.slug, &number, root),
+            None => fetch_trusted_comments(&repo.slug, &number, root, true),
+        }) else {
             continue;
         };
         let stamps: Vec<_> = TrustedComments::filtered(&policy, trusted)
@@ -1546,7 +1551,8 @@ pub fn gather(
     provider: &mut StageEntryProvider,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Gathered>> {
-    Ok(list(root, registry, snapshot, main_red, capabilities)?
+    let target = listing_target(registry, snapshot.kind());
+    Ok(list(root, registry, target, snapshot, main_red, capabilities)?
         .map(|l| finish(l, root, provider, now)))
 }
 
@@ -1557,12 +1563,13 @@ pub fn gather(
 fn read_queue_membership(
     mode: Result<MergeMode, MergeModeError>,
     gh: &Path,
-    slug: &str,
+    repo: &ForgeRepo,
     pulls: &mut [PullInput],
 ) -> HashSet<u32> {
     if matches!(mode, Ok(MergeMode::Direct)) {
         return HashSet::new();
     }
+    let slug = repo.slug.as_str();
     let approved_labels = crate::label_registry::embedded_aliases("loom:pr");
     let approved: Vec<_> = pulls
         .iter_mut()
@@ -1579,7 +1586,7 @@ fn read_queue_membership(
     let known = mode
         .map_err(|e| e.to_string())
         .and_then(|_| GhQueueApi::new(&gh.to_string_lossy(), slug).map_err(|e| e.to_string()))
-        .map(|api| api.membership(&numbers))
+        .map(|api| api.on_host(repo.elsewhere()).membership(&numbers))
         .unwrap_or_else(|e| {
             log::warn!("work_finder: {slug}: cannot read merge queue membership: {e}");
             HashMap::new()
@@ -1610,26 +1617,64 @@ pub struct Listed {
     parked: Option<super::review_lane_park::Cause>,
     /// Each PR's current head, from the open-PR listing.
     heads: HashMap<u32, String>,
+    /// The repo's host, when a bare `gh` call would ask another (#18139).
+    pub(super) elsewhere: Option<String>,
+    /// Live address for the draw and any spawn that outlasts this tick.
+    pub(super) spawn: Option<crate::sweep_registry::step_spawn::ListedRepo>,
 }
 
-/// [`gather`]'s forge half (module docs, [`Listed`]).
+/// The repo `registry`'s workspace lists, or `None` when it has no forge
+/// target. Resolving it can read the forge. On the Mirror backend it also
+/// says whether the mirror can hold the repo ([`Target::off_mirror`]).
+pub fn listing_target(
+    registry: &Arc<Mutex<SweepRegistry>>,
+    backend: crate::discovery::BackendKind,
+) -> Option<Target> {
+    let reg = registry.lock().ok()?;
+    let mirror = backend == crate::discovery::BackendKind::Mirror;
+    // A remote can change during a verification or a live gh lookup. The
+    // name and the host must both come from the same configuration.
+    let config = mirror
+        .then(|| crate::forge_repo_facts::listing_config(&reg.config().workspace_root))
+        .flatten();
+    let (gh_bin, root_dir, slug) = if mirror {
+        reg.worklist_listing_target()?
+    } else {
+        reg.open_pr_listing_target()?
+    };
+    drop(reg);
+    let target = Target {
+        slug,
+        gh_bin,
+        root_dir,
+        off_mirror: None,
+    };
+    if !mirror {
+        return Some(target);
+    }
+    let target = target.checked_for_mirror();
+    config
+        .is_none_or(|fp| fp.still_valid(None))
+        .then_some(target)
+}
+
+/// [`gather`]'s forge half (module docs, [`Listed`]), for the repo
+/// [`listing_target`] resolved.
 ///
 /// # Errors
 /// The listing's: the set is all-or-nothing.
 pub fn list(
     root: &Path,
     registry: &Arc<Mutex<SweepRegistry>>,
+    target: Option<Target>,
     snapshot: &TickSnapshot,
     main_red: impl FnOnce(Vec<crate::work_finder::WorkItem>) -> bool,
     capabilities: &crate::capability::HostCapabilities,
 ) -> anyhow::Result<Option<Listed>> {
-    let target = registry
-        .lock()
-        .ok()
-        .and_then(|reg| reg.open_pr_listing_target());
-    let Some((gh_bin, root_dir, slug)) = target else {
+    let Some(target) = target else {
         return Ok(None);
     };
+    let key = target.key();
     // #16781: a CI read at a Judge head before this instant is an earlier
     // pass's, never this draw's input.
     let gather_start = Instant::now();
@@ -1637,17 +1682,31 @@ pub fn list(
     // #12310: the open-PR listing is discovery.
     let repo_snapshot = {
         let _discovery = crate::gh_invocation::purpose::discovery();
-        snapshot.repo(&Target {
-            slug: slug.clone(),
-            gh_bin: gh_bin.clone(),
-            root_dir: root_dir.clone(),
-        })
+        snapshot.repo(&target)
     };
-    let snapshot_stale = snapshot.stale_listing(&slug);
+    // #18139: every tier of the mirror's chain failed for this repo, so the
+    // tick draws nothing from it. The last good rows and pulls below are
+    // direct mode's: here they can be an earlier worklist's.
+    let on_mirror = snapshot.kind() == crate::discovery::BackendKind::Mirror;
+    let repo_snapshot = match repo_snapshot {
+        Err(e) if on_mirror => return Err(e),
+        other => other,
+    };
+    let repo = ForgeRepo::listed(root, &target.slug, target.host());
+    // A worklist target can change between ticks even for the same root
+    // and SHA. Scope both the read and its cache to the listed repo.
+    let ci_host = repo.github_host().filter(|_| on_mirror);
+    let Target {
+        slug,
+        gh_bin,
+        root_dir,
+        ..
+    } = target;
+    let snapshot_stale = snapshot.stale_listing(&key);
     let (rows, stale_listing) = match &repo_snapshot {
         Ok(r) if snapshot_stale => (r.rows.clone(), true),
         other => listing_or_last_good(
-            &slug,
+            &key,
             other
                 .as_ref()
                 .map(|r| r.rows.clone())
@@ -1674,8 +1733,14 @@ pub fn list(
     let pull_listing = repo_snapshot.ok().and_then(|r| r.pulls.clone());
     let (pulls, verified_heads) = if snapshot_stale {
         (pull_listing.unwrap_or_default(), None)
+    } else if on_mirror {
+        // #18139: with no pull facts this tick each PR is read from its
+        // current issue row. An earlier tick's pull carries earlier labels,
+        // which could undo a hold that row shows.
+        let heads = pull_listing.as_deref().map(heads_of);
+        (pull_listing.unwrap_or_default(), heads)
     } else {
-        pulls_or_last_good(&slug, pull_listing)
+        pulls_or_last_good(&key, pull_listing)
     };
     let pulls_complete = verified_heads.is_some();
     let heads = verified_heads.unwrap_or_default();
@@ -1683,7 +1748,6 @@ pub fn list(
     // #17167: the thrash bound's streak length, read once per gather.
     let thrash_heads = crate::hyperparams::review_thrash_heads(root);
     let trust = policy.digest();
-    let repo = ForgeRepo::new(root, &slug);
     let threads = ThreadReader {
         repo: &repo,
         policy: &policy,
@@ -1706,7 +1770,7 @@ pub fn list(
     );
     let mode = resolve_merge_mode(root).map(|m| m.mode);
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
-    let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
+    let queue_unknown = read_queue_membership(mode, &gh_bin, &repo, &mut pulls);
     let github_issue_urls = crate::verdict_gate::github_issue_urls(root);
     let linked_by_pr: Vec<u32> = pulls
         .iter()
@@ -1733,9 +1797,16 @@ pub fn list(
     // that one refreshes every stale verdict, and a fresh one is not asked
     // about again. Costs a forge read only when a ready issue is under one; a
     // failure-ladder window is never touched.
-    let (_, lift_reads) = crate::work_finder::landed_prefilter::lift_in(registry, &ready);
+    // #18139: both ask `gh`'s default host, and the repo may be elsewhere. No
+    // answer draws the issue and leaves a cooldown standing.
+    let asked: &[u32] = if repo.elsewhere().is_some() {
+        &[]
+    } else {
+        &ready
+    };
+    let (_, lift_reads) = crate::work_finder::landed_prefilter::lift_in(registry, asked);
     let (landed, landed_reads) =
-        crate::work_finder::landed_prefilter::landed_in_counted(registry, &ready, &linked_by_pr);
+        crate::work_finder::landed_prefilter::landed_in_counted(registry, asked, &linked_by_pr);
     // #17963: a trusted worker cannot vouch for a body somebody else opened,
     // and a row need not carry a body at all.
     let declarations = declarations::read(&rows, &threads);
@@ -1821,6 +1892,14 @@ pub fn list(
     let verdicts = summaries
         .as_ref()
         .map(|extras| summary_verdicts(ci_heads, extras, Utc::now()));
+    let ci_key = |sha: &str| match ci_host {
+        Some(host) => crate::pr_planning::ci_key_on(host, &slug, sha),
+        None => sha.to_string(),
+    };
+    let read_ci_pending = |sha: &str| match ci_host {
+        Some(host) => crate::pr_planning::ci_pending_on(&root_dir, &gh_bin, host, &slug, sha),
+        None => crate::pr_planning::ci_pending_at_sha(&root_dir, &gh_bin, sha),
+    };
     let ci_fallbacks = std::cell::Cell::new(0u64);
     let ci_budget = std::cell::Cell::new(MAX_CI_READS);
     let held = hold_ci_pending(
@@ -1831,14 +1910,14 @@ pub fn list(
             verdicts
                 .as_ref()
                 .and_then(|v| v.get(sha).copied())
-                .or_else(|| crate::pr_planning::ci_pending_cached(&root_dir, sha))
+                .or_else(|| crate::pr_planning::ci_pending_cached(&root_dir, &ci_key(sha)))
         },
         |sha| {
             ci_budget.set(ci_budget.get() - 1);
             if verdicts.is_some() {
                 ci_fallbacks.set(ci_fallbacks.get() + 1);
             }
-            crate::pr_planning::ci_pending_at_sha(&root_dir, &gh_bin, sha)
+            read_ci_pending(sha)
         },
     );
     if held > 0 {
@@ -1914,19 +1993,29 @@ pub fn list(
     // #15971: the repo-level breaker over those holds — once one cause holds
     // enough of the repo's PRs, its Judge and Doctor steps are parked and one
     // operator item names the cause.
-    let parked = super::review_lane_park::tick(
-        &slug,
-        root,
-        Path::new(&gh_bin),
-        &rows,
-        main_red,
-        stale_listing,
-    );
+    // #18139: this pass and the two below write through `gh`'s default host,
+    // so none runs for a repo on another one.
+    let writable = repo.elsewhere().is_none();
+    let parked = writable
+        .then(|| {
+            super::review_lane_park::tick(
+                &slug,
+                root,
+                Path::new(&gh_bin),
+                &rows,
+                main_red,
+                stale_listing,
+            )
+        })
+        .flatten();
     // #17167: the cap record of a held PR at the multi-reviewer thrash
     // bound. The bound itself already kept Doctor out of this tick's
     // classification; the record is what parks the PR for the operator.
-    let thrash_records =
-        super::review_thrash::tick(&slug, root, Path::new(&gh_bin), &rows, &markers, stale_listing);
+    let thrash_records = if writable {
+        super::review_thrash::tick(&slug, root, Path::new(&gh_bin), &rows, &markers, stale_listing)
+    } else {
+        0
+    };
     if thrash_records > 0 {
         log::debug!(
             "work_finder: {slug}: {thrash_records} cap record(s) posted at the review thrash bound"
@@ -1941,7 +2030,8 @@ pub fn list(
         &rows,
         &markers,
         &heads,
-        stale_listing,
+        // A stale listing closes nothing.
+        stale_listing || !writable,
     );
     if grant_closes > 0 {
         log::debug!(
@@ -1980,7 +2070,7 @@ pub fn list(
         );
     }
     let ci_facts = |step, sha: &str| {
-        let cached = crate::pr_planning::ci_gate_cached_facts(&root_dir, sha);
+        let cached = crate::pr_planning::ci_gate_cached_facts(&root_dir, &ci_key(sha));
         if cached.is_some() || step == Step::Judge {
             return cached;
         }
@@ -1988,8 +2078,8 @@ pub fn list(
         // can read a missing head using the same bounded source.
         take_input_read(&ci_budget)?;
         ci_fallbacks.set(ci_fallbacks.get() + 1);
-        crate::pr_planning::ci_pending_at_sha(&root_dir, &gh_bin, sha);
-        crate::pr_planning::ci_gate_cached_facts(&root_dir, sha)
+        read_ci_pending(sha);
+        crate::pr_planning::ci_gate_cached_facts(&root_dir, &ci_key(sha))
     };
     let counts = fill_step_inputs(
         threads::in_comment_turn_order(&repo, &mut items, |i| i.target()),
@@ -2038,7 +2128,7 @@ pub fn list(
             .collect();
         let gated = hold_author_gated(
             &mut items,
-            &gate_stamps(&slug, root, &rows, &promote),
+            &gate_stamps(&repo, root, &rows, &promote),
             &revs,
             Some(policy.digest().as_str()),
         );
@@ -2061,6 +2151,10 @@ pub fn list(
         ci_fallbacks.get(),
     );
     Ok(Some(Listed {
+        spawn: on_mirror.then(|| crate::sweep_registry::step_spawn::ListedRepo {
+            target: (gh_bin, root_dir, slug.clone()),
+            host: repo.github_host().map(str::to_string),
+        }),
         queue_mode,
         slug,
         rows,
@@ -2069,6 +2163,7 @@ pub fn list(
         stale_listing,
         parked,
         heads,
+        elsewhere: repo.elsewhere().map(str::to_string),
     }))
 }
 
@@ -2091,13 +2186,20 @@ pub fn finish(
         stale_listing,
         parked,
         heads,
+        elsewhere,
+        ..
     } = listed;
-    let mut events = GhEventsReader;
-    let draw = draw_inputs(items, &rows, |row, label| {
-        provider.entry(&mut events, root, &slug, row, label, now)
+    // #18139: a repo elsewhere has its own events and its own cache entries.
+    let entered_as = elsewhere
+        .as_ref()
+        .map_or_else(|| slug.clone(), |host| format!("{host}/{slug}"));
+    let mut elsewhere = elsewhere.map(GhEventsOn);
+    let draw = draw_inputs(items, &rows, |row, label| match &mut elsewhere {
+        Some(events) => provider.entry(events, root, &entered_as, row, label, now),
+        None => provider.entry(&mut GhEventsReader, root, &entered_as, row, label, now),
     });
     if !stale_listing {
-        provider.retain_present(&slug, &rows);
+        provider.retain_present(&entered_as, &rows);
     }
     Gathered {
         queue_mode,

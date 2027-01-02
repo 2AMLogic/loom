@@ -398,6 +398,7 @@ fn a_captains_refusal_leaves_its_hold_and_arming_step_for_the_next_draw() {
         );
         let registry = Arc::new(Mutex::new(fixture_capacity_registry(&root, "acme/one")));
         let spawns = SpawnContext {
+            listed: HashMap::new(),
             registries: vec![Arc::clone(&registry)],
             roots: vec![root.clone()],
             budget: Arc::new(crate::host_budget::HostBudget::fallback()),
@@ -490,8 +491,11 @@ fn fixture_capacity_registry(root: &std::path::Path, repo: &str) -> SweepRegistr
         &gh,
         format!(
             r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.log"
 case "$*" in
-  'repo view'*) printf '%s\n' '{repo}' ;;
+  'repo view'*)
+    if [ -e "$0.fail-view" ]; then rm "$0.fail-view"; exit 1; fi
+    printf '%s\n' '{repo}' ;;
   *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{issues}' ;;
   *'/pulls?state=open'*)
     printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{row}' ;;
@@ -523,6 +527,7 @@ struct CapacityFixture {
     driver: StepDriver,
     /// The ceiling each tick publishes on the budget (`maxConcurrent`).
     max_concurrent: usize,
+    discovery: crate::discovery::Chain,
     _runtime: tokio::runtime::Runtime,
     _temp: tempfile::TempDir,
     _overrides: crate::env_test_support::EnvGuard,
@@ -630,6 +635,7 @@ impl CapacityFixture {
             pool,
             driver,
             max_concurrent: 2,
+            discovery: crate::discovery::Chain::standalone(),
             _runtime: runtime,
             _temp: temp,
             _overrides: overrides,
@@ -656,7 +662,7 @@ impl CapacityFixture {
             deadline: case.truncate.then(Instant::now),
             gather_concurrency: 1,
             spawn_concurrency,
-            discovery: crate::discovery::Chain::standalone(),
+            discovery: self.discovery,
             on_listed,
         })
     }
@@ -1674,4 +1680,709 @@ fn an_adopted_run_counts_through_the_daemons_step_sampler() {
     assert!(RoleRunGuard::admit(Arc::clone(&budget), role, "guide")
         .into_guard()
         .is_some());
+}
+
+/// #18139: on the worklist chain a tick names exactly the repos its gather
+/// lists. A halted workspace is not listed, so it is not named; a tick that
+/// lists nothing sends no request.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_names_exactly_the_repos_its_gather_lists() {
+    use crate::discovery::{Chain, Mode, Tier};
+
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let mut case = FleetCapacityCase::default();
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    fixture.discovery = Chain::fleet(Mode::Worklist, Tier::Gateway);
+    let named = || -> Vec<Option<Vec<String>>> {
+        let mut seen = seen.lock().unwrap();
+        seen.drain(..).map(|r| r.repos).collect()
+    };
+
+    let report = fixture.tick(&case, 1, None);
+    let mut both = fixture
+        .repos
+        .clone()
+        .map(|r| r.to_ascii_lowercase())
+        .to_vec();
+    both.sort();
+    assert_eq!(named(), [Some(both)], "one request for both repos");
+    assert!(report.listing_failed.is_empty(), "{:?}", report.listing_failed);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok, stats.discovery_forge_reads), (2, 2, 0));
+
+    case.halted = [true, false];
+    let _ = fixture.tick(&case, 1, None);
+    assert_eq!(named(), [Some(vec![fixture.repos[1].to_ascii_lowercase()])]);
+
+    case.halted = [true, true];
+    let _ = fixture.tick(&case, 1, None);
+    assert!(named().is_empty(), "nothing to list, nothing asked");
+}
+
+/// [`CapacityFixture`] on the worklist chain, each resolve of a repo being
+/// one `gh repo view` in `fixture-gh.log`, and no repo resolved yet.
+fn worklist_fixture(
+    case: &FleetCapacityCase,
+) -> (CapacityFixture, crate::env_test_support::EnvGuard) {
+    use crate::discovery::{Chain, Mode, Tier};
+    let env = crate::env_test_support::EnvGuard::clear(&["GH_HOST", "LOOM_FORGE_TYPE"])
+        .and_set("LOOM_REPO_FACTS", Some("0".as_ref()));
+    let mut fixture = CapacityFixture::new(case, |_| {});
+    fixture.discovery = Chain::fleet(Mode::Worklist, Tier::Gateway);
+    // A registry's first reap adopts forge holds, which resolves (and caches)
+    // its repo. Let that one fail: it is not retried within the test.
+    for root in &fixture.roots {
+        let fail = root.join("fixture-gh.fail-view");
+        std::fs::write(&fail, "").unwrap();
+        occupancy(&fixture.pool.get_or_provision(root));
+        assert!(!fail.exists());
+        std::fs::remove_file(root.join("fixture-gh.log")).unwrap();
+    }
+    (fixture, env)
+}
+
+/// #18139: a worklist tick resolves each job's repo once. One that does not
+/// resolve is neither named nor listed that tick, though asking again would
+/// have answered.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_lists_only_what_it_resolved_for_its_request() {
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, _env) = worklist_fixture(&case);
+    let fail = fixture.roots[0].join("fixture-gh.fail-view");
+    std::fs::write(&fail, "").unwrap();
+
+    let report = fixture.tick(&case, 1, None);
+
+    assert!(!fail.exists(), "the first resolve failed");
+    let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+    assert_eq!(named, [Some(vec![fixture.repos[1].to_ascii_lowercase()])]);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok, stats.discovery_forge_reads), (1, 1, 0));
+}
+
+/// #18139: with `GH_HOST` naming another forge, every listing goes there, so
+/// the tick names nothing to the mirror and serves none of its rows.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_names_no_repo_of_another_forge() {
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, env) = worklist_fixture(&case);
+    let _env = env.and_set("GH_HOST", Some("git.enterprise.example".as_ref()));
+
+    let report = fixture.tick(&case, 1, None);
+
+    assert!(seen.lock().unwrap().is_empty(), "another forge's repo was disclosed");
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok), (2, 0));
+    let mut own: Vec<String> = fixture
+        .repos
+        .iter()
+        .map(|r| format!("git.enterprise.example/{}", r.to_ascii_lowercase()))
+        .collect();
+    own.sort();
+    let mut listed = stats.fallback_repos.clone();
+    listed.sort();
+    assert_eq!(listed, own, "each was listed on its own forge");
+}
+
+/// A guard can retain a last-known name through a failed refresh. That name
+/// must never be paired with a new pin or outlive a contradicted redirect.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_does_not_reuse_an_unverified_registry_name() {
+    use crate::discovery::tests::{strict_mirror, LiveMirror};
+    use crate::forge_repo_facts::{
+        self as facts,
+        test_support::{Env, Forge},
+    };
+    use crate::step_dispatch::gather::listing_target;
+    use crate::sweep_registry::SweepRegistryConfig;
+    let _vars =
+        crate::env_test_support::EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let (base, seen) = strict_mirror(|_| Duration::ZERO);
+    let _mirror = LiveMirror::at(&base);
+    for changed_pin in [true, false] {
+        let env = Env::new(&[]);
+        let (remotes, old, current) = if changed_pin {
+            (
+                vec![
+                    ("origin", "https://github.com/public/app"),
+                    ("upstream", "https://git.enterprise.example/corp-only/internal"),
+                ],
+                "corp-only/internal",
+                "public/app",
+            )
+        } else {
+            (
+                vec![("origin", "https://github.com/acme/original")],
+                "acme/new",
+                "acme/original",
+            )
+        };
+        let root = env.repo("checkout", &remotes);
+        if changed_pin {
+            env.git(&root, &["config", "remote.upstream.gh-resolved", "base"]);
+        }
+        let forge = Forge::new(env.tmp.path(), old);
+        let mut config = SweepRegistryConfig::new(root.clone());
+        config.gh_bin = Some(forge.gh.clone());
+        let registry = Arc::new(Mutex::new(SweepRegistry::new(config)));
+        let resolve = || listing_target(&registry, BackendKind::Mirror);
+        let warm = resolve().unwrap();
+        assert_eq!(warm.slug, old);
+        assert_eq!(warm.host(), changed_pin.then_some("git.enterprise.example"));
+        if changed_pin {
+            env.git(&root, &["config", "--unset", "remote.upstream.gh-resolved"]);
+            env.git(&root, &["config", "remote.origin.gh-resolved", "base"]);
+        } else {
+            facts::observe("github.com", current, current, chrono::Utc::now().timestamp() + 1);
+        }
+        forge.set("mode", "fail");
+        let chain = crate::discovery::Chain::fleet(
+            crate::discovery::Mode::Worklist,
+            crate::discovery::Tier::Gateway,
+        );
+        let mut discovery = crate::discovery::Discovery::default();
+        for _ in 0..2 {
+            let target = resolve();
+            let _tick = discovery.begin_tick(
+                chain,
+                Utc::now(),
+                target.iter().filter_map(|t| t.mirror_slug()),
+            );
+            assert!(seen.lock().unwrap().is_empty(), "disclosed {old}: {target:?}");
+            assert!(target.is_none(), "failed verification must skip {old}");
+        }
+        assert_eq!(forge.repo_reads(), 2, "the second tick respects the verification backoff");
+        forge.set("mode", "ok");
+        forge.set("canonical", current);
+        facts::advance_test_clock(facts::SUSPECT_BACKOFF_SECS + 1);
+        let fresh = resolve().unwrap();
+        assert_eq!(fresh.mirror_slug(), Some(current));
+    }
+}
+
+/// Without repo facts, a successful gh lookup is still scoped to the
+/// configuration that selected it. A failed refresh cannot revive it.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_refreshes_a_legacy_name_when_the_remote_changes() {
+    use crate::step_dispatch::gather::listing_target;
+    let (fixture, _env) = worklist_fixture(&FleetCapacityCase::default());
+    let root = &fixture.roots[0];
+    let registry = fixture.pool.get_or_provision(root);
+    let resolve = || listing_target(&registry, BackendKind::Mirror);
+    assert_eq!(resolve().unwrap().slug, fixture.repos[0]);
+    let fail = root.join("fixture-gh.fail-view");
+    std::fs::write(&fail, "").unwrap();
+    assert_eq!(resolve().unwrap().slug, fixture.repos[0]);
+    assert!(fail.exists(), "a warm lookup made no forge call");
+    let new_url = "https://github.com/public/changed";
+    let out = crate::test_git_helpers::git_out(root, &["remote", "set-url", "origin", new_url]);
+    assert!(out.status.success());
+    assert!(resolve().is_none());
+    assert!(!fail.exists(), "the changed remote needed a fresh name");
+    let gh = root.join("fixture-gh");
+    let script = std::fs::read_to_string(&gh).unwrap();
+    std::fs::write(&gh, script.replace(&fixture.repos[0], "public/changed")).unwrap();
+    assert_eq!(resolve().unwrap().mirror_slug(), Some("public/changed"));
+}
+
+/// #18139: a repo `gh` names from a pinned enterprise remote is that forge's,
+/// though `origin` is a `github.com` repo of the same name.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_keeps_a_pinned_enterprise_upstream_off_the_mirror() {
+    const ENTERPRISE: &str = "git.enterprise.example";
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, _env) = worklist_fixture(&case);
+    // A blocked PR's hold comments are read.
+    let gh = fixture.roots[0].join("fixture-gh");
+    let script = std::fs::read_to_string(&gh).unwrap();
+    let blocked = script.replace(r#"{"name":"loom:pr"}"#, r#"{"name":"loom:blocked"}"#);
+    assert_ne!(script, blocked);
+    std::fs::write(&gh, blocked).unwrap();
+    let _gh_bin = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
+    let url = format!("https://{ENTERPRISE}/{}", fixture.repos[0]);
+    for args in [
+        ["remote", "add", "upstream", &url],
+        ["config", "--local", "remote.upstream.gh-resolved", "base"],
+    ] {
+        let out = crate::test_git_helpers::git_out(&fixture.roots[0], &args);
+        assert!(out.status.success());
+    }
+
+    let report = fixture.tick(&case, 1, None);
+
+    let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+    assert_eq!(named, [Some(vec![fixture.repos[1].to_ascii_lowercase()])]);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok), (2, 1));
+    let key = format!("{ENTERPRISE}/{}", fixture.repos[0].to_ascii_lowercase());
+    assert_eq!(stats.fallback_repos, [key]);
+    let log = std::fs::read_to_string(fixture.roots[0].join("fixture-gh.log")).unwrap();
+    let listings: Vec<&str> = log.lines().filter(|l| l.contains("state=open")).collect();
+    assert!(listings.len() >= 2, "{log}");
+    assert!(log.contains("/issues/7/comments"), "{log}");
+    // Every later read of an item too, and no write: `gh` would send it to
+    // the `github.com` repo of the same name.
+    let there = format!("--hostname {ENTERPRISE}");
+    let calls: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("api ") && l.contains(&fixture.repos[0]))
+        .collect();
+    assert!(calls.iter().all(|l| l.contains(&there)), "{log}");
+}
+
+/// #18139: the transport name is never an API endpoint. A GitHub alias and
+/// GitHub's SSH-over-443 host are mirror targets. An enterprise alias uses
+/// that API, and an unknown alias keeps the bare-slug fallback.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_lists_ssh_remotes_on_their_api_hosts() {
+    use crate::discovery::tests::{strict_mirror, LiveMirror};
+    use crate::env_test_support::EnvGuard;
+
+    let config = tempfile::tempdir().unwrap();
+    let ssh = crate::forge_repo_facts::test_support::ssh_config(config.path());
+    let _ssh = EnvGuard::set("LOOM_TEST_SSH_CONFIG", ssh);
+    for (prefix, upstream, api) in [
+        ("git@gh-work:", false, Some("github.com")),
+        ("ssh://git@ssh.github.com:443/", false, Some("github.com")),
+        ("git@gh-work:", true, Some("github.com")),
+        ("git@corp:", false, Some("git.enterprise.example")),
+        ("git@unknown-alias:", false, None),
+    ] {
+        let (base, seen) = strict_mirror(|_| Duration::ZERO);
+        let _mirror = LiveMirror::at(&base);
+        let case = FleetCapacityCase {
+            halted: [false, true],
+            ..Default::default()
+        };
+        let (mut fixture, _env) = worklist_fixture(&case);
+        let root = fixture.roots[0].clone();
+        let slug = fixture.repos[0].clone();
+        let git = |args: &[&str]| {
+            assert!(crate::test_git_helpers::git_out(&root, args)
+                .status
+                .success());
+        };
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{prefix}{slug}.git"),
+        ]);
+        if upstream {
+            git(&[
+                "remote",
+                "add",
+                "upstream",
+                &format!("https://github.com/{slug}"),
+            ]);
+        }
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        std::fs::write(&gh, script.replace("loom:pr", "loom:review-requested")).unwrap();
+        let _gh = EnvGuard::set("LOOM_GH_BIN", gh);
+
+        let report = fixture.tick(&case, 1, None);
+        assert!(report.listing_failed.is_empty(), "{prefix}: {:?}", report.listing_failed);
+        let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+        if api == Some("github.com") {
+            assert_eq!(named, [Some(vec![slug.to_ascii_lowercase()])], "{prefix}");
+            assert_eq!(report.discovery.unwrap().discovery_forge_reads, 0);
+        } else {
+            assert!(named.is_empty(), "{prefix}: {named:?}");
+        }
+
+        // Make even a GitHub target fall back. Both listings and the
+        // subsequent head check must use the same repo.
+        drop(_mirror);
+        let _down = LiveMirror::at("http://127.0.0.1:0");
+        let _ = fixture.tick(&case, 1, None);
+        let log = std::fs::read_to_string(root.join("fixture-gh.log")).unwrap();
+        for path in [
+            "/issues?state=open",
+            "/pulls?state=open",
+            "/commits/fixture-head/check-runs",
+        ] {
+            let call = log
+                .lines()
+                .find(|l| l.contains(path))
+                .unwrap_or_else(|| panic!("{prefix}: missing {path}: {log}"));
+            assert!(call.contains(&format!("repos/{slug}/")), "{prefix}: {call}");
+            let host = call
+                .split_once("--hostname ")
+                .and_then(|(_, rest)| rest.split_whitespace().next());
+            if path.contains("state=open") {
+                assert_eq!(host, api.filter(|h| *h != "github.com"), "{prefix}: {call}");
+            } else {
+                assert_eq!(
+                    host.unwrap_or("github.com"),
+                    api.unwrap_or("github.com"),
+                    "{prefix}: {call}"
+                );
+            }
+        }
+    }
+}
+
+/// #18139: on the direct chain a repo is resolved by its own gather, so one
+/// the deadline skips costs no resolve.
+#[test]
+#[serial_test::serial]
+fn a_direct_tick_resolves_no_repo_its_deadline_skips() {
+    let case = FleetCapacityCase {
+        truncate: true,
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+    fixture.discovery = crate::discovery::Chain::standalone();
+
+    let _ = fixture.tick(&case, 1, None);
+
+    let resolved = fixture.roots.each_ref().map(|root| {
+        std::fs::read_to_string(root.join("fixture-gh.log"))
+            .unwrap_or_default()
+            .contains("repo view")
+    });
+    assert_eq!(resolved, [true, false]);
+}
+
+/// #18139: past its deadline a worklist tick gathers its first repo only, so
+/// it resolves and names no other.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_names_no_repo_its_deadline_skips() {
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase {
+        truncate: true,
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+
+    let report = fixture.tick(&case, 1, None);
+
+    let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+    assert_eq!(named, [Some(vec![fixture.repos[0].to_ascii_lowercase()])]);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok), (1, 1));
+    let second = std::fs::read_to_string(fixture.roots[1].join("fixture-gh.log"));
+    assert!(!second.unwrap_or_default().contains("repo view"));
+}
+
+/// #18139: with `GH_HOST` naming the pinned enterprise remote's host, `gh`
+/// goes there by itself, but the checkout's own CI read asks `origin`. The
+/// head's CI is read from the repo that listed it.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_reads_ci_from_the_forge_that_listed_the_head() {
+    const ENTERPRISE: &str = "git.enterprise.example";
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, env) = worklist_fixture(&case);
+    let _env = env.and_set("GH_HOST", Some(ENTERPRISE.as_ref()));
+    let gh = fixture.roots[0].join("fixture-gh");
+    let script = std::fs::read_to_string(&gh).unwrap();
+    let review = script.replace(r#"{"name":"loom:pr"}"#, r#"{"name":"loom:review-requested"}"#);
+    assert_ne!(script, review);
+    std::fs::write(&gh, review).unwrap();
+    let _gh_bin = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
+    let url = format!("https://{ENTERPRISE}/{}", fixture.repos[0]);
+    for args in [
+        ["remote", "add", "upstream", &url],
+        ["config", "--local", "remote.upstream.gh-resolved", "base"],
+    ] {
+        let out = crate::test_git_helpers::git_out(&fixture.roots[0], &args);
+        assert!(out.status.success());
+    }
+
+    let _ = fixture.tick(&case, 1, None);
+
+    assert!(seen.lock().unwrap().is_empty(), "another forge's repo was disclosed");
+    let log = std::fs::read_to_string(fixture.roots[0].join("fixture-gh.log")).unwrap();
+    for read in [
+        "/commits/fixture-head/check-runs",
+        "/commits/fixture-head/status",
+    ] {
+        let calls: Vec<&str> = log.lines().filter(|l| l.contains(read)).collect();
+        assert!(!calls.is_empty(), "{read}: {log}");
+        let there = format!("--hostname {ENTERPRISE}");
+        assert!(calls.iter().all(|l| l.contains(&there)), "{log}");
+    }
+    assert!(!log.contains("--hostname github.com"), "{log}");
+}
+
+/// A mirror whose fresh worklist has one review request, PR 7, per repo.
+fn mirror_with_a_review_request() -> String {
+    let body = |repos: &[String]| {
+        let mut body = crate::discovery::tests::vouched(repos, 7);
+        let now = chrono::Utc::now().to_rfc3339();
+        for slug in repos {
+            let repo = &mut body["repos"][slug];
+            repo["watermark"]["served_at"] = now.clone().into();
+            repo["watermark"]["last_reconciled_at"] = now.clone().into();
+            repo["items"] = serde_json::json!([{
+                "number": 7, "type": "pr", "state": "open", "draft": false,
+                "labels": ["loom:review-requested"], "author_association": "OWNER",
+                "head_ref": "fixture", "head_sha": "fixture-head", "head_repo": slug,
+                "base_ref": "main"
+            }]);
+        }
+        body
+    };
+    crate::discovery::tests::strict_mirror_of(|_| Duration::ZERO, body).0
+}
+
+/// A fork checkout must never reserve the fork's PR or let the fork's CI
+/// decide admission after gathering a pinned upstream (#18139).
+#[test]
+#[serial_test::serial]
+fn a_worklist_draw_keeps_the_pinned_upstream_through_claim_and_spawn_ci() {
+    use crate::fleet_dispatch::proto::CLAIM_PATH;
+    for host in ["github.com", "git.enterprise.example"] {
+        let base = mirror_with_a_review_request();
+        let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+        let case = FleetCapacityCase {
+            halted: [false, true],
+            ..Default::default()
+        };
+        let (mut fixture, _env) = worklist_fixture(&case);
+        let root = fixture.roots[0].clone();
+        let upstream = fixture.repos[0].clone();
+        let git = |args: &[&str]| {
+            assert!(crate::test_git_helpers::git_out(&root, args)
+                .status
+                .success());
+        };
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/fork-owner/another",
+        ]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            &format!("https://{host}/{upstream}"),
+        ]);
+        git(&["config", "remote.upstream.gh-resolved", "base"]);
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap()
+            .replace("loom:pr", "loom:review-requested")
+            .replace("  *) exit 1 ;;", r#"  *'/pulls/7'*) printf 'HTTP/2 200 OK\r\n\r\n%s\n' '{"head":{"sha":"spawn-head"},"base":{"ref":"main"}}' ;;
+  *) exit 1 ;;"#);
+        std::fs::write(&gh, script).unwrap();
+        let _gh = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
+        let report = fixture.tick(&case, 1, None);
+        assert_eq!(report.discovery.unwrap().repos_ok, usize::from(host == "github.com"));
+        let claims = fixture.captain.requests_to(CLAIM_PATH);
+        if host == "github.com" {
+            let judges: Vec<_> = claims.iter().filter(|c| c["step"] == "judge").collect();
+            assert_eq!(judges.len(), 1, "{claims:?}");
+            assert_eq!(judges[0]["repo"], upstream);
+            assert_eq!(judges[0]["item"], 7);
+        } else {
+            assert!(claims.is_empty(), "a bare captain claim cannot name this host: {claims:?}");
+        }
+        // The fixture captain refuses claims, so exercise the live spawn gate
+        // separately, including the base's protection rules.
+        let registry = fixture.pool.get_or_provision(&root);
+        let listed =
+            crate::step_dispatch::gather::listing_target(&registry, BackendKind::Mirror).unwrap();
+        let api = listed.host().unwrap_or("github.com").to_string();
+        let target = (listed.gh_bin, listed.root_dir, listed.slug);
+        let reading =
+            crate::sweep_registry::step_spawn::ci_pending_at_spawn(&target, Some(&api), 7);
+        assert_eq!(reading.head.as_deref(), Some("spawn-head"));
+        let log = std::fs::read_to_string(root.join("fixture-gh.log")).unwrap();
+        for path in [
+            "commits/fixture-head/check-runs",
+            "pulls/7",
+            "rules/branches/main",
+            "commits/spawn-head/check-runs",
+            "commits/spawn-head/status",
+        ] {
+            assert!(
+                log.lines()
+                    .any(|l| l.contains(&format!("repos/{upstream}/{path}"))
+                        && l.contains(&format!("--hostname {host}"))),
+                "{host} {path}: {log}"
+            );
+        }
+        assert!(!log.contains("repos/fork-owner/another/"), "{log}");
+    }
+}
+
+/// #18139: after a rename `gh` names the repo by a name its pinned enterprise
+/// remote does not have, and `origin` may have. Its rows, and every read of
+/// them, still come from the enterprise host.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_keeps_a_renamed_enterprise_repo_on_its_host() {
+    const ENTERPRISE: &str = "git.enterprise.example";
+    for origin in [None, Some("https://github.com/fork-owner/app")] {
+        let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+        let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+        let case = FleetCapacityCase::default();
+        let (mut fixture, _env) = worklist_fixture(&case);
+        let gh = fixture.roots[0].join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let review = script.replace(r#"{"name":"loom:pr"}"#, r#"{"name":"loom:review-requested"}"#);
+        assert_ne!(script, review);
+        std::fs::write(&gh, review).unwrap();
+        let _gh_bin = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
+        let previous = format!("https://{ENTERPRISE}/previous/app");
+        let git = |args: &[&str]| {
+            let out = crate::test_git_helpers::git_out(&fixture.roots[0], args);
+            assert!(out.status.success());
+        };
+        git(&["remote", "add", "upstream", &previous]);
+        git(&["config", "--local", "remote.upstream.gh-resolved", "base"]);
+        if let Some(url) = origin {
+            git(&["remote", "set-url", "origin", url]);
+        }
+
+        let report = fixture.tick(&case, 1, None);
+
+        let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+        assert_eq!(named, [Some(vec![fixture.repos[1].to_ascii_lowercase()])], "{origin:?}");
+        let stats = report.discovery.as_ref().unwrap();
+        let key = format!("{ENTERPRISE}/{}", fixture.repos[0].to_ascii_lowercase());
+        assert_eq!(stats.fallback_repos, [key], "{origin:?}");
+        let log = std::fs::read_to_string(fixture.roots[0].join("fixture-gh.log")).unwrap();
+        for read in [
+            "/issues?state=open",
+            "/pulls?state=open",
+            "/commits/fixture-head/check-runs",
+        ] {
+            assert!(log.contains(read), "{origin:?}: {read}: {log}");
+        }
+        let there = format!("--hostname {ENTERPRISE}");
+        // The stub is `LOOM_GH_BIN`, so the other repo's reads are logged too.
+        let own = format!("repos/{}/", fixture.repos[0]);
+        let mut reads = log.lines().filter(|l| l.contains(&own));
+        assert!(reads.all(|l| l.contains(&there)), "{origin:?}: {log}");
+    }
+}
+
+/// #18139: when the worklist fails and the fallback lists a repo's items but
+/// not its PRs, a PR is what its current issue row says. An earlier worklist's
+/// pull does not undo a freeze.
+#[test]
+#[serial_test::serial]
+fn an_earlier_worklists_pull_does_not_override_a_live_freeze() {
+    use crate::discovery::tests::LiveMirror;
+    let base = mirror_with_a_review_request();
+    let mut case = FleetCapacityCase {
+        halted: [false, true],
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+    // The second repo's PR is not frozen, so its row alone is drawn.
+    let rows = [
+        r#"{"name":"loom:review-requested"},{"name":"loom:frozen"}"#,
+        r#"{"name":"loom:review-requested"}"#,
+    ];
+    for (root, labels) in fixture.roots.iter().zip(rows) {
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let partial = script
+            .replace(r#"{"name":"loom:pr"}"#, labels)
+            .replace("case \"$*\" in\n", "case \"$*\" in\n  *'/pulls?state=open'*) exit 1 ;;\n");
+        assert_ne!(script, partial);
+        std::fs::write(&gh, partial).unwrap();
+    }
+    // The first tick has no slot, so it only reads.
+    fixture.max_concurrent = 0;
+    {
+        let _mirror = LiveMirror::at(&base);
+        let report = fixture.tick(&case, 1, None);
+        let stats = report.discovery.as_ref().unwrap();
+        assert_eq!((stats.repos_ok, stats.items, stats.stale_repos), (1, 1, 0));
+    }
+
+    fixture.max_concurrent = 2;
+    case.halted = [false, false];
+    let (malformed, _seen) = crate::discovery::tests::strict_mirror_of(
+        |_| Duration::ZERO,
+        |_| serde_json::json!({ "repos": false }),
+    );
+    let _mirror = LiveMirror::at(&malformed);
+    let report = fixture.tick(&case, 1, None);
+
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.worklist_outcome, stats.repos_ok), (Some("error"), 0));
+    assert!(report.listing_failed.is_empty(), "{:?}", report.listing_failed);
+    let claims = fixture
+        .captain
+        .requests_to(crate::fleet_dispatch::proto::CLAIM_PATH);
+    let claimed = |repo: &str| {
+        claims
+            .iter()
+            .any(|c| c["item"] == 7 && c["repo"].as_str() == Some(repo))
+    };
+    assert!(!claimed(&fixture.repos[0]), "the frozen PR: {claims:?}");
+    assert!(claimed(&fixture.repos[1]), "its current row is enough: {claims:?}");
+}
+
+/// #18139: when the worklist and the fallback both fail for a repo, the tick
+/// draws nothing from it, though an earlier worklist's rows are minutes old.
+#[test]
+#[serial_test::serial]
+fn a_repo_no_tier_answered_for_is_not_drawn_from_an_earlier_worklist() {
+    use crate::discovery::tests::LiveMirror;
+    let base = mirror_with_a_review_request();
+    let mut case = FleetCapacityCase {
+        halted: [false, true],
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+    for root in &fixture.roots {
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let failing =
+            script.replace("case \"$*\" in\n", "case \"$*\" in\n  *state=open*) exit 1 ;;\n");
+        assert_ne!(script, failing);
+        std::fs::write(&gh, failing).unwrap();
+    }
+    // The first tick has no slot, so it only reads.
+    fixture.max_concurrent = 0;
+    {
+        let _mirror = LiveMirror::at(&base);
+        let report = fixture.tick(&case, 1, None);
+        let stats = report.discovery.as_ref().unwrap();
+        assert_eq!((stats.repos_ok, stats.items, stats.stale_repos), (1, 1, 0));
+    }
+
+    fixture.max_concurrent = 2;
+    case.halted = [false, false];
+    // A port nothing listens on: the listener is dropped with the statement.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap();
+    let gone = format!("http://{gone}");
+    let _mirror = LiveMirror::at(&gone);
+    let report = fixture.tick(&case, 1, None);
+
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.worklist_outcome, stats.tier, stats.items), (Some("error"), "none", 0));
+    assert_eq!(report.listing_failed.len(), 2, "{:?}", report.listing_failed);
+    let claims = fixture
+        .captain
+        .requests_to(crate::fleet_dispatch::proto::CLAIM_PATH);
+    assert!(claims.is_empty(), "{claims:?}");
 }

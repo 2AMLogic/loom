@@ -41,10 +41,19 @@ pub(crate) const MAX_PAGES: usize = 10;
 /// With the mirror's worklist as the discovery chain the rows come from the
 /// tick's snapshot and nothing is listed (#12307); a repo the snapshot has
 /// not read, or whose open-PR facts it could not read, is an error like a
-/// failed listing.
+/// failed listing. So is a repo the passes' own reads would not reach: they
+/// name no repo, so they ask `origin`, where the same number is another PR
+/// (#18139).
 pub(super) fn list_open_prs(gh_bin: &Path, root: &Path) -> Result<Vec<RestPull>> {
     use crate::discovery::published::{absent_error, lookup, Lookup};
     match lookup(root) {
+        Lookup::Repo(repo) if !crate::forge_repo_facts::own_reads_reach(root, &repo.slug) => {
+            Err(anyhow::anyhow!(
+                "discovery: {} lists {}, but its reads go to another repo",
+                root.display(),
+                repo.slug
+            ))
+        }
         Lookup::Repo(repo) => repo
             .pulls
             .clone()

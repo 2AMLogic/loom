@@ -555,7 +555,8 @@ pub(crate) use crate::forge_cmd::parse_remote_url;
 /// With repo facts on ([`crate::forge_repo_facts::enabled`]) the memo is
 /// invalidated by the checkout's git-config fingerprint, so an origin moved
 /// with `git remote set-url` is seen without a restart. `LOOM_REPO_FACTS=0`
-/// restores the process-lifetime memo below exactly.
+/// restores the process-lifetime memo except for SSH hosts that depend on
+/// the current SSH configuration.
 pub(crate) fn remote_identity(cwd: &Path) -> Option<(String, String)> {
     if crate::forge_repo_facts::enabled() {
         return crate::forge_repo_facts::origin_identity(cwd);
@@ -566,7 +567,13 @@ pub(crate) fn remote_identity(cwd: &Path) -> Option<(String, String)> {
         return Some(hit);
     }
     // Bounded (#9715): a hung `git` must not stall the caller.
-    let resolved = parse_remote_url(&crate::forge_cmd::get_remote_url(cwd)?)?;
+    let url = crate::forge_cmd::get_remote_url(cwd)?;
+    let resolved = parse_remote_url(&url)?;
+    if crate::forge_cmd::uses_ssh(&url) && resolved.0 != "github.com" {
+        // The SSH configuration can change while git's URL stays the same.
+        // Reuse the configuration-bound memo, even with facts switched off.
+        return crate::forge_repo_facts::origin_from_url(cwd, &url);
+    }
     if let Ok(mut m) = memo.lock() {
         m.insert(cwd.to_path_buf(), resolved.clone());
     }
@@ -583,6 +590,16 @@ pub(crate) struct Target {
     /// The remote's host, passed as `gh api --hostname`; `None` = gh's default
     /// (`GH_HOST` / github.com), used with an explicit `--repo`/`LOOM_REPO`.
     pub(crate) host: Option<String>,
+}
+
+impl Target {
+    /// `slug` on `host`, both already resolved (#18139).
+    pub(crate) fn on_host(slug: &str, host: &str) -> Self {
+        Self {
+            repo: Some(slug.to_string()),
+            host: Some(host.to_string()),
+        }
+    }
 }
 
 /// Resolve the target for a call from `cwd` (#7275, #9252): an explicit
@@ -779,6 +796,22 @@ pub(crate) fn cached_get(
     cached_read(site, gh_bin, cwd, repo, url, prefix).map(|r| r.body)
 }
 
+/// [`cached_get`] of a repo whose host is already resolved: the request and
+/// the cache key both name `target`'s (#18139).
+pub(crate) fn cached_get_at(
+    site: ConditionalRead,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    target: &Target,
+    url: &str,
+    prefix: &'static str,
+) -> Result<Option<String>> {
+    cached_read_at(site, gh_bin, cwd, (target, url, prefix), ReadPin::default(), &|req| {
+        crate::forge_gateway::route_read(req, std::time::SystemTime::now())
+    })
+    .map(|r| r.body)
+}
+
 /// What one [`cached_read`] answered, for a caller that accounts its own
 /// spend (#10480's `forge_cost`): the body as [`cached_get`] returns it,
 /// whether the forge answered `304` (free on the core bucket), and the
@@ -849,11 +882,24 @@ pub(crate) fn cached_read_via(
         &crate::forge_identity::RouteRequest<'_>,
     ) -> crate::forge_identity::RouteDecision,
 ) -> Result<CachedRead> {
+    cached_read_at(site, gh_bin, cwd, (&resolve_target(cwd, repo), url, prefix), pin, route)
+}
+
+/// [`cached_read_via`] against an already resolved `target`.
+fn cached_read_at(
+    site: ConditionalRead,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    (target, url, prefix): (&Target, &str, &'static str),
+    pin: ReadPin,
+    route: &dyn Fn(
+        &crate::forge_identity::RouteRequest<'_>,
+    ) -> crate::forge_identity::RouteDecision,
+) -> Result<CachedRead> {
     if crate::rate_limit_breaker::global_skip_pass(site.caller) {
         anyhow::bail!("rate-limit breaker is suppressing forge calls");
     }
-    let target = resolve_target(cwd, repo);
-    let key = daemon_cache_key(cwd, &target, url);
+    let key = daemon_cache_key(cwd, target, url);
     let mem_key = format!("{prefix}{key}");
     let disk = daemon_store_dir().map(|d| entry_path_with_prefix(&d, prefix, &key));
     let sent = (!pin.unconditional)
@@ -872,7 +918,7 @@ pub(crate) fn cached_read_via(
         &crate::forge_identity::RouteRequest<'_>,
     ) -> crate::forge_identity::RouteDecision = if pin.writer { &writer } else { route };
     let (status, response, stderr) =
-        fetch_conditional_via(site, gh_bin, cwd, &target, url, sent_etag, route)?;
+        fetch_conditional_via(site, gh_bin, cwd, target, url, sent_etag, route)?;
     let core_remaining = response.as_ref().and_then(|r| {
         let core = r
             .ratelimit

@@ -15,20 +15,33 @@
 
 use super::{forge, BlockedIssue, MAX_ISSUES_PER_WORKSPACE};
 use crate::claim_reconciliation::read_cache::{self, QuarantineScan, QUARANTINE_SCAN};
+pub use crate::discovery::published::Primed;
 use anyhow::Result;
 use std::path::Path;
 
 const BLOCKED_LABEL: &str = "loom:blocked";
 
+/// Ask the mirror for every root of the startup pass at once (#18139), when
+/// the first root's [`list_blocked`] needs it, so they are all served from one
+/// round of requests. Asks nothing off the mirror's worklist.
+pub(super) fn prime(roots: &[std::path::PathBuf]) -> Primed {
+    crate::discovery::published::prime(roots)
+}
+
 /// The open `loom:blocked` issues of `root` (pull requests dropped, capped at
-/// [`MAX_ISSUES_PER_WORKSPACE`]) as `(number, updatedAt)`.
+/// [`MAX_ISSUES_PER_WORKSPACE`]) as `(number, updatedAt)`. `primed` is the
+/// pass's own snapshot ([`prime`]).
 ///
 /// # Errors
 ///
 /// The REST listing failed; the message carries the `gh` stderr tail so the
 /// rate-limit classifier sees it unchanged.
-pub(super) fn list_blocked(gh_bin: &Path, root: &Path) -> Result<Vec<(u32, Option<String>)>> {
-    use crate::discovery::published::{lookup, on_demand, Lookup};
+pub(super) fn list_blocked(
+    gh_bin: &Path,
+    root: &Path,
+    primed: &Primed,
+) -> Result<Vec<(u32, Option<String>)>> {
+    use crate::discovery::published::{lookup, Lookup};
     let blocked = |repo: &crate::discovery::RepoSnapshot| {
         repo.rows
             .iter()
@@ -41,7 +54,7 @@ pub(super) fn list_blocked(gh_bin: &Path, root: &Path) -> Result<Vec<(u32, Optio
         // #12314: the startup pass runs before the first tick, so it asks the
         // discovery backend for a snapshot rather than listing itself.
         Lookup::Absent => {
-            let repo = on_demand(gh_bin, root)?;
+            let repo = primed.repo(gh_bin, root)?;
             blocked(&repo)
         }
         Lookup::NotMirror => {
@@ -140,7 +153,7 @@ mod tests {
         crate::discovery::published::test_support::reset_on_demand();
         // #12314: an unread repo is asked for on demand (the fallback tier's
         // listing is the fake `gh`, which fails): still a failed listing.
-        assert!(list_blocked(&fixture.gh, fixture.path()).is_err());
+        assert!(list_blocked(&fixture.gh, fixture.path(), &Primed::default()).is_err());
         assert!(!fixture.gh_calls().is_empty(), "the on-demand snapshot never reached a tier");
         crate::discovery::published::test_support::reset_on_demand();
         let before = fixture.gh_calls();
@@ -153,7 +166,7 @@ mod tests {
             issue(4, &["loom:blocked", "loom:operator"], false),
         ];
         set(vec![snapshot]);
-        let got = list_blocked(&fixture.gh, fixture.path()).unwrap();
+        let got = list_blocked(&fixture.gh, fixture.path(), &Primed::default()).unwrap();
         assert_eq!(
             got,
             vec![

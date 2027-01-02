@@ -145,6 +145,28 @@ impl EventsSource for GhEventsReader {
     }
 }
 
+/// [`GhEventsReader`] for a repo on the GitHub host this names (#18139). The
+/// provider knows such a repo as `host/owner/name`, apart from a same-named
+/// one on `gh`'s default host.
+#[derive(Debug, Clone)]
+pub(crate) struct GhEventsOn(pub(crate) String);
+
+impl EventsSource for GhEventsOn {
+    fn label_times(
+        &mut self,
+        root: &Path,
+        slug: &str,
+        number: u32,
+        label: &str,
+        max_pages: usize,
+    ) -> LabelTimes {
+        let _discovery = crate::gh_invocation::purpose::discovery();
+        let prefix = format!("{}/", self.0);
+        let slug = slug.strip_prefix(&prefix).unwrap_or(slug);
+        stage_events::read_on(&self.0, EVENTS_CALLER, root, slug, number, label, max_pages)
+    }
+}
+
 type Key = (String, u32, String);
 
 /// One cached events answer.

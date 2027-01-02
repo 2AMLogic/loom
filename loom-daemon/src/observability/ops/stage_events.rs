@@ -136,12 +136,26 @@ pub fn read(
     label: &str,
     max_pages: usize,
 ) -> LabelTimes {
-    walk(|page| read_page(caller, root, slug, number, page), label, max_pages)
+    walk(|page| read_page(caller, root, None, slug, number, page), label, max_pages)
+}
+
+/// [`read`] of a repo on the GitHub `host` (#18139).
+pub(crate) fn read_on(
+    host: &str,
+    caller: &'static str,
+    root: &Path,
+    slug: &str,
+    number: u32,
+    label: &str,
+    max_pages: usize,
+) -> LabelTimes {
+    walk(|page| read_page(caller, root, Some(host), slug, number, page), label, max_pages)
 }
 
 fn read_page(
     caller: &'static str,
     root: &Path,
+    host: Option<&str>,
     slug: &str,
     number: u32,
     page: u32,
@@ -151,6 +165,7 @@ fn read_page(
         GhInvocation::new(Operation::new(caller), AccessIntent::Read, GhTarget::None, GH_TIMEOUT)
             .read_class(crate::gh_invocation::ReadClass::Observability)
             .args(["api", "--include", path.as_str()])
+            .args(host.iter().flat_map(|host| ["--hostname", *host]))
             .current_dir(root)
             .run()
     else {

@@ -42,6 +42,27 @@ pub fn list_all_open_on(
     )
 }
 
+/// [`list_all_open_on`] for a GitHub repo on the host `target` names
+/// (#18139).
+///
+/// # Errors
+///
+/// As [`list_all_open_on`].
+pub(crate) fn list_all_open_at(
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    target: &crate::forge_etag_store::Target,
+) -> Result<Vec<RestIssue>> {
+    let _discovery = crate::gh_invocation::purpose::discovery();
+    crate::forge_listing::list_open_issues_pinned(
+        CALLER,
+        gh_bin,
+        cwd,
+        target,
+        crate::forge_identity::ReadClass::Hygiene,
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 #[path = "listing_tests.rs"]

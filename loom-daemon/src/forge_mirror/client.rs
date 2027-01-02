@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -335,12 +335,23 @@ pub async fn post_json(
 pub enum Conditional {
     /// `304`: the caller's copy is current.
     NotModified,
-    /// `200`: a new body, and the `ETag` to send next time.
+    /// `200`: a new body, and the `ETag` to send next time. `None` when the
+    /// answer had no single valid one: the next read is unconditional.
     Modified { etag: Option<String>, body: Value },
 }
 
-/// `GET <base><path>` with `If-None-Match: <etag>` when one is held, bounded
-/// by `timeout`.
+/// One conditional read of a batch (#18139): the comma-joined slugs its
+/// `repos` query names (`None` for the bare path, which names none and is
+/// answered with every repo the key reads), and the `ETag` it revalidates
+/// when it holds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalGet {
+    pub repos: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// `GET <base><path>` with `repos=<slugs>` when named, and
+/// `If-None-Match: <etag>` when one is held, bounded by `timeout`.
 ///
 /// # Errors
 ///
@@ -349,11 +360,15 @@ pub async fn get_json_conditional(
     http: &reqwest::Client,
     active: &Active,
     path: &str,
+    repos: Option<&str>,
     etag: Option<&str>,
     timeout: Duration,
 ) -> Result<Conditional, MirrorError> {
-    let url = reqwest::Url::parse(&format!("{}{path}", active.base_url))
+    let mut url = reqwest::Url::parse(&format!("{}{path}", active.base_url))
         .map_err(|e| MirrorError::Transport(format!("bad url: {e}")))?;
+    if let Some(repos) = repos {
+        url.query_pairs_mut().append_pair("repos", repos);
+    }
     let mut req = http
         .get(url)
         .timeout(timeout)
@@ -368,19 +383,57 @@ pub async fn get_json_conditional(
         .map_err(|e| MirrorError::Transport(classify_reqwest_error(&e).to_string()))?;
     let status = res.status().as_u16();
     if status == 304 {
+        // A `304` may name the validator it confirmed. One naming another
+        // confirms nothing the caller holds (#18139).
+        let other = etag.is_some_and(|sent| {
+            res.headers()
+                .get_all(reqwest::header::ETAG)
+                .iter()
+                .any(|v| !v.to_str().is_ok_and(|got| same_tag(got, sent)))
+        });
+        if other {
+            return Err(MirrorError::Malformed("a 304 named another ETag than was sent".into()));
+        }
         return Ok(Conditional::NotModified);
     }
     check_status(status)?;
-    let etag = res
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let mut tags = res.headers().get_all(reqwest::header::ETAG).iter();
+    let etag = match (tags.next(), tags.next()) {
+        (Some(tag), None) => tag.to_str().ok().and_then(entity_tag),
+        _ => None,
+    }
+    .map(str::to_string);
     let body = res
         .json::<Value>()
         .await
         .map_err(|e| MirrorError::Malformed(classify_reqwest_error(&e).to_string()))?;
     Ok(Conditional::Modified { etag, body })
+}
+
+/// `value` when it is one entity tag (RFC 9110 §8.8.3): an optional `W/` and
+/// a quoted opaque part. Anything else means something other than a validator
+/// in `If-None-Match`: a bare `*` matches whatever the mirror now holds, and
+/// a list matches any of its tags (#18139).
+pub(super) fn entity_tag(value: &str) -> Option<&str> {
+    let value = value.trim();
+    value
+        .strip_prefix("W/")
+        .unwrap_or(value)
+        .strip_prefix('"')?
+        .strip_suffix('"')?
+        .bytes()
+        .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+        .then_some(value)
+}
+
+/// `If-None-Match`'s weak comparison (RFC 9110 §8.8.3.2): `W/` is ignored, as
+/// a proxy that recompresses the body adds it.
+fn same_tag(a: &str, b: &str) -> bool {
+    let opaque = |tag: &str| {
+        let tag = tag.trim();
+        tag.strip_prefix("W/").unwrap_or(tag).to_string()
+    };
+    opaque(a) == opaque(b)
 }
 
 /// The verdict on an answer's status line, shared by every call: a `401` or
@@ -441,20 +494,69 @@ fn http() -> Option<&'static reqwest::Client> {
 /// # Errors
 ///
 /// [`MirrorError`]; a missed deadline is [`MirrorError::Transport`].
+#[cfg(test)]
 pub fn get_json_conditional_blocking(
     active: &Active,
     path: &str,
+    repos: Option<&str>,
     etag: Option<&str>,
     deadline: Duration,
 ) -> Result<Conditional, MirrorError> {
-    let (http, active, path, etag) = match http() {
-        Some(http) => (http.clone(), active.clone(), path.to_string(), etag.map(str::to_string)),
-        None => return Err(MirrorError::Transport(BridgeError::NoRuntime.to_string())),
+    get_json_conditional_all_blocking(
+        active,
+        path,
+        vec![ConditionalGet {
+            repos: repos.map(str::to_string),
+            etag: etag.map(str::to_string),
+        }],
+        deadline,
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_else(|| Err(MirrorError::Transport(BridgeError::NoRuntime.to_string())))
+}
+
+/// [`get_json_conditional`] for every one of `gets` at once, from
+/// synchronous code (#18139): the requests go out together and share one
+/// `deadline`, fixed before any is scheduled, so any number of slow batches
+/// costs one wait, never one each. One answer per get, in the order given. An
+/// answer is kept as it arrives; only a get still unanswered at the deadline
+/// is a [`MirrorError::Transport`].
+pub fn get_json_conditional_all_blocking(
+    active: &Active,
+    path: &str,
+    gets: Vec<ConditionalGet>,
+    deadline: Duration,
+) -> Vec<Result<Conditional, MirrorError>> {
+    let by = Instant::now() + deadline;
+    let failed = |e: BridgeError| Err(MirrorError::Transport(e.to_string()));
+    let Some(http) = http() else {
+        return gets
+            .iter()
+            .map(|_| failed(BridgeError::NoRuntime))
+            .collect();
     };
-    http_bridge::run_blocking(deadline + Duration::from_secs(1), async move {
-        get_json_conditional(&http, &active, &path, etag.as_deref(), deadline).await
-    })
-    .unwrap_or_else(|e| Err(MirrorError::Transport(e.to_string())))
+    let requests = gets
+        .into_iter()
+        .map(|get| {
+            let (http, active, path) = (http.clone(), active.clone(), path.to_string());
+            async move {
+                get_json_conditional(
+                    &http,
+                    &active,
+                    &path,
+                    get.repos.as_deref(),
+                    get.etag.as_deref(),
+                    deadline,
+                )
+                .await
+            }
+        })
+        .collect();
+    http_bridge::run_all_blocking(by, requests)
+        .into_iter()
+        .map(|answer| answer.unwrap_or_else(failed))
+        .collect()
 }
 
 /// [`post_json`] fired off the calling thread: this returns at once, and

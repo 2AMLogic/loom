@@ -162,9 +162,18 @@ pub struct GhQueueApi {
     gh: String,
     owner: String,
     name: String,
+    /// The GitHub host to ask; `None` is `gh`'s default.
+    host: Option<String>,
 }
 
 impl GhQueueApi {
+    /// This API on `host` (#18139).
+    #[must_use]
+    pub(crate) fn on_host(mut self, host: Option<&str>) -> Self {
+        self.host = host.map(str::to_string);
+        self
+    }
+
     /// # Errors
     ///
     /// When `nwo` is not `owner/repo`.
@@ -174,6 +183,7 @@ impl GhQueueApi {
                 gh: gh.to_string(),
                 owner,
                 name: repo,
+                host: None,
             }),
             _ => Err(QueueError::Forge {
                 detail: "repository must be an `owner/repo` slug".to_string(),
@@ -196,6 +206,9 @@ impl GhQueueApi {
             .program(&self.gh)
             .args(["api", "graphql"])
             .args(args);
+        if let Some(host) = &self.host {
+            inv = inv.arg("--hostname").arg(host);
+        }
         if let Some(n) = number {
             inv = inv.number(n);
         }

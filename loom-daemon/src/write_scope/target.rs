@@ -24,6 +24,8 @@ pub(crate) struct Remote {
     pub(crate) name: String,
     /// Lowercased host (`github.com`, an ssh alias, a GHE host).
     pub(crate) host: String,
+    /// The fetch URL uses SSH, so repository reads may need to resolve an alias.
+    pub(crate) ssh: bool,
     /// `owner/repo` as spelled in the URL.
     pub(crate) nwo: String,
     /// The `remote.<name>.gh-resolved` value, if `gh repo set-default` set one.
@@ -68,6 +70,7 @@ pub(crate) fn parse_remote_config(text: &str) -> Vec<Remote> {
             Some(Remote {
                 name,
                 host,
+                ssh: crate::forge_cmd::uses_ssh(&url),
                 nwo,
                 gh_resolved,
             })

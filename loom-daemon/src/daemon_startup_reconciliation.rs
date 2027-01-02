@@ -296,12 +296,15 @@ fn run_startup_quarantine_pass(fallback_root: &Path) {
     }
     let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
+    // No tick has run yet: the first root read names every root to the
+    // mirror in one round (#18139), whose answer serves the rest.
+    let primed = crate::quarantine_reconciliation::forge::prime_listing(&roots);
     let crate::quarantine_reconciliation::deferred::Sweep {
         checked: total_checked,
         released: total_released,
         skipped,
     } = crate::quarantine_reconciliation::deferred::sweep(&roots, |root| {
-        crate::quarantine_reconciliation::forge::reconcile_workspace_pass(&gh_bin, root)
+        crate::quarantine_reconciliation::forge::reconcile_workspace_primed(&gh_bin, root, &primed)
     });
     // #11973: a root the rate-limit breaker skipped is retried once, after
     // the breaker clears, instead of waiting for the next restart.

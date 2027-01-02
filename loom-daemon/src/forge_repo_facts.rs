@@ -47,7 +47,7 @@
 //!
 //! `LOOM_REPO_FACTS=0` makes every migrated site issue exactly its previous
 //! forge call ([`Lookup::Legacy`]) and restores the ETag store's
-//! process-lifetime `origin` memo.
+//! process-lifetime `origin` memo except for SSH host resolution.
 
 mod base;
 mod confirm;
@@ -65,7 +65,7 @@ mod tests_sites;
 
 use std::path::Path;
 
-pub(crate) use base::{base_repo, origin_identity};
+pub(crate) use base::{base_repo, origin_from_url, origin_identity, ConfigFp, Host};
 pub(crate) use confirm::{confirm_owner, confirmed_in_pass, PassScope};
 pub(crate) use record::{invalidate, observe};
 #[cfg(test)]
@@ -92,6 +92,85 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn is_legacy_pinned(root: &Path, env: GhRepoEnv) -> bool {
     let pin = (root.to_path_buf(), env);
     state::with(|s| s.legacy.contains(&pin))
+}
+
+/// The Git and SSH settings that select the listing target, including when
+/// facts are disabled or an unresolved SSH alias requires a live gh lookup.
+pub(crate) fn listing_config(root: &Path) -> Option<ConfigFp> {
+    base::checkout(root, GhRepoEnv::Ignore).map(|base| base.fp)
+}
+
+/// What is remembered of the repo `gh repo view` names from `root`: the local
+/// base repo and its post-redirect name when a usable record holds one
+/// ([`redirect`]). `None` when there is none, or gh is known to name another
+/// repo than the local answer. A record is one host's, so none is used when
+/// the repo's host cannot be told (#18139).
+fn remembered(root: &Path) -> Option<(base::BaseRepo, Option<String>)> {
+    let base = base_repo(root, GhRepoEnv::Ignore)?;
+    if is_legacy_pinned(root, GhRepoEnv::Ignore) {
+        return None;
+    }
+    let renamed = base
+        .chosen_host()
+        .and_then(Host::api)
+        .and_then(|host| redirect(host, &base.nwo));
+    Some((base, renamed))
+}
+
+/// The name `host` last gave for `nwo`, or `None` when no record may be used:
+/// facts are off, or the record is missing, expired or contradicted since. It
+/// is the rule a verifying lookup uses ([`canonical_with`]), without the read.
+fn redirect(host: &str, nwo: &str) -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    record::load(&record::record_key(host, nwo))
+        .filter(|r| r.usable(state::now(), verify_ttl_secs()))
+        .map(|r| r.full_name())
+}
+
+/// The `owner/name` `gh repo view` answers from `root`, without asking the
+/// forge: the last verified name, else the one its remote is configured with.
+pub(crate) fn remembered_slug(root: &Path) -> Option<String> {
+    remembered(root).map(|(base, renamed)| renamed.unwrap_or(base.nwo))
+}
+
+/// The host `slug` is on, where `slug` is the repo `gh` named from `root`
+/// (#18139), keeping an unresolved SSH alias distinct from an API host.
+/// No forge read. `None` when the remote cannot be determined.
+///
+/// gh answers with the repo's current name, which after a rename is no
+/// remote's, or is that of an unrelated remote on another host. So the name
+/// alone never picks the remote: a pinned remote or the only host settles it,
+/// and otherwise `slug` must be the local answer or its known rename.
+pub(crate) fn host_of(root: &Path, slug: &str) -> Option<Host> {
+    let base = base::checkout(root, GhRepoEnv::Ignore)?;
+    if let Some(host) = base.only_host() {
+        return Some(host.clone());
+    }
+    let (base, renamed) = remembered(root)?;
+    let is = |name: &str| name.eq_ignore_ascii_case(slug);
+    (is(&base.nwo) || renamed.as_deref().is_some_and(is))
+        .then(|| base.chosen_host().cloned())
+        .flatten()
+}
+
+/// Whether a read from `root` that names no repo of its own asks the
+/// `github.com` repo `slug` (#18139). Such a read goes to `LOOM_REPO`, else to
+/// `origin`, which need not be the repo `gh` works on. An `origin` known to
+/// have been renamed to `slug` is that repo, while the record of it is usable.
+/// No forge read.
+pub(crate) fn own_reads_reach(root: &Path, slug: &str) -> bool {
+    use crate::forge_etag_store as store;
+    let named = std::env::var("LOOM_REPO").ok();
+    let target = store::resolve_target(Some(root), named.as_deref());
+    let host = store::host_scope(&target);
+    let Some(nwo) = target.repo else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
+        && (nwo.eq_ignore_ascii_case(slug)
+            || redirect(&host, &nwo).is_some_and(|name| name.eq_ignore_ascii_case(slug)))
 }
 
 /// How long a verified record is used without a re-read

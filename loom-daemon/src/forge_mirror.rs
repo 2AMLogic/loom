@@ -101,19 +101,84 @@ impl Outcome {
     }
 }
 
-/// The lowercase `owner/name` of the repo a workspace at `cwd` (or `repo`)
-/// targets, resolved the way [`crate::forge_listing`] resolves it (`repo`, else
-/// `LOOM_REPO`, else `cwd`'s `origin`), or `None` when it is not a
-/// `github.com` repo the mirror could hold.
-#[must_use]
-pub fn resolve_repo(cwd: Option<&std::path::Path>, repo: Option<&str>) -> Option<String> {
-    let env_repo = std::env::var("LOOM_REPO").ok().filter(|r| !r.is_empty());
-    let target = crate::forge_etag_store::resolve_target(cwd, repo.or(env_repo.as_deref()));
-    if !crate::forge_etag_store::host_scope(&target).eq_ignore_ascii_case("github.com") {
-        return None;
+/// Why the mirror cannot hold a repo: it is not known to be on `github.com`
+/// (#18139).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OffMirror {
+    /// The repo is on this GitHub host, which its listings name.
+    Host(String),
+    /// A Gitea repo, an unresolved SSH alias or a slug GitHub does not allow.
+    /// Listed by its slug alone, with a separate cache key.
+    Unverified(String),
+    /// A GitHub repo whose remotes are on several hosts, with nothing to say
+    /// which one `gh` named it from. It is not listed: its slug alone could
+    /// reach another forge's repo.
+    Ambiguous,
+}
+
+impl OffMirror {
+    /// What caches key the repo under, before its slug.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Host(name) | Self::Unverified(name) => name,
+            Self::Ambiguous => "ambiguous",
+        }
     }
-    let slug = target.repo?.to_ascii_lowercase();
-    valid_slug(&slug).then_some(slug)
+}
+
+const GITHUB: &str = "github.com";
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Why the mirror cannot hold the repo `slug` resolved for the workspace at
+/// `root`, or `None` for a `github.com` repo (#18139).
+///
+/// A repo is `github.com`'s only when everything that places it says so: the
+/// forge `root` is configured for, `GH_HOST` when it is set, and, unless
+/// `LOOM_REPO` named the slug, the remote `gh` resolved it from
+/// ([`crate::forge_repo_facts::host_of`]), which need not be `origin`. A slug
+/// GitHub does not allow is refused: the mirror would reject the whole
+/// request that named it.
+#[must_use]
+pub fn off_mirror(root: &std::path::Path, slug: &str) -> Option<OffMirror> {
+    use crate::forge_repo_facts::Host;
+    let host = if env_value("LOOM_REPO").as_deref() == Some(slug) {
+        Some(Host::Api(GITHUB.to_string()))
+    } else {
+        crate::forge_repo_facts::host_of(root, slug)
+    };
+    let forge = crate::forge_cmd::detect_forge(Some(root));
+    if forge != crate::forge_cmd::ForgeType::GitHub {
+        let name = host.map(|h| h.name().to_owned()).filter(|h| h != GITHUB);
+        return Some(OffMirror::Unverified(
+            name.unwrap_or_else(|| format!("{forge:?}").to_ascii_lowercase()),
+        ));
+    }
+    let named = env_value("GH_HOST").map(|h| h.to_ascii_lowercase());
+    if let Some(host) = named.filter(|h| h != GITHUB) {
+        return Some(OffMirror::Host(host));
+    }
+    match host {
+        None => Some(OffMirror::Ambiguous),
+        Some(Host::UnresolvedSsh(alias)) => Some(OffMirror::Unverified(format!("ssh:{alias}"))),
+        Some(Host::Api(host)) if host != GITHUB => Some(OffMirror::Host(host)),
+        Some(Host::Api(host)) => (!valid_slug(slug)).then_some(OffMirror::Unverified(host)),
+    }
+}
+
+/// The lowercase `owner/name` of the repo the workspace at `root` works on
+/// (`LOOM_REPO`, else the one `gh` resolves, as the step gather's registry
+/// does), or `None` when the mirror cannot hold it ([`off_mirror`]). Makes no
+/// forge read.
+#[must_use]
+pub fn resolve_repo(root: &std::path::Path) -> Option<String> {
+    let slug = env_value("LOOM_REPO").or_else(|| crate::forge_repo_facts::remembered_slug(root))?;
+    off_mirror(root, &slug)
+        .is_none()
+        .then(|| slug.to_ascii_lowercase())
 }
 
 /// `owner/name` as GitHub allows them: the shared slug rule plus GitHub's
@@ -375,6 +440,12 @@ impl Active {
 
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Whether `other` is this mirror read with this key: what one answered,
+    /// validator included, holds for the other (#18139).
+    pub(crate) fn same_reader(&self, other: &Self) -> bool {
+        self.base_url == other.base_url && self.key == other.key
     }
 }
 

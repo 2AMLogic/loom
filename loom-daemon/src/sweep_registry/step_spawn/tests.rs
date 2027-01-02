@@ -501,7 +501,7 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
             std::fs::remove_file(dir.path().join("pr.json")).unwrap();
         }
         let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
-        let asked = ci_pending_at_spawn(&target, 7);
+        let asked = ci_pending_at_spawn(&target, None, 7);
         assert_eq!(asked.pending_head().is_some(), held, "{why}: {asked:?}");
         assert_eq!(asked.head.is_some(), pr_page, "{why}: the head, once resolved, is kept");
         assert_eq!(asked.facts.state_token(), state, "{why}");
@@ -574,7 +574,7 @@ fn a_judge_step_whose_required_context_never_registered_is_refused_then_drawn() 
         let dir = tempdir().unwrap();
         let (gh, _, reg, _) = setup(dir.path(), checks_json, with_rules);
         let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
-        let asked = ci_pending_at_spawn(&target, 7);
+        let asked = ci_pending_at_spawn(&target, None, 7);
         assert_eq!(asked.pending_head(), None, "{why}: drawn");
         assert_eq!(asked.head.as_deref(), Some(HEAD), "{why}: the head is kept");
         assert!(!asked.facts.cache_hit, "{why}: a fresh read");
@@ -4283,6 +4283,7 @@ mod captain {
             &request,
             &mut StepSpawnTimings::default(),
             false,
+            None,
             |r| record_refusal(dir.path(), &registry, &request, r, false),
         )
         .unwrap_err()

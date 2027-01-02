@@ -12,10 +12,20 @@ use std::path::Path;
 use std::process::Command;
 
 fn read(root: &Path, gh: &Path, op: ForgeOp, suffix: &str) -> Result<Value> {
+    let repo = std::env::var("LOOM_REPO").ok();
+    read_at(&store::resolve_target(Some(root), repo.as_deref()), root, gh, op, suffix)
+}
+
+/// [`read`] of an already resolved `target`.
+fn read_at(
+    target: &store::Target,
+    root: &Path,
+    gh: &Path,
+    op: ForgeOp,
+    suffix: &str,
+) -> Result<Value> {
     // #12310: the planner's PR-queue and CI reads are discovery.
     let _discovery = crate::gh_invocation::purpose::discovery();
-    let repo = std::env::var("LOOM_REPO").ok();
-    let target = store::resolve_target(Some(root), repo.as_deref());
     let url = format!("repos/{}/{}", target.repo.as_deref().unwrap_or("{owner}/{repo}"), suffix);
     // #14939: a Gitea checkout is read through its own API. `gh` cannot
     // resolve the remote, and refuses the `host:port` of its origin as a
@@ -25,7 +35,7 @@ fn read(root: &Path, gh: &Path, op: ForgeOp, suffix: &str) -> Result<Value> {
         return crate::gitea_read::read_page(root, &url)
             .map_err(|e| anyhow!("PR queue read failed: {e}"));
     }
-    let key = store::cache_key(Some(root), &target, &url);
+    let key = store::cache_key(Some(root), target, &url);
     let path = store::disk_cache_path(&key);
     let sent = store::read_disk_entry(&path);
     // Gateway-first, not exempt (#15103): `fetch_conditional` offers the gateway
@@ -41,7 +51,7 @@ fn read(root: &Path, gh: &Path, op: ForgeOp, suffix: &str) -> Result<Value> {
         store::ConditionalRead::new("pr_planning", op),
         gh,
         Some(root),
-        &target,
+        target,
         &url,
         sent.as_ref().map(|e| e.etag.as_str()),
     )?;
@@ -395,7 +405,37 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
 /// from when CI began there, because the Judge's `wait-checks` snapshot
 /// waits on it ([`super::ci_gate::ci_gate_required`]).
 pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> CiGateReading {
-    let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok();
+    ci_pending_head_at(root, gh, None, number)
+}
+
+/// The spawn gate for a listed PR. Keep all reads, including the base's
+/// required contexts, on that same repo even when origin is a fork.
+pub(crate) fn ci_pending_head_on(
+    root: &Path,
+    gh: &Path,
+    host: Option<&str>,
+    slug: &str,
+    number: u32,
+) -> CiGateReading {
+    let target = store::Target {
+        repo: Some(slug.to_owned()),
+        host: host.map(str::to_owned),
+    };
+    ci_pending_head_at(root, gh, Some(&target), number)
+}
+
+fn ci_pending_head_at(
+    root: &Path,
+    gh: &Path,
+    target: Option<&store::Target>,
+    number: u32,
+) -> CiGateReading {
+    let path = format!("pulls/{number}");
+    let pr = match target {
+        Some(t) => read_at(t, root, gh, ops::PR_VIEW_STATE, &path),
+        None => read(root, gh, ops::PR_VIEW_STATE, &path),
+    }
+    .ok();
     let head = pr
         .as_ref()
         .and_then(|pr| pr.get("head")?.get("sha")?.as_str())
@@ -404,7 +444,7 @@ pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> CiGateReading {
         .as_ref()
         .and_then(|pr| pr.get("base")?.get("ref")?.as_str());
     let facts = match &head {
-        Some(sha) => ci_gate_on_base(root, gh, sha, base),
+        Some(sha) => ci_gate_on_base(root, gh, target, sha, base),
         None => CiGateFacts::default(),
     };
     CiGateReading { head, facts }
@@ -427,44 +467,45 @@ impl CiGateReading {
 }
 
 /// [`ci_pending_at_sha`] for a PR into `base`, whose required contexts are
-/// read ([`required_contexts_on`]) and held on while missing (#16721).
+/// read through the cached branch rules and held on while missing (#16721).
 /// `None` reads no required set: [`ci_pending_at_sha`] itself. Cached apart
 /// from it, so the draw's cheaper answer never stands in for this one.
 pub fn ci_pending_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> bool {
-    ci_gate_on_base(root, gh, sha, base).pending()
+    ci_gate_on_base(root, gh, None, sha, base).pending()
 }
 
-pub fn ci_gate_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> CiGateFacts {
-    let Some(base) = base.filter(|b| !b.is_empty()) else {
-        return ci_gate_at_sha(root, gh, sha);
+/// One repo supplies every page and scopes both the head and branch caches.
+/// Keep the existing checkout-local keys for callers without a listing.
+fn ci_gate_on_base(
+    root: &Path,
+    gh: &Path,
+    target: Option<&store::Target>,
+    sha: &str,
+    base: Option<&str>,
+) -> CiGateFacts {
+    let get = |op, path: &str| {
+        match target {
+            Some(t) => read_at(t, root, gh, op, path),
+            None => read(root, gh, op, path),
+        }
+        .ok()
     };
-    super::ci_gate::cached(root, &format!("{sha}@{base}"), || {
-        let required = required_contexts_on(root, gh, base);
+    let key = |value: &str| match target {
+        Some(t) => ci_key_on(&store::host_scope(t), &store::repo_scope(Some(root), t), value),
+        None => value.to_string(),
+    };
+    let base = base.filter(|b| !b.is_empty());
+    let head_key = base.map_or_else(|| key(sha), |b| key(&format!("{sha}@{b}")));
+    super::ci_gate::cached(root, &head_key, || {
+        let required = base.map_or_else(Vec::new, |b| {
+            super::ci_gate::required_cached(root, &key(b), || {
+                let v = get(ops::PROTECTION_READ_EFFECTIVE_RULES, &format!("rules/branches/{b}"))?;
+                crate::merge_pr::stale_checks::fetch::ruleset_contexts(&v.to_string()).ok()
+            })
+        });
         super::ci_gate::ci_gate_required(sha, chrono::Utc::now(), &required, |kind, path| {
-            let op = match kind {
-                CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
-                CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
-            };
-            read(root, gh, op, path).ok()
+            get(ci_op(kind), path)
         })
-    })
-}
-
-/// The status-check contexts the rulesets in force on `base` require
-/// (`rules/branches/{base}`, the conditional read), reused for
-/// [`super::ci_gate::REQUIRED_TTL`]; empty when unreadable. Classic branch
-/// protection is not read here (a GraphQL read with no ETag on every spawn);
-/// a context only it requires is not held on, as before #16721.
-fn required_contexts_on(root: &Path, gh: &Path, base: &str) -> Vec<String> {
-    super::ci_gate::required_cached(root, base, || {
-        let v = read(
-            root,
-            gh,
-            ops::PROTECTION_READ_EFFECTIVE_RULES,
-            &format!("rules/branches/{base}"),
-        )
-        .ok()?;
-        crate::merge_pr::stale_checks::fetch::ruleset_contexts(&v.to_string()).ok()
     })
 }
 
@@ -473,19 +514,27 @@ fn required_contexts_on(root: &Path, gh: &Path, base: &str) -> Vec<String> {
 /// per-head cache. Unreadable is not pending. The one read behind both the
 /// role-runner gate above and the step draw's Judge hold (#12042).
 pub fn ci_pending_at_sha(root: &Path, gh: &Path, sha: &str) -> bool {
-    ci_gate_at_sha(root, gh, sha).pending()
+    ci_gate_on_base(root, gh, None, sha, None).pending()
 }
 
-pub fn ci_gate_at_sha(root: &Path, gh: &Path, sha: &str) -> CiGateFacts {
-    super::ci_gate::cached(root, sha, || {
-        super::ci_gate::ci_gate(sha, chrono::Utc::now(), |kind, path| {
-            let op = match kind {
-                CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
-                CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
-            };
-            read(root, gh, op, path).ok()
-        })
-    })
+/// The per-head cache key of `sha` in the repo `slug` on `host`, apart from
+/// the checkout's own (`origin`'s) answer for the same head (#18139).
+pub(crate) fn ci_key_on(host: &str, slug: &str, sha: &str) -> String {
+    format!("{}/{}:{sha}", host.to_ascii_lowercase(), slug.to_ascii_lowercase())
+}
+
+/// [`ci_pending_at_sha`] of the repo `slug` on `host` rather than `origin`'s,
+/// cached under [`ci_key_on`] (#18139).
+pub(crate) fn ci_pending_on(root: &Path, gh: &Path, host: &str, slug: &str, sha: &str) -> bool {
+    let target = store::Target::on_host(slug, host);
+    ci_gate_on_base(root, gh, Some(&target), sha, None).pending()
+}
+
+fn ci_op(kind: CiRead) -> ForgeOp {
+    match kind {
+        CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
+        CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
+    }
 }
 
 /// Judge's role-runner gate on an empty labeled listing (#9389): is there a

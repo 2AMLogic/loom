@@ -255,6 +255,9 @@ fn only_the_discovery_and_wake_modules_name_the_mirror() {
         // The chain (#12311) reads `forge.mirror` to know whether a mirror is
         // configured; it makes no read.
         "discovery/chain.rs",
+        // Each read target carries where its repo is when the mirror cannot
+        // hold it (`OffMirror`, #18139). A routing fact; this makes no read.
+        "discovery/mod.rs",
         "discovery/mirror.rs",
         "discovery/tests.rs",
         "discovery/worklist.rs",
@@ -438,7 +441,7 @@ async fn every_call_reads_auth_and_other_statuses_the_same() {
     ];
     let (addr, _) = serve(statuses);
     let a = Active::for_test(&format!("http://{addr}"), BOUND);
-    let read = || client::get_json_conditional(&http, &a, "/v1/mirror/worklist", None, BOUND);
+    let read = || client::get_json_conditional(&http, &a, "/v1/mirror/worklist", None, None, BOUND);
     assert_eq!(read().await.unwrap(), client::Conditional::NotModified);
     assert_eq!(read().await.unwrap_err(), MirrorError::Auth(401));
     assert!(KEY_REJECTED.swap(false, std::sync::atomic::Ordering::Relaxed));
@@ -462,6 +465,7 @@ fn an_unreachable_mirror_is_a_bounded_error() {
     let err = client::get_json_conditional_blocking(
         &a,
         "/v1/mirror/worklist",
+        None,
         None,
         Duration::from_secs(3),
     )
@@ -667,6 +671,7 @@ async fn a_mirror_read_from_a_spawned_task_on_a_multi_thread_runtime_works() {
         client::get_json_conditional_blocking(
             &a,
             "/v1/mirror/worklist",
+            None,
             None,
             Duration::from_secs(5),
         )

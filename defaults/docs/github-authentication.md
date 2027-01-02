@@ -713,7 +713,7 @@ one, all but one row per caller were `gateway` (#15134).
 
 Discovery listings can also skip GitHub and the gateway entirely. With a state
 mirror configured (`forge.mirror`) and `forge.mirror.discovery = "worklist"`,
-the step tick reads one worklist from it and falls back to the paths above
+the step tick reads its repos' worklist from it and falls back to the paths above
 for a repo it could not answer. See
 [`forge-events.md`](forge-events.md#the-state-mirror-forgemirror-discovery-reads-and-the-change-stream).
 

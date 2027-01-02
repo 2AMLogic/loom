@@ -7,6 +7,15 @@ use crate::comment_trust::records;
 use crate::forge_check_claim::{parse_lease_rows, parse_yield_marker_line};
 use crate::gh_invocation::AccessIntent;
 
+/// Guards retain their last successful answer on a failed verification.
+/// A worklist may reuse a legacy gh lookup only for its original checkout
+/// configuration. Verified facts have their own freshness and redirect rules.
+#[derive(Clone, Debug)]
+pub(super) struct CachedOwnerRepo {
+    pair: (String, String),
+    legacy_config: Option<crate::forge_repo_facts::ConfigFp>,
+}
+
 /// The pure pre-flip label predicate behind [`CollisionClass`] (Issue #7873).
 /// Declared here rather than in `sweep_registry::mod` because it is this
 /// module's own decision logic, extracted only so it can be exercised without
@@ -1146,54 +1155,59 @@ impl SweepRegistry {
     /// override (`owner/repo`) when set, else asks `gh repo view` in the
     /// workspace root. Returns `None` on any failure so both guards fail open.
     ///
-    /// Issue #9572: a single dispatch calls this from ~10 different guard/
-    /// probe sites, and the answer never changes for the life of the
-    /// process — `workspace_root` is fixed at registry construction — so a
-    /// successful `gh repo view` resolve is cached in
-    /// [`owner_repo_cache`](SweepRegistry::owner_repo_cache) and every later
-    /// call (still checking `LOOM_REPO` first, unchanged) returns the cached
-    /// pair instead of spawning another subprocess. A *failed* resolve is
-    /// deliberately never cached: every guard downstream of this method
-    /// fails open on `None`, and caching a transient `gh` outage would turn
-    /// one bad call into a permanent one for the rest of the process's life.
+    /// Guards fail open without an answer. Preserve their last success on
+    /// verification failure and during backoff (#9572).
     pub(crate) fn resolve_owner_repo(&self) -> Option<(String, String)> {
-        if let Ok(repo) = std::env::var("LOOM_REPO") {
-            if let Some((o, r)) = repo.split_once('/') {
-                if !o.is_empty() && !r.is_empty() {
-                    return Some((o.to_string(), r.to_string()));
-                }
-            }
+        self.resolve_owner_repo_for(false)
+    }
+
+    /// The worklist sends this name to another service. It must never take
+    /// the guards' last-known name after a failed verification, a changed
+    /// remote or a contradicted rename (#18139).
+    pub(crate) fn worklist_listing_target(&self) -> Option<(PathBuf, PathBuf, String)> {
+        if self.config.skip_label_flip {
+            return None;
         }
-        // W3a: the repo-facts record (fingerprint-invalidated, `gh repo view`
-        // semantics) answers without a forge call, and each answer also
-        // refreshes the in-process cache. `Legacy` AND `Unavailable` fall
-        // through to that cache + `gh repo view` below: every guard
-        // downstream fails OPEN on `None`, so a failed record verify (a
-        // blip, the breaker, the 300 s suspect backoff that follows it)
-        // must never cost a repo answer the process already had or that
-        // the pre-facts path would still produce.
+        let (owner, repo) = self.resolve_owner_repo_for(true)?;
+        Some((
+            self.resolved_gh(),
+            self.config.workspace_root.clone(),
+            format!("{owner}/{repo}"),
+        ))
+    }
+
+    fn resolve_owner_repo_for(&self, worklist: bool) -> Option<(String, String)> {
+        use crate::forge_repo_facts::{listing_config, Lookup};
+        if let Some(slug) = repo_slug_from_env() {
+            let (o, r) = slug.split_once('/')?;
+            return Some((o.to_string(), r.to_string()));
+        }
+        let cache = || {
+            self.owner_repo_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        };
         match self.owner_repo_fact() {
-            crate::forge_repo_facts::Lookup::Fact(f) => {
+            Lookup::Fact(f) => {
                 let pair = (f.owner, f.name);
-                *self
-                    .owner_repo_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pair.clone());
+                *cache() = Some(CachedOwnerRepo {
+                    pair: pair.clone(),
+                    legacy_config: None,
+                });
                 return Some(pair);
             }
-            crate::forge_repo_facts::Lookup::Unavailable
-            | crate::forge_repo_facts::Lookup::Legacy => {}
+            Lookup::Unavailable if worklist => return None,
+            Lookup::Legacy | Lookup::Unavailable => {}
         }
-        // audited (#16431): the arm only returns; the gh call runs after the guard drops
-        #[allow(clippy::significant_drop_in_scrutinee)]
-        if let Some(cached) = self
-            .owner_repo_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
-            return Some(cached);
+        let cached = cache().clone();
+        if let Some(hit) = cached {
+            if !worklist || hit.legacy_config.is_some_and(|fp| fp.still_valid(None)) {
+                return Some(hit.pair);
+            }
         }
+        let legacy_config = worklist
+            .then(|| listing_config(&self.config.workspace_root))
+            .flatten();
         let gh = self.resolved_gh();
         let mut cmd = self.gh_inv("guard.repo_nwo", AccessIntent::Read, &gh);
         cmd = cmd
@@ -1216,10 +1230,10 @@ impl SweepRegistry {
             }
         });
         if let Some(ref pair) = resolved {
-            *self
-                .owner_repo_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pair.clone());
+            *cache() = Some(CachedOwnerRepo {
+                pair: pair.clone(),
+                legacy_config,
+            });
         }
         resolved
     }

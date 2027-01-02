@@ -188,6 +188,10 @@ const CASES: &[Case] = &[
 fn the_resolver_matches_gh_and_marks_what_it_cannot_model() {
     for case in CASES {
         let env = Env::new(case.env);
+        let ssh = test_support::ssh_config(env.tmp.path());
+        let mut vars = case.env.to_vec();
+        vars.push(("LOOM_TEST_SSH_CONFIG", ssh.to_str().unwrap()));
+        set_test_env(Some(&vars));
         let root = env.repo("r", case.remotes);
         for (k, v) in case.config {
             env.git(&root, &["config", k, v]);
@@ -290,6 +294,57 @@ fn the_config_fingerprint_sees_every_change_and_a_hit_forks_no_git() {
     assert_eq!(base(&root, GhRepoEnv::Honour).nwo, "env/app");
     set_test_env(Some(&[]));
     assert_eq!(base(&root, GhRepoEnv::Honour).nwo, "newco/app");
+}
+
+/// Discovery, record verification and conditional reads must share the
+/// current SSH mapping even when the Git URL is unchanged (#18139).
+#[test]
+fn ssh_hosts_are_resolved_once_per_configuration() {
+    use crate::forge_etag_store::remote_identity;
+    let env = Env::new(&[]);
+    let config = test_support::ssh_config(env.tmp.path());
+    set_test_env(Some(&[("LOOM_TEST_SSH_CONFIG", config.to_str().unwrap())]));
+    let root = env.repo("r", &[("origin", "git@gh-work:acme/app.git")]);
+    let forge = Forge::new(env.tmp.path(), "acme/app");
+    let verify = |host: &str| {
+        let fact = canonical_with(&forge.gh, &root, GhRepoEnv::Ignore);
+        assert!(matches!(fact, Lookup::Fact(ref f) if f.host == host), "{fact:?}");
+        let forks = test_git_forks();
+        assert_eq!(host_of(&root, "acme/app"), Some(Host::Api(host.into())));
+        assert_eq!(remote_identity(&root), Some((host.into(), "acme/app".into())));
+        assert_eq!(test_git_forks(), forks, "warm lookup");
+        assert!(forge
+            .calls()
+            .iter()
+            .any(|call| call.contains(&format!("--hostname {host}"))));
+    };
+    verify("github.com");
+    // Ranking also uses the API host, including when the upstream has a
+    // different owner. An HTTPS hostname is never an SSH config lookup.
+    let fork = env.repo(
+        "fork",
+        &[
+            ("origin", "git+ssh://git@gh-work/me/app"),
+            ("upstream", "https://github.com/acme/app"),
+        ],
+    );
+    assert_eq!(remembered_slug(&fork).as_deref(), Some("acme/app"));
+    let https = env.repo("https", &[("origin", "https://gh-work/acme/app")]);
+    assert_eq!(host_of(&https, "acme/app"), Some(Host::Api("gh-work".into())));
+
+    std::fs::write(&config, "Host gh-work\n  HostName git.enterprise.example\n").unwrap();
+    verify("git.enterprise.example");
+    std::fs::write(&config, "").unwrap();
+    assert_eq!(canonical_with(&forge.gh, &root, GhRepoEnv::Ignore), Lookup::Legacy);
+    assert_eq!(remote_identity(&root), None);
+    assert_eq!(host_of(&root, "acme/app"), Some(Host::UnresolvedSsh("gh-work".into())));
+    let pinned = env.repo("pinned", &[ORIGIN, ("upstream", "git@gh-work:acme/app")]);
+    env.git(&pinned, &["config", "remote.upstream.gh-resolved", "base"]);
+    assert_eq!(canonical_with(&forge.gh, &pinned, GhRepoEnv::Ignore), Lookup::Legacy);
+    assert!(forge
+        .calls()
+        .iter()
+        .all(|call| !call.contains("--hostname gh-work")));
 }
 
 /// `remote_identity` (the ETag store's key) sees an origin move without a

@@ -367,6 +367,14 @@ pub mod forge {
         Ok(())
     }
 
+    /// Before a pass over `roots`: have their listings read together where
+    /// the discovery chain can (#18139), once the first one is needed. The
+    /// pass holds the result for its [`reconcile_workspace_primed`] calls.
+    #[must_use]
+    pub fn prime_listing(roots: &[std::path::PathBuf]) -> super::listing::Primed {
+        super::listing::prime(roots)
+    }
+
     /// Reconcile stranded `loom:blocked` quarantines for one registered
     /// workspace `root`. Best-effort and bounded: any `gh` failure is logged
     /// at `warn` and this workspace's pass returns `(0, 0)` rather than
@@ -386,6 +394,16 @@ pub mod forge {
     /// root to [`super::deferred`] instead of dropping it until the next
     /// restart.
     pub fn reconcile_workspace_pass(gh_bin: &Path, root: &Path) -> Option<(usize, usize)> {
+        reconcile_workspace_primed(gh_bin, root, &Default::default())
+    }
+
+    /// [`reconcile_workspace_pass`] as one root of a pass that read its
+    /// listings together ([`prime_listing`]).
+    pub fn reconcile_workspace_primed(
+        gh_bin: &Path,
+        root: &Path,
+        primed: &super::listing::Primed,
+    ) -> Option<(usize, usize)> {
         // Shared GitHub rate limit exhausted (#4429): the listing (and the
         // per-candidate timeline probes below) would all fail — skip.
         if crate::rate_limit_breaker::global_skip_pass("quarantine_reconciliation") {
@@ -401,7 +419,7 @@ pub mod forge {
         if !crate::write_scope::gate_root_with(root, gh_bin, "quarantine reconciliation") {
             return Some((0, 0));
         }
-        let listed = match super::listing::list_blocked(gh_bin, root) {
+        let listed = match super::listing::list_blocked(gh_bin, root, primed) {
             Ok(v) => v,
             Err(e) => {
                 log::warn!("quarantine_reconciliation: {}: {e}", root.display());
@@ -1036,7 +1054,7 @@ exit 0
         );
 
         let ws = WritableRoot::register_with_gh(&repo_root, &fake_gh);
-        let err = listing::list_blocked(&ws.gh, &repo_root)
+        let err = listing::list_blocked(&ws.gh, &repo_root, &Default::default())
             .unwrap_err()
             .to_string();
         assert!(

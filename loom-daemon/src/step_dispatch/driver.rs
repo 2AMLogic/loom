@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use crate::discovery::BackendKind;
+
 use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
     GUARANTEED_FLOOR,
@@ -27,7 +29,9 @@ use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, Step
 use crate::forge_bucket_book::{self, BucketKey};
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
-use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest, StepSpawnTimings};
+use crate::sweep_registry::step_spawn::{
+    ListedRepo, StepRefusal, StepSpawnRequest, StepSpawnTimings,
+};
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::work_finder::affected_files::Surfaces;
@@ -287,6 +291,8 @@ struct RegistrySpawner {
 
 /// What one attempt reads, shared with the attempts that outlast their tick.
 struct SpawnContext {
+    /// The live addresses resolved for this worklist draw, by workspace.
+    listed: HashMap<usize, ListedRepo>,
     registries: Vec<Arc<Mutex<SweepRegistry>>>,
     roots: Vec<PathBuf>,
     /// The host's one budget (#17548): each attempt reserves its slot on it
@@ -424,7 +430,7 @@ impl SpawnContext {
         let Some(repo) = self
             .roots
             .get(idx)
-            .and_then(|root| crate::forge_mirror::resolve_repo(Some(root), None))
+            .and_then(|root| crate::forge_mirror::resolve_repo(root))
         else {
             return;
         };
@@ -463,7 +469,12 @@ impl SpawnContext {
             super::step_end::record_refusal(root, registry, request, refusal, retried_pool)
         };
         let result = match SweepRegistry::spawn_step_with_refusal(
-            registry, request, &mut parts, host_gate, on_refusal,
+            registry,
+            request,
+            &mut parts,
+            host_gate,
+            self.listed.get(&idx),
+            on_refusal,
         ) {
             Ok(_) => SpawnResult::Spawned,
             Err(e) => {
@@ -536,6 +547,29 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A gather job's repo, and when it is resolved (#18139).
+enum JobTarget {
+    /// By the gather, under its own deadline and concurrency (Direct).
+    InGather,
+    /// Before the gather, because the worklist request names it (Mirror).
+    /// The gather lists this answer, even when it is `None`, so what the tick
+    /// asked for and what it lists cannot differ.
+    Resolved(Option<crate::discovery::Target>),
+    /// The deadline passed before the worklist request: neither named nor
+    /// gathered (Mirror).
+    PastDeadline,
+}
+
+impl JobTarget {
+    /// The slug the tick's worklist request names for this job.
+    fn mirror_slug(&self) -> Option<&str> {
+        match self {
+            Self::Resolved(Some(target)) => target.mirror_slug(),
+            _ => None,
+        }
+    }
+}
+
 /// Split marked roles into those still excluded and those allowed to retry.
 /// Probe once outside the registry lock. If launch then refuses a retry,
 /// the spawner uses the second set to cool the item without probing again.
@@ -593,7 +627,7 @@ struct GatherJob {
 fn list_one(
     input: &TickInputs<'_>,
     registry: &Arc<Mutex<SweepRegistry>>,
-    idx: usize,
+    (idx, target): (usize, JobTarget),
     guaranteed: bool,
     snapshot: &crate::discovery::TickSnapshot,
     capabilities: &crate::capability::HostCapabilities,
@@ -609,7 +643,12 @@ fn list_one(
         let mut dispatcher = RegistryDispatcher::new(registry.clone());
         crate::work_finder::main_red_fix::evaluate(lane, &mut fixes, &mut dispatcher)
     };
-    super::gather::list(root, registry, snapshot, red, capabilities)
+    let target = match target {
+        JobTarget::InGather => super::gather::listing_target(registry, snapshot.kind()),
+        JobTarget::Resolved(target) => target,
+        JobTarget::PastDeadline => None,
+    };
+    super::gather::list(root, registry, target, snapshot, red, capabilities)
 }
 
 pub(crate) fn occupancy(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
@@ -911,33 +950,83 @@ impl StepDriver {
         for root in input.roots {
             (self.intake)(Path::new(&gh_bin), root);
         }
-        // One snapshot per tick (#12306): the Mirror backend makes its one
-        // worklist request here; Direct lists each repo as the gather asks.
-        let snapshot = self.discovery.begin_tick(input.discovery, now);
         let read_scope = crate::gh_invocation::read_deadline::snapshot();
         let parent = crate::gh_invocation::telemetry::thread_parent();
         let runtime = tokio::runtime::Handle::try_current().ok();
         let concurrency = input.gather_concurrency.max(1);
-        let job_meta: Vec<usize> = jobs.iter().map(|j| j.idx).collect();
+        let scope = || {
+            (
+                crate::gh_invocation::read_deadline::install(read_scope),
+                crate::gh_invocation::telemetry::enter_parent(parent.clone()),
+                runtime.as_ref().map(tokio::runtime::Handle::enter),
+            )
+        };
+        let indices: Vec<usize> = jobs.iter().map(|j| j.idx).collect();
+        let backend = input.discovery.backend();
+        let mut job_targets: Vec<(usize, JobTarget)> = match backend {
+            BackendKind::Direct => indices
+                .into_iter()
+                .map(|idx| (idx, JobTarget::InGather))
+                .collect(),
+            BackendKind::Mirror => {
+                super::gather_budget::run_ordered(indices, concurrency, scope, |pos, idx| {
+                    if pos > 0 && deadline_passed(input.deadline, Instant::now()) {
+                        return Some((idx, JobTarget::PastDeadline));
+                    }
+                    // The first repo is the one the gather always admits, so
+                    // its resolve gets the same floor (#12074).
+                    let _floor = (pos == 0).then(|| {
+                        crate::gh_invocation::read_deadline::at_least(
+                            Instant::now() + GUARANTEED_FLOOR,
+                        )
+                    });
+                    let target = super::gather::listing_target(&registries[idx], backend);
+                    Some((idx, JobTarget::Resolved(target)))
+                })
+                .into_iter()
+                .map(|(_, job)| job)
+                .collect()
+            }
+        };
+        // Resolving can use up the deadline too. The gather then takes only
+        // its first repo, so the request names no other (#18139).
+        if backend == BackendKind::Mirror && deadline_passed(input.deadline, Instant::now()) {
+            for (_, target) in job_targets.iter_mut().skip(1) {
+                *target = JobTarget::PastDeadline;
+            }
+        }
+        // One snapshot per tick (#12306): the Mirror backend asks the
+        // worklist for the repos the jobs will list, in batches (#18139);
+        // Direct lists each repo as the gather asks.
+        let snapshot = self.discovery.begin_tick(
+            input.discovery,
+            now,
+            job_targets.iter().filter_map(|(_, t)| t.mirror_slug()),
+        );
         let listed = super::gather_budget::run_ordered(
-            job_meta,
+            job_targets,
             concurrency,
-            || {
-                (
-                    crate::gh_invocation::read_deadline::install(read_scope),
-                    crate::gh_invocation::telemetry::enter_parent(parent.clone()),
-                    runtime.as_ref().map(tokio::runtime::Handle::enter),
-                )
-            },
-            |_, idx| {
+            scope,
+            |_, (idx, target)| {
                 let guaranteed = {
                     let mut walk = lock(&walk);
+                    if matches!(target, JobTarget::PastDeadline) {
+                        walk.skip(idx);
+                        return None;
+                    }
                     if !walk.admit(idx, deadline_passed(input.deadline, Instant::now())) {
                         return None;
                     }
                     walk.is_guaranteed()
                 };
-                Some(list_one(input, &registries[idx], idx, guaranteed, &snapshot, &capabilities))
+                Some(list_one(
+                    input,
+                    &registries[idx],
+                    (idx, target),
+                    guaranteed,
+                    &snapshot,
+                    &capabilities,
+                ))
             },
         );
         let listing_ms = millis(listing_started.elapsed());
@@ -959,6 +1048,7 @@ impl StepDriver {
                 .into_iter()
                 .collect();
         let mut jobs: Vec<Option<GatherJob>> = jobs.into_iter().map(Some).collect();
+        let mut spawn_targets = HashMap::new();
         for (pos, result) in listed {
             let Some(job) = jobs.get_mut(pos).and_then(Option::take) else {
                 continue;
@@ -973,7 +1063,7 @@ impl StepDriver {
             } = job;
             let root = &input.roots[idx];
             let registry = &registries[idx];
-            let listed = match result {
+            let mut listed = match result {
                 Ok(Some(l)) => l,
                 Ok(None) => continue,
                 Err(e) => {
@@ -982,6 +1072,19 @@ impl StepDriver {
                     notes.push((idx, Some(e), None, 0));
                     continue;
                 }
+            };
+            // A captain assignment names only owner/name, and the lease
+            // writes use gh's default host. Never reserve that host's item
+            // for a listing from a different forge (#18139).
+            if let Some(host) = &listed.elsewhere {
+                log::warn!("work_finder: skipping draw for {} on {host}: the claim would reach another host", listed.slug);
+                continue;
+            }
+            let repo = if let Some(target) = listed.spawn.take() {
+                spawn_targets.insert(idx, target);
+                listed.slug.clone()
+            } else {
+                repo
             };
             let gathered = super::gather::finish(listed, root, &mut self.provider, now);
             self.starvation.record(
@@ -1138,6 +1241,7 @@ impl StepDriver {
         self.budget.set_ceiling(input.max_concurrent);
         let mut spawner = RegistrySpawner {
             ctx: Arc::new(SpawnContext {
+                listed: spawn_targets,
                 registries,
                 roots: input.roots.to_vec(),
                 budget: Arc::clone(&self.budget),

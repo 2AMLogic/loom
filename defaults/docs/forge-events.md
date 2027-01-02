@@ -65,9 +65,9 @@ minutes, or at once after a `401`.
 
 ### 1. Discovery reads
 
-On `forge.mirror.discovery = "worklist"` discovery reads the mirror once per
-step tick (§1.1). There is no per-listing mirror read: the per-call leg that
-used to precede each ETag-cached REST listing was removed in #12307, and
+With `forge.mirror.discovery = "worklist"`, each step tick requests the
+eligible repos in batches (§1.1). The per-call mirror read that used to
+precede each ETag-cached REST listing was removed in #12307, and
 `"per_call"`, the value that selected it, is accepted and reads as
 `"direct"`.
 
@@ -89,12 +89,75 @@ the mirror or the snapshot.
 
 ### 1.1 The worklist and the discovery chain (`forge.mirror.discovery`, #12311)
 
-`"worklist"` is **one read per step tick**: `GET /v1/mirror/worklist`, which returns, per repo, a `status`
-(`ok` | `unknown` | `backfilling` | `error`), the watermark, and every open
-issue and PR with the fields discovery uses. It is ETagged, so an unchanged
-fleet costs a `304`; the daemon keeps one in-memory `(etag, body)`, replaced
-every tick, dropped on restart, never persisted and never merged with the
-change stream.
+`"worklist"` is **one round of reads per step tick**. The worker names the
+repos eligible when the requests start. For each repo,
+`GET /v1/mirror/worklist?repos=owner/name,…` returns a `status` (`ok` |
+`unknown` | `backfilling` | `error`), the watermark, and every open issue
+and PR with the fields discovery uses (#18139). A request names at most
+128 repos. Larger ticks send all batches together under one 20-second
+deadline. Only unanswered batches time out. An empty tick sends no request.
+The worker omits repos it already knows the gather deadline will skip.
+If that deadline passes while the mirror is answering, the gather can
+still skip a repo the worker named.
+
+Only repos known to be on `github.com` are named. Unless `LOOM_REPO` supplies
+the slug, the worker uses the remote selected by `gh`, which may be a
+`gh repo set-default` pin or `upstream`. The worker takes the host and name
+from the fetch URL after Git applies `url.*.insteadOf`. A remembered rename
+applies only on the host that verified it, until it expires or a later
+response contradicts it. If verification fails, the worker skips the target
+until it can verify the name again. A cached legacy `gh repo view` answer
+is valid only for the Git and SSH configuration that selected it.
+
+For SSH remotes, the worker resolves aliases locally with `ssh -G` and maps
+`ssh.github.com` to `github.com`. An alias for GitHub and an HTTPS GitHub
+remote therefore count as one host. An enterprise alias uses its enterprise
+API. An unresolved short alias stays off the mirror and the worker lists its
+slug on the default `gh` host. The alias never becomes a `--hostname` argument.
+
+Repos on other hosts (including those selected by `GH_HOST` or a Gitea
+configuration) use paced listings on their own forge. They cannot receive a
+same-named GitHub repo's rows. If unpinned remotes on different hosts leave
+the selection ambiguous, including two hosts with the same slug, the worker
+reports a failed listing and draws nothing. Use `gh repo set-default` to
+pin the intended remote.
+
+Per-item reads, including the Judge's live CI check at spawn, follow the
+listing's host and slug. A pinned upstream supplies the captain claim even
+when `origin` is a fork. The worker withholds the draw if the listed host
+differs from the default `gh` host, since the claim and lease cannot target
+that host explicitly. It also skips the landed-issue check and writes that
+rely on that default (no-change hold release, review-lane park, thrash and
+grant cap records).
+
+PR reconciliation skips a snapshot if its own reads would reach a different
+repo through `origin`. Startup quarantine, published snapshots and the change stream
+share the worker's mirror eligibility rules.
+
+Every request is ETagged and conditional, but only on the ETag of the last
+request that named **exactly the same repos**. The daemon keeps one
+in-memory `(etag, body)` per batch, replaced on that batch's `200`, dropped
+when the mirror's origin or key changes and on restart, never persisted and never merged with the change stream. An
+unchanged batch costs a `304`. A batch whose membership changed asks
+unconditionally, so a `304` for it can never supply another batch's rows. A
+`304` that names a different ETag than the one sent is a failed request. Only
+a single valid entity tag is kept: after a `200` with any other `ETag` (a bare
+`*`, a list, an unquoted value) the body is used once and the next request is
+unconditional.
+
+A failed batch (a non-2xx, a timeout or a malformed body) reuses nothing,
+even with a cached body: only its repos fall to the next tier, and the tick's
+other batches still serve, under the per-repo `status` and watermark checks.
+A repo the fallback cannot list either is a failed listing: the tick draws
+nothing from it, and an earlier worklist's rows do not stand in. When the
+fallback lists a repo's items but not its PRs, each PR is taken from its current
+item row, never from an earlier tick's PR facts.
+The tick span records the combination
+([`telemetry-schema.md`](telemetry-schema.md)): `loom.discovery.worklist.outcome`
+is `error` when any batch failed, `not_modified` only when every batch
+answered `304` against a matching cached body, and `ok` otherwise;
+`loom.discovery.worklist.error_class` is the first failed batch's class and
+`loom.discovery.worklist.latency_ms` the slowest batch.
 
 The daemon records the discovery tier for each repo. The tick span reports
 the most degraded tier in `loom.discovery.tier`.
@@ -161,14 +224,16 @@ change-to-pull latency.
 Worker polling keeps its configured cadence if the stream goes down. The
 fleet captain starts a separate feed from its own mirror configuration and
 keeps its cursors in memory. When the stream names changed repos, the captain
-fetches the worklist and applies those repos to its queue. A periodic full
+fetches the worklist and applies those repos to its queue. The captain reads
+unbatched, naming no repos: its key spans the fleet and it learns the repos
+from the answer. A periodic full
 refresh also picks up changes the stream missed.
 
 ### 3. Measuring it
 
 - `loom.forge.mirror.reads{caller, repo, outcome}`: change-stream requests
   only (`caller` = `wake`, `repo` = `-`); `outcome` is `hit` or `error`. The
-  worklist read is on the tick span instead (`loom.discovery.worklist.*`).
+  worklist reads are on the tick span instead (`loom.discovery.worklist.*`).
 - `loom.forge.mirror.changes{repo, kind}` and
   `loom.forge.mirror.wake_latency{repo}` (summed seconds from a change at the
   mirror to the pull that saw it; divide by `changes` for the mean).
