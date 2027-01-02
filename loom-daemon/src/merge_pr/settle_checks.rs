@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::check_runs_rollup::{gh_bucket, is_settled};
+use super::checks_failure::required::GREEN_CONCLUSIONS;
 use super::sequence::is_full_sha;
+use super::stale_checks::parse_timestamp;
 use crate::forge_wait_checks::reads::GhReads;
 
 #[derive(clap::Args, Debug)]
@@ -36,6 +38,24 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("missing or invalid `{key}`"))
+}
+
+fn validate_timestamp(row: &Value, key: &str) -> Result<(), String> {
+    if !row[key].is_null() {
+        parse_timestamp(text(row, key)?).map_err(|e| format!("invalid `{key}`: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `gh` uppercases conclusions for display. A green bucket also needs the
+/// exact REST spelling accepted by the required-check gate.
+fn conclusion_bucket(run: &Value) -> Result<&'static str, String> {
+    let conclusion = text(run, "conclusion")?;
+    let bucket = gh_bucket(&conclusion.to_ascii_uppercase());
+    if matches!(bucket, "pass" | "skipping") && !GREEN_CONCLUSIONS.contains(&conclusion) {
+        return Err("unrecognized green check-run conclusion".into());
+    }
+    Ok(bucket)
 }
 
 /// A missing array or count is never evidence of zero checks.
@@ -84,20 +104,18 @@ fn settle(rows: &Value, check_runs: &Value, status: &Value, head: &str) -> Resul
         if text(run, "head_sha")? != head {
             return Err("check run belongs to a different head".into());
         }
-        if !run["completed_at"].is_null() {
-            chrono::DateTime::parse_from_rfc3339(text(run, "completed_at")?)
-                .map_err(|e| format!("invalid `completed_at`: {e}"))?;
-        }
+        validate_timestamp(run, "started_at")?;
+        validate_timestamp(run, "completed_at")?;
         let name = text(run, "name")?;
         let original = match text(run, "status")? {
-            "completed" => gh_bucket(&text(run, "conclusion")?.to_ascii_uppercase()),
+            "completed" => conclusion_bucket(run)?,
             "queued" | "requested" | "waiting" | "pending" | "in_progress" => "pending",
             _ => return Err("unknown check-run status".into()),
         };
         reported.push((name, original));
         if original == "pending" {
             let next = if run["status"] == "in_progress" && is_settled(run) {
-                gh_bucket(&text(run, "conclusion")?.to_ascii_uppercase())
+                conclusion_bucket(run)?
             } else {
                 "pending"
             };
@@ -118,6 +136,7 @@ fn settle(rows: &Value, check_runs: &Value, status: &Value, head: &str) -> Resul
         "success"
     };
     for s in statuses {
+        validate_timestamp(s, "created_at")?;
         let name = text(s, "context")?;
         let state = text(s, "state")?;
         match state {

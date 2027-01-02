@@ -114,6 +114,23 @@ fn every_terminal_conclusion_buckets_as_gh_buckets_a_completed_run() {
 }
 
 #[test]
+fn a_completed_check_must_also_have_valid_evidence() {
+    let build = stuck("build", "success");
+    for (valid, invalid, bucket) in [
+        ("success", "Success", "pass"),
+        ("skipped", "Skipped", "skipping"),
+        ("neutral", "NEUTRAL", "skipping"),
+    ] {
+        let rows = json!([row("build", "pending"), row("lint", bucket)]);
+        let lint = run("lint", "completed", Some(valid), Some(DONE_AT));
+        let mut raw = runs(vec![build.clone(), lint]);
+        assert!(settle(&rows, &raw, &no_statuses(), HEAD).is_ok());
+        raw["check_runs"][1]["conclusion"] = json!(invalid);
+        assert!(settle(&rows, &raw, &no_statuses(), HEAD).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn a_settled_success_hides_no_other_check() {
     let raw = runs(vec![
         stuck("build", "success"),
@@ -259,6 +276,8 @@ fn evidence_outside_the_contract_is_refused() {
         ("name", json!(null)),
         ("status", json!(null)),
         ("status", json!("unknown")),
+        ("started_at", json!(true)),
+        ("started_at", json!("not-a-timestamp")),
         ("completed_at", json!(true)),
         ("completed_at", json!("not-a-timestamp")),
         ("head_sha", json!("another head")),
@@ -314,6 +333,8 @@ fn invalid_or_contradictory_legacy_rows_are_refused() {
         ("context", Value::Null),
         ("state", Value::Null),
         ("state", json!("expected")),
+        ("created_at", json!(true)),
+        ("created_at", json!("not-a-timestamp")),
     ] {
         let mut bad = valid.clone();
         bad["statuses"][0][key] = value;

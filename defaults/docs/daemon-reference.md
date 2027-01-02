@@ -8165,7 +8165,10 @@ same conditional REST reads as `forge wait-checks` (caller `forge_settle_checks`
 On success (exit 0), stdout contains the input rows in order. Only pending
 rows for finished `in_progress` runs can change. The merge path's
 `check_runs_rollup::is_settled` checks for both a conclusion and completion
-time. The command validates non-null completion times as RFC 3339 timestamps.
+time. Non-null run timestamps (`started_at`, `completed_at`) and legacy status
+timestamps (`created_at`) must parse as RFC 3339. For both completed and
+stuck runs, only the exact conclusions `success`, `neutral` and `skipped`
+can produce `pass` or `skipping`. The command rejects other capitalizations.
 The usual `gh` buckets apply, including `cancel` for a cancellation.
 Indistinguishable pending rows take the worst terminal bucket of their name.
 An unfinished run, unknown conclusion, or pending legacy status of that name

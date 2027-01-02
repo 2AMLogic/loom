@@ -108,7 +108,7 @@ fn page(total: usize, offset: usize, runs: &[Value]) -> Value {
 fn combined(statuses: &[(&str, &str)]) -> Value {
     let rows: Vec<Value> = statuses
         .iter()
-        .map(|(context, state)| json!({"context": context, "state": state}))
+        .map(|(context, state)| json!({"context": context, "state": state, "created_at": DONE_AT}))
         .collect();
     let state = if statuses
         .iter()
@@ -392,6 +392,21 @@ fn a_finished_cancellation_left_in_progress_still_fails() {
 }
 
 #[test]
+fn only_exact_required_check_conclusions_can_settle_green() {
+    let mut forge = Forge::new();
+    for (valid, invalid) in [
+        ("success", "Success"),
+        ("neutral", "NEUTRAL"),
+        ("skipped", "Skipped"),
+    ] {
+        let out = forge.head(&[stuck("build", valid)], &[]);
+        assert_eq!(out.ci_green, PASS, "{}", out.errors);
+        assert!(out.green_ci);
+        forge.head(&[stuck("build", invalid)], &[]).assert_refused();
+    }
+}
+
+#[test]
 fn unreadable_evidence_never_turns_a_pending_check_green() {
     let mut forge = Forge::new();
     let out = forge.decide(PENDING_BUILD, "", 0, &[], Some(combined(&[])));
@@ -403,8 +418,13 @@ fn unreadable_evidence_never_turns_a_pending_check_green() {
         .decide(PENDING_BUILD, "", 0, &[short], Some(combined(&[])))
         .assert_refused();
 
-    let bad_time = run("build", "in_progress", Some("success"), Some("not-a-timestamp"));
-    forge.head(&[bad_time], &[]).assert_refused();
+    for key in ["completed_at", "started_at"] {
+        let mut bad_time = stuck("build", "success");
+        bad_time[key] = json!("not-a-timestamp");
+        let out = forge.head(&[bad_time], &[]);
+        out.assert_refused();
+        assert!(out.errors.contains(key), "{}", out.errors);
+    }
 
     let complete = [check_runs(&[stuck("build", "success")])];
     for status in [
@@ -482,6 +502,12 @@ fn a_later_blocker_invalidates_the_whole_read() {
     let build = stuck("build", "success");
     let runs = [check_runs(std::slice::from_ref(&build))];
     let initial = gh_rows(std::slice::from_ref(&build), &[("ci/legacy", "success")]);
+    let mut bad_status = combined(&[("ci/legacy", "success")]);
+    bad_status["statuses"][0]["created_at"] = json!("invalid");
+    let out = forge.decide(&initial, "", 0, &runs, Some(bad_status));
+    out.assert_refused();
+    assert!(out.errors.contains("created_at"), "{}", out.errors);
+
     for state in ["failure", "pending", "error"] {
         let status = Some(combined(&[("ci/legacy", state)]));
         // The legacy row is present in the original read with the wrong bucket,
@@ -496,6 +522,7 @@ fn a_later_blocker_invalidates_the_whole_read() {
     let lint = run("lint", "completed", Some("success"), Some(DONE_AT));
     let initial = gh_rows(&[build.clone(), lint], &[]);
     for blocker in [
+        run("lint", "completed", Some("Success"), Some(DONE_AT)),
         run("lint", "completed", Some("failure"), Some(DONE_AT)),
         run("lint", "in_progress", None, None),
         stuck("lint", "cancelled"),

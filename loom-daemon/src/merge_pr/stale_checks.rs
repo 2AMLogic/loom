@@ -12,6 +12,12 @@
 
 use chrono::{DateTime, Utc};
 
+/// Both check runs and legacy commit statuses carry RFC 3339 timestamps.
+/// Callers decide which fields may be absent before parsing a supplied value.
+pub(super) fn parse_timestamp(raw: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
+    DateTime::parse_from_rfc3339(raw).map(|d| d.with_timezone(&Utc))
+}
+
 /// One check run on the PR head, as the Checks API reports it.
 ///
 /// `started_at` is `None` for a run that has not started yet (GitHub leaves it
