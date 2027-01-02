@@ -12,10 +12,20 @@ use std::path::Path;
 use std::process::Command;
 
 fn read(root: &Path, gh: &Path, op: ForgeOp, suffix: &str) -> Result<Value> {
+    let repo = std::env::var("LOOM_REPO").ok();
+    read_at(&store::resolve_target(Some(root), repo.as_deref()), root, gh, op, suffix)
+}
+
+/// [`read`] of an already resolved `target`.
+fn read_at(
+    target: &store::Target,
+    root: &Path,
+    gh: &Path,
+    op: ForgeOp,
+    suffix: &str,
+) -> Result<Value> {
     // #12310: the planner's PR-queue and CI reads are discovery.
     let _discovery = crate::gh_invocation::purpose::discovery();
-    let repo = std::env::var("LOOM_REPO").ok();
-    let target = store::resolve_target(Some(root), repo.as_deref());
     let url = format!("repos/{}/{}", target.repo.as_deref().unwrap_or("{owner}/{repo}"), suffix);
     // #14939: a Gitea checkout is read through its own API. `gh` cannot
     // resolve the remote, and refuses the `host:port` of its origin as a
@@ -25,7 +35,7 @@ fn read(root: &Path, gh: &Path, op: ForgeOp, suffix: &str) -> Result<Value> {
         return crate::gitea_read::read_page(root, &url)
             .map_err(|e| anyhow!("PR queue read failed: {e}"));
     }
-    let key = store::cache_key(Some(root), &target, &url);
+    let key = store::cache_key(Some(root), target, &url);
     let path = store::disk_cache_path(&key);
     let sent = store::read_disk_entry(&path);
     // Gateway-first, not exempt (#15103): `fetch_conditional` offers the gateway
@@ -41,7 +51,7 @@ fn read(root: &Path, gh: &Path, op: ForgeOp, suffix: &str) -> Result<Value> {
         store::ConditionalRead::new("pr_planning", op),
         gh,
         Some(root),
-        &target,
+        target,
         &url,
         sent.as_ref().map(|e| e.etag.as_str()),
     )?;
@@ -474,6 +484,31 @@ fn required_contexts_on(root: &Path, gh: &Path, base: &str) -> Vec<String> {
 /// role-runner gate above and the step draw's Judge hold (#12042).
 pub fn ci_pending_at_sha(root: &Path, gh: &Path, sha: &str) -> bool {
     ci_gate_at_sha(root, gh, sha).pending()
+}
+
+/// The per-head cache key of `sha` in the repo `slug` on `host`, apart from
+/// the checkout's own (`origin`'s) answer for the same head (#18139).
+pub(crate) fn ci_key_on(host: &str, slug: &str, sha: &str) -> String {
+    format!("{sha}@{host}/{slug}").to_ascii_lowercase()
+}
+
+/// [`ci_pending_at_sha`] of the repo `slug` on `host` rather than `origin`'s,
+/// cached under [`ci_key_on`] (#18139).
+pub(crate) fn ci_pending_on(root: &Path, gh: &Path, host: &str, slug: &str, sha: &str) -> bool {
+    let target = store::Target::on_host(slug, host);
+    super::ci_gate::cached(root, &ci_key_on(host, slug, sha), || {
+        super::ci_gate::ci_gate(sha, chrono::Utc::now(), |kind, path| {
+            read_at(&target, root, gh, ci_op(kind), path).ok()
+        })
+    })
+    .pending()
+}
+
+fn ci_op(kind: CiRead) -> ForgeOp {
+    match kind {
+        CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
+        CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
+    }
 }
 
 pub fn ci_gate_at_sha(root: &Path, gh: &Path, sha: &str) -> CiGateFacts {

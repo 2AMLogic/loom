@@ -102,10 +102,15 @@ no request.
 
 Only repos known to be on `github.com` are named. The host is that of the
 remote `gh` resolves the repo from, which may be a `gh repo set-default` pin or
-`upstream` rather than `origin`. A repo on another host (by that remote,
-`GH_HOST` or a Gitea forge), or whose host cannot be told, is never sent to
+`upstream` rather than `origin`. Both the host and the name come from that
+remote's URL after git's `url.*.insteadOf` rewrites. A repo on another host (by
+that remote, `GH_HOST` or a Gitea forge), or whose host cannot be told, is never sent to
 the mirror. It is listed on its own forge at the fallback pace, and is not
-served the rows of a `github.com` repo with the same name. The startup
+served the rows of a `github.com` repo with the same name. When that host is
+not the one `gh` uses by default, the tick's per-item reads name it too. The
+passes that write through `gh`'s default host (the no-change hold release, the
+review-lane park, the thrash and grant cap records) and the landed-issue check
+skip the repo. The startup
 quarantine pass, the loops that read the published snapshot and the change
 stream follow the same rule.
 
@@ -115,7 +120,10 @@ in-memory `(etag, body)` per batch, replaced on that batch's `200`, dropped
 when the mirror's origin or key changes and on restart, never persisted and never merged with the change stream. An
 unchanged batch costs a `304`. A batch whose membership changed asks
 unconditionally, so a `304` for it can never supply another batch's rows. A
-`304` that names a different ETag than the one sent is a failed request.
+`304` that names a different ETag than the one sent is a failed request. Only
+a single valid entity tag is kept: after a `200` with any other `ETag` (a bare
+`*`, a list, an unquoted value) the body is used once and the next request is
+unconditional.
 
 A failed batch (a non-2xx, a timeout or a malformed body) reuses nothing,
 even with a cached body: only its repos fall to the next tier, and the tick's

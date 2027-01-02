@@ -205,6 +205,17 @@ pub fn fetch_trusted_comments(
     TrustPolicy::for_root(repo_root).trusted_listing(&stdout)
 }
 
+/// [`fetch_trusted_comments`] from the GitHub `host` `repo` is on (#18139).
+pub(crate) fn fetch_trusted_comments_on(
+    host: &str,
+    repo: &str,
+    number: &str,
+    repo_root: &Path,
+) -> Option<Vec<Value>> {
+    let stdout = fetch_listing(Some(host), repo, number, repo_root, true)?;
+    TrustPolicy::for_root(repo_root).trusted_listing(&stdout)
+}
+
 /// The raw REST comment listing (`gh api …/comments --paginate` stdout) for
 /// issue/PR `number` of `repo`. `None` when `gh` failed.
 ///
@@ -221,17 +232,25 @@ pub fn fetch_comment_listing(
     repo_root: &Path,
     use_cache: bool,
 ) -> Option<Vec<u8>> {
+    fetch_listing(None, repo, number, repo_root, use_cache)
+}
+
+/// [`fetch_comment_listing`] on `host`, or on `gh`'s default one.
+fn fetch_listing(
+    host: Option<&str>,
+    repo: &str,
+    number: &str,
+    repo_root: &Path,
+    use_cache: bool,
+) -> Option<Vec<u8>> {
     let path = format!("repos/{repo}/issues/{number}/comments");
+    let mut args = vec!["api", &path, "--paginate"];
+    args.extend(host.iter().flat_map(|host| ["--hostname", *host]));
     fetch_comment_listing_with(
         || {
-            crate::script_helpers::gh_read(
-                "trust.comment_listing",
-                &["api", &path, "--paginate"],
-                repo_root,
-                use_cache,
-            )
-            .ok_output()
-            .map(|o| o.stdout.clone())
+            crate::script_helpers::gh_read("trust.comment_listing", &args, repo_root, use_cache)
+                .ok_output()
+                .map(|o| o.stdout.clone())
         },
         crate::forge_retry::thread_sleep,
     )

@@ -43,7 +43,7 @@ impl ConfigFp {
 pub(crate) struct BaseRepo {
     /// The forge host (lowercased).
     pub(crate) host: String,
-    /// `owner/repo` as configured (pre-redirect).
+    /// `owner/repo` as configured, `url.*.insteadOf` applied (pre-redirect).
     pub(crate) nwo: String,
     /// Why this repo: `remote \`origin\``, `GH_REPO`, `gh repo set-default`.
     pub(crate) via: String,
@@ -235,11 +235,28 @@ fn names_itself(name: &str, value: &str, remotes: &[Remote], remote_count: usize
 
 /// Resolve the base repo from `root`'s snapshot.
 pub(super) fn resolve(root: &Path, snap: &Snapshot, gh_repo: Option<&str>) -> Option<BaseRepo> {
+    let rewrites = snap.entries.iter().any(|(_, k, _)| {
+        k.starts_with("url.") && (k.ends_with(".insteadof") || k.ends_with(".pushinsteadof"))
+    });
+    let remote_names: BTreeSet<&str> = snap
+        .entries
+        .iter()
+        .filter_map(|(_, k, _)| k.strip_prefix("remote.")?.strip_suffix(".url"))
+        .collect();
+    // gh reads each remote as git rewrites it, so the slug and the host both
+    // come from that URL: the configured one may name another repo (#18139).
     let remote_text: String = snap
         .entries
         .iter()
         .filter(|(_, k, _)| k.starts_with("remote."))
-        .map(|(_, k, v)| format!("{k} {v}\n"))
+        .filter_map(|(_, k, v)| {
+            let name = k.strip_prefix("remote.")?.strip_suffix(".url");
+            let Some(name) = name.filter(|_| rewrites) else {
+                return Some(format!("{k} {v}\n"));
+            };
+            let url = git(root, &["remote", "get-url", name])?;
+            Some(format!("{k} {}\n", String::from_utf8_lossy(&url).trim()))
+        })
         .collect();
     let remotes = parse_remote_config(&remote_text);
     let target = gh_target(&remotes, gh_repo)?;
@@ -247,18 +264,10 @@ pub(super) fn resolve(root: &Path, snap: &Snapshot, gh_repo: Option<&str>) -> Op
         .iter()
         .find(|r| r.name == "origin")
         .map(|r| r.nwo.clone());
-    let remote_names: BTreeSet<&str> = snap
-        .entries
-        .iter()
-        .filter_map(|(_, k, _)| k.strip_prefix("remote.")?.strip_suffix(".url"))
-        .collect();
     let pinned = snap.entries.iter().any(|(_, k, v)| {
         k.strip_prefix("remote.")
             .and_then(|k| k.strip_suffix(".gh-resolved"))
             .is_some_and(|name| !names_itself(name, v, &remotes, remote_names.len()))
-    });
-    let rewrites = snap.entries.iter().any(|(_, k, _)| {
-        k.starts_with("url.") && (k.ends_with(".insteadof") || k.ends_with(".pushinsteadof"))
     });
     let foreign_host = remotes.iter().any(|r| r.host != "github.com");
     let env_nwo = gh_repo
@@ -278,19 +287,9 @@ pub(super) fn resolve(root: &Path, snap: &Snapshot, gh_repo: Option<&str>) -> Op
                 .is_some_and(|v| v == "base" || (v.contains('/') && nwo_from_repo_arg(v).is_some()))
         })
         .map(|r| r.name.clone());
-    // The raw URL of a rewritten remote names no host gh would contact.
-    let effective = remote_names
+    let named = remotes
         .iter()
-        .filter_map(|name| {
-            let (host, nwo) = if rewrites {
-                let url = git(root, &["remote", "get-url", name])?;
-                crate::forge_cmd::parse_remote_url(String::from_utf8_lossy(&url).trim())?
-            } else {
-                let r = remotes.iter().find(|r| r.name == *name)?;
-                (r.host.clone(), r.nwo.clone())
-            };
-            Some(((*name).to_string(), host.to_ascii_lowercase(), nwo))
-        })
+        .map(|r| (r.name.clone(), r.host.to_ascii_lowercase(), r.nwo.clone()))
         .collect();
     Some(BaseRepo {
         host: host_for(&target.nwo, &remotes, gh_repo, via_env),
@@ -298,7 +297,7 @@ pub(super) fn resolve(root: &Path, snap: &Snapshot, gh_repo: Option<&str>) -> Op
         via: target.via,
         ambiguous: remote_names.len() > 1 || pinned || rewrites || foreign_host || env_differs,
         origin_nwo,
-        remotes: effective,
+        remotes: named,
         pinned: pinned_to,
         fp: snap.fp.clone(),
     })

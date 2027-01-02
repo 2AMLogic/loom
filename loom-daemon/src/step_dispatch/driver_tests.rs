@@ -1801,6 +1801,13 @@ fn a_worklist_tick_keeps_a_pinned_enterprise_upstream_off_the_mirror() {
     let _mirror = crate::discovery::tests::LiveMirror::at(&base);
     let case = FleetCapacityCase::default();
     let (mut fixture, _env) = worklist_fixture(&case);
+    // A blocked PR's hold comments are read.
+    let gh = fixture.roots[0].join("fixture-gh");
+    let script = std::fs::read_to_string(&gh).unwrap();
+    let blocked = script.replace(r#"{"name":"loom:pr"}"#, r#"{"name":"loom:blocked"}"#);
+    assert_ne!(script, blocked);
+    std::fs::write(&gh, blocked).unwrap();
+    let _gh_bin = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
     let url = format!("https://{ENTERPRISE}/{}", fixture.repos[0]);
     for args in [
         ["remote", "add", "upstream", &url],
@@ -1821,8 +1828,15 @@ fn a_worklist_tick_keeps_a_pinned_enterprise_upstream_off_the_mirror() {
     let log = std::fs::read_to_string(fixture.roots[0].join("fixture-gh.log")).unwrap();
     let listings: Vec<&str> = log.lines().filter(|l| l.contains("state=open")).collect();
     assert!(listings.len() >= 2, "{log}");
+    assert!(log.contains("/issues/7/comments"), "{log}");
+    // Every later read of an item too, and no write: `gh` would send it to
+    // the `github.com` repo of the same name.
     let there = format!("--hostname {ENTERPRISE}");
-    assert!(listings.iter().all(|l| l.contains(&there)), "{log}");
+    let calls: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("api ") && l.contains(&fixture.repos[0]))
+        .collect();
+    assert!(calls.iter().all(|l| l.contains(&there)), "{log}");
 }
 
 /// #18139: on the direct chain a repo is resolved by its own gather, so one

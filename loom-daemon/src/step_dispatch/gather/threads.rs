@@ -29,21 +29,51 @@ enum Endpoint {
     Unavailable,
 }
 
+/// The API host `gh` resolves for a read or write that names none: `GH_HOST`
+/// (GitHub Enterprise), else github.com. The remote URL's host is not it: an
+/// SSH alias names no API.
+fn gh_host() -> String {
+    std::env::var("GH_HOST")
+        .ok()
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "github.com".into())
+}
+
 impl ForgeRepo {
+    /// The repo a tick listed: on the host that listing named, when it named
+    /// one (#18139), so every later read of an item asks the same repo.
+    pub(super) fn listed(root: &Path, slug: &str, listed: Option<&str>) -> Self {
+        let mut repo = Self::new(root, slug);
+        if let (Endpoint::GitHub(host), Some(listed)) = (&mut repo.endpoint, listed) {
+            listed.clone_into(host);
+        }
+        repo
+    }
+
+    /// Where its reads go when a bare `gh` call would reach another host:
+    /// the passes that write through `gh` must then leave the repo alone, as
+    /// the write would land on a same-named repo there.
+    pub(super) fn elsewhere(&self) -> Option<&str> {
+        match &self.endpoint {
+            Endpoint::GitHub(host) if *host != gh_host() => Some(host),
+            _ => None,
+        }
+    }
+
+    pub(super) fn github_host(&self) -> Option<&str> {
+        match &self.endpoint {
+            Endpoint::GitHub(host) => Some(host),
+            _ => None,
+        }
+    }
+
     pub(super) fn new(root: &Path, slug: &str) -> Self {
         let endpoint = if crate::gitea_read::on_gitea(root) {
             gitea_connection(root)
                 .map_or(Endpoint::Unavailable, |cfg| Endpoint::Gitea(cfg.base_url))
         } else {
-            // The API host `gh` resolves for every other read and write of
-            // this checkout: `GH_HOST` (GitHub Enterprise), else github.com.
-            // The remote URL's host is not it: an SSH alias names no API.
-            let host = std::env::var("GH_HOST")
-                .ok()
-                .map(|host| host.trim().to_ascii_lowercase())
-                .filter(|host| !host.is_empty())
-                .unwrap_or_else(|| "github.com".into());
-            Endpoint::GitHub(host)
+            Endpoint::GitHub(gh_host())
         };
         Self {
             slug: slug.into(),
@@ -159,11 +189,11 @@ impl ForgeRepo {
         slug: &str,
         number: u64,
     ) -> Option<crate::stale_blocked::batch::RefState> {
-        use crate::forge_etag_store::{cached_get, ConditionalRead};
+        use crate::forge_etag_store::{cached_get_at, ConditionalRead, Target};
         let path = format!("repos/{slug}/issues/{number}");
         let _discovery = crate::gh_invocation::purpose::discovery();
         let body = match &self.endpoint {
-            Endpoint::GitHub(_) => cached_get(
+            Endpoint::GitHub(host) => cached_get_at(
                 ConditionalRead::new(
                     "step.blockers",
                     crate::forge_call_stats::ops::ISSUE_VIEW_STATE,
@@ -172,7 +202,7 @@ impl ForgeRepo {
                 .deferrable(crate::forge_identity::ReadClass::Hygiene),
                 gh,
                 Some(&self.root),
-                Some(slug),
+                &Target::on_host(slug, host),
                 &path,
                 "stale-",
             )
@@ -216,12 +246,10 @@ impl ForgeRepo {
 
     pub(super) fn review_page(&self, pr: u32, cursor: Option<&Cursor>) -> Option<ReviewPage> {
         let _discovery = crate::gh_invocation::purpose::discovery();
-        let host = match &self.endpoint {
-            Endpoint::GitHub(host) => Some(host.as_str()),
-            Endpoint::Gitea(_) => None,
-            Endpoint::Unavailable => return None,
-        };
-        reviews::fetch_page(&self.slug, pr, &self.root, cursor, host)
+        if matches!(self.endpoint, Endpoint::Unavailable) {
+            return None;
+        }
+        reviews::fetch_page(&self.slug, pr, &self.root, cursor, self.github_host())
     }
 
     fn comment_page(&self, pr: u32, page: Option<&u32>) -> Option<RecordPage<u32>> {
@@ -508,7 +536,7 @@ impl ThreadReader<'_> {
         budget: &Cell<usize>,
         read: impl FnMut(Option<&u32>) -> Option<RecordPage<u32>>,
     ) -> Option<Vec<Value>> {
-        if !matches!(self.repo.endpoint, Endpoint::GitHub(_)) {
+        if !self.repo.is_github() || self.repo.elsewhere().is_some() {
             return None;
         }
         self.comment_pages(row, budget, read).ok()

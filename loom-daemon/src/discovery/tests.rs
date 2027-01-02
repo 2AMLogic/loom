@@ -1760,6 +1760,9 @@ fn only_the_step_tick_and_its_reporting_name_the_snapshot() {
         "observability/stage_entry_fact.rs",
         "observability/stage_entry_fact_tests.rs",
         "quarantine_reconciliation/listing.rs",
+        // Serves the retry a loopback mirror to count its requests; the pass
+        // itself (`deferred.rs`) names no snapshot.
+        "quarantine_reconciliation/deferred_tests.rs",
         // The gather concurrency is the Direct backend's alone.
         "step_dispatch/gather_budget.rs",
         "observability/ops/dispatch_facts.rs",
@@ -1940,6 +1943,28 @@ fn a_repo_is_placed_by_the_remote_gh_chose() {
         }
     }
 
+    // A rewrite to another `github.com` repo: the repo is the one git fetches,
+    // pinned or not, and the configured name is nobody's.
+    let moved = MirrorRoot::new("before/app");
+    moved.git(&[
+        "config",
+        "url.https://github.com/after/.insteadOf",
+        "https://github.com/before/",
+    ]);
+    for pinned in [false, true] {
+        if pinned {
+            moved.git(&["config", "remote.origin.gh-resolved", "base"]);
+        }
+        let named = crate::forge_mirror::resolve_repo(moved.path());
+        assert_eq!(named.as_deref(), Some("after/app"), "pinned: {pinned}");
+        assert_eq!(placed(&moved, "after/app").off_mirror, None, "pinned: {pinned}");
+        assert!(placed(&moved, "before/app").off_mirror.is_some(), "pinned: {pinned}");
+    }
+    // An explicit pin names the repo itself.
+    moved.git(&["config", "remote.origin.gh-resolved", "acme/app"]);
+    let named = crate::forge_mirror::resolve_repo(moved.path());
+    assert_eq!(named.as_deref(), Some("acme/app"));
+
     // A `github.com` upstream is the mirror's, and is what every reader names.
     let fork = MirrorRoot::new("me/app");
     fork.git(&["remote", "add", "upstream", "https://github.com/Acme/App"]);
@@ -2004,4 +2029,33 @@ fn a_304_that_names_another_etag_is_a_failed_request() {
     assert_eq!(read(), ("ok", None, true));
     assert_eq!(read(), ("not_modified", None, true));
     assert_eq!(read(), ("error", Some("malformed"), false));
+}
+
+/// #18139: an `ETag` that is not one entity tag is never sent back. `*` and a
+/// list would match a body the worker does not hold, so the `200` is used
+/// once, the next read is unconditional, and a `304` to it is a failure.
+#[test]
+fn an_invalid_etag_is_not_a_validator() {
+    for invalid in [
+        "*",
+        "\"a\", \"b\"",
+        "revision1",
+        "w/\"a\"",
+        "\"a",
+        "\"a b\"",
+        "\"",
+    ] {
+        let (base, seen) = serve(vec![
+            (200, Some(invalid), worklist_body().to_string()),
+            (304, None, String::new()),
+            (200, Some("\"*\""), worklist_body().to_string()),
+            (304, None, String::new()),
+        ]);
+        let active = mirror_as(&base, "key");
+        let mut backend = mirror::MirrorBackend::default();
+        let outcomes = [(); 4].map(|()| backend.fetch_from(&active, BOTH).outcome());
+        assert_eq!(outcomes, ["ok", "error", "ok", "not_modified"], "{invalid}");
+        let sent: Vec<_> = seen.lock().unwrap().iter().map(|r| r.1.clone()).collect();
+        assert_eq!(sent, [None, None, None, Some("\"*\"".to_string())], "{invalid}");
+    }
 }

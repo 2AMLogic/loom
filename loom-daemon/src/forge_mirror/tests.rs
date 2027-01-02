@@ -255,6 +255,9 @@ fn only_the_discovery_and_wake_modules_name_the_mirror() {
         // The chain (#12311) reads `forge.mirror` to know whether a mirror is
         // configured; it makes no read.
         "discovery/chain.rs",
+        // Each read target carries where its repo is when the mirror cannot
+        // hold it (`OffMirror`, #18139). A routing fact; this makes no read.
+        "discovery/mod.rs",
         "discovery/mirror.rs",
         "discovery/tests.rs",
         "discovery/worklist.rs",

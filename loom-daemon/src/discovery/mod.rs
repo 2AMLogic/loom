@@ -80,6 +80,16 @@ impl Target {
         }
     }
 
+    /// The GitHub host this repo is known to be on when `gh` would not go
+    /// there by itself: every read of the repo names it (#18139).
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        match &self.off_mirror {
+            Some(crate::forge_mirror::OffMirror::Host(host)) => Some(host),
+            _ => None,
+        }
+    }
+
     /// The slug to name to the mirror, or `None` when it cannot hold the repo.
     #[must_use]
     pub fn mirror_slug(&self) -> Option<&str> {

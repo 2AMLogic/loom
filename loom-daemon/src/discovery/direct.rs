@@ -11,7 +11,6 @@ use anyhow::Result;
 use super::chain::Tier;
 use super::snapshot::RepoStatus;
 use super::{RepoSnapshot, Source, Target};
-use crate::forge_mirror::OffMirror;
 use crate::forge_pull_listing as pulls;
 use crate::step_dispatch::gather::PULL_PAGES;
 use crate::step_dispatch::listing::{self, CALLER};
@@ -56,15 +55,10 @@ pub fn list_repo(
     let (gh, root) = (&target.gh_bin, Some(target.root_dir.as_path()));
     // `gh` sends a bare slug to its default host, so a repo known to be on
     // another GitHub host is listed there by name, in both reads (#18139).
-    let pinned = match &target.off_mirror {
-        Some(OffMirror::Host(host)) if forge == crate::forge_cmd::ForgeType::GitHub => {
-            Some(crate::forge_etag_store::Target {
-                repo: Some(target.slug.clone()),
-                host: Some(host.clone()),
-            })
-        }
-        _ => None,
-    };
+    let pinned = target
+        .host()
+        .filter(|_| forge == crate::forge_cmd::ForgeType::GitHub)
+        .map(|host| crate::forge_etag_store::Target::on_host(&target.slug, host));
     reads.fetch_add(1, Ordering::Relaxed);
     let rows = match &pinned {
         Some(at) => listing::list_all_open_at(gh, root, at)?,

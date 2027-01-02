@@ -585,6 +585,16 @@ pub(crate) struct Target {
     pub(crate) host: Option<String>,
 }
 
+impl Target {
+    /// `slug` on `host`, both already resolved (#18139).
+    pub(crate) fn on_host(slug: &str, host: &str) -> Self {
+        Self {
+            repo: Some(slug.to_string()),
+            host: Some(host.to_string()),
+        }
+    }
+}
+
 /// Resolve the target for a call from `cwd` (#7275, #9252): an explicit
 /// `--repo`/`LOOM_REPO` wins; else `cwd`'s `origin` remote (memoised). The URL
 /// is then built from THIS repo — never gh's placeholder, whose own remote
@@ -779,6 +789,22 @@ pub(crate) fn cached_get(
     cached_read(site, gh_bin, cwd, repo, url, prefix).map(|r| r.body)
 }
 
+/// [`cached_get`] of a repo whose host is already resolved: the request and
+/// the cache key both name `target`'s (#18139).
+pub(crate) fn cached_get_at(
+    site: ConditionalRead,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    target: &Target,
+    url: &str,
+    prefix: &'static str,
+) -> Result<Option<String>> {
+    cached_read_at(site, gh_bin, cwd, (target, url, prefix), ReadPin::default(), &|req| {
+        crate::forge_gateway::route_read(req, std::time::SystemTime::now())
+    })
+    .map(|r| r.body)
+}
+
 /// What one [`cached_read`] answered, for a caller that accounts its own
 /// spend (#10480's `forge_cost`): the body as [`cached_get`] returns it,
 /// whether the forge answered `304` (free on the core bucket), and the
@@ -849,11 +875,24 @@ pub(crate) fn cached_read_via(
         &crate::forge_identity::RouteRequest<'_>,
     ) -> crate::forge_identity::RouteDecision,
 ) -> Result<CachedRead> {
+    cached_read_at(site, gh_bin, cwd, (&resolve_target(cwd, repo), url, prefix), pin, route)
+}
+
+/// [`cached_read_via`] against an already resolved `target`.
+fn cached_read_at(
+    site: ConditionalRead,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    (target, url, prefix): (&Target, &str, &'static str),
+    pin: ReadPin,
+    route: &dyn Fn(
+        &crate::forge_identity::RouteRequest<'_>,
+    ) -> crate::forge_identity::RouteDecision,
+) -> Result<CachedRead> {
     if crate::rate_limit_breaker::global_skip_pass(site.caller) {
         anyhow::bail!("rate-limit breaker is suppressing forge calls");
     }
-    let target = resolve_target(cwd, repo);
-    let key = daemon_cache_key(cwd, &target, url);
+    let key = daemon_cache_key(cwd, target, url);
     let mem_key = format!("{prefix}{key}");
     let disk = daemon_store_dir().map(|d| entry_path_with_prefix(&d, prefix, &key));
     let sent = (!pin.unconditional)
@@ -872,7 +911,7 @@ pub(crate) fn cached_read_via(
         &crate::forge_identity::RouteRequest<'_>,
     ) -> crate::forge_identity::RouteDecision = if pin.writer { &writer } else { route };
     let (status, response, stderr) =
-        fetch_conditional_via(site, gh_bin, cwd, &target, url, sent_etag, route)?;
+        fetch_conditional_via(site, gh_bin, cwd, target, url, sent_etag, route)?;
     let core_remaining = response.as_ref().and_then(|r| {
         let core = r
             .ratelimit

@@ -335,7 +335,8 @@ pub async fn post_json(
 pub enum Conditional {
     /// `304`: the caller's copy is current.
     NotModified,
-    /// `200`: a new body, and the `ETag` to send next time.
+    /// `200`: a new body, and the `ETag` to send next time. `None` when the
+    /// answer had no single valid one: the next read is unconditional.
     Modified { etag: Option<String>, body: Value },
 }
 
@@ -396,16 +397,33 @@ pub async fn get_json_conditional(
         return Ok(Conditional::NotModified);
     }
     check_status(status)?;
-    let etag = res
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let mut tags = res.headers().get_all(reqwest::header::ETAG).iter();
+    let etag = match (tags.next(), tags.next()) {
+        (Some(tag), None) => tag.to_str().ok().and_then(entity_tag),
+        _ => None,
+    }
+    .map(str::to_string);
     let body = res
         .json::<Value>()
         .await
         .map_err(|e| MirrorError::Malformed(classify_reqwest_error(&e).to_string()))?;
     Ok(Conditional::Modified { etag, body })
+}
+
+/// `value` when it is one entity tag (RFC 9110 §8.8.3): an optional `W/` and
+/// a quoted opaque part. Anything else means something other than a validator
+/// in `If-None-Match`: a bare `*` matches whatever the mirror now holds, and
+/// a list matches any of its tags (#18139).
+pub(super) fn entity_tag(value: &str) -> Option<&str> {
+    let value = value.trim();
+    value
+        .strip_prefix("W/")
+        .unwrap_or(value)
+        .strip_prefix('"')?
+        .strip_suffix('"')?
+        .bytes()
+        .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+        .then_some(value)
 }
 
 /// `If-None-Match`'s weak comparison (RFC 9110 §8.8.3.2): `W/` is ignored, as

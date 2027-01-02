@@ -7187,3 +7187,74 @@ fn an_omitted_body_is_unread_and_a_null_body_is_empty() {
     assert!(read[&1].is_empty());
     assert_eq!(read[&2], unread_declaration());
 }
+
+/// #18139: every later read of a repo listed on another host names that host,
+/// whatever `gh`'s own default is, and the passes that write through `gh` are
+/// told to leave it alone.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_config_env)]
+fn a_repo_listed_elsewhere_is_read_there() {
+    use crate::env_test_support::EnvGuard;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const THERE: &str = "git.enterprise.example";
+    const SHA: &str = "feedfacefeedfacefeedfacefeedfacefeedface";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let gh = root.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nprintf '%s\\n' \"$*\" | tr '\\n' ' ' >> \"$0.log\"\necho >> \"$0.log\"\nexit 1\n")
+        .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _env = EnvGuard::set("LOOM_GH_BIN", &gh)
+        .and_set("LOOM_FORGE_TYPE", Some("github".as_ref()))
+        .and_set("GH_HOST", None);
+
+    let here = ForgeRepo::listed(root, "listed/elsewhere", None);
+    let there = ForgeRepo::listed(root, "listed/elsewhere", Some(THERE));
+    assert_eq!((here.elsewhere(), there.elsewhere()), (None, Some(THERE)));
+    assert!(here != there, "their cached threads, tips and stamps stay apart");
+    assert_ne!(crate::pr_planning::ci_key_on(THERE, "listed/elsewhere", SHA), SHA);
+
+    let calls = |read: &mut dyn FnMut()| {
+        let log = root.join("gh.log");
+        let _ = std::fs::remove_file(&log);
+        read();
+        std::fs::read_to_string(log).unwrap_or_default()
+    };
+    let curated = RestIssue {
+        comments: Some(1),
+        ..row(7, &["loom:curated"], "", false)
+    };
+    let mut approved = vec![PullInput {
+        number: 7,
+        labels: vec!["loom:pr".into()],
+        ..PullInput::default()
+    }];
+    let reads: [(&str, &mut dyn FnMut()); 6] = [
+        ("base tip", &mut || drop(there.base_tip("main"))),
+        ("blocker", &mut || drop(there.blocker_state(&gh, "listed/elsewhere", 7))),
+        ("reviews", &mut || drop(there.review_page(7, None))),
+        ("author gate", &mut || {
+            drop(gate_stamps(&there, root, std::slice::from_ref(&curated), &[7]));
+        }),
+        ("merge queue", &mut || {
+            let unknown = read_queue_membership(Ok(MergeMode::Queue), &gh, &there, &mut approved);
+            assert!(unknown.contains(&7));
+        }),
+        ("head CI", &mut || {
+            crate::pr_planning::ci_pending_on(root, &gh, THERE, "listed/elsewhere", SHA);
+        }),
+    ];
+    for (name, read) in reads {
+        let log = calls(read);
+        assert!(!log.is_empty(), "{name}: nothing read");
+        for call in log.lines() {
+            assert!(call.contains(&format!("--hostname {THERE}")), "{name}: {call}");
+        }
+    }
+
+    // With `GH_HOST` naming that host, `gh` goes there by itself.
+    let _there = EnvGuard::set("GH_HOST", THERE);
+    assert_eq!(there.elsewhere(), None);
+}
