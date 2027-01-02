@@ -605,7 +605,35 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   <name>`, `unpublished work in clone reflog`), as does an entry that
   cannot be read (`clone metadata unreadable (<entry>: <why>)`). Nonempty
   `.git/lost-found` and `.git/modules` also keep the clone whole because
-  they may hold saved work whose publication the pass cannot prove. Tree
+  they may hold saved work whose publication the pass cannot prove. So
+  does a clone whose object store a bare repository under `work/` borrows
+  (#17997): the inventory reads each bare repository's
+  `objects/info/alternates` as Git does — a relative entry against the
+  real `objects` directory, a link followed, every byte of a line kept, a
+  trailing carriage return included, the stores an entry borrows
+  in turn, as deep as Git follows them — and notes every directory and
+  link looked up on the way, including the `objects`, `pack`, `info` and
+  loose-object directories of each store. Pack files, loose objects and the
+  `alternates` file are protected at their physical paths, including through
+  linked directories. Reclaim ignores backup files such as `alternates.bak`.
+  A bare directory with a `commondir` file is read through the common
+  directory it names, preserving any links needed to reach the file. Step
+  scratch, a `pytest-of-<user>` tree and a generated Cargo folder holding
+  such a path are kept as well, and one such path under `cache/uv` skips the
+  `uv` prune. Scratch cleanup enumerates only a real `cache/` directory.
+  A clone holding any of those is kept as `object store borrowed
+  by a bare repository (<work/name>) (<work/slug>)`; the sweep of an
+  abandoned removal leaves a `work/.removing-<slug>` holding one in place
+  too, and a clone is not renamed onto one that holds such a path. A
+  linked worktree is kept when either its checkout or its Git
+  administration directory holds one of these paths, as is the last one
+  registered when `.git/worktrees` holds one. A working tree is
+  still evicted unless it holds one; `.git` is kept by that eviction. An
+  entry naming no existing directory borrows nothing. A bare repository
+  whose `alternates` cannot be read, names a path that cannot be
+  resolved, or has a C-quoted entry stops the inventory before any
+  removal, worktrees included, naming that repository; one that needs
+  nothing from a recorded clone costs the seat nothing. Tree
   eviction keeps `.git` and the object store. The unbound-mirror recovery
   below proves the roots that will survive its tracking-ref transaction
   before it detaches the alternate. A clone with a stash is

@@ -198,7 +198,7 @@
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
 //! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -603,7 +603,13 @@ fn seat_reclaim_in(
             return Ok(outcome);
         }
     };
-    let protected = volume.scratch_protected_paths();
+    // Read before any removal: scratch can sit on the way to a store a bare
+    // repository borrows (#17997).
+    let checkouts = volume.scratch_protected_paths();
+    let protected = scratch::Protected {
+        checkouts: &checkouts,
+        borrowed: &volume.borrowed,
+    };
     let can_sweep_scratch = !volume.has_unresolved_locked_checkout;
     if can_sweep_scratch {
         scratch::reclaim_scratch(&root, &protected, args.max_age_secs, now, budget, &mut outcome);
@@ -645,7 +651,7 @@ fn seat_reclaim_in(
             };
             evict_idle_trees(
                 &root,
-                &volume.clones,
+                &volume,
                 &surviving_paths,
                 &SeatReclaimArgs {
                     clone_remove_after_secs,
@@ -656,6 +662,10 @@ fn seat_reclaim_in(
                 &mut outcome,
             );
             if can_sweep_scratch && !budget.stops(&mut outcome) {
+                let protected = scratch::Protected {
+                    checkouts: &checkouts,
+                    borrowed: &volume.borrowed,
+                };
                 scratch::prune_uv_cache(&root, uv, &protected, budget, &mut outcome);
             }
         }
@@ -838,6 +848,9 @@ struct VolumeInventory {
     /// owners, including the repositories themselves. Their ancestors are
     /// protected separately.
     bare_registrations: BTreeSet<PathBuf>,
+    /// What those bare repositories need to reach their object storage, the
+    /// stores borrowed through `objects/info/alternates` included.
+    borrowed: BorrowedStores,
     /// Checkouts under `work/` no identity record vouches for (#17848), each
     /// left in place. One may borrow a clone's object store, so while there
     /// is any, no clone is removed whole.
@@ -861,6 +874,22 @@ impl VolumeInventory {
     }
 }
 
+/// Every path a bare repository under `work/` looks up to reach its object
+/// storage, borrowed stores included (#17997), each with the repository that
+/// needs it: no removal deletes one of them.
+#[derive(Debug, Default)]
+struct BorrowedStores(BTreeMap<PathBuf, PathBuf>);
+
+impl BorrowedStores {
+    /// The bare repository needing `path` or something inside it.
+    fn borrower(&self, path: &Path) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(needed, _)| needed.starts_with(path))
+            .map(|(_, borrower)| borrower.as_path())
+    }
+}
+
 /// Every clone of the volume with its recorded repository: the legacy primary
 /// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
 /// `work/.identity/<slug>.json` record. Inspect Git metadata regardless of the
@@ -868,7 +897,8 @@ impl VolumeInventory {
 /// one. A gitfile is allowed only for a verified registration of a known
 /// clone or of an unattributed checkout, which is set aside with everything
 /// it registers (#17848). An incomplete inventory prevents every worktree
-/// removal.
+/// removal, and so does a bare repository whose borrowed object stores cannot
+/// be read.
 fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, String> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
@@ -910,6 +940,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     let mut unattributed = Vec::new();
     let mut unattributed_registrations = BTreeSet::new();
     let mut has_unresolved_locked_checkout = false;
+    let mut borrowed = BorrowedStores::default();
     let mut deferred: Vec<(PathBuf, String)> = Vec::new();
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
@@ -925,7 +956,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
         };
         if git_metadata.is_none() && (metadata.is_dir() || metadata.is_symlink()) {
             has_unresolved_locked_checkout |=
-                protect_bare_repository(&path, &mut bare_registrations)
+                protect_bare_repository(&path, &mut bare_registrations, &mut borrowed)
                     .map_err(|error| stopped_at(&rel, error))?;
         }
         if !is_primary
@@ -1026,6 +1057,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     Ok(VolumeInventory {
         clones,
         bare_registrations,
+        borrowed,
         unattributed,
         has_unresolved_locked_checkout,
     })
@@ -1089,26 +1121,64 @@ fn protect_registrations(
 }
 
 /// A bare owner has Git's administrative files directly under its root.
-/// Ask Git for its registrations even when the path has no clone identity.
-/// The inventory only uses these paths to protect data from recursive removal.
+/// Ask Git for its registrations and read the object stores it borrows, even
+/// when the path has no clone identity. The inventory only uses these paths
+/// to protect data from recursive removal.
 fn protect_bare_repository(
     path: &Path,
     registrations: &mut BTreeSet<PathBuf>,
+    borrowed: &mut BorrowedStores,
 ) -> anyhow::Result<bool> {
     let head = path.join("HEAD").try_exists()?;
     let objects = path.join("objects").try_exists()?;
+    // A `commondir` file puts the objects in another directory.
+    let commondir = path.join("commondir");
+    let shared = head
+        && match commondir.symlink_metadata() {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
     // A damaged owner can still hold registrations. Let a failed Git
     // listing stop the inventory rather than ignoring a missing HEAD.
-    if !(head && objects || (head || objects) && path.join("worktrees").try_exists()?) {
+    if !(shared || head && objects || (head || objects) && path.join("worktrees").try_exists()?) {
         return Ok(false);
     }
     anyhow::ensure!(path.canonicalize()? == path, "bare Git directory is a symlink");
+    let mut reached = BTreeSet::new();
+    let common = if shared {
+        // Git follows a linked commondir file, and its full lookup chain
+        // must survive. Resolve it first and read only its bounded regular
+        // target, before invoking Git (which would open a FIFO itself).
+        let resolved = commondir
+            .canonicalize()
+            .context("commondir cannot be resolved")?;
+        repository::record_lookups(&commondir, &mut reached)
+            .context("commondir cannot be resolved")?;
+        let text = read_small_regular(&resolved, 65536)
+            .ok_or_else(|| anyhow::anyhow!("commondir cannot be read"))?;
+        path.join(text.trim_end_matches(['\r', '\n']))
+    } else {
+        path.to_path_buf()
+    };
     let entries = repository::bare_worktree_entries(path)?;
+    // With a common directory, Git lists that one first.
     anyhow::ensure!(
-        entries.first().is_some_and(|entry| entry.path == path),
+        shared || entries.first().is_some_and(|entry| entry.path == path),
         "Git did not list the bare repository"
     );
-    Ok(protect_registrations(entries, registrations))
+    let unresolved_lock = protect_registrations(entries, registrations);
+    // What it borrows is a dependency on a clone of this seat: removing the
+    // clone would leave this repository unreadable. Nothing is read when the
+    // owner has no object directory to borrow through.
+    repository::borrowed_object_stores(&common.join("objects"), &mut reached)?;
+    for needed in reached {
+        borrowed
+            .0
+            .entry(needed)
+            .or_insert_with(|| path.to_path_buf());
+    }
+    Ok(unresolved_lock)
 }
 
 /// Preparation and interrupted removal use reserved, non-ready paths. They
@@ -1176,7 +1246,7 @@ fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a V
 /// therefore stops the pass before any worktree removal can take place.
 /// Return the same clone inventory and the protected paths of all
 /// registrations that survived, so clone eviction cannot undo a worktree's
-/// preservation.
+/// preservation, with the object stores bare repositories borrow.
 #[allow(clippy::too_many_arguments)]
 fn reap_merged_worktrees(
     root: &Path,
@@ -1223,6 +1293,7 @@ fn reap_merged_worktrees(
             path: &recorded.path,
             repository: &recorded.repository,
             checkout_ancestors: &checkout_ancestors,
+            borrowed: &volume.borrowed,
         };
         for checkout in checkouts {
             if budget.exhausted() {
@@ -1355,6 +1426,7 @@ struct CloneUnderInspection<'a> {
     path: &'a Path,
     repository: &'a str,
     checkout_ancestors: &'a BTreeSet<PathBuf>,
+    borrowed: &'a BorrowedStores,
 }
 
 struct RegisteredCheckout<'a> {
@@ -1507,6 +1579,12 @@ fn inspect_entry(
         preserve(outcome, id, "contains a registered worktree");
         return Ok(false);
     }
+    if let Some(borrower) = clone.borrowed.borrower(canonical) {
+        let borrower = relative(root, borrower);
+        let reason = format!("object store borrowed by a bare repository ({borrower})");
+        preserve(outcome, id, &reason);
+        return Ok(false);
+    }
     let branch = repository::current_branch(path)?;
     if crate::primary_checkout_reaper::in_special_git_state(path) {
         preserve(outcome, id, "Git operation in progress");
@@ -1538,6 +1616,19 @@ fn inspect_entry(
             return Ok(false);
         }
     };
+    // Git removes the administration directory along with the checkout, and
+    // `worktrees` itself along with its last one. An alternate path may
+    // traverse either even when its objects live elsewhere.
+    let removed_admin = match admin_dir.parent() {
+        Some(shared) if std::fs::read_dir(shared)?.take(2).count() < 2 => shared,
+        _ => &admin_dir,
+    };
+    if let Some(borrower) = clone.borrowed.borrower(removed_admin) {
+        let reason =
+            format!("object store borrowed by a bare repository ({})", relative(root, borrower));
+        preserve(outcome, id, &reason);
+        return Ok(false);
+    }
     let head = repository::head_commit(path)?;
     let fetch_window = |limit: Duration| {
         (!budget.exhausted())
@@ -1753,15 +1844,21 @@ fn inspect_entry(
 /// Each window is independent: a `clone_max_age_secs` of `0` turns the
 /// working-tree eviction off, a `clone_remove_after_secs` of `0` the whole
 /// clone removal, and with both off this half of the pass does nothing.
+/// `volume` and `surviving_paths` are what the reap left. Nothing a bare
+/// repository needs to reach borrowed objects is removed; a working tree
+/// holding none of it may still be evicted.
 fn evict_idle_trees(
     root: &Path,
-    clones: &[VolumeClone],
+    volume: &VolumeInventory,
     surviving_paths: &BTreeSet<PathBuf>,
     args: &SeatReclaimArgs,
     now: DateTime<Utc>,
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
+    let VolumeInventory {
+        clones, borrowed, ..
+    } = volume;
     let tree_window = args.clone_max_age_secs;
     let clone_window = args.clone_remove_after_secs;
     if (tree_window <= 0 && clone_window <= 0) || budget.exhausted() {
@@ -1774,7 +1871,8 @@ fn evict_idle_trees(
         // A removal whose last step failed left `work/.removing-<slug>`
         // behind (#16145); finish it first, so what this pass frees is
         // reported with everything else.
-        let swept = repository::sweep_abandoned_removals(&root.join("work"), surviving_paths);
+        let swept =
+            repository::sweep_abandoned_removals(&root.join("work"), surviving_paths, &borrowed.0);
         if swept > 0 {
             log::debug!(
                 "seat_reclaim: finished an earlier whole-clone removal under {}, freed {}",
@@ -1843,7 +1941,8 @@ fn evict_idle_trees(
             preserved.push(reason);
             continue;
         }
-        match unclean_reason(root, clone, &rel, surviving_paths, remove_whole) {
+        let removes = (!remove_whole).then_some(entries.as_slice());
+        match unclean_reason(root, clone, &rel, surviving_paths, borrowed, removes) {
             Ok(Some(reason)) => {
                 preserved.push(reason);
                 continue;
@@ -1896,17 +1995,22 @@ fn evict_idle_trees(
 /// with the clone. Git must also resolve the clone to its own directory, or
 /// its status says nothing about the files here (#17693). A whole removal
 /// also reads the root-level refs and reflogs of the clone's own `.git`,
-/// which go with its object store (#17513); a tree eviction keeps both in
-/// place. `Ok(Some(reason))` preserves the clone with that wording; `Err` is
-/// a Git inspection failure, which stops the whole pass.
+/// which go with its object store (#17513); a tree eviction, which keeps
+/// `.git` in place, is not bound by those. Neither removes a path a bare
+/// repository needs to reach borrowed objects (#17997): `removes` is what a
+/// tree eviction deletes, `None` for a whole removal. `Ok(Some(reason))` preserves the
+/// clone with that wording; `Err` is a Git inspection failure, which stops
+/// the whole pass.
 fn unclean_reason(
     root: &Path,
     clone: &VolumeClone,
     rel: &str,
     surviving_paths: &BTreeSet<PathBuf>,
-    remove_whole: bool,
+    borrowed: &BorrowedStores,
+    removes: Option<&[PathBuf]>,
 ) -> anyhow::Result<Option<String>> {
     let canonical = &clone.path;
+    let remove_whole = removes.is_none();
     // A checkout owned by another clone is invisible to this clone's Git
     // listing. Its registration must still protect the containing clone.
     if surviving_paths.contains(canonical)
@@ -1958,6 +2062,21 @@ fn unclean_reason(
     // last reads its budget (#17653).
     if let Some(reason) = nested_repository_reason(canonical) {
         return Ok(Some(format!("{reason} ({rel})")));
+    }
+    // A bare repository that borrows through `alternates` could not read an
+    // object once a path it needs is gone. A tree eviction removes `removes`;
+    // the whole removal takes the clone and replaces its rename destination.
+    let borrower = match removes {
+        Some(entries) => entries.iter().find_map(|entry| borrowed.borrower(entry)),
+        None => borrowed.borrower(canonical).or_else(|| {
+            repository::removal_destination(canonical).and_then(|path| borrowed.borrower(&path))
+        }),
+    };
+    if let Some(borrower) = borrower {
+        return Ok(Some(format!(
+            "object store borrowed by a bare repository ({}) ({rel})",
+            relative(root, borrower)
+        )));
     }
     if !remove_whole {
         return Ok(None);
@@ -6646,7 +6765,10 @@ mod tests {
         let mut outcome = SeatReclaimOutcome::default();
         super::scratch::reclaim_scratch(
             volume.path(),
-            &[],
+            &super::scratch::Protected {
+                checkouts: &[],
+                borrowed: &BorrowedStores::default(),
+            },
             86_400,
             Utc::now() + Duration::days(2),
             &Budget(None),
@@ -10448,6 +10570,772 @@ mod tests {
     }
 
     // ===================================================================
+    // Object stores a bare repository under work/ borrows (#17997)
+    // ===================================================================
+
+    /// An additional clone a whole removal would take: tree-evicted, its
+    /// identity record older than the second window. Returns the clone, the
+    /// record and its tip.
+    fn evicted_clone(
+        volume: &Volume,
+        slug: &str,
+        now: DateTime<Utc>,
+    ) -> (PathBuf, PathBuf, String) {
+        let (clone, record, _) = volume.additional_clone(slug);
+        let entries = repository::working_tree_entries(&clone).unwrap();
+        repository::evict_working_tree(&clone, &entries).unwrap();
+        set_mtime(&record, now - Duration::days(31));
+        let tip = raw_git(&clone, &["rev-parse", "HEAD"]);
+        (clone, record, tip)
+    }
+
+    /// A bare repository `work/<name>` borrowing `alternates`, one object
+    /// store per line, whose `main` names `tip` only through them.
+    fn bare_borrower(volume: &Volume, name: &str, alternates: &str, tip: &str) -> PathBuf {
+        let bare = volume.root.join("work").join(name);
+        raw_git(&volume.root, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        std::fs::create_dir_all(bare.join("objects/info")).unwrap();
+        std::fs::write(bare.join("objects/info/alternates"), alternates).unwrap();
+        raw_git(&bare, &["update-ref", "refs/heads/main", tip]);
+        assert_eq!(raw_git(&bare, &["cat-file", "-t", "refs/heads/main"]), "commit");
+        bare
+    }
+
+    fn whole_removal(volume: &Volume, now: DateTime<Utc>) -> SeatReclaimOutcome {
+        seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap()
+    }
+
+    /// #17997: a bare repository borrowing a clone's objects keeps the clone
+    /// and its record whole, still reads the blob afterwards, and the report
+    /// says which repository kept it.
+    #[test]
+    fn whole_removal_keeps_a_clone_whose_object_store_a_bare_repository_borrows() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, _) = evicted_clone(&volume, "donor", now);
+        let bare = volume.root.join("work/borrower.git");
+        raw_git(
+            &volume.root,
+            &[
+                "clone",
+                "--bare",
+                "--shared",
+                donor.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert!(outcome.clone_inspection_error.is_none(), "{outcome:?}");
+        assert_eq!((outcome.clones_scanned, outcome.clones_removed), (1, 0), "{outcome:?}");
+        assert_eq!(
+            outcome.clones_preserved,
+            ["object store borrowed by a bare repository (work/borrower.git) (work/donor)"]
+        );
+        assert!(donor.join(".git/objects").is_dir() && record.is_file());
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+    }
+
+    /// The dependency is followed through the chain: the bare repository
+    /// borrows, by a relative entry, a store outside the seat that itself
+    /// borrows the clone, and the clone at the end is kept.
+    #[test]
+    fn whole_removal_follows_borrowed_stores_to_the_clone_they_end_at() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, _) = evicted_clone(&volume, "donor", now);
+        let store = volume._temp.path().join("store.git");
+        raw_git(
+            &volume.root,
+            &[
+                "clone",
+                "--bare",
+                "--shared",
+                donor.to_str().unwrap(),
+                store.to_str().unwrap(),
+            ],
+        );
+        let tip = raw_git(&store, &["rev-parse", "HEAD"]);
+        // Relative to `work/borrower.git/objects`: up to the fixture root.
+        bare_borrower(&volume, "borrower.git", "../../../../store.git/objects\n", &tip);
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
+        assert_eq!(
+            outcome.clones_preserved,
+            ["object store borrowed by a bare repository (work/borrower.git) (work/donor)"]
+        );
+        assert!(donor.join(".git/objects").is_dir() && record.is_file());
+        let bare = volume.root.join("work/borrower.git");
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+    }
+
+    /// The borrow binds the whole removal alone: the clone's working tree,
+    /// which `.git` does not depend on, is still evicted.
+    #[test]
+    fn tree_eviction_still_runs_for_a_clone_a_bare_repository_borrows_from() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, _) = volume.additional_clone("donor");
+        set_mtime(&record, now - Duration::days(10));
+        let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+        bare_borrower(
+            &volume,
+            "borrower.git",
+            &format!("{}\n", donor.join(".git/objects").display()),
+            &tip,
+        );
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(
+            (outcome.trees_removed, outcome.clones_scanned, outcome.clones_removed),
+            (1, 0, 0),
+            "{outcome:?}"
+        );
+        assert!(materialized_entries(&donor).is_empty(), "{outcome:?}");
+        assert!(donor.join(".git/objects").is_dir() && record.is_file());
+        assert_eq!(
+            raw_git(&volume.root.join("work/borrower.git"), &["show", "HEAD:fixture"]),
+            "payload-donor"
+        );
+    }
+
+    /// A borrowed store in the clone's ignored working tree keeps the tree,
+    /// and a link in `.git` on the way to a store elsewhere keeps the clone.
+    #[test]
+    fn a_path_on_the_way_to_a_borrowed_store_is_never_removed() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["store-in-tree", "link-in-git"] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (donor, record, _) = volume.additional_clone("donor");
+            let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+            let store = volume._temp.path().join("store.git");
+            raw_git(
+                &volume.root,
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    donor.to_str().unwrap(),
+                    store.to_str().unwrap(),
+                ],
+            );
+            let named = if form == "store-in-tree" {
+                std::fs::write(donor.join(".git/info/exclude"), "cache/\n").unwrap();
+                std::fs::create_dir(donor.join("cache")).unwrap();
+                std::fs::rename(store.join("objects"), donor.join("cache/objects")).unwrap();
+                donor.join("cache/objects")
+            } else {
+                let link = donor.join(".git/info/borrowed");
+                std::os::unix::fs::symlink(store.join("objects"), &link).unwrap();
+                let entries = repository::working_tree_entries(&donor).unwrap();
+                repository::evict_working_tree(&donor, &entries).unwrap();
+                link
+            };
+            set_mtime(&record, now - Duration::days(31));
+            let bare =
+                bare_borrower(&volume, "borrower.git", &format!("{}\n", named.display()), &tip);
+
+            let outcome = whole_removal(&volume, now);
+
+            assert!(!outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert_eq!(
+                (outcome.trees_removed, outcome.clones_removed),
+                (0, 0),
+                "{form}: {outcome:?}"
+            );
+            assert!(named.is_dir() && record.is_file(), "{form}: {outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor", "{form}");
+        }
+    }
+
+    /// A physical alternate can run through the target of a symlinked cache
+    /// root. Scratch cleanup must leave the intermediate store reachable.
+    #[test]
+    fn bare_borrower_keeps_scratch_under_a_symlinked_cache_root() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, tip) = evicted_clone(&volume, "donor", now);
+        let (idle, idle_record, _) = evicted_clone(&volume, "idle", now);
+        let cache = volume.root.join("cache");
+        let physical = volume.root.join("seat-cache");
+        std::fs::rename(&cache, &physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &cache).unwrap();
+        let scratch = physical.join("builder-42.fixture");
+        let objects = scratch.join("objects");
+        std::fs::create_dir_all(objects.join("info")).unwrap();
+        std::fs::write(
+            objects.join("info/alternates"),
+            format!("{}\n", donor.join(".git/objects").display()),
+        )
+        .unwrap();
+        set_mtime(&scratch, now - Duration::days(2));
+        let control = volume.root.join("builder-43.fixture");
+        std::fs::write(&control, "finished step").unwrap();
+        set_mtime(&control, now - Duration::days(2));
+        let bare =
+            bare_borrower(&volume, "borrower.git", &format!("{}\n", objects.display()), &tip);
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!((outcome.scratch_removed, outcome.clones_removed), (1, 1), "{outcome:?}");
+        assert!(scratch.is_dir() && donor.is_dir() && record.is_file(), "{outcome:?}");
+        assert!(!control.exists() && !idle.exists() && !idle_record.exists(), "{outcome:?}");
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+    }
+
+    /// Git deletes both the checkout and its administration directory. A
+    /// borrower can need the registration even when the objects live outside
+    /// it, or it can borrow an intermediate store inside the registration.
+    #[test]
+    fn bare_borrower_keeps_a_needed_worktree_administration_directory() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["through-registration", "store-in-registration"] {
+            let volume = Volume::new();
+            let (donor, record, _) = volume.additional_clone("donor");
+            let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+            let checkout = detached_review_checkout(&donor, "finished", &tip, 99);
+            let admin = admin_dir(&checkout);
+            let objects = if form == "through-registration" {
+                let common = std::fs::read_to_string(admin.join("commondir")).unwrap();
+                admin.join(common.trim()).join("objects")
+            } else {
+                let objects = admin.join("objects");
+                std::fs::create_dir_all(objects.join("info")).unwrap();
+                std::fs::write(
+                    objects.join("info/alternates"),
+                    format!("{}\n", donor.join(".git/objects").display()),
+                )
+                .unwrap();
+                objects
+            };
+            let bare =
+                bare_borrower(&volume, "borrower.git", &format!("{}\n", objects.display()), &tip);
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+            let repo = volume.repo();
+            let control = detached_review_checkout(
+                &repo,
+                "control",
+                &raw_git(&repo, &["rev-parse", "HEAD"]),
+                100,
+            );
+
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| panic!("unexpected branch lookup"),
+                &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+                Utc::now(),
+            )
+            .unwrap();
+
+            assert!(!outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert_eq!(outcome.worktrees_removed, 1, "{form}: {outcome:?}");
+            assert_eq!(
+                outcome.preserved,
+                ["object store borrowed by a bare repository (work/borrower.git)"],
+                "{form}: {outcome:?}"
+            );
+            assert!(checkout.is_dir() && admin.is_dir() && record.is_file(), "{form}: {outcome:?}");
+            assert!(!control.exists(), "{form}: {outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor", "{form}");
+        }
+    }
+
+    /// The whole removal renames a clone to `work/.removing-<slug>`, which
+    /// would replace an empty directory a borrower's path runs through.
+    #[test]
+    fn bare_borrower_keeps_the_rename_destination_of_a_whole_removal() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, tip) = evicted_clone(&volume, "donor", now);
+        let (old, old_record, _) = evicted_clone(&volume, "old", now);
+        let (idle, idle_record, _) = evicted_clone(&volume, "idle", now);
+        let residue = volume.root.join("work/.removing-old");
+        std::fs::create_dir(&residue).unwrap();
+        let named = residue.join("../donor/.git/objects");
+        let bare = bare_borrower(&volume, "borrower.git", &format!("{}\n", named.display()), &tip);
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!((outcome.clones_removed, outcome.clones_failed), (1, 0), "{outcome:?}");
+        assert!(residue.is_dir() && old.is_dir() && old_record.is_file(), "{outcome:?}");
+        assert!(donor.is_dir() && record.is_file(), "{outcome:?}");
+        assert!(!idle.exists() && !idle_record.exists(), "{outcome:?}");
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+    }
+
+    /// A clone's working tree can itself be an intermediate store: what Git
+    /// reads there, the `alternates` file or the objects, is not evicted.
+    #[test]
+    fn bare_borrower_keeps_the_storage_of_a_store_in_a_working_tree() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["alternates-file", "objects"] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (donor, record, _) = volume.additional_clone("donor");
+            let (idle, idle_record, _) = volume.additional_clone("idle");
+            let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+            std::fs::write(donor.join(".git/info/exclude"), "/info/\n/pack/\n/??/\n").unwrap();
+            if form == "alternates-file" {
+                std::fs::create_dir(donor.join("info")).unwrap();
+                std::fs::write(
+                    donor.join("info/alternates"),
+                    format!("{}\n", donor.join(".git/objects").display()),
+                )
+                .unwrap();
+            } else {
+                let store = volume._temp.path().join("store.git");
+                let (from, to) = (donor.to_str().unwrap(), store.to_str().unwrap());
+                raw_git(&volume.root, &["clone", "-q", "--bare", "--no-local", from, to]);
+                for entry in std::fs::read_dir(store.join("objects")).unwrap() {
+                    let entry = entry.unwrap();
+                    std::fs::rename(entry.path(), donor.join(entry.file_name())).unwrap();
+                }
+            }
+            set_mtime(&record, now - Duration::days(31));
+            set_mtime(&idle_record, now - Duration::days(31));
+            let bare =
+                bare_borrower(&volume, "borrower.git", &format!("{}\n", donor.display()), &tip);
+
+            let outcome = whole_removal(&volume, now);
+
+            assert!(!outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert_eq!(outcome.trees_removed, 1, "{form}: {outcome:?}");
+            assert!(donor.join("fixture").is_file() && record.is_file(), "{form}: {outcome:?}");
+            assert!(!idle.join("fixture").exists(), "{form}: {outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor", "{form}");
+        }
+    }
+
+    #[test]
+    fn bare_borrower_keeps_loose_objects_behind_a_linked_fanout() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (checkout, record, _) = volume.additional_clone("checkout");
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let store = volume._temp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let alternates = format!("{}\n{}\n", store.display(), repo.join(".git/objects").display());
+        let bare = bare_borrower(&volume, "borrower.git", &alternates, &tip);
+        let fixture = checkout.join("fixture");
+        let oid = raw_git(&bare, &["hash-object", "-w", fixture.to_str().unwrap()]);
+        let (fanout, filename) = oid.split_at(2);
+        std::fs::write(checkout.join(".git/info/exclude"), format!("/{filename}\n")).unwrap();
+        std::fs::rename(bare.join("objects").join(fanout).join(filename), checkout.join(filename))
+            .unwrap();
+        std::os::unix::fs::symlink(&checkout, store.join(fanout)).unwrap();
+        raw_git(&bare, &["update-ref", "refs/tags/saved", &oid]);
+        set_mtime(&record, now - Duration::days(31));
+        assert_eq!(raw_git(&bare, &["cat-file", "-p", "refs/tags/saved"]), "payload-checkout");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(raw_git(&bare, &["cat-file", "-p", "refs/tags/saved"]), "payload-checkout");
+        assert_eq!(
+            outcome.trees_preserved,
+            ["object store borrowed by a bare repository (work/borrower.git) (work/checkout)"]
+        );
+    }
+
+    #[test]
+    fn bare_borrower_keeps_alternates_behind_a_linked_info_directory() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, _) = volume.additional_clone("donor");
+        let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+        let alternates = format!("{}\n", donor.join(".git/objects").display());
+        let bare = bare_borrower(&volume, "borrower.git", &alternates, &tip);
+        let info = bare.join("objects/info");
+        std::fs::write(donor.join(".git/info/exclude"), "/alternates\n").unwrap();
+        std::fs::rename(info.join("alternates"), donor.join("alternates")).unwrap();
+        std::fs::remove_dir(&info).unwrap();
+        std::os::unix::fs::symlink(&donor, &info).unwrap();
+        set_mtime(&record, now - Duration::days(31));
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+        assert_eq!(
+            outcome.trees_preserved,
+            ["object store borrowed by a bare repository (work/borrower.git) (work/donor)"]
+        );
+    }
+
+    /// Git removes `.git/worktrees` with its last registration, so the last
+    /// checkout stays when a borrower's path runs through that directory. An
+    /// earlier one, which leaves the directory in place, is still reaped.
+    #[test]
+    fn bare_borrower_keeps_the_last_registration_under_a_needed_worktrees_directory() {
+        let _fork = super::super::tests::fork_guard();
+        for registrations in [1, 2] {
+            let volume = Volume::new();
+            let (donor, record, _) = volume.additional_clone("donor");
+            let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+            let checkouts: Vec<_> = ["first", "second"][..registrations]
+                .iter()
+                .map(|name| detached_review_checkout(&donor, name, &tip, 99))
+                .collect();
+            let shared = donor.join(".git/worktrees");
+            let named = shared.join("../objects");
+            let bare =
+                bare_borrower(&volume, "borrower.git", &format!("{}\n", named.display()), &tip);
+            let repo = volume.repo();
+            let head = raw_git(&repo, &["rev-parse", "HEAD"]);
+            let control = detached_review_checkout(&repo, "control", &head, 100);
+
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| panic!("unexpected branch lookup"),
+                &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+                Utc::now(),
+            )
+            .unwrap();
+
+            assert!(!outcome.inspection_incomplete(), "{registrations}: {outcome:?}");
+            assert_eq!(outcome.worktrees_removed, registrations, "{outcome:?}");
+            assert_eq!(
+                outcome.preserved,
+                ["object store borrowed by a bare repository (work/borrower.git)"],
+                "{registrations}: {outcome:?}"
+            );
+            assert_eq!(checkouts.iter().filter(|path| path.is_dir()).count(), 1, "{outcome:?}");
+            assert!(shared.is_dir() && record.is_file() && !control.exists(), "{outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+        }
+    }
+
+    /// A linked common-dir control file is valid Git metadata. A fully
+    /// independent borrower lets other clones go, but an intermediate link
+    /// in a clone is itself a dependency, even with an external common dir.
+    #[test]
+    fn bare_borrower_resolves_symlinked_commondir_and_keeps_its_link_chain() {
+        let _fork = super::super::tests::fork_guard();
+        for through_clone in [false, true] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (host, record, _) = evicted_clone(&volume, "host", now);
+            let (idle, idle_record, _) = evicted_clone(&volume, "idle", now);
+            let common = volume._temp.path().join("common.git");
+            raw_git(
+                &volume.root,
+                &[
+                    "clone",
+                    "--bare",
+                    volume.remote.to_str().unwrap(),
+                    common.to_str().unwrap(),
+                ],
+            );
+            let tip = raw_git(&common, &["rev-parse", "HEAD"]);
+            let control_file = volume._temp.path().join("common-dir-file");
+            std::fs::write(&control_file, "../../../common.git\r\n").unwrap();
+            let intermediate = if through_clone {
+                host.join(".git/info/common-dir-link")
+            } else {
+                volume._temp.path().join("common-dir-link")
+            };
+            std::os::unix::fs::symlink(&control_file, &intermediate).unwrap();
+            let bare = volume.root.join("work/borrower.git");
+            std::fs::create_dir(&bare).unwrap();
+            std::fs::write(bare.join("HEAD"), format!("{tip}\n")).unwrap();
+            std::os::unix::fs::symlink(&intermediate, bare.join("commondir")).unwrap();
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "base");
+            let repo = volume.repo();
+            let control = detached_review_checkout(
+                &repo,
+                "control",
+                &raw_git(&repo, &["rev-parse", "HEAD"]),
+                100,
+            );
+
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| panic!("unexpected branch lookup"),
+                &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+                now,
+            )
+            .unwrap();
+
+            assert!(!outcome.inspection_incomplete(), "{through_clone}: {outcome:?}");
+            assert_eq!(outcome.clones_removed, if through_clone { 1 } else { 2 }, "{outcome:?}");
+            assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+            assert_eq!(host.is_dir(), through_clone, "{outcome:?}");
+            assert_eq!(record.is_file(), through_clone, "{outcome:?}");
+            assert!(!idle.exists() && !idle_record.exists() && !control.exists(), "{outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "base");
+        }
+    }
+
+    /// Reject an invalid target behind the commondir link before Git opens
+    /// it. In particular, a FIFO must not block the seat pass.
+    #[test]
+    fn bare_borrower_refuses_unreadable_commondir_targets_before_removal() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["fifo", "oversized"] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (idle, record, tip) = evicted_clone(&volume, "idle", now);
+            let stale = stale_scratch(&volume.root);
+            let target = volume._temp.path().join("common-dir-file");
+            if form == "fifo" {
+                assert!(Command::new("mkfifo")
+                    .arg(&target)
+                    .status()
+                    .unwrap()
+                    .success());
+            } else {
+                std::fs::write(&target, "x".repeat(65537)).unwrap();
+            }
+            let bare = volume.root.join("work/borrower.git");
+            std::fs::create_dir(&bare).unwrap();
+            std::fs::write(bare.join("HEAD"), format!("{tip}\n")).unwrap();
+            std::os::unix::fs::symlink(&target, bare.join("commondir")).unwrap();
+
+            let outcome = whole_removal(&volume, now);
+
+            assert_eq!(
+                outcome.inspection_error.as_deref(),
+                Some("work/borrower.git: commondir cannot be read"),
+                "{form}: {outcome:?}"
+            );
+            assert!(outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert!(outcome.removed.is_empty(), "{form}: {outcome:?}");
+            assert!(idle.is_dir() && record.is_file() && stale.is_file(), "{form}: {outcome:?}");
+        }
+    }
+
+    /// A bare directory sharing another's object store through `commondir` is
+    /// a borrower like any other.
+    #[test]
+    fn whole_removal_reads_the_alternates_behind_a_commondir() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, tip) = evicted_clone(&volume, "donor", now);
+        let common = volume._temp.path().join("common.git");
+        raw_git(
+            &volume.root,
+            &[
+                "clone",
+                "--bare",
+                "--shared",
+                donor.to_str().unwrap(),
+                common.to_str().unwrap(),
+            ],
+        );
+        let bare = volume.root.join("work/borrower.git");
+        std::fs::create_dir(&bare).unwrap();
+        std::fs::write(bare.join("HEAD"), format!("{tip}\n")).unwrap();
+        std::fs::write(bare.join("commondir"), format!("{}\n", common.display())).unwrap();
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
+        assert!(donor.join(".git/objects").is_dir() && record.is_file());
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+    }
+
+    /// #17997: the abandoned-removal sweep leaves a `work/.removing-<slug>`
+    /// a bare repository borrows from in place, and still finishes one
+    /// nothing borrows.
+    #[test]
+    fn abandoned_removal_sweep_keeps_residue_a_bare_repository_borrows_from() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (donor, record, tip) = evicted_clone(&volume, "donor", Utc::now());
+        // An earlier pass renamed the clone and dropped its record, then
+        // failed to delete it (#16145).
+        let residue = volume.root.join("work/.removing-donor");
+        std::fs::rename(&donor, &residue).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        bare_borrower(
+            &volume,
+            "borrower.git",
+            &format!("{}\n", residue.join(".git/objects").display()),
+            &tip,
+        );
+        let control = volume.root.join("work/.removing-acme-widget-01234567");
+        std::fs::create_dir_all(control.join(".git/objects")).unwrap();
+        std::fs::write(control.join(".git/objects/pack-1.pack"), vec![0u8; 4096]).unwrap();
+
+        let outcome = whole_removal(&volume, Utc::now());
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(outcome.clone_bytes, 4096, "{outcome:?}");
+        assert!(!control.exists(), "residue nothing borrows is finished");
+        assert!(residue.join(".git/objects").is_dir(), "borrowed residue is kept");
+        assert_eq!(
+            raw_git(&volume.root.join("work/borrower.git"), &["show", "HEAD:fixture"]),
+            "payload-donor"
+        );
+    }
+
+    /// #17997: a bare repository whose borrowed stores cannot be read or
+    /// resolved stops the inventory before any removal, so nothing that
+    /// could be the donor is removed; the error names the repository.
+    #[test]
+    fn unreadable_or_unresolvable_alternates_stop_the_pass_before_any_removal() {
+        let _fork = super::super::tests::fork_guard();
+        for (form, detail) in [
+            ("directory", "is not a regular file"),
+            ("symlink-loop", "cannot be resolved"),
+        ] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (donor, record, _) = evicted_clone(&volume, "donor", now);
+            let (control, control_record, _) = evicted_clone(&volume, "control", now);
+            let bare = volume.root.join("work/borrower.git");
+            raw_git(
+                &volume.root,
+                &[
+                    "clone",
+                    "--bare",
+                    volume.remote.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+            );
+            let alternates = bare.join("objects/info/alternates");
+            match form {
+                "directory" => std::fs::create_dir_all(&alternates).unwrap(),
+                _ => {
+                    std::os::unix::fs::symlink("loop", bare.join("loop")).unwrap();
+                    std::fs::write(
+                        &alternates,
+                        format!("{}\n", bare.join("loop/.git/objects").display()),
+                    )
+                    .unwrap();
+                }
+            }
+
+            let outcome = whole_removal(&volume, now);
+
+            let error = outcome.inspection_error.as_deref().unwrap_or_default();
+            assert!(
+                error.starts_with("work/borrower.git: ") && error.contains(detail),
+                "{form}: {outcome:?}"
+            );
+            assert!(outcome.inspection_incomplete(), "{form}");
+            assert!(
+                outcome.removed.is_empty() && outcome.clones_scanned == 0,
+                "{form}: {outcome:?}"
+            );
+            assert!(donor.join(".git").is_dir() && record.is_file(), "{form}");
+            assert!(control.join(".git").is_dir() && control_record.is_file(), "{form}");
+        }
+    }
+
+    /// #17997: a bare repository that borrows nothing from a recorded clone
+    /// costs the seat nothing — an unrelated eligible clone is still removed
+    /// whole and a finished checkout reaped — with no `alternates` at all,
+    /// one naming a store outside the seat, a dangling one, or a backup link
+    /// that Git never reads.
+    #[test]
+    fn bare_repository_borrowing_nothing_from_the_seat_keeps_the_pass_reclaiming() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["none", "outside", "dangling", "backup"] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (idle, record, _) = evicted_clone(&volume, "idle", now);
+            let repo = volume.repo();
+            let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+            detached_review_checkout(&repo, "finished", &tip, 100);
+            let bare = volume.root.join("work/borrower.git");
+            raw_git(
+                &volume.root,
+                &[
+                    "clone",
+                    "--bare",
+                    volume.remote.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+            );
+            match form {
+                "outside" => {
+                    let store = volume._temp.path().join("store.git");
+                    raw_git(&volume.root, &["init", "-q", "--bare", store.to_str().unwrap()]);
+                    std::fs::write(
+                        bare.join("objects/info/alternates"),
+                        format!("{}\n", store.join("objects").display()),
+                    )
+                    .unwrap();
+                }
+                "dangling" => {
+                    std::fs::write(
+                        bare.join("objects/info/alternates"),
+                        "# a store that is gone\r\n/nonexistent/objects\n\n",
+                    )
+                    .unwrap();
+                }
+                "backup" => {
+                    std::os::unix::fs::symlink(
+                        idle.join(".git/objects"),
+                        bare.join("objects/info/alternates.bak"),
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| panic!("unexpected branch lookup"),
+                &|_, _, pr, _| {
+                    assert_eq!(pr, 100);
+                    PrAtHead::Merged(merged_days_ago(30))
+                },
+                now,
+            )
+            .unwrap();
+
+            assert!(!outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert!(outcome.clone_inspection_error.is_none(), "{form}: {outcome:?}");
+            assert_eq!(
+                (outcome.worktrees_removed, outcome.clones_removed),
+                (1, 1),
+                "{form}: {outcome:?}"
+            );
+            assert!(outcome.clones_preserved.is_empty(), "{form}: {:?}", outcome.clones_preserved);
+            assert!(!idle.exists() && !record.exists(), "{form}");
+            assert!(!repo.join(".loom/worktrees/finished").exists(), "{form}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "base", "{form}");
+        }
+    }
+
+    // ===================================================================
     // Repositories nested in an idle clone (#17657)
     // ===================================================================
 
@@ -11188,15 +12076,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        evict_idle_trees(
-            &root,
-            &inventory.clones,
-            &surviving_paths,
-            &args,
-            now,
-            budget,
-            &mut outcome,
-        );
+        evict_idle_trees(&root, &inventory, &surviving_paths, &args, now, budget, &mut outcome);
         outcome
     }
 

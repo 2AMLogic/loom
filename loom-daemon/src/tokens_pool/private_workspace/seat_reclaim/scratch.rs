@@ -45,8 +45,8 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 
 use super::{
-    is_step_scratch_name, is_tmp_step_name, read_small_regular, relative, Budget, RemovedItem,
-    SeatReclaimOutcome, MARKER_READ_LIMIT,
+    is_step_scratch_name, is_tmp_step_name, read_small_regular, relative, BorrowedStores, Budget,
+    RemovedItem, SeatReclaimOutcome, MARKER_READ_LIMIT,
 };
 use crate::proc_exec::{run_bounded, Completion};
 use crate::step_role::StepRole;
@@ -133,6 +133,31 @@ const UV_CACHE_BUCKETS: &[&str] = &[
 enum ScratchKind {
     Step,
     Pytest,
+}
+
+/// What no removal here may take.
+pub(super) struct Protected<'a> {
+    /// Registered checkouts and bare repositories: nothing inside one, and
+    /// nothing holding one, goes.
+    pub(super) checkouts: &'a [PathBuf],
+    /// What bare repositories need to reach their objects (#17997): nothing
+    /// holding such a path goes.
+    pub(super) borrowed: &'a BorrowedStores,
+}
+
+impl Protected<'_> {
+    /// Whether a bare repository needs `path` or something inside it, logged.
+    fn borrowed_from(&self, path: &Path) -> bool {
+        let Some(borrower) = self.borrowed.borrower(path) else {
+            return false;
+        };
+        log::info!(
+            "seat_reclaim: kept {}: bare repository {} needs it for its objects",
+            path.display(),
+            borrower.display()
+        );
+        true
+    }
 }
 
 /// Whether `path` itself is a real directory, without following a symlink.
@@ -430,7 +455,7 @@ fn remove_idle_kind(
 
 pub(super) fn reclaim_scratch(
     root: &Path,
-    protected: &[PathBuf],
+    protected: &Protected<'_>,
     max_age_secs: i64,
     now: DateTime<Utc>,
     budget: &Budget,
@@ -465,10 +490,15 @@ pub(super) fn reclaim_scratch(
                 continue;
             }
             let path = entry.path();
-            if overlaps_checkout(&path, protected) || (ty.is_dir() && !git_metadata_absent(&path)) {
+            if overlaps_checkout(&path, protected.checkouts)
+                || (ty.is_dir() && !git_metadata_absent(&path))
+            {
                 continue;
             }
             outcome.scratch_scanned += 1;
+            if protected.borrowed_from(&path) {
+                continue;
+            }
             if let Some(bytes) =
                 remove_idle_kind(&path, ScratchKind::Step, max_age_secs, now, budget)
             {
@@ -622,7 +652,7 @@ fn pytest_record_path(root: &Path, tmp: Option<&Path>, path: &Path) -> String {
 pub(super) fn reap_pytest_trees(
     root: &Path,
     tmp: &Path,
-    protected: &[PathBuf],
+    protected: &Protected<'_>,
     max_age_secs: i64,
     now: DateTime<Utc>,
     budget: &Budget,
@@ -631,8 +661,8 @@ pub(super) fn reap_pytest_trees(
     let scannable_tmp = (real_dir(tmp) && git_metadata_absent(tmp))
         .then(|| tmp.canonicalize().ok())
         .flatten()
-        .filter(|canonical| !overlaps_checkout(canonical, protected));
-    let candidates = pytest_roots(root, scannable_tmp.as_deref(), protected, budget);
+        .filter(|canonical| !overlaps_checkout(canonical, protected.checkouts));
+    let candidates = pytest_roots(root, scannable_tmp.as_deref(), protected.checkouts, budget);
     if budget.stops(outcome) {
         return;
     }
@@ -641,6 +671,9 @@ pub(super) fn reap_pytest_trees(
             return;
         }
         outcome.pytest_scanned += 1;
+        if protected.borrowed_from(&path) {
+            continue;
+        }
         if let Some(bytes) = remove_idle_kind(&path, ScratchKind::Pytest, max_age_secs, now, budget)
         {
             outcome.pytest_removed += 1;
@@ -844,7 +877,7 @@ fn measure_uv_cache(cache: &Path, verify: bool, budget: &Budget) -> Option<u64> 
 pub(super) fn prune_uv_cache(
     root: &Path,
     uv: &Path,
-    protected: &[PathBuf],
+    protected: &Protected<'_>,
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
@@ -852,8 +885,10 @@ pub(super) fn prune_uv_cache(
     let cache = parent.join("uv");
     if !scannable(root, &parent)
         || !real_dir(&cache)
-        || overlaps_checkout(&cache, protected)
+        || overlaps_checkout(&cache, protected.checkouts)
         || !has_valid_cache_tag(&cache)
+        // `uv` picks what it prunes, so one needed path keeps the whole cache.
+        || protected.borrowed_from(&cache)
     {
         return;
     }

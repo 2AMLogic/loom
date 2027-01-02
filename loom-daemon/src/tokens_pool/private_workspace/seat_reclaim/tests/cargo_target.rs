@@ -706,6 +706,7 @@ fn free_directly(clone: &Path, entry: repository::WorktreeEntry) -> String {
             entries: vec![entry],
         }],
         bare_registrations: BTreeSet::new(),
+        borrowed: Default::default(),
         unattributed: Vec::new(),
         has_unresolved_locked_checkout: false,
     };
@@ -801,6 +802,30 @@ fn inherited_git_settings_change_no_answer() {
             assert_eq!(input.exists(), case != "ordinary", "{setting:?} {case}");
         }
     }
+}
+
+/// The scratch and Cargo cleanups run ahead of the clone windows; neither
+/// removes a path a bare repository needs (#17997), and the other generated
+/// folders are still freed.
+#[test]
+fn scratch_and_cargo_cleanup_keep_what_a_bare_repository_needs() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let tip = raw_git(&volume.repo(), &["rev-parse", "HEAD"]);
+    let in_target = path.join("target/debug/build/helper/objects");
+    let in_scratch = volume.root.join("cache/builder-42.fixture/objects");
+    let donor = volume.repo().join(".git/objects");
+    put(&in_target.join("info/alternates"), &format!("{}\n", donor.display()));
+    put(&in_scratch.join("info/alternates"), &format!("{}\n", in_target.display()));
+    let alternates = format!("{}\n", in_scratch.display());
+    let bare = bare_borrower(&volume, "borrower.git", &alternates, &tip);
+
+    let outcome = pass(&volume, false);
+
+    assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+    assert!(in_scratch.is_dir() && in_target.is_dir(), "{outcome:?}");
+    assert!(!path.join("target/debug/deps").exists(), "{outcome:?}");
+    assert_eq!(raw_git(&bare, &["cat-file", "-t", "HEAD"]), "commit");
 }
 
 /// AC 1 & AC 4 (#17445): preserved detached-HEAD `pr-<N>` worktrees under

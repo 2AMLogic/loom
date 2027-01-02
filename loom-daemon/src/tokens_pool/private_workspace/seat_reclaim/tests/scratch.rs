@@ -1015,3 +1015,52 @@ fn pytest_and_uv_reclaims_report_in_reclaim_phase_and_decode_across_versions() {
     assert_eq!(remove_idle(&stale, 86_400, Utc::now(), &spent), None);
     assert!(stale.is_dir());
 }
+
+/// #17997: the idle `work/` scratch, pytest and `uv` cleanups keep what a bare
+/// repository needs to reach borrowed objects, and still take the rest.
+#[test]
+fn idle_cleanups_keep_what_a_bare_repository_borrows_from() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_root = tmp.path().canonicalize().unwrap();
+    let now = Utc::now();
+    let scratch = volume.root.join("work/builder-7.P9aBC923");
+    let pytest = tmp_root.join("pytest-of-loom");
+    let uv_cache = volume.root.join("cache/uv");
+    let stores = [
+        scratch.join("objects"),
+        pytest.join("pytest-0/objects"),
+        uv_cache.join("archive-v0/entry/objects"),
+    ];
+    for store in &stores {
+        std::fs::create_dir_all(store).unwrap();
+    }
+    build_file(&uv_cache.join("CACHEDIR.TAG"), UV_TAG.as_bytes());
+    let idle_scratch = volume.root.join("work/builder-8.Q2wER456");
+    let idle_pytest = tmp_root.join("pytest-of-other");
+    build_file(&idle_scratch.join("log"), b"done");
+    build_file(&idle_pytest.join("pytest-0/log"), b"done");
+    for tree in [&scratch, &pytest, &idle_scratch, &idle_pytest] {
+        age_tree(tree, now - Duration::days(2));
+    }
+    let tip = raw_git(&volume.repo(), &["rev-parse", "HEAD"]);
+    // The bare repository needs the tip from the seat's own clone as well.
+    let alternates: String = std::iter::once(&volume.repo().join(".git/objects"))
+        .chain(&stores)
+        .map(|store| format!("{}\n", store.display()))
+        .collect();
+    let bare = bare_borrower(&volume, "borrower.git", &alternates, &tip);
+    let tools = tempfile::tempdir().unwrap();
+    let uv = script(tools.path(), "uv", "rm -rf \"$5/archive-v0\"\n");
+
+    let outcome =
+        reclaim_env(&volume.root, &tmp_root, &uv, &args(86_400, 3600), now, &Budget(None));
+
+    assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+    for store in &stores {
+        assert!(store.is_dir(), "{} must stay: {outcome:?}", store.display());
+    }
+    assert!(!idle_scratch.exists() && !idle_pytest.exists(), "{outcome:?}");
+    assert_eq!(raw_git(&bare, &["cat-file", "-t", "HEAD"]), "commit");
+}
