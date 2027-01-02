@@ -1277,6 +1277,43 @@ var cannot switch the whole confinement off. The supported opt-out remains
 `guards.worktreeIsolation:false`. The unresolvable-`$…` rules below are
 unaffected — they stay fail-closed regardless of the pin.
 
+**A symlink on the path is judged by where the write lands (issue #17917).**
+Those worktree allows are *lexical*: a target spelled inside a managed
+worktree, or under the pin, was allowed before the main-root gate ran. The
+kernel opens the path, though, so a symlink anywhere on it — a directory link
+`escape-link -> <main>`, or a link in the final component — moved the write
+into the main checkout uncaught (`printf x > escape-link/f` created
+`<main>/f`). The Bash check now resolves the target's landing path one
+component at a time, as the kernel does (a link is expanded where it is met,
+and `..` pops the physical directory) and, when it lands in the main checkout
+outside
+every worktree, denies it as the same `worktree-write-confinement` bypass.
+That matches the Edit/Write guard, whose `loom_canonical_path` already saw
+through the link. A final-component link is followed only by a write that
+goes through it (redirect, `tee`, `cp`, `sed --follow-symlinks`); `mv` and
+`sed -i` replace the entry itself (`mv` onto a link to a directory still
+moves into it). A `cp`/`mv` into a directory is judged on each
+`<dir>/<source name>` (`<dir>/<source path>` under `cp --parents`); an
+unquoted source glob or brace list names no entry, so only the directory is
+judged. Also,
+`-t DIR` / `--target-directory=DIR` names that directory, leaving every operand
+a source. A link that `readlink` cannot read denies, since where the write
+lands is unknown. `mv -T`, `cp --remove-destination` and an explicit
+enabling policy such as `cp --backup=simple` replace a final link. A bare backup
+flag leaves the policy to the command environment, so the guard checks the
+referent. With a source-preserving option such as `cp -a`, `cp -P` or `cp -R`, the
+guard checks each source and treats its corresponding destination as a link
+replacement only when the source itself is a symlink. A `..` spelling that
+collapses out of a worktree but lands inside it now allows. A link to a directory
+in the same worktree, or to `/tmp` scratch, keeps allowing, and a link to a *peer*
+worktree stays the cross-worktree limit (the `#694` peer deny under a valid
+pin). The links `loom-daemon worktree-link` provisions (`node_modules`,
+`.mcp.json`, `worktree.linkPaths`) point into the main checkout, so a Bash
+write through them now denies as well — the verdict the Edit/Write guard
+already gave. A link created in the *same* command as the write is not seen
+(the filesystem is judged at hook time); that is tracked in #17922. Tests:
+`tests/hooks/test-guard-destructive-write-confinement-symlink.sh`.
+
 **Unresolvable `$…` targets fail closed, in every cwd (issue #4921).** The
 tokenizer never expands variables, so a target it cannot resolve is emitted as
 the raw token (`$A/evil`) and the resolution then cwd-prefixes it as if it

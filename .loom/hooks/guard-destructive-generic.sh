@@ -14733,14 +14733,18 @@ function rw_target(j, rw,   op) {
     return op
 }
 # extra=1 marks a record that does not count toward the consumer target limit.
-function emit_write_target(cwds, raw, extra,   ids, count, k, target) {
+# how is the final-symlink mode appended to the first field (#17917, see
+# _wt_landing_path): "" writes through the link, "d" and "s" replace it. A
+# cp/mv record may add "/name", the entry written if the target is a directory.
+# An optional source makes the replacement mode conditional on copying a link.
+function emit_write_target(cwds, raw, extra, how, source,   ids, count, k, target) {
     target = resolve_var_q(raw)
     if (cwds == UNK || cwds == "") {
-        print extra + 0 SEP cwds SEP target
+        print (extra + 0) how SEP cwds SEP source SEP target
         return
     }
     count = split(cwds, ids, " ")
-    for (k = 1; k <= count; k++) print (extra || k > 1) SEP write_path[ids[k]] SEP target
+    for (k = 1; k <= count; k++) print (extra || k > 1) how SEP write_path[ids[k]] SEP source SEP target
 }
 # The operator prefix (#16826) is an optional fd number OR the `&` of the
 # combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
@@ -15744,9 +15748,40 @@ function _asg_segment_chain(i, enclosing_only,   ch, m, ids, k, f, e, base, firs
     }
     return base substr(ch, 2)
 }
+# True when the shell would expand the raw token into names this scan cannot
+# know: an unquoted glob in the final path component (in any component when
+# whole is set, as under `cp --parents`) or an unquoted brace list (#17917).
+# Quoted and backslash-escaped bytes are literal and are masked out.
+function has_source_pattern(tok, whole,   i, n, c, q, all, last) {
+    sub(/\/+$/, "", tok)
+    n = length(tok)
+    for (i = 1; i <= n; i++) {
+        c = substr(tok, i, 1)
+        if (q != "") {
+            if (c == q) { q = ""; continue }
+            if (c == "\\" && q == DQ) i++
+            if (c != "/") c = "q"
+        } else if (c == DQ || c == SQ) { q = c; continue }
+        else if (c == "\\") { i++; c = "q" }
+        all = all c
+        if (c == "/" && !whole) last = ""
+        else last = last c
+    }
+    return last ~ /[*?]|\[.+\]/ || all ~ /\{.*(,|\.\.).*\}/
+}
+# A parameter or command expansion can add a separate option field even
+# after a literal path prefix. Filename and brace expansions keep that
+# prefix on every result: configs/*.json can only supply operands.
+function cp_may_expand_option(raw, unquoted) {
+    if (raw !~ /[][\\$`*?{}~]/) return 0
+    return raw ~ /[$`]/ || unquoted !~ /^[[:alnum:]_.\/]/
+}
 # Emit targets for a write idiom using operand indexes in the original segment.
 # Return whether the verb was recognized so the legacy match stops at one.
-function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip) {
+function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, sed_how,
+                         arg, suffix_at, opts_done, into_dir, no_tdir, cp_remove_dest, cp_backup, cp_noderef, cp_options_uncertain,
+                         cp_source_uncertain, cp_recursive, short_flags, dest_how, how, emitted, src_name, src_link,
+                         tdir, tdir_at, raw_opt, cp_parents, nsrc, dest) {
     if (verb == "tee") {
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
@@ -15811,6 +15846,8 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         have_script = 0
         end_opts = 0
         sed_skip = 1
+        # `sed -i` renames a new file over a link unless told to follow it.
+        sed_how = "s"
         nf = 0
         delete nfargs
         for (j = first_operand; j <= m; j++) {
@@ -15831,6 +15868,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 bare_i_pending = 0
                 continue
             }
+            if (toks[j] ~ /^--fo/) sed_how = ""
             if (toks[j] == "-i") { has_i = 1; bare_i_pending = 1; continue }
             if (toks[j] ~ /^-i/) has_i = 1
             # Script options (#11074): `-e`/`-f`/`--expression`/`--file`
@@ -15868,25 +15906,17 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         # suffix token (sed_skip == 2 -> 1) is left to skip.
         if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
         if (has_i && nf > sed_skip) {
-            for (j = sed_skip + 1; j <= nf; j++) emit_write_target(curcwd, nfargs[j])
+            for (j = sed_skip + 1; j <= nf; j++) emit_write_target(curcwd, nfargs[j], 0, sed_how)
         }
     } else if (verb == "cp" || verb == "mv") {
         nf = 0
         delete nfargs
-        delete nfsuffix
-        suffix_at = 0
-        opts_done = 0
+        # #17917: -T never places the source inside a destination directory.
+        into_dir = 1
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
             if (j in numfd_redir) continue
-            # Note the word `-S` / `--suffix` takes, so the mv source loop
-            # below does not judge a backup suffix as a file (#17058).
-            if (!opts_done && j != suffix_at) {
-                if (toks[j] == "--") opts_done = 1
-                else if (toks[j] ~ /^(--suffix|-[^St-]*S)$/) suffix_at = j + 1
-            }
-            if (toks[j] ~ /^-/) continue
-            if (toks[j] == "") continue
+            if (j == suffix_at || j == tdir_at || toks[j] == "") continue
             # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
             # attached to the command is a REDIRECTION OPERATOR (plus, in
             # the spaced form, its own operand), never a cp/mv operand:
@@ -15951,17 +15981,92 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                 continue
             }
-            nf++
-            nfargs[nf] = toks[j]
-            nfsuffix[nf] = (j == suffix_at)
+            arg = strip_cd_quoting(toks[j])
+            if (!opts_done && arg == "--") { opts_done = 1; continue }
+            if (!opts_done && verb == "cp" && cp_may_expand_option(toks[j], arg)) cp_options_uncertain = 1
+            if (!opts_done && arg ~ /^-/ && arg != "-") {
+                # A separate suffix is data, including when it begins with "-".
+                if (arg ~ /^(--su[a-z]*|-[^St-]*S)$/) suffix_at = j + 1
+                if (arg ~ /^(-[^-St]*T|--no-t)/) { no_tdir = 1; into_dir = 0 }
+                else if (arg ~ /^(-[^-St]*t|--t)/) {
+                    # An explicit target directory: every operand is a source.
+                    # Its value is attached (`-tDIR`, `--t...=DIR`) or next.
+                    raw_opt = toks[j] ~ /^-/ ? toks[j] : arg
+                    if (arg ~ /^--/) tdir = index(raw_opt, "=") ? substr(raw_opt, index(raw_opt, "=") + 1) : ""
+                    else tdir = substr(raw_opt, index(raw_opt, "t") + 1)
+                    if (tdir == "" && !(arg ~ /^--/ && index(raw_opt, "="))) {
+                        tdir_at = j + 1
+                        if (tdir_at <= m) tdir = toks[tdir_at]
+                    }
+                }
+                if (verb == "cp") {
+                    if (arg ~ /^--rem/) cp_remove_dest = 1
+                    # A bare backup flag leaves the policy to the command
+                    # environment. Only an explicit enabling policy proves
+                    # replacement. The last option with a value wins.
+                    if (arg ~ /^--b[a-z]*=/) {
+                        cp_backup = arg ~ /=(numbered|t|existing|nil|simple|never)$/
+                    }
+                    # The last source dereference option applies. macOS
+                    # cp -r follows links and takes no argument for -S.
+                    # GNU cp takes a suffix for -S, so its source mode can
+                    # differ when that flag occurs.
+                    short_flags = arg ~ /^-[^-]/ ? arg : ""
+                    if (short_flags ~ /^[^t]*S/) cp_source_uncertain = 1
+                    sub(/[St].*$/, "", short_flags)
+                    if (arg ~ /^--(ar|no-d)/ || short_flags ~ /[aPd][^HLr]*$/) cp_noderef = 1
+                    else if (arg ~ /^--der/ || short_flags ~ /[HLr]/) cp_noderef = 0
+                    # -R preserves source links unless an explicit
+                    # dereference option, in any position, says otherwise.
+                    if (arg ~ /^--rec/ || short_flags ~ /R/) cp_recursive = 1
+                    if (arg ~ /^--pa/) cp_parents = 1
+                }
+                continue
+            }
+            nfargs[++nf] = toks[j]
         }
-        if (nf >= 2) emit_write_target(curcwd, nfargs[nf])
+        if (cp_recursive && cp_noderef == "") cp_noderef = 1
+        # #17917: the destination is the -t value, else the last operand.
+        if (tdir != "") { nsrc = nf; dest = tdir }
+        else { nsrc = nf - 1; dest = nfargs[nf] }
+        if (tdir != "" || nf >= 2) {
+            dest_how = (verb == "mv" || cp_remove_dest || (cp_backup && !cp_options_uncertain && !cp_parents)) ? (no_tdir ? "s" : "d") : ""
+            # Into a directory, each source lands at dest/basename, or at
+            # dest/<source path> under `cp --parents`.
+            for (j = 1; j <= nsrc; j++) {
+                src_name = ""
+                if (into_dir) {
+                    src_name = strip_cd_quoting(resolve_var_q(nfargs[j]))
+                    sub(/\/+$/, "", src_name)
+                    if (cp_parents) sub(/^\/+/, "", src_name)
+                    else sub(/.*\//, "", src_name)
+                    if (src_name == "" || src_name == "." || src_name == "..") continue
+                    # An unexpanded pattern names no entry: the destination
+                    # entry is uncertain, so judge the directory alone.
+                    src_name = has_source_pattern(nfargs[j], cp_parents) ? "" : "/" src_name
+                }
+                how = dest_how
+                src_link = ""
+                if (how == "" && cp_noderef && !cp_options_uncertain && !cp_source_uncertain) {
+                    arg = strip_cd_quoting(nfargs[j])
+                    # Probe only a literal source. A trailing slash
+                    # dereferences the source even in no-dereference mode.
+                    if (arg != "" && arg !~ /\/$/ && nfargs[j] !~ /[][\\$`*?{}~[:cntrl:]]/) {
+                        src_link = arg
+                        how = no_tdir ? "s" : "d"
+                    }
+                }
+                emit_write_target(curcwd, dest, emitted++ > 0, how src_name, src_link)
+                if (!into_dir) break
+            }
+            if (!emitted) emit_write_target(curcwd, dest, 0, dest_how)
+        }
         # `mv` also REMOVES every source, so each is a write target too
         # (#17058); a `cp` source is only read. Sources are marked extra so
         # they never push another target past the limit.
         if (verb == "mv") {
-            for (j = 1; j < nf; j++) {
-                if (!nfsuffix[j]) emit_write_target(curcwd, nfargs[j], 1)
+            for (j = 1; j <= nsrc; j++) {
+                emit_write_target(curcwd, nfargs[j], 1, "s")
             }
         }
     } else if (verb == "mkdir") {
@@ -18062,11 +18167,104 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
+    # ---------------------------------------------------------------------
+    # Symlinked escape from a worktree into the main checkout (#17917).
+    #
+    # The allows at (a)/(a2) in the target loop are LEXICAL: a target spelled
+    # inside a managed worktree, or under the inherited pin, is allowed before
+    # the main-root gate is reached. The kernel opens the PATH, though, and a
+    # symlink anywhere on it -- a directory link `escape-link -> <main>`, or a
+    # link in the final component -- moves the write to wherever it points:
+    # `<WT>/escape-link/f` was allowed while the kernel created `<main>/f`.
+    # The physical pass that lets the main-root gate see through a symlinked
+    # ancestor (#6684, #7945) lives in that gate's `*)` branch, which a target
+    # spelled inside a worktree never reaches.
+    #
+    # So before those allows, resolve the target's LANDING path and, when it
+    # sits in the main checkout outside every worktree, judge THAT path
+    # against the main-root gate instead of the spelling. This only adds
+    # denials: a landing path inside any worktree, under the pin, or outside
+    # the main checkout (a `/tmp` scratch link) keeps the allow it always had.
+    # A cross-worktree write through a link stays the documented design limit
+    # (#3719); under a valid pin the peer check above already denies it.
+    # ---------------------------------------------------------------------
+
+    # Landing path of an absolute path AS SPELLED, resolved one component at a
+    # time in the kernel's traversal order: a link is expanded where it is met,
+    # and `..` then pops the PHYSICAL directory reached so far. Never feed it a
+    # normalize_abs_path() result -- lexical `..` collapsing names another file.
+    #
+    # $2 says what the command does with a symlink in the FINAL component
+    # (links before it are always followed, as is one spelled `link/`):
+    #   ''  writes through it (redirect, tee, cp, sed --follow-symlinks)
+    #   d   replaces it, unless it names a directory to move into (mv dest)
+    #   s   replaces or removes the link itself (mv source, sed -i)
+    #
+    # Sets _WT_LANDING, empty on a link loop (bounded like the kernel's own
+    # traversal; the write itself fails there). A link that cannot be read also
+    # sets _WT_LANDING_UNKNOWN: the caller has no basis to allow that target.
+    # Forks only to `readlink` a link -- without `-f`, which macOS
+    # stock hosts lack.
+    _WT_LANDING=""
+    _WT_LANDING_UNKNOWN=""
+    _wt_landing_path() {
+        local _rest="$1" _mode="${2:-}" _out="" _c _more _l _hops=0
+        _WT_LANDING=""
+        _WT_LANDING_UNKNOWN=""
+        [[ "$_rest" == /* ]] || return 0
+        while [[ -n "$_rest" ]]; do
+            _c="${_rest%%/*}"
+            _more=""
+            if [[ "$_rest" == */* ]]; then _rest="${_rest#*/}"; _more=1; else _rest=""; fi
+            case "$_c" in
+                ''|.) continue ;;
+                ..) _out="${_out%/*}"; continue ;;
+            esac
+            if [[ -L "$_out/$_c" ]] && [[ -n "$_more" || -z "$_mode" || ( "$_mode" == d && -d "$_out/$_c" ) ]]; then
+                _hops=$((_hops + 1))
+                [[ $_hops -le 40 ]] || return 0
+                _l=$(readlink "$_out/$_c" 2>/dev/null) || _l=""
+                [[ -n "$_l" ]] || { _WT_LANDING_UNKNOWN=1; return 0; }
+                [[ "$_l" == /* ]] && _out=""
+                _rest="$_l${_more:+/$_rest}"
+                continue
+            fi
+            _out="$_out/$_c"
+        done
+        _WT_LANDING="${_out:-/}"
+    }
+
+    # $1 = the target as the kernel receives it, $2 = the final-component mode
+    # above. True, with the landing path in _WT_ESCAPE, when the write lands in
+    # the MAIN CHECKOUT outside every worktree -- which, for a target spelled
+    # inside a worktree or under the pin, only a symlink can bring about. Also
+    # true when a link cannot be read (_WT_LANDING_UNKNOWN): fail closed by
+    # judging the target as the main checkout itself.
+    _WT_ESCAPE=""
+    _wt_symlink_escape() {
+        _WT_ESCAPE=""
+        [[ -n "$_WT_MAIN_ROOT" ]] || return 1
+        _wt_landing_path "$1" "${2:-}"
+        if [[ -n "$_WT_LANDING_UNKNOWN" ]]; then
+            _WT_ESCAPE="$_WT_MAIN_ROOT"
+            return 0
+        fi
+        case "$_WT_LANDING" in
+            "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*) : ;;
+            "$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*) : ;;
+            *) return 1 ;;
+        esac
+        _in_any_managed_worktree "$_WT_LANDING" && return 1
+        _wt_under_env_worktree "$_WT_LANDING" && return 1
+        _WT_ESCAPE="$_WT_LANDING"
+    }
+
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?" WRITE_TARGETS
     _write_target_count=0
-    while IFS=$'\037' read -r _write_alt _wcwd _wtarget; do
+    while IFS=$'\037' read -r _write_alt _wcwd _wsource _wtarget; do
         # Count each target once, even if several reachable directories emit it.
-        if [[ "$_write_alt" == 0 ]]; then
+        # The first field is that flag plus the final-symlink mode (#17917).
+        if [[ "$_write_alt" == 0* ]]; then
             ((_write_target_count += 1))
             [[ "$_write_target_count" -le 20 ]] || break
         fi
@@ -18413,12 +18611,73 @@ if worktree_isolation_guard_enabled && \
 
         # (a) Already inside some managed worktree -> allow. This is exactly
         # where a builder is supposed to write.
-        _in_any_managed_worktree "$_wabs" && continue
-
+        #
         # (a2) Inside the worktree this session is explicitly pinned to via
         # LOOM_WORKTREE_PATH -> allow, matching guard-worktree-paths.sh's
         # fast path (#7415; see _wt_under_env_worktree's doc comment).
-        _wt_under_env_worktree "$_wabs" && continue
+        #
+        # Both are LEXICAL allows. A symlink on the path carries the write to
+        # wherever it points (#17917), so a target whose landing path is in
+        # the main checkout, outside every worktree, is judged by the
+        # main-root gate below on that path instead of being allowed here.
+        _wsymnote=""
+        # The kernel's spelling: bash's `cd` is logical, so a `..` in the
+        # tracked cwd collapses lexically; one in the target does not.
+        _wkernel_cwd="$_wcwdclassify"
+        if [[ ( "$_wclassify" != /* || -n "$_wsource" ) && -n "$_wkernel_cwd" ]] &&
+            ! _wt_no_dotdot "$_wkernel_cwd"; then
+            _wkernel_cwd="$(normalize_abs_path "$_wkernel_cwd")"
+        fi
+        _wkern="$_wraw"
+        [[ "$_wclassify" == /* ]] || _wkern="$_wkernel_cwd/$_wclassify"
+        _wmode="${_write_alt:1}"
+        _wname=""
+        if [[ "$_wmode" == */* ]]; then
+            _wname="${_wmode#*/}"
+            _wmode="${_wmode%%/*}"
+        fi
+        if [[ -n "$_wsource" ]]; then
+            if [[ "$_wsource" != /* ]]; then
+                _wsource="${_wkernel_cwd:+$_wkernel_cwd/}$_wsource"
+            fi
+            # An unproven source keeps the usual write-through semantics.
+            [[ "$_wsource" == /* && -L "$_wsource" ]] || _wmode=""
+        fi
+        if [[ -n "$_wname" ]]; then
+            # A cp/mv destination that is a directory: judge the entry inside.
+            # One spelled outside every worktree keeps naming the directory.
+            if [[ -d "$_wkern" ]] && { _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; }; then
+                _wkern="${_wkern%/}/$_wname"
+                _wabs="${_wabs%/}/$_wname"
+                [[ -z "$_wmode" ]] || _wmode=s
+            fi
+        fi
+        if _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; then
+            _wt_symlink_escape "$_wkern" "$_wmode" || continue
+            _wsymnote=" (a symlink on the path lands the write there: it is spelled '${_wabs}' inside a worktree, #17917)"
+            [[ -z "$_WT_LANDING_UNKNOWN" ]] ||
+                _wsymnote=" (readlink failed on a symlink in '${_wabs}', so where the write lands is unknown, #17917)"
+            _wabs="$_WT_ESCAPE"
+        elif ! _wt_no_dotdot "$_wkern"; then
+            # Collapsing `..` lexically can leave the worktree the kernel stays
+            # in (`dir-link/../../f`): allow on where it really lands.
+            _wt_landing_path "$_wkern" "$_wmode"
+            if [[ -n "$_WT_LANDING" ]] &&
+                { _in_any_managed_worktree "$_WT_LANDING" || _wt_under_env_worktree "$_WT_LANDING"; }; then
+                continue
+            fi
+            if [[ -n "$_WT_LANDING_UNKNOWN" && -n "$_WT_MAIN_ROOT" ]]; then
+                _wsymnote=" (readlink failed on a symlink in '${_wabs}', so where the write lands is unknown, #17917)"
+                _wabs="$_WT_MAIN_ROOT"
+            elif [[ -n "$_WT_MAIN_ROOT" ]]; then
+                # The gate below, carve-outs included, judges a main-checkout
+                # landing even when the collapsed spelling is outside the repo.
+                case "$_WT_LANDING" in
+                    "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*|"$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*)
+                        _wabs="$_WT_LANDING" ;;
+                esac
+            fi
+        fi
 
         # Not under any worktree. If it's also not under the main checkout,
         # there is nothing this guard protects (e.g. /tmp scratch) -> allow.
@@ -18489,7 +18748,7 @@ if worktree_isolation_guard_enabled && \
             if [[ "$_wopaque" -eq 1 ]]; then
                 deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
             fi
-            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}')${_wsymnote}, but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
         fi
     done <<< "$WRITE_TARGETS"
 fi
