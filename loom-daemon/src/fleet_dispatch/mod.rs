@@ -14,6 +14,9 @@
 //! - [`fallback`]: the worker's fail-open hysteresis, pure (#12450).
 //! - [`filing_slot`]: the captain's fleet-wide issue-filing slot, pure
 //!   (#13918); [`filing`]: the worker's side of it.
+//! - [`no_verdict`]: the captain's durable ledger of Judge passes that ended
+//!   without a verdict, which the per-head bound counts (#18047);
+//!   [`no_verdict_client`]: the worker's side of it.
 //! - [`write_hold`]: the captain's fleet-wide hold on content-creating
 //!   writes after a GitHub content-creation block, pure (#17575): the
 //!   first host refused reports it, every host's claim waits until it
@@ -55,6 +58,8 @@ pub mod filing;
 pub mod filing_slot;
 pub mod identity;
 pub mod key_marks;
+pub mod no_verdict;
+pub mod no_verdict_client;
 pub mod proto;
 pub mod queue;
 pub mod request;

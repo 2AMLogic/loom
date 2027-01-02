@@ -103,6 +103,9 @@
 //! cooldown. They still feed the per-head bound. The count is not reset at
 //! a head except through `backstop-clear`, which rewrites the records inside
 //! `WINDOW_HOURS`; an older record at the same head survives it.
+//! In fleet mode the captain also keeps a Judge's ordinary first-review
+//! passes ([`crate::fleet_dispatch::no_verdict`], #18047), and this count
+//! (not the windowed hold) adds the ones no trusted comment shows.
 
 //! ## The independent second review (#17488)
 //!
@@ -844,6 +847,17 @@ pub fn clear_record(body: &str) -> Option<String> {
         cleared.push('\n');
     }
     Some(cleared)
+}
+
+/// The no-verdict record a [`clear_record`] rewrite was made from; `None` for
+/// any other body. It holds nothing: it says which pass an operator cleared
+/// (#18047).
+#[must_use]
+pub(crate) fn parse_cleared(body: &str) -> Option<NoVerdict> {
+    let first = body.lines().next()?;
+    first
+        .contains(" verdict=cleared ")
+        .then(|| parse(&first.replacen(" verdict=cleared ", " verdict=none ", 1)))?
 }
 
 /// When the hold on a PR at `head` with label digest `digest` ends, given its

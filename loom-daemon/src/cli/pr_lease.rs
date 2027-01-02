@@ -87,6 +87,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::comment_trust::{records::AUTHOR_JQ, TrustPolicy};
+use crate::fleet_dispatch::no_verdict::UNKNOWN_SWEEP;
 use crate::forge_call_stats::{ops, ForgeOp};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::sweep_registry::step_lease_owner::{
@@ -99,6 +100,7 @@ use chrono::{DateTime, Utc};
 pub(crate) mod activity;
 pub(crate) mod backstop;
 mod cancelled_ci;
+mod no_verdict;
 pub(crate) mod renew;
 
 /// First-line prefix of a live PR lease record.
@@ -144,8 +146,6 @@ pub(crate) const EXIT_MISMATCH: i32 = 8;
 /// The number of disposable dead records kept per host when a claim prunes
 /// (#13245). Confirmed no-change records are retained for the per-head bound.
 pub(crate) const KEEP_DEAD_RECORDS: usize = 3;
-
-const UNKNOWN_SWEEP: &str = "pr-lease-unknown";
 
 /// Bounded read retries (mirrors `LEASE_ORDER_OWN_COMMENT_MAX_ATTEMPTS`).
 const READ_ATTEMPTS: u32 = 3;
@@ -2264,6 +2264,9 @@ impl Ctx {
                 Some(Record::Lease(holder)) if holder == self.me => holder,
                 Some(Record::Released(holder)) if holder == self.me => {
                     already_released += 1;
+                    if let Some(record) = crate::judge_backstop::parse(&row.body) {
+                        self.keep_pass(row.id, &record);
+                    }
                     continue;
                 }
                 _ => continue,
@@ -2343,7 +2346,8 @@ impl Ctx {
                 // #15967: a no-change record landed (a gate-refused pass is
                 // not one); the per-head bound counts it below.
                 if let Some(record) = record.filter(|r| r.refused.is_none()) {
-                    recorded = Some(record);
+                    self.keep_pass(row.id, &record);
+                    recorded = Some((row.id, record));
                 }
                 // Ownership ignores step tags so older leases can still be
                 // released. Telemetry requires a confirmed merge step on
@@ -2426,18 +2430,20 @@ impl Ctx {
         &self,
         pr_state: Option<&(bool, String, Vec<String>)>,
         rows: &[RoleLeaseRow],
-        recorded: Option<&crate::judge_backstop::NoVerdict>,
+        recorded: Option<&(u64, crate::judge_backstop::NoVerdict)>,
     ) {
         use crate::judge_backstop as rules;
         use rules::{Hold, Pass};
-        let Some(recorded) = recorded.filter(|_| rules::enabled()) else {
+        let Some((own_row, recorded)) = recorded.filter(|_| rules::enabled()) else {
             return;
         };
         let Some((true, head, labels)) = pr_state else {
             return;
         };
         let limit = crate::hyperparams::no_change_passes_per_head(&self.gh.root);
-        let records = rules::records_from_lease_rows(rows);
+        let mut records = rules::records_from_lease_rows(rows);
+        // #18047: and the passes the captain kept whose comments are gone.
+        records.extend(self.kept_passes(rows, head, *own_row));
         let passes = rules::no_change_passes(&records, head);
         if !rules::reaches_hold(passes.len(), 1, limit) {
             return;

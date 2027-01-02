@@ -125,6 +125,7 @@ What the captain is **not**: an owner of work, a forge writer, or a second lease
 | `POST /v1/next` | 2 (proposal) | Up to the host's free slots in assignments from the fleet queue. |
 | `POST /v1/park_ended` | 2 (#13919) | `{"host_id", "repo", "item", "cause"}`: a worker's park of the item ended or it made none. `cause` is `expired` (TTL expiry, no park made; the default when absent) or `cleared` (operator `quarantine clear`). Either way the captain forgets the item's fast-fail streak and park order; only `cleared` also lifts its no-progress hold, for every step (#14047, ADR-0027 amendment). |
 | `POST /v1/held` | #18047 | `{"host_id", "repo", "item"}`: a reader asks who the captain's record holds the item for. Read-only; the first reader of the table in place of a lease comment (§5.7). |
+| `POST /v1/no-verdict`, `/v1/no-verdict-read`, `/v1/no-verdict-clear` | #18047 | Record, read and clear the Judge passes that ended without a verdict at a PR's head, for the per-head bound. Kept on the captain's disk (§5.8). |
 
 ### 5.2 `heartbeat`
 
@@ -250,6 +251,17 @@ A **read** of the assignment table, the first of the readers the 2026-12-29 ruli
 - `held` is false with no row fields when no row stands. **`grace` says whether that is final.** The read is not gated on the start-up grace window — a reader must get an answer — so during the window (§15.1) the table may still be rebuilding from heartbeats, and a `false` may only mean "not heard yet". A row found during the window stands (it came from a heartbeat); its absence does not. A reader that needs a yes-or-no treats `held: false, grace: true` as unknown.
 - **The worker's read** ([`worker::held`](../../loom-daemon/src/fleet_dispatch/worker.rs)) asks only in fleet mode and outside fallback: the heartbeat is fallback's probe, and a reconciler's question must not feed the hysteresis. `None` is no answer — fleet mode off, fallback, a failed call, a `404`, a held row naming no step or state — and `Rebuilding` is the grace case above; the caller falls back to the forge lease on both.
 - **The first reader**: claim reconciliation's liveness for a `loom:reviewing` / `loom:treating` claim (`claim_reconciliation/liveness.rs`). Once a claim has aged it asks the captain before the lease comments; a row is `LivenessSignal::Captain`, anchored at the read, and spares the forge read. With no answer the lease comment decides as before, so with the switch off the pass reclaims exactly what it reclaimed.
+
+### 5.8 `no-verdict`, `no-verdict-read`, `no-verdict-clear` (#18047)
+
+The second reader to move: the per-head bound's count of Judge passes that ended without a verdict ([`lease-record.md`](../../defaults/docs/lease-record.md), "The per-head bound"). The pass was recorded only on its released lease comment. It is now **also** kept by the captain, and the comment is still written and released as before.
+
+- **`/v1/no-verdict`** `{"host_id", "repo", "item", "head", "labels", "lease_host", "sweep", "lease"}` records one pass. `lease pr release` sends it once the comment carries the record, so the release's grading (claim-time head, CI exemption, gate refusal) decides both. Only an ordinary first review is sent: reaped passes, protected second reviews and Doctor passes stay on comments alone for now. One `lease_host` + `sweep` records one pass per head, so a retry is answered `known: true` and changes nothing.
+- **`/v1/no-verdict-read`** `{"host_id", "repo", "item", "head"}` → `{"server_epoch", "passes": […]}`. A release that is about to apply the bound adds these to the trusted comments; a pass both sources show is counted once, and one whose comment reads `verdict=cleared` not at all.
+- **`/v1/no-verdict-clear`**, the same body → `{"server_epoch", "cleared": n}`: `lease pr backstop-clear`, over the same PR, head and 24 h window as the comments it rewrites.
+- **Durable, unlike the table.** The captain appends each pass to `<loom dir>/fleet-dispatch/no-verdict-passes.jsonl` and syncs it before it answers, and replays the file at start ([`no_verdict`](../../loom-daemon/src/fleet_dispatch/no_verdict.rs)). So the routes are not gated on the grace window. A captain that cannot read its file answers `503`, never an empty list. At most 20,000 passes are kept; past that the PRs idle longest go first. Age alone drops nothing, since the bound ignores age.
+- **No answer** (fleet mode off, an older captain's `404`, a failed call) leaves the comments to decide, as before.
+- **Open before the comments stop:** a pass whose call failed is then on the comment only (a retried release sends it again), and the file does not move when the captain role moves to another host. Both need an answer with the switch.
 
 ## 6. Leases, TTLs and the forge record
 
@@ -498,7 +510,7 @@ The GitHub saving is #12304's (discovery) plus this design's (no writer calls on
 
 ### 15.1 Captain restart mid-assignment
 
-**Nothing is persisted.** On start the captain takes a new `server_epoch` and opens a **grace window**: 90 s by default, ending early once every **fleet-mode** host (`fleetDispatch.enabled`, not every roster host) has heartbeated. During it `claim` is answered `{"granted": false, "reason": "grace", "retry_after_s": …}` (and, in Phase 2, `next` returns nothing), while heartbeats and their `live` sets are accepted, so the table is rebuilt from the workers before anything is granted. The worker takes today's local forge-lease path for each `grace`-refused claim, without counting it toward fallback, so a captain roll is never a 90 s dispatch stall; during the window the forge lease settles races as it does today. In Phase 2 the captain also reads the worklist and builds the queue during the window.
+**No assignment is persisted** (only the no-verdict passes of §5.8 are). On start the captain takes a new `server_epoch` and opens a **grace window**: 90 s by default, ending early once every **fleet-mode** host (`fleetDispatch.enabled`, not every roster host) has heartbeated. During it `claim` is answered `{"granted": false, "reason": "grace", "retry_after_s": …}` (and, in Phase 2, `next` returns nothing), while heartbeats and their `live` sets are accepted, so the table is rebuilt from the workers before anything is granted. The worker takes today's local forge-lease path for each `grace`-refused claim, without counting it toward fallback, so a captain roll is never a 90 s dispatch stall; during the window the forge lease settles races as it does today. In Phase 2 the captain also reads the worklist and builds the queue during the window.
 
 Grants outstanding at the crash are lost. Each was either claimed (the host's next `live` set puts it back in the table), refused, or never tried. A new grant of an item someone claimed in the gap ends in that host's pre-claim yielding. Persisting the table would add a second record that can disagree with the forge after a crash.
 

@@ -4480,3 +4480,57 @@ async fn held_is_identity_checked_and_answers_during_grace() {
         post(addr, HELD_PATH, &json!({"host_id": A, "repo": "acme/w", "item": 6})).await;
     assert_eq!(answer, json!({"server_epoch": "epoch-test", "held": false, "grace": false}));
 }
+
+/// #18047: the no-verdict ledger's routes: a pass is recorded once, read by
+/// another worker from a restarted captain still in its grace window, and
+/// cleared. Identity and fields are checked as on every route.
+#[tokio::test]
+async fn no_verdict_passes_outlive_the_captain_that_recorded_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("passes.jsonl");
+    let start = |node: &str| {
+        let clock = Arc::new(ManualClock::default());
+        let s = Server::new(identity(node), clock, roster(), Policy::default(), "e".into());
+        Arc::new(s.with_no_verdicts(no_verdict::Ledger::open(&file).unwrap()))
+    };
+    let head = "ABCDEF0123";
+    let pass = json!({"host_id": A, "repo": "acme/w", "item": 7, "head": head,
+        "labels": "review-requested", "lease_host": "host-1", "sweep": "s1", "lease": 9});
+    let with = |key: &str, value: Value| {
+        let mut body = pass.clone();
+        body[key] = value;
+        body
+    };
+    let addr = listen(start("node-a")).await;
+    let (status, ack) = post(addr, NO_VERDICT_PATH, &pass).await;
+    assert_eq!((status, &ack["known"]), (200, &json!(false)), "{ack}");
+    let (_, ack) = post(addr, NO_VERDICT_PATH, &pass).await;
+    assert_eq!(ack["known"], json!(true));
+    for (bad, status) in [
+        (with("host_id", json!(B)), 403),
+        (with("repo", json!("")), 400),
+        (with("head", json!("main")), 400),
+        (with("sweep", json!("")), 400),
+        (with("labels", json!("x".repeat(MAX_LABELS_LEN + 1))), 400),
+        (json!({}), 400),
+    ] {
+        assert_eq!(post(addr, NO_VERDICT_PATH, &bad).await.0, status, "{bad}");
+    }
+
+    let addr = listen(start("node-b")).await;
+    let at = json!({"host_id": B, "repo": "acme/w", "item": 7, "head": head.to_lowercase()});
+    let (status, read) = post(addr, NO_VERDICT_READ_PATH, &at).await;
+    assert_eq!(status, 200);
+    let passes = read["passes"].as_array().unwrap();
+    assert_eq!(passes.len(), 1, "{read}");
+    assert_eq!(passes[0]["sweep"], json!("s1"));
+    assert_eq!(passes[0]["head"], json!("abcdef0123"));
+    let (_, cleared) = post(addr, NO_VERDICT_CLEAR_PATH, &at).await;
+    assert_eq!(cleared["cleared"], json!(1));
+    let (_, read) = post(addr, NO_VERDICT_READ_PATH, &at).await;
+    assert_eq!(read["passes"], json!([]));
+
+    // No ledger is not an empty one.
+    let addr = listen(open_server("node-b")).await;
+    assert_eq!(post(addr, NO_VERDICT_READ_PATH, &at).await.0, 503);
+}

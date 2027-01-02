@@ -2933,6 +2933,11 @@ mod release_skip;
 #[path = "no_change_hold_tests.rs"]
 mod no_change_hold;
 
+// ---- #18047: the captain keeps the ordinary Judge passes -----------------
+
+#[path = "no_verdict_tests.rs"]
+mod no_verdict;
+
 // ---- unreplaced cancellations: one rerun per head, then a park (#17037) --
 
 #[path = "cancelled_ci_tests.rs"]

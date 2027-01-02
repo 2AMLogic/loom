@@ -663,6 +663,7 @@ fn clear_pr(
         }
     }
     release_cleared_hold(gh, pr, labels, &rows)?;
+    super::no_verdict::clear(gh, pr, head)?;
     Ok(cleared)
 }
 
