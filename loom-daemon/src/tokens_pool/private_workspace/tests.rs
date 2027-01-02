@@ -1037,6 +1037,95 @@ fn mismatched_identity_unknown_work_and_alternates_are_refused() {
     assert!(unknown.path().join("precious").exists());
 }
 
+/// The container points its tool caches at `/workspace/cache`, so a process in
+/// it can create that directory before the first preparation (#18080).
+#[test]
+fn a_volume_holding_only_the_seats_own_cache_is_prepared_and_keeps_it() {
+    let _fork = fork_guard();
+    for stats in [None, Some("cache/forge-call-stats/calls.jsonl")] {
+        let f = RepoFixture::new();
+        std::fs::create_dir(f.root.join("cache")).unwrap();
+        if let Some(stats) = stats {
+            let stats = f.root.join(stats);
+            std::fs::create_dir(stats.parent().unwrap()).unwrap();
+            std::fs::write(stats, "row").unwrap();
+        }
+        let revision = f.prepare().unwrap();
+        assert_eq!(revision, git(&f.remote, &["rev-parse", "HEAD"]));
+        assert!(f.root.join("identity.json").is_file());
+        assert!(f.root.join("repo/fixture").is_file());
+        assert!(f.root.join("cache").is_dir());
+        if let Some(stats) = stats {
+            assert_eq!(std::fs::read_to_string(f.root.join(stats)).unwrap(), "row");
+        }
+        assert_eq!(f.prepare().unwrap(), revision, "the seat stays reusable");
+    }
+}
+
+#[test]
+fn a_cache_that_is_not_a_lone_real_directory_still_refuses_an_unidentified_volume() {
+    use std::os::unix::fs::symlink;
+    let _fork = fork_guard();
+    let real_cache = |root: &Path| {
+        std::fs::create_dir(root.join("cache")).unwrap();
+        std::fs::write(root.join("cache/kept"), "kept").unwrap();
+    };
+    let cases: [(&str, &dyn Fn(&Path)); 6] = [
+        ("symlink to a directory", &|root| {
+            let target = root.parent().unwrap().join("elsewhere");
+            std::fs::create_dir(&target).unwrap();
+            symlink(target, root.join("cache")).unwrap();
+        }),
+        ("dangling symlink", &|root| {
+            symlink(root.parent().unwrap().join("absent"), root.join("cache")).unwrap();
+        }),
+        ("regular file", &|root| {
+            std::fs::write(root.join("cache"), "precious").unwrap();
+        }),
+        ("cache beside repo", &|root| {
+            real_cache(root);
+            std::fs::create_dir(root.join("repo")).unwrap();
+        }),
+        ("cache beside work", &|root| {
+            real_cache(root);
+            std::fs::create_dir(root.join("work")).unwrap();
+        }),
+        ("cache beside a foreign file", &|root| {
+            real_cache(root);
+            std::fs::write(root.join("precious"), "keep").unwrap();
+        }),
+    ];
+    // Every path under the volume with its type and, for a file, its content.
+    let listing = |root: &Path| {
+        let mut entries = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                let content = kind.is_file().then(|| std::fs::read(entry.path()).unwrap());
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                }
+                entries.push((entry.path(), kind.is_symlink(), kind.is_dir(), content));
+            }
+        }
+        entries.sort();
+        entries
+    };
+    for (case, fill) in cases {
+        let f = RepoFixture::new();
+        fill(&f.root);
+        let before = listing(&f.root);
+        let error = f.prepare().unwrap_err().to_string();
+        assert!(
+            error.contains("unrecognized nonempty workspace volume; retain it for recovery"),
+            "{case}: {error}"
+        );
+        assert_eq!(listing(&f.root), before, "{case}: nothing written or removed");
+    }
+}
+
 #[test]
 fn https_remote_rejects_credentials_and_unsupported_transports() {
     assert!(repository_url("https://github.com/rjwalters/loom.git").is_ok());

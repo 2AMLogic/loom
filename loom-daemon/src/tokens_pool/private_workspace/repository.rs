@@ -603,6 +603,23 @@ fn require_writable_temp(temp_base: &Path) -> Result<()> {
     }
 }
 
+/// Whether an uninitialized primary volume holds nothing, or only the seat's
+/// own cache tree ([`super::CACHE`]). The container environment points every
+/// tool cache there, so any process in the container may create it before the
+/// first preparation (#18080). Only a real directory counts: a symlink or file
+/// of that name is not something the seat makes.
+fn holds_only_managed_cache(root: &Path) -> Result<bool> {
+    let cache = Path::new(CACHE).file_name();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        // `DirEntry::file_type` does not follow symlinks.
+        if Some(entry.file_name().as_os_str()) != cache || !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn prepare_revision(
     root: &Path,
     args: &PrepareArgs,
@@ -642,9 +659,10 @@ fn prepare_revision(
         }
         existing
     } else {
-        // Empty means truly empty; an interrupted/foreign clone is not ours to
-        // clean. Docker's named volume does not require filesystem lost+found.
-        if staging.is_none() && std::fs::read_dir(&root)?.next().is_some() {
+        // An interrupted/foreign clone is not ours to clean, so nothing but the
+        // seat's own cache may be here. Docker's named volume does not require
+        // filesystem lost+found.
+        if staging.is_none() && !holds_only_managed_cache(&root)? {
             bail!("unrecognized nonempty workspace volume; retain it for recovery");
         }
         if staging.is_some() && repo.symlink_metadata().is_ok() {
