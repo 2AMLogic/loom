@@ -25,7 +25,10 @@ fn stuck(name: &str, conclusion: &str) -> Value {
     run(name, "in_progress", Some(conclusion), Some(DONE_AT))
 }
 
-fn runs(rows: Vec<Value>) -> Value {
+fn runs(mut rows: Vec<Value>) -> Value {
+    for (i, row) in rows.iter_mut().enumerate() {
+        row["id"] = json!(i + 1);
+    }
     json!({"total_count": rows.len(), "check_runs": rows})
 }
 
@@ -188,6 +191,14 @@ fn differing_snapshots_never_settle_even_when_the_lengths_match() {
 }
 
 #[test]
+fn duplicate_run_ids_do_not_prove_two_builds_finished() {
+    let rows = json!([row("build", "pending"), row("build", "pending")]);
+    let mut raw = runs(vec![stuck("build", "success"), stuck("build", "success")]);
+    raw["check_runs"][1]["id"] = json!(1);
+    assert!(settle(&rows, &raw, &no_statuses(), HEAD).is_err());
+}
+
+#[test]
 fn the_worst_finished_run_of_a_name_decides_its_rows() {
     for (conclusion, expected) in [
         ("failure", "fail"),
@@ -236,16 +247,20 @@ fn evidence_outside_the_contract_is_refused() {
         json!({"check_runs": [stuck("build", "success")]}),
         json!({"total_count": 0}),
         json!([]),
-        runs(vec![json!(7)]),
+        json!({"total_count": 1, "check_runs": [7]}),
     ] {
         assert!(settle(&rows, &bad, &no_statuses(), HEAD).is_err(), "{bad}");
     }
 
     for (key, value) in [
+        ("id", Value::Null),
+        ("id", json!("1")),
+        ("id", json!(-1)),
         ("name", json!(null)),
         ("status", json!(null)),
         ("status", json!("unknown")),
         ("completed_at", json!(true)),
+        ("completed_at", json!("not-a-timestamp")),
         ("head_sha", json!("another head")),
     ] {
         let mut bad = raw.clone();

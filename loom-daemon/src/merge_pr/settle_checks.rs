@@ -6,7 +6,7 @@
 //! Otherwise even an unrelated rerun or changed legacy status could disappear
 //! behind a settled success. Ordering differs across APIs, so compare multisets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -71,9 +71,22 @@ fn settle(rows: &Value, check_runs: &Value, status: &Value, head: &str) -> Resul
 
     let mut reported = Vec::new();
     let mut updates = BTreeMap::new();
+    // Overlapping pages can reproduce the right names and buckets while
+    // counting one finished run twice in place of an unfinished namesake.
+    let mut run_ids = HashSet::new();
     for run in counted(check_runs, "check_runs")? {
+        let id = run["id"]
+            .as_u64()
+            .ok_or("missing or invalid check-run id")?;
+        if !run_ids.insert(id) {
+            return Err(format!("duplicate check-run id {id}"));
+        }
         if text(run, "head_sha")? != head {
             return Err("check run belongs to a different head".into());
+        }
+        if !run["completed_at"].is_null() {
+            chrono::DateTime::parse_from_rfc3339(text(run, "completed_at")?)
+                .map_err(|e| format!("invalid `completed_at`: {e}"))?;
         }
         let name = text(run, "name")?;
         let original = match text(run, "status")? {
@@ -84,7 +97,6 @@ fn settle(rows: &Value, check_runs: &Value, status: &Value, head: &str) -> Resul
         reported.push((name, original));
         if original == "pending" {
             let next = if run["status"] == "in_progress" && is_settled(run) {
-                text(run, "completed_at")?;
                 gh_bucket(&text(run, "conclusion")?.to_ascii_uppercase())
             } else {
                 "pending"

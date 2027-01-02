@@ -8152,8 +8152,10 @@ Capture the full head SHA **before** reading `gh pr checks <PR> --json bucket,na
 If that read contains pending rows, pass the JSON array on stdin and the same
 SHA to the command. It verifies the live PR head before and after reading the
 commit's check runs and combined status. Each run and the combined status must
-name that SHA. Both lists must be complete and the combined state must agree
-with its contexts. An empty status list requires an explicit count of zero.
+name that SHA. Every check-run page must report the same total, and each run
+must have a distinct numeric ID, even when names repeat. Both lists must be
+complete and the combined state must agree with its contexts. An empty status
+list requires an explicit count of zero.
 
 The raw results must reproduce every input name and bucket, including duplicate
 counts, in any order. A new failure, a changed legacy status, or an ambiguous
@@ -8163,7 +8165,8 @@ same conditional REST reads as `forge wait-checks` (caller `forge_settle_checks`
 On success (exit 0), stdout contains the input rows in order. Only pending
 rows for finished `in_progress` runs can change. The merge path's
 `check_runs_rollup::is_settled` checks for both a conclusion and completion
-time. The usual `gh` buckets apply, including `cancel` for a cancellation.
+time. The command validates non-null completion times as RFC 3339 timestamps.
+The usual `gh` buckets apply, including `cancel` for a cancellation.
 Indistinguishable pending rows take the worst terminal bucket of their name.
 An unfinished run, unknown conclusion, or pending legacy status of that name
 keeps those rows pending.
