@@ -2583,7 +2583,8 @@ esac
             } else {
                 fs::remove_file(root.join("queue")).unwrap();
             }
-            let snapshot = Discovery::default().begin_tick(Chain::standalone(), now());
+            let snapshot =
+                Discovery::default().begin_tick(Chain::standalone(), now(), &[] as &[String]);
             let gathered = gather::gather(
                 root,
                 &registry,
@@ -2725,7 +2726,7 @@ case "$*" in
 esac
 "#,
     )));
-    let snapshot = Discovery::default().begin_tick(Chain::standalone(), now());
+    let snapshot = Discovery::default().begin_tick(Chain::standalone(), now(), &[] as &[String]);
     gather::gather(
         root,
         &registry,
@@ -2826,7 +2827,7 @@ esac
     registry.record_dispatch_failure(7);
     let registry = Arc::new(Mutex::new(registry));
 
-    let snapshot = Discovery::default().begin_tick(Chain::standalone(), now());
+    let snapshot = Discovery::default().begin_tick(Chain::standalone(), now(), &[] as &[String]);
     let gathered = gather::gather(
         root,
         &registry,

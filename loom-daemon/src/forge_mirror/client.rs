@@ -339,8 +339,18 @@ pub enum Conditional {
     Modified { etag: Option<String>, body: Value },
 }
 
-/// `GET <base><path>` with `If-None-Match: <etag>` when one is held, bounded
-/// by `timeout`.
+/// One conditional read of a batch (#18139): the comma-joined slugs its
+/// `repos` query names (`None` for the bare path, which names none and is
+/// answered with every repo the key reads), and the `ETag` it revalidates
+/// when it holds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalGet {
+    pub repos: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// `GET <base><path>` with `repos=<slugs>` when named, and
+/// `If-None-Match: <etag>` when one is held, bounded by `timeout`.
 ///
 /// # Errors
 ///
@@ -349,11 +359,15 @@ pub async fn get_json_conditional(
     http: &reqwest::Client,
     active: &Active,
     path: &str,
+    repos: Option<&str>,
     etag: Option<&str>,
     timeout: Duration,
 ) -> Result<Conditional, MirrorError> {
-    let url = reqwest::Url::parse(&format!("{}{path}", active.base_url))
+    let mut url = reqwest::Url::parse(&format!("{}{path}", active.base_url))
         .map_err(|e| MirrorError::Transport(format!("bad url: {e}")))?;
+    if let Some(repos) = repos {
+        url.query_pairs_mut().append_pair("repos", repos);
+    }
     let mut req = http
         .get(url)
         .timeout(timeout)
@@ -444,17 +458,66 @@ fn http() -> Option<&'static reqwest::Client> {
 pub fn get_json_conditional_blocking(
     active: &Active,
     path: &str,
+    repos: Option<&str>,
     etag: Option<&str>,
     deadline: Duration,
 ) -> Result<Conditional, MirrorError> {
-    let (http, active, path, etag) = match http() {
-        Some(http) => (http.clone(), active.clone(), path.to_string(), etag.map(str::to_string)),
-        None => return Err(MirrorError::Transport(BridgeError::NoRuntime.to_string())),
+    get_json_conditional_all_blocking(
+        active,
+        path,
+        vec![ConditionalGet {
+            repos: repos.map(str::to_string),
+            etag: etag.map(str::to_string),
+        }],
+        deadline,
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_else(|| Err(MirrorError::Transport(BridgeError::NoRuntime.to_string())))
+}
+
+/// [`get_json_conditional`] for every one of `gets` at once, from
+/// synchronous code (#18139): the requests go out together and share one
+/// `deadline`, so any number of slow batches costs one wait, never one each.
+/// One answer per get, in the order given; a get that did not finish in time
+/// is a [`MirrorError::Transport`].
+pub fn get_json_conditional_all_blocking(
+    active: &Active,
+    path: &str,
+    gets: Vec<ConditionalGet>,
+    deadline: Duration,
+) -> Vec<Result<Conditional, MirrorError>> {
+    let n = gets.len();
+    let failed = |e: &BridgeError| vec![Err(MirrorError::Transport(e.to_string())); n];
+    let Some(http) = http() else {
+        return failed(&BridgeError::NoRuntime);
     };
+    let (http, active, path) = (http.clone(), active.clone(), path.to_string());
     http_bridge::run_blocking(deadline + Duration::from_secs(1), async move {
-        get_json_conditional(&http, &active, &path, etag.as_deref(), deadline).await
+        let mut handles = Vec::with_capacity(n);
+        for get in gets {
+            let (http, active, path) = (http.clone(), active.clone(), path.clone());
+            handles.push(tokio::spawn(async move {
+                get_json_conditional(
+                    &http,
+                    &active,
+                    &path,
+                    get.repos.as_deref(),
+                    get.etag.as_deref(),
+                    deadline,
+                )
+                .await
+            }));
+        }
+        let mut out = Vec::with_capacity(n);
+        for handle in handles {
+            out.push(handle.await.unwrap_or_else(|e| {
+                Err(MirrorError::Transport(format!("the mirror request did not finish: {e}")))
+            }));
+        }
+        out
     })
-    .unwrap_or_else(|e| Err(MirrorError::Transport(e.to_string())))
+    .unwrap_or_else(|_| failed(&BridgeError::Deadline))
 }
 
 /// [`post_json`] fired off the calling thread: this returns at once, and

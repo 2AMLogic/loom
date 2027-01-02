@@ -2227,7 +2227,7 @@ pub fn spawn_queue_feed<I: Identity>(
                 let mut backend = backend_r
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let worklist = backend.fetch_from(&active_r, chrono::Utc::now());
+                let worklist = backend.fetch_all_from(&active_r);
                 // File reads, so resolved here; as fresh as a worker's own
                 // gather, which resolves its rules on every tick.
                 (worklist, crate::comment_trust::TrustPolicy::for_root(&root_r))

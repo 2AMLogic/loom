@@ -7,7 +7,7 @@
 //! timestamp from the forge, and tests drive time by hand. The trust rules a
 //! classification needs arrive already resolved ([`Queue::set_trust`]). The worklist
 //! arrives as [`RepoSnapshot`]s from the slice-1 library API
-//! ([`crate::discovery::mirror::MirrorBackend::fetch_from`]); the change
+//! ([`crate::discovery::mirror::MirrorBackend::fetch_all_from`]); the change
 //! stream ([`crate::forge_mirror::wake`]) only says *which* repos to re-read.
 //!
 //! # Feeding

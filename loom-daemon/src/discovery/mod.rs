@@ -3,18 +3,20 @@
 //!
 //! One interface, a config-chosen chain of tiers ([`chain`]):
 //!
-//! - **Mirror** (`forge.mirror.discovery = "worklist"`): one
-//!   `GET /v1/mirror/worklist` per tick, conditional on the last ETag; a
-//!   `304` reuses the one in-memory `(etag, body)` ([`mirror`]). A vouched
-//!   repo with `status: ok` needs no per-repo forge listing.
+//! - **Mirror** (`forge.mirror.discovery = "worklist"`): per tick, one or
+//!   more `GET /v1/mirror/worklist?repos=…` requests naming the repos the
+//!   gather will list, each conditional on the ETag of the last request
+//!   that named the same repos; a `304` reuses that request's in-memory
+//!   `(etag, body)` ([`mirror`], #18139). A vouched repo with `status: ok`
+//!   needs no per-repo forge listing.
 //! - **Gateway / `gh`**: the direct backend's ETag-cached per-repo
 //!   listings ([`direct`]). Gateway configuration sets the listing tier to
 //!   `gateway`; the router chooses the request path by owner. In worklist
 //!   mode these listings are fallback reads and
 //!   **capped** ([`fallback`]): a repo the worklist cannot answer for (the
-//!   request failed, or its `status` is not `ok`) is listed at the backstop
-//!   pace, not every tick; between listings the tick draws from the last
-//!   one. A gateway reserve refusal ends that tick's discovery without
+//!   request naming it failed, or its `status` is not `ok`) is listed at the
+//!   backstop pace, not every tick; between listings the tick draws from the
+//!   last one. A gateway reserve refusal ends that tick's discovery without
 //!   tripping the rate-limit breaker.
 //! - **None**: every configured tier failed for a repo; no draw from it this
 //!   tick.
@@ -100,27 +102,35 @@ impl Discovery {
         }
     }
 
-    /// Start a tick's snapshot from `chain`. The Mirror tier makes its one
-    /// worklist request now; the direct backend reads each repo when the
-    /// gather asks for it (its listings keep the gather's per-repo read
-    /// deadline and concurrency).
-    pub fn begin_tick(&mut self, chain: Chain, now: DateTime<Utc>) -> TickSnapshot {
+    /// Start a tick's snapshot from `chain`. `targets` are the repos the
+    /// gather will list: the Mirror tier asks the worklist for them now, in
+    /// batches (#18139; none for no target), and the direct backend reads
+    /// each repo when the gather asks for it (its listings keep the gather's
+    /// per-repo read deadline and concurrency).
+    pub fn begin_tick<T: AsRef<str>>(
+        &mut self,
+        chain: Chain,
+        now: DateTime<Utc>,
+        targets: impl IntoIterator<Item = T>,
+    ) -> TickSnapshot {
         let state = match chain.backend() {
             BackendKind::Direct => State::Direct,
-            BackendKind::Mirror => State::Mirror(self.mirror.fetch(now)),
+            BackendKind::Mirror => State::Mirror(self.mirror.fetch(targets)),
         };
         self.snapshot(chain, state, now)
     }
 
-    /// Like [`Self::begin_tick`] for a worklist chain with the request
-    /// given, so tests need no network.
-    pub fn begin_mirror_tick_with(
+    /// Like [`Self::begin_tick`] for a worklist chain with the requests
+    /// given, so tests need no network: `fetch` answers each batch, with the
+    /// ETag it revalidates.
+    pub fn begin_mirror_tick_with<T: AsRef<str>>(
         &mut self,
         chain: Chain,
         now: DateTime<Utc>,
-        fetch: impl FnOnce(Option<&str>) -> mirror::Fetched,
+        targets: impl IntoIterator<Item = T>,
+        fetch: impl FnMut(&[String], Option<&str>) -> mirror::Fetched,
     ) -> TickSnapshot {
-        let state = State::Mirror(self.mirror.fetch_with(now, fetch));
+        let state = State::Mirror(self.mirror.fetch_with(targets, fetch));
         self.snapshot(chain, state, now)
     }
 

@@ -166,7 +166,8 @@ printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'
     );
 
     let chain = super::super::Chain::for_root(dir.path());
-    let snap = super::super::Discovery::default().begin_tick(chain, chrono::Utc::now());
+    let snap =
+        super::super::Discovery::default().begin_tick(chain, chrono::Utc::now(), &[] as &[String]);
     let (points, _) = capture::capture(|| {
         let _purpose = crate::gh_invocation::purpose::discovery();
         for slug in ["covered/discovery", "uncovered/discovery"] {

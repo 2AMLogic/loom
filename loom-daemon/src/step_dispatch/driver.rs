@@ -536,6 +536,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The repos the tick's gather jobs will list: the listing target each job's
+/// registry resolves, the same one [`super::gather::list`] reads through. The
+/// Mirror tier asks the worklist for exactly these (#18139); a job whose repo
+/// does not resolve lists nothing and is not a target.
+fn listing_targets(jobs: &[GatherJob], registries: &[Arc<Mutex<SweepRegistry>>]) -> Vec<String> {
+    jobs.iter()
+        .filter_map(|job| {
+            lock(&registries[job.idx])
+                .open_pr_listing_target()
+                .map(|(_, _, slug)| slug)
+        })
+        .collect()
+}
+
 /// Split marked roles into those still excluded and those allowed to retry.
 /// Probe once outside the registry lock. If launch then refuses a retry,
 /// the spawner uses the second set to cool the item without probing again.
@@ -911,9 +925,12 @@ impl StepDriver {
         for root in input.roots {
             (self.intake)(Path::new(&gh_bin), root);
         }
-        // One snapshot per tick (#12306): the Mirror backend makes its one
-        // worklist request here; Direct lists each repo as the gather asks.
-        let snapshot = self.discovery.begin_tick(input.discovery, now);
+        // One snapshot per tick (#12306): the Mirror backend asks the
+        // worklist for the repos the jobs will list, in batches (#18139);
+        // Direct lists each repo as the gather asks.
+        let snapshot =
+            self.discovery
+                .begin_tick(input.discovery, now, listing_targets(&jobs, &registries));
         let read_scope = crate::gh_invocation::read_deadline::snapshot();
         let parent = crate::gh_invocation::telemetry::thread_parent();
         let runtime = tokio::runtime::Handle::try_current().ok();

@@ -138,16 +138,21 @@ pub struct SnapshotStats {
     pub fallback_reason: Option<String>,
     /// The repos listed through a fallback tier this tick (not paced out).
     pub fallback_repos: Vec<String>,
-    /// `ok`, `not_modified` or `error`; Mirror only.
+    /// `ok`, `not_modified` or `error`; Mirror only. `error` when any of the
+    /// tick's worklist requests failed; `not_modified` only when every one
+    /// answered `304` against a matching cached body (#18139).
     pub worklist_outcome: Option<&'static str>,
-    /// The failure's class when [`Self::worklist_outcome`] is `error`.
+    /// The class of the first failed worklist request when
+    /// [`Self::worklist_outcome`] is `error`.
     pub worklist_error_class: Option<&'static str>,
-    /// Worklist request latency, Mirror only.
+    /// The tick's worklist wait: the slowest of its requests, which go out
+    /// together under one deadline. Mirror only.
     pub worklist_latency_ms: Option<u64>,
-    /// The worklist answered `304`, Mirror only.
+    /// Every worklist request answered `304`, Mirror only.
     pub not_modified: Option<bool>,
     /// Repos the tick read, by the worklist's `status` (the repos the
-    /// gather asked for; a repo the worklist omitted counts as `unknown`).
+    /// gather asked for; a repo no request named or the answer omitted
+    /// counts as `unknown`, a repo whose request failed as `error`).
     pub repos: usize,
     pub repos_ok: usize,
     pub repos_unknown: usize,
