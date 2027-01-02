@@ -334,9 +334,10 @@ pub fn precheck_retract(req: &RetractRequest) -> Option<String> {
 /// posture as [`compose_body`]).
 ///
 /// A marker naming `target` and other references is refused — demoting it
-/// would silently drop the other blockers — and so is a demotion that fails to
-/// hide the blocker from [`super::parse`] (pathological backtick adjacency
-/// beside the marker); both leave the body untouched.
+/// would silently drop the other blockers. So is an edit after which
+/// [`super::parse`] still reads the blocker (a stray backtick beside the
+/// marker), changes which other records are live, or leaves the audit line
+/// inside a code block (#18133). Every refusal leaves the body untouched.
 pub fn compose_retract_body(
     body: &str,
     target: &BlockerRef,
@@ -361,19 +362,34 @@ pub fn compose_retract_body(
     if count == 0 {
         return Ok(None);
     }
-    if super::blockers(&demoted).iter().any(|b| b == target) {
+    let line = super::render_withdrawn(target, by, at, reason);
+    let new_body = append_record(&demoted, &line);
+    let names_target = |r: &ParkRecord| r.blocker.as_ref() == Some(target);
+    let live = parse(&new_body);
+    if live.iter().any(names_target) {
         return Err(format!(
             "wrapping the marker for {target} in a code span did not hide it from the parser \
              (an unmatched backtick beside it?); hand-edit it inside a fenced code block instead"
         ));
     }
-    let line = super::render_withdrawn(target, by, at, reason);
-    let head = demoted.trim_end();
-    Ok(Some(if head.is_empty() {
-        format!("{line}\n")
-    } else {
-        format!("{head}\n\n{line}\n")
-    }))
+    let mut others = parse(body);
+    others.retain(|r| !names_target(r));
+    if live != others {
+        return Err(format!(
+            "wrapping the marker for {target} in a code span would change which other park \
+             records are live (backticks in a marker that spans several lines?); put the marker \
+             on one line and retry"
+        ));
+    }
+    // Even the last marker can open a fence. The audit line uses the same
+    // paragraph break as a future park, so it must survive block masking too.
+    if super::blank_block_code(&new_body).lines().next_back() != Some(line.as_str()) {
+        return Err(format!(
+            "wrapping the marker for {target} would hide the withdrawal and future parks \
+             inside a code block. Put the marker on one line and close any open fence"
+        ));
+    }
+    Ok(Some(new_body))
 }
 
 /// The offline twin of [`retract`] for `--file`: the same refusals against a

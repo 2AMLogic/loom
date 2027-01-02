@@ -686,6 +686,148 @@ assert_not_contains "$(read_comment_body 213)" "returned to Curator" \
   "A curated park did not return to Curator"
 assert_no_view "T17"
 
+# T18 (#18133): a live record indented under a ticked checklist item. The
+# checklist line is blanked before the prose scan; that must not make the
+# record look like indented code and release the issue with #214 still open.
+reset_fixtures
+cat > "$STUB_DIR/issue-list.json" <<'EOF'
+[{"number":215,"title":"Two curator parks, one under a checklist item"}]
+EOF
+cat > "$STUB_DIR/issue-200.json" <<'EOF'
+{"state":"CLOSED"}
+EOF
+cat > "$STUB_DIR/issue-214.json" <<'EOF'
+{"state":"OPEN"}
+EOF
+cat > "$STUB_DIR/issue-215.json" <<'EOF'
+{"body":"## Dependencies\n- [x] #7 — done\n    <!-- loom:park Blocked by: #214 by=curator -->\n\n<!-- loom:park Blocked by: #200 by=curator -->\n","comments":[],"closedByPullRequestsReferences":[]}
+EOF
+FORGE_CLOSE_TARGETS="200"
+run_notify
+assert_not_contains "$(read_log)" "issue edit 215" \
+  "An open blocker recorded under a checklist item keeps the issue parked"
+assert_contains "$(read_comment_body 215)" "214:OPEN" \
+  "The notice reports the open blocker"
+assert_no_view "T18"
+
+# A closed #1049 and an open #1051. Check both the notice and the label
+# so accidental quoting cannot silently release the issue (#18133).
+assert_open_park() {
+  local case_name="$1" calls
+  reset_fixtures
+  echo '[{"number":1048,"title":"Two blockers"}]' > "$STUB_DIR/issue-list.json"
+  echo '{"state":"CLOSED"}' > "$STUB_DIR/issue-1049.json"
+  echo '{"state":"OPEN"}' > "$STUB_DIR/issue-1051.json"
+  jq -Rs '{body: .}' > "$STUB_DIR/issue-1048.json"
+  FORGE_CLOSE_TARGETS="1049"
+  run_notify
+  calls="$(cat "$STUB_DIR/all-calls.log")"
+  assert_contains "$calls" "repos/owner/repo/issues/1049" "$case_name reads #1049"
+  assert_contains "$calls" "repos/owner/repo/issues/1051" "$case_name reads #1051"
+  assert_not_contains "$calls" "repos/owner/repo/issues/1050" "$case_name skips withdrawn #1050"
+  assert_not_contains "$(read_log)" "issue edit 1048" "$case_name keeps the issue parked"
+  assert_contains "$(read_comment_body 1048)" "1049:CLOSED, 1051:OPEN" "$case_name reports both states"
+  assert_no_view "$case_name"
+}
+
+assert_open_park "T19: legacy withdrawal with a backtick in the reason" <<'EOF'
+<!-- loom:park Blocked by: #1049 by=curator reason="support for the ` character" -->
+`<!-- loom:park Blocked by: #1050 by=curator reason="support for the ` character" -->`
+<!-- loom:park Blocked by: #1051 by=curator reason="support for the ` character" -->
+
+Park withdrawn: #1050 — by=guide reason="retired"
+EOF
+
+assert_open_park "T20: blocker declared again on a ticked line" <<'EOF'
+`<!-- loom:park Blocked by: #1051 by=curator -->`
+
+Park withdrawn: #1051 — by=guide reason="retired"
+
+## Dependencies
+- [x] #7 done <!-- loom:park Blocked by: #1051 by=curator -->
+
+<!-- loom:park Blocked by: #1049 by=curator -->
+EOF
+
+assert_open_park "T21: new park after an unclosed fence" <<'EOF'
+<!-- loom:park Blocked by: #1049 by=curator -->
+
+```
+some log
+
+<!-- loom:park Blocked by: #1051 by=curator -->
+EOF
+
+assert_open_park "T22: stray backtick spans a park" <<'EOF'
+Needs the ` flag
+<!-- loom:park Blocked by: #1051 by=curator -->
+see `foo`
+
+<!-- loom:park Blocked by: #1049 by=curator -->
+EOF
+
+assert_open_park "T23: new park after a withdrawal that opened a fence" <<'EOF'
+<!-- loom:park Blocked by: #1049 by=curator -->
+```<!-- loom:park Blocked by: #1050 by=curator
+     reason="a ` and ``code spans``" -->```
+
+Park withdrawn: #1050 — by=guide reason="retired"
+
+<!-- loom:park Blocked by: #1051 by=curator -->
+EOF
+
+# A fenced example of an audit line withdraws nothing.
+assert_open_park "T24: stray backtick spans a park, audit only in an example" <<'EOF'
+<!-- loom:park Blocked by: #1049 by=curator -->
+
+Needs the ` flag
+<!-- loom:park Blocked by: #1051 by=curator -->
+see `foo`
+
+Example output, no write:
+
+```text
+Park withdrawn: #1051 — by=guide at=2027-01-01T17:00:00Z reason="retired"
+```
+EOF
+
+assert_open_park "T25: quoted park, audit only in an example" <<'EOF'
+<!-- loom:park Blocked by: #1049 by=curator -->
+
+Waiting on `<!-- loom:park Blocked by: #1051 by=curator -->`.
+
+```text
+Park withdrawn: #1051 — by=guide at=2027-01-01T17:00:00Z reason="retired"
+```
+EOF
+
+# Nothing is withdrawn here. Both local blockers are closed, so only the last
+# record keeps the issue parked, and the prose scan cannot recover it.
+assert_last_record_holds() { # <case> <blocker> <by>
+  reset_fixtures
+  echo '[{"number":1048,"title":"Two blockers and a hold"}]' > "$STUB_DIR/issue-list.json"
+  echo '{"state":"CLOSED"}' > "$STUB_DIR/issue-1049.json"
+  echo '{"state":"CLOSED"}' > "$STUB_DIR/issue-1050.json"
+  echo '{"state":"OPEN"}' > "$STUB_DIR/issue-885.json"
+  jq -Rs '{body: .}' > "$STUB_DIR/issue-1048.json" <<EOF
+<!-- loom:park Blocked by: #1049 by=curator -->
+
+Needs the \` flag
+<!-- loom:park Blocked by: #1050 by=curator reason="support for the \` character" -->
+<!-- loom:park Blocked by: $2 by=$3 reason="support for the \` character" -->
+see \`foo\`
+EOF
+  FORGE_CLOSE_TARGETS="1049"
+  run_notify
+  assert_not_contains "$(read_log)" "issue edit 1048" "$1 keeps the issue parked"
+  assert_no_view "$1"
+}
+
+assert_last_record_holds "T26: cross-repo park after a stray backtick" "example-org/tool-repo#885" curator
+assert_contains "$(cat "$STUB_DIR/all-calls.log")" "repos/example-org/tool-repo/issues/885" \
+  "T26 reads the cross-repo blocker"
+assert_last_record_holds "T27: human hold after a stray backtick" "(unstated)" human
+
 # --- Invariant guard: merge-pr.sh actually wires this pass in at the
 # confirmed-merge choke point, right after the loom:building cleanup ---
 echo ""

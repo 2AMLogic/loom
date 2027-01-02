@@ -563,7 +563,30 @@ fn a_demoted_marker_whose_reason_holds_a_backtick_stays_hidden() {
     let (out, count) = demote_blocker(&body, &BlockerRef::local(11)).unwrap();
     assert_eq!(count, 1);
     assert_eq!(blockers(&out), Vec::<BlockerRef>::new(), "{out}");
-    assert!(out.contains(&marker), "{out}");
+    assert_eq!(out, format!("``{marker}``\n"));
+}
+
+#[test]
+fn legacy_single_backtick_retractions_do_not_hide_the_next_park() {
+    for reason in ["the ` flag", "a `` run and a `", "see `Blocked by #11`"] {
+        let marker = |number| render_park(&n(&[number]), Some("curator"), None, Some(reason));
+        let body = format!("`{}`\n{}", marker(11), marker(12));
+        assert_eq!(blockers(&body), n(&[12]), "{body}");
+        assert_eq!(parse(&body)[0].reason.as_deref(), Some(reason));
+    }
+}
+
+/// The legacy rule is only for a wrapped marker. With no retraction, a stray
+/// backtick still pairs with the first one in a reason, not one further down.
+#[test]
+fn a_stray_backtick_does_not_reach_past_the_first_reason_that_has_one() {
+    let why = Some("support for the ` character");
+    for last in [vec![q("other/repo", 885)], vec![]] {
+        let below = render_park(&last, Some("human"), None, why);
+        let above = render_park(&n(&[1050]), Some("curator"), None, why);
+        let body = format!("Needs the ` flag\n{above}\n{below}\nsee `foo`\n");
+        assert_eq!(parse(&body), parse(&below), "{body}");
+    }
 }
 
 #[test]

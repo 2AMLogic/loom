@@ -320,11 +320,22 @@ Park withdrawn: #8860 — by=guide at=2026-11-15T12:00:00Z reason="ruling 2026-1
   every dependency parser matches, so the withdrawal itself declares nothing.
   `park-record parse --json` surfaces it under `"withdrawn"`; the reason is
   sanitised exactly like a park record's (`"` → `'`, `--` runs collapsed).
+- `check-stale-blocked` and `extract-refs` skip a quoted park marker only
+  when a later audit line in the same body or comment withdraws its sole
+  blocker. A stray backtick or an unfinished code fence can quote a genuine
+  park. Its dependency phrase still counts, as does a fresh citation after
+  a withdrawal.
+  An audit line shown inside code is an example and withdraws nothing.
 - One known limit of code-span demotion: an unmatched backtick in the marker's
   own paragraph can pair with the inserted span opener and leave the marker
   visible. `retract` checks its own work and refuses rather than report a
   withdrawal that never took effect; hand-edit the marker inside a fenced code
   block in that case.
+- It also refuses an edit that would change which *other* records are live
+  or leave the audit line inside a code block. When a marker spans several
+  lines and its reason contains both single and double backticks, the longer
+  delimiter can open a fence that hides even parks added later. Put the
+  marker on one line, close any open fence and retry.
 
 ## The unblock sweep's PR-side functions
 

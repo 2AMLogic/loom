@@ -15,6 +15,8 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use crate::park_record::mask_withdrawn_markers;
+
 /// Default `--bot-login`.
 pub const DEFAULT_BOT_LOGIN: &str = "loom-fleet-dispatch";
 
@@ -246,11 +248,27 @@ pub fn extract(input: &Input, bot_login: &str) -> String {
 /// number: the same `#N` cited again as `Blocked by #N` still counts.
 #[must_use]
 pub fn extract_with(input: &Input, fleet: &crate::forge_identity::FleetLogins) -> String {
-    let mut text = input.body.clone();
+    extract_with_body(mask_withdrawn_markers(&input.body).into_owned(), input, fleet)
+}
+
+/// [`extract_with`], reading `body` in place of `input.body`.
+///
+/// For a caller that blanks parts of the body first. `body` must come from
+/// [`mask_withdrawn_markers`] on the original and is not scanned for code again:
+/// without its checklist lines, a live indented marker looks like code, and its
+/// open blocker would go unread (#18133).
+#[must_use]
+pub(crate) fn extract_with_body(
+    body: String,
+    input: &Input,
+    fleet: &crate::forge_identity::FleetLogins,
+) -> String {
+    let mut text = body;
+    // An audit line in one comment cannot withdraw a park in another.
     for c in &input.comments {
         if comment_counts_with(c, fleet) {
             text.push('\n');
-            text.push_str(&c.body);
+            text.push_str(&mask_withdrawn_markers(&c.body));
         }
     }
 

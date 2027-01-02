@@ -523,28 +523,25 @@ fn read_text(
     // never as a local `#N` (#10443). An issue's `## Dependencies` checklist
     // lines are judged by the checklist rule alone, never also as prose: a
     // `- [ ] Blocked by #N` line whose ref merged is Unticked, not Stale (#9274).
+    // Check withdrawals while the Markdown around them is intact (#18133).
+    let prose_body = crate::park_record::mask_withdrawn_markers(&input.body);
     let prose_body = if kind == Artifact::Issue {
-        named::mask_checklist_lines(&input.body)
+        named::mask_checklist_lines(&prose_body)
     } else {
-        input.body.clone()
+        prose_body.into_owned()
     };
-    let masked = extract::Input {
-        body: crate::park_record::mask_qualified(&prose_body),
-        comments: input.comments.clone(),
-        labels: input.labels.clone(),
-    };
-    p.prose = if named_pr_resweep {
-        p.declared
-            .iter()
-            .filter(|r| r.repo.is_none())
-            .filter_map(|r| i64::try_from(r.number).ok())
-            .collect()
-    } else {
-        extract::extract_with(&masked, fleet)
-            .split_whitespace()
-            .filter_map(|t| t.parse().ok())
-            .collect()
-    };
+    let prose_body = crate::park_record::mask_qualified(&prose_body);
+    // Every live local record is evidence in its own right: one may sit on a
+    // masked checklist line, or name more blockers than the phrase does (#18133).
+    let mut prose: BTreeSet<i64> = super::local_numbers(&p.declared).collect();
+    if !named_pr_resweep {
+        prose.extend(
+            extract::extract_with_body(prose_body, &input, fleet)
+                .split_whitespace()
+                .filter_map(|t| t.parse::<i64>().ok()),
+        );
+    }
+    p.prose = prose.into_iter().collect();
     // Records are append-only: the newest reason-only one, not the first (#10558).
     p.held = super::hold::latest_reasoned(&p.body).map(|r| super::Held {
         by: r.by,

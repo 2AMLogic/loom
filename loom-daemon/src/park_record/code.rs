@@ -277,6 +277,50 @@ fn spaces(s: &str) -> String {
         .collect()
 }
 
+/// End of the code span when the run of `n` backticks at `at` directly wraps
+/// one park marker, as a retraction writes it. Backticks may appear only in the
+/// marker's reason: two separately quoted sentinels can enclose prose.
+fn wrapped_marker_end(text: &str, at: usize, n: usize) -> Option<usize> {
+    let inner = &text[at + n..];
+    if !inner.starts_with("<!--") {
+        return None;
+    }
+    let found = super::marker_re().find(inner).filter(|m| m.start() == 0)?;
+    let marker = found.as_str();
+    let closing = inner[found.end()..]
+        .bytes()
+        .take_while(|b| *b == b'`')
+        .count();
+    let wrapped = closing == n
+        && !marker[4..].contains("<!--")
+        && !super::reason_re().replace_all(marker, "").contains('`');
+    wrapped.then_some(at + n + found.end() + n)
+}
+
+/// `text` as [`blank`] sees it, except that a directly wrapped park marker is
+/// plain text. A marker that spans several lines can turn its own delimiter
+/// into a fence opener, which would hide the audit line that withdrew it.
+#[must_use]
+pub(super) fn blank_ignoring_wrapped_markers(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let (mut i, mut last) = (0, 0);
+    while let Some(at) = text[i..].find('`').map(|o| i + o) {
+        let n = text[at..].bytes().take_while(|b| *b == b'`').count();
+        i = at + n;
+        if let Some(end) = wrapped_marker_end(text, at, n) {
+            plain.push_str(&text[last..at]);
+            plain.extend(
+                text[at..end]
+                    .bytes()
+                    .map(|b| if b == b'\n' { '\n' } else { 'x' }),
+            );
+            (i, last) = (end, end);
+        }
+    }
+    plain.push_str(&text[last..]);
+    blank(&plain)
+}
+
 /// One paragraph (one or more lines) with its inline code spans blanked. A backtick run of length `n`
 /// opens a span closed by the next run of exactly `n`; an unmatched run is
 /// literal.
@@ -311,8 +355,11 @@ fn blank_inline(line: &str) -> String {
         }
         let n = bytes[i..].iter().take_while(|b| **b == b'`').count();
         let mut j = i + n;
-        let mut close = None;
-        while j < bytes.len() {
+        // Older retractions used single backticks even when the reason had one.
+        // End that span at the marker, so its closing backtick cannot open
+        // another over the next park.
+        let mut close = wrapped_marker_end(line, i, n);
+        while close.is_none() && j < bytes.len() {
             if bytes[j] == b'`' {
                 let m = bytes[j..].iter().take_while(|b| **b == b'`').count();
                 if m == n {

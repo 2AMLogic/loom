@@ -77,7 +77,8 @@ mod code;
 pub(crate) use code::blank_block_code;
 
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -305,6 +306,60 @@ fn markers(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
         .collect()
 }
 
+/// Complete park markers, including examples and withdrawn records.
+fn raw_markers(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    marker_re().find_iter(text).filter_map(|found| {
+        // A quoted bare sentinel makes the match run on to the end of a later
+        // record. A comment cannot contain `<!--`, so the last one opens it.
+        let start = found.start() + found.as_str().rfind("<!--").unwrap_or(0);
+        let range = start..found.end();
+        (start == found.start() || marker_re().is_match(&text[range.clone()])).then_some(range)
+    })
+}
+
+/// Exclude only withdrawn records from prose dependency scans (#18133).
+/// A stray backtick or an unclosed fence can quote a real park, including
+/// one appended by `apply`. Require a matching audit line in this document,
+/// outside code: a quoted audit line is an example and withdraws nothing.
+///
+/// Call this on the text as written. Blanking other lines first can make a live
+/// indented marker look like code.
+pub(crate) fn mask_withdrawn_markers(text: &str) -> Cow<'_, str> {
+    if !text.contains(WITHDRAWN_PHRASE) {
+        return Cow::Borrowed(text);
+    }
+
+    // One retract demotes every live occurrence and appends one audit line.
+    // The last such line for a blocker can never withdraw a *later* citation.
+    let mut last_withdrawal = BTreeMap::new();
+    let mut offset = 0;
+    for line in code::blank_ignoring_wrapped_markers(text).split_inclusive('\n') {
+        if let Some(w) = parse_withdrawn(line) {
+            last_withdrawal.insert(w.blocker, offset);
+        }
+        offset += line.len();
+    }
+
+    let visible = std::cell::LazyCell::new(|| code::blank(text));
+    let mut out = Cow::Borrowed(text);
+    for range in raw_markers(text) {
+        if !visible[range.clone()].trim().is_empty() {
+            continue;
+        }
+        // Retract refuses multi-blocker records. As in the parser, a number
+        // inside the reason cannot identify the withdrawn blocker.
+        let records = parse_inner(&text[range.clone()]);
+        let [record] = records.as_slice() else {
+            continue;
+        };
+        let audit = record.blocker.as_ref().and_then(|b| last_withdrawal.get(b));
+        if audit.is_some_and(|&at| at >= range.end) {
+            out.to_mut().replace_range(range.clone(), &visible[range]);
+        }
+    }
+    out
+}
+
 /// Parse one marker's interior (everything between the sentinels) into one
 /// record per reference it names — or exactly one `blocker: None` record when it
 /// names none.
@@ -456,13 +511,16 @@ pub fn demote_blocker(text: &str, target: &BlockerRef) -> Result<(String, usize)
     }
     let count = wrap.len();
     let mut out = text.to_string();
-    // Later offsets first: every insert shifts everything after it by one
-    // byte. `r.end` is one past the marker's final `>`, so the closing
-    // backtick lands on the marker's own line; both insert points are ASCII,
-    // so they stay on char boundaries.
+    // Later offsets first so insertions do not shift the remaining ranges.
+    // A code span ends at the next backtick run of its own length, so use the
+    // shortest length no run inside the marker has. Three or more at the start
+    // of a line can open a fence instead, when the marker wraps onto a second
+    // line. `compose_retract_body` checks the other records and the audit line.
     for r in wrap.iter().rev() {
-        out.insert(r.end, '`');
-        out.insert(r.start, '`');
+        let runs: BTreeSet<usize> = text[r.clone()].split(|c| c != '`').map(str::len).collect();
+        let delimiter = "`".repeat((1..).find(|n| !runs.contains(n)).unwrap_or(1));
+        out.insert_str(r.end, &delimiter);
+        out.insert_str(r.start, &delimiter);
     }
     Ok((out, count))
 }

@@ -288,7 +288,8 @@ pub struct Evidence {
     /// ([`crate::dep_recheck::forge::fetch_refs`]). For an issue, read with the
     /// `## Dependencies` checklist lines masked
     /// ([`named::mask_checklist_lines`], #9274): a checklist line is judged
-    /// once, by the checklist rule, never also as prose.
+    /// once, by the checklist rule, never also as prose. Includes every local
+    /// blocker in [`Self::declared`], wherever its record sits (#18133).
     pub prose: Vec<premise::Ref>,
     /// The PRs declared to close this issue, with state
     /// ([`crate::dep_recheck::forge::fetch_prs`]).
@@ -666,6 +667,15 @@ fn hold_supersedes(e: &Evidence) -> Option<String> {
     })
 }
 
+/// The same-repo numbers among `declared`. A qualified blocker is looked up in
+/// its own repo instead (#10443).
+fn local_numbers(declared: &[crate::park_record::BlockerRef]) -> impl Iterator<Item = i64> + '_ {
+    declared
+        .iter()
+        .filter(|b| b.repo.is_none())
+        .filter_map(|b| i64::try_from(b.number).ok())
+}
+
 /// Which of `closed` an artifact's body/comments cite as a blocker (issue
 /// #9102), in document-independent ascending order, deduplicated.
 ///
@@ -679,9 +689,10 @@ fn hold_supersedes(e: &Evidence) -> Option<String> {
 ///
 /// The vocabulary is exactly the one [`Evidence`] is built from, so this can
 /// never disagree with [`classify`]: [`extract::extract`]'s prose phrases over
-/// the body plus every non-bot comment, and — for an issue only, mirroring
-/// `gather`'s own PR arm — [`named::parse_entries`]'s `## Dependencies`
-/// checklist. Unchecked entries only: a ticked box is never consulted.
+/// the body plus every non-bot comment, the body's live local park records
+/// (wherever they sit, #18133), and — for an issue only, mirroring `gather`'s
+/// own PR arm — [`named::parse_entries`]'s `## Dependencies` checklist.
+/// Unchecked entries only: a ticked box is never consulted.
 /// Same-repo only: a cross-repo checklist entry (`owner/repo#5`) numerically
 /// equal to a closed number is a different artifact.
 ///
@@ -696,16 +707,14 @@ fn hold_supersedes(e: &Evidence) -> Option<String> {
 pub fn cited_among(kind: Artifact, input: &extract::Input, closed: &[i64]) -> Vec<i64> {
     // A qualified park-record blocker is another repo's artifact; mask it so
     // its number can never match a local closed number (#10443).
-    let masked = extract::Input {
-        body: crate::park_record::mask_qualified(&input.body),
-        comments: input.comments.clone(),
-        labels: input.labels.clone(),
-    };
-    let mut refs: Vec<i64> =
-        extract::extract_with(&masked, &crate::forge_identity::FleetLogins::current())
-            .split_whitespace()
-            .filter_map(|t| t.parse().ok())
-            .collect();
+    let body = crate::park_record::mask_withdrawn_markers(&input.body);
+    let body = crate::park_record::mask_qualified(&body);
+    let fleet = crate::forge_identity::FleetLogins::current();
+    let mut refs: Vec<i64> = extract::extract_with_body(body, input, &fleet)
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    refs.extend(local_numbers(&crate::park_record::blockers(&input.body)));
     if kind == Artifact::Issue {
         refs.extend(
             named::parse_entries(&input.body)
