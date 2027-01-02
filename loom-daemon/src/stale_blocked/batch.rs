@@ -531,18 +531,17 @@ fn read_text(
         unquoted.into_owned()
     };
     let prose_body = crate::park_record::mask_qualified(&prose_body);
-    p.prose = if named_pr_resweep {
-        p.declared
-            .iter()
-            .filter(|r| r.repo.is_none())
-            .filter_map(|r| i64::try_from(r.number).ok())
-            .collect()
-    } else {
-        extract::extract_with_body(prose_body, &input, fleet)
-            .split_whitespace()
-            .filter_map(|t| t.parse().ok())
-            .collect()
-    };
+    // Every live local record is evidence in its own right: one may sit on a
+    // masked checklist line, or name more blockers than the phrase does (#18133).
+    let mut prose: BTreeSet<i64> = super::local_numbers(&p.declared).collect();
+    if !named_pr_resweep {
+        prose.extend(
+            extract::extract_with_body(prose_body, &input, fleet)
+                .split_whitespace()
+                .filter_map(|t| t.parse::<i64>().ok()),
+        );
+    }
+    p.prose = prose.into_iter().collect();
     // Records are append-only: the newest reason-only one, not the first (#10558).
     p.held = super::hold::latest_reasoned(&p.body).map(|r| super::Held {
         by: r.by,

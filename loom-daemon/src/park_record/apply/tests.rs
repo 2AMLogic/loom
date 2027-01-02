@@ -821,3 +821,39 @@ fn compose_retract_body_shapes() {
     .unwrap_err();
     assert!(e.contains("#12"), "{e}");
 }
+
+/// #18133: a wrapped marker starts its line, so three or more added backticks
+/// would open a fence over every record below it.
+#[test]
+fn retracting_a_wrapped_marker_never_hides_the_records_below_it() {
+    let below = "<!-- loom:park Blocked by: #12 by=curator -->\n\n\
+                 <!-- loom:park Blocked by: (unstated) by=curator reason=\"held\" -->\n";
+    let body = |why: &str| {
+        format!("<!-- loom:park Blocked by: #11 by=curator\n     reason=\"{why}\" -->\n{below}")
+    };
+
+    let mut f = Fake::new(&body("for ``code spans`` support"), &["loom:blocked"]);
+    let (code, _, err) = rrun(&mut f, &rreq(11, None));
+    assert_eq!(code, exit::OK, "{err}");
+    assert_eq!(parse(&f.state.body), parse(below), "{}", f.state.body);
+
+    // No safe delimiter: lengths 1 and 2 are taken, and 3 is a fence.
+    let unsafe_body = body("a ` and ``code spans``");
+    let mut f = Fake::new(&unsafe_body, &["loom:blocked"]);
+    let (code, _, err) = rrun(&mut f, &rreq(11, None));
+    assert_eq!(code, exit::REFUSED);
+    assert!(err.contains("which other park records are live"), "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.calls);
+
+    // The remedy the refusal names.
+    let mut f = Fake::new(&unsafe_body.replacen("\n    ", "", 1), &["loom:blocked"]);
+    let (code, _, err) = rrun(&mut f, &rreq(11, None));
+    assert_eq!(code, exit::OK, "{err}");
+    assert_eq!(parse(&f.state.body), parse(below), "{}", f.state.body);
+
+    // A reason-only hold is the one record lost: still refused.
+    let hold = "<!-- loom:park Blocked by: (unstated) by=curator reason=\"held\" -->\n";
+    let mut f = Fake::new(&unsafe_body.replace(below, hold), &["loom:blocked"]);
+    assert_eq!(rrun(&mut f, &rreq(11, None)).0, exit::REFUSED);
+    assert!(f.mutations().is_empty(), "{:?}", f.calls);
+}

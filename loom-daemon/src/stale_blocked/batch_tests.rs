@@ -1007,6 +1007,85 @@ fn a_live_park_indented_under_a_checklist_item_is_still_looked_up() {
     );
 }
 
+/// The prose scan skips a ticked checklist line and reads one number per
+/// phrase. Neither may drop a blocker that a live record declares.
+#[test]
+fn every_live_declaration_is_looked_up_whatever_the_prose_scan_reads() {
+    let withdrawn = "`<!-- loom:park Blocked by: #1051 by=curator -->`\n\n\
+                     Park withdrawn: #1051 — by=guide reason=\"retired\"\n\n";
+    let mixed = "a cited blocker is no longer open: 1049:CLOSED, 1051:OPEN";
+    let ticked = "every `## Dependencies` checklist entry is ticked: 7:checked";
+    for (live, reasons) in [
+        (
+            "## Dependencies\n\
+             - [x] #7 done <!-- loom:park Blocked by: #1051 by=curator -->\n\n\
+             <!-- loom:park Blocked by: #1049 by=curator -->\n",
+            vec![ticked.to_string(), mixed.to_string()],
+        ),
+        (
+            "<!-- loom:park Blocked by: #1049, #1051 by=curator -->\n",
+            vec![mixed.to_string()],
+        ),
+    ] {
+        let body = format!("{withdrawn}{live}");
+        let mut fake = Fake {
+            rows: vec![issue(1048, &body)],
+            states: HashMap::from([
+                ((None, 1049), state("CLOSED")),
+                ((None, 1051), state("OPEN")),
+            ]),
+            ..Fake::default()
+        };
+        let (out, _) = run(&mut fake);
+        assert_eq!(fake.state_calls, vec![(None, 1049), (None, 1051)], "{body}");
+        assert_eq!(verdict_of(find(&out, 1048)), Verdict::Stale(reasons), "{body}");
+
+        // The close filter must select the issue for either number.
+        let input = extract::Input {
+            body,
+            ..extract::Input::default()
+        };
+        for n in [1049, 1051] {
+            assert_eq!(super::cited_among(Artifact::Issue, &input, &[n]), vec![n]);
+        }
+    }
+}
+
+/// A wrapped marker whose reason holds a double-backtick span: withdrawing it
+/// must not open a fence over the open blocker below.
+#[test]
+fn retracting_a_wrapped_park_keeps_the_blocker_below_it_looked_up() {
+    use crate::park_record::{apply::compose_retract_body, BlockerRef};
+
+    let body = "<!-- loom:park Blocked by: #1049 by=curator -->\n\
+                <!-- loom:park Blocked by: #1050 by=curator\n     \
+                reason=\"waiting for ``code spans`` support\" -->\n\
+                <!-- loom:park Blocked by: #1051 by=curator -->\n";
+    let retracted = compose_retract_body(
+        body,
+        &BlockerRef::local(1050),
+        Some("guide"),
+        "2027-01-01T12:00:00Z",
+        "retired",
+    )
+    .unwrap()
+    .expect("middle marker withdrawn");
+    let mut fake = Fake {
+        rows: vec![issue(1048, &retracted)],
+        states: HashMap::from([
+            ((None, 1049), state("CLOSED")),
+            ((None, 1051), state("OPEN")),
+        ]),
+        ..Fake::default()
+    };
+    let (out, _) = run(&mut fake);
+    assert_eq!(fake.state_calls, vec![(None, 1049), (None, 1051)], "{retracted}");
+    assert_eq!(
+        verdict_of(find(&out, 1048)),
+        Verdict::Stale(vec!["a cited blocker is no longer open: 1049:CLOSED, 1051:OPEN".into()])
+    );
+}
+
 // --- #17442: an epic-phase child's parent link is not a blocker ----------------
 
 /// iapyx#8's shape: `[Epic #7] …` carries `loom:epic-phase`, opens with the

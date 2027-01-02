@@ -485,15 +485,13 @@ pub fn demote_blocker(text: &str, target: &BlockerRef) -> Result<(String, usize)
     let count = wrap.len();
     let mut out = text.to_string();
     // Later offsets first so insertions do not shift the remaining ranges.
-    // Use a longer delimiter than any backtick run inside the marker so
-    // Markdown renders the entire withdrawal as a single code span.
+    // A code span ends at the next backtick run of its own length, so use the
+    // shortest length no run inside the marker has. Three or more at the start
+    // of a line can open a fence instead, when the marker wraps onto a second
+    // line; `compose_retract_body` refuses a result that hides other records.
     for r in wrap.iter().rev() {
-        let longest = text[r.clone()]
-            .split(|c| c != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        let delimiter = "`".repeat(longest + 1);
+        let runs: BTreeSet<usize> = text[r.clone()].split(|c| c != '`').map(str::len).collect();
+        let delimiter = "`".repeat((1..).find(|n| !runs.contains(n)).unwrap_or(1));
         out.insert_str(r.end, &delimiter);
         out.insert_str(r.start, &delimiter);
     }

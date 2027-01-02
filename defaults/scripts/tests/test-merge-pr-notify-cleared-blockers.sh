@@ -729,6 +729,25 @@ assert_contains "$(read_comment_body 1048)" "1049:CLOSED, 1051:OPEN" \
   "The notice reports both live blockers and omits the withdrawn one"
 assert_no_view "T19"
 
+# T20 (#18133): the open blocker was withdrawn once, then declared again on a
+# ticked checklist line, which the prose scan skips.
+reset_fixtures
+cat > "$STUB_DIR/issue-list.json" <<'EOF'
+[{"number":1048,"title":"Blocker declared again on a ticked line"}]
+EOF
+echo '{"state":"CLOSED"}' > "$STUB_DIR/issue-1049.json"
+echo '{"state":"OPEN"}' > "$STUB_DIR/issue-1051.json"
+cat > "$STUB_DIR/issue-1048.json" <<'EOF'
+{"body":"`<!-- loom:park Blocked by: #1051 by=curator -->`\n\nPark withdrawn: #1051 — by=guide reason=\"retired\"\n\n## Dependencies\n- [x] #7 done <!-- loom:park Blocked by: #1051 by=curator -->\n\n<!-- loom:park Blocked by: #1049 by=curator -->\n"}
+EOF
+FORGE_CLOSE_TARGETS="1049"
+run_notify
+assert_not_contains "$(read_log)" "issue edit 1048" \
+  "A live record on a ticked checklist line keeps the issue parked"
+assert_contains "$(read_comment_body 1048)" "1049:CLOSED, 1051:OPEN" \
+  "The notice reports the blocker declared on the ticked line"
+assert_no_view "T20"
+
 # --- Invariant guard: merge-pr.sh actually wires this pass in at the
 # confirmed-merge choke point, right after the loom:building cleanup ---
 echo ""

@@ -325,6 +325,10 @@ Park withdrawn: #8860 — by=guide at=2026-11-15T12:00:00Z reason="ruling 2026-1
   visible. `retract` checks its own work and refuses rather than report a
   withdrawal that never took effect; hand-edit the marker inside a fenced code
   block in that case.
+- It also refuses an edit that would change which *other* records are live.
+  This can happen when a marker spans several lines and its reason contains
+  both single and double backticks: the longer delimiter would open a fence
+  over the records below. Put the marker on one line and retry.
 
 ## The unblock sweep's PR-side functions
 
