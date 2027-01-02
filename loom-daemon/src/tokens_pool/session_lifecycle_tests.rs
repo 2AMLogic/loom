@@ -261,6 +261,74 @@ fn start_creates_a_fresh_container_and_adopts_the_profile() {
 
 #[test]
 #[serial]
+fn host_seat_secrets_are_disjoint_on_create_restart_and_reuse() {
+    use crate::env_test_support::EnvGuard;
+    use crate::seat_env::{checked_source, DIR_ENV};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (workspace, root, _env) = setup();
+    import_account(workspace.path(), root.path(), "alice");
+    let profile = root.path().join("alice");
+    let secrets = profile.join("seat-secrets");
+    std::fs::create_dir(&secrets).unwrap();
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = secrets.join("claude.key");
+    std::fs::write(&key, "fixture").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    checked_source(&secrets, None, &key).unwrap();
+    let separate = tempfile::tempdir().unwrap();
+    let _dir = EnvGuard::set(DIR_ENV, &secrets);
+    let lifecycle = SessionLifecycle::new(workspace.path(), FakeRunner::default(), None);
+    let name = container_name("alice");
+    for running in [None, Some(false), Some(true)] {
+        if let Some(running) = running {
+            lifecycle.runner.seed_running(&name);
+            lifecycle
+                .runner
+                .containers
+                .lock()
+                .unwrap()
+                .get_mut(&name)
+                .unwrap()
+                .running = running;
+        }
+        let error = lifecycle.start("alice").unwrap_err();
+        assert!(error.to_string().contains("protected host path"), "{error:#}");
+        assert_eq!(lifecycle.runner.inspect(&name).unwrap().map(|s| s.running), running);
+        let _safe = EnvGuard::set(DIR_ENV, separate.path());
+        assert!(lifecycle.start("alice").unwrap().running);
+    }
+    // A control is a separate read-only bind whose symlink target may
+    // escape the otherwise disjoint profile.
+    let _safe = EnvGuard::set(DIR_ENV, separate.path());
+    let control = profile.join(PROFILE_CONTROLS[0]);
+    std::fs::remove_file(&control).unwrap();
+    let outside = separate.path().join("claude.key");
+    std::fs::write(&outside, "fixture").unwrap();
+    symlink(outside, control).unwrap();
+    assert!(lifecycle.start("alice").is_err());
+}
+
+#[test]
+#[serial]
+fn host_seat_reuse_checks_actual_binds_even_if_configuration_changed() {
+    use super::super::session_mount_gate::check_host_binds;
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let secrets = root.path().join("keys");
+    std::fs::create_dir(&secrets).unwrap();
+    let _dir = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, &secrets);
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&secrets, &alias).unwrap();
+    for source in [root.path(), &alias, &alias.join("claude.key")] {
+        let mounts = json!([{"Type":"bind","Source":source,"Destination":"/data","RW":false}]);
+        assert!(check_host_binds(&mounts).is_err());
+    }
+    assert!(check_host_binds(&json!([{"Type":"bind"}])).is_err());
+    check_host_binds(&json!([{"Type":"bind","Source":root.path().join("keys-other")}])).unwrap();
+}
+
+#[test]
+#[serial]
 fn start_is_idempotent_when_already_running() {
     let (workspace, root, _env) = setup();
     import_account(workspace.path(), root.path(), "alice");

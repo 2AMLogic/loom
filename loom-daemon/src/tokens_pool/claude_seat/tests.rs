@@ -270,6 +270,24 @@ fn start_rejects_an_account_that_is_not_in_the_pool() {
 }
 
 #[test]
+#[serial_test::serial]
+fn seat_secrets_cannot_overlap_the_claude_home() {
+    let (workspace, root) = fixture(&["alice"]);
+    let lifecycle = lifecycle(workspace.path(), root.path(), None);
+    let keys = home_dir(root.path(), "alice").join("secrets");
+    let _guard = crate::env_test_support::EnvGuard::set(crate::seat_env::DIR_ENV, keys);
+    assert!(lifecycle.start("alice", None).is_err());
+    assert!(lifecycle.runner.creates.lock().unwrap().is_empty());
+    for running in [false, true] {
+        lifecycle
+            .runner
+            .seed(&container_name("alice"), running, workspace.path());
+        assert!(lifecycle.start("alice", None).is_err());
+    }
+    assert!(lifecycle.runner.starts.lock().unwrap().is_empty());
+}
+
+#[test]
 fn restart_of_a_running_seat_is_idempotent() {
     let (workspace, root) = fixture(&["alice"]);
     let lifecycle = lifecycle(workspace.path(), root.path(), None);

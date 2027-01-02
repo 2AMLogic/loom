@@ -76,6 +76,7 @@ fn create_args(config: &Config) -> Result<Vec<String>> {
 fn inspected(config: &Config, secret: Option<serde_json::Value>) -> serde_json::Value {
     let mut state = serde_json::json!({
         "Config": {
+            "Env": config.seat_secret.iter().map(SecretBind::env_assignment).collect::<Vec<_>>(),
             "Labels": {
                 "loom.workspace-mode": MODE,
                 "loom.account": config.account,
@@ -251,6 +252,20 @@ fn validation_expects_exactly_the_recorded_file_read_only() {
         &inspected(&configured, Some(secret_mount(codex, false))),
     )
     .unwrap();
+    for env in [
+        serde_json::Value::Null,
+        serde_json::json!([]),
+        serde_json::json!([format!("OTHER_FILE={IN_SEAT_PATH}")]),
+        serde_json::json!([format!("{VARIABLE}=/missing")]),
+        serde_json::json!([
+            format!("{VARIABLE}={IN_SEAT_PATH}"),
+            format!("{VARIABLE}=/missing")
+        ]),
+    ] {
+        let mut state = inspected(&configured, Some(secret_mount(codex, false)));
+        state["Config"]["Env"] = env;
+        assert!(docker::validate_settings(&configured, &state).is_err());
+    }
     // Writable, another class's file, or missing: each is refused.
     for state in [
         inspected(&configured, Some(secret_mount(codex, true))),

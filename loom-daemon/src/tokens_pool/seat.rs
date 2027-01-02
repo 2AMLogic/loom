@@ -146,6 +146,9 @@ pub fn check_seat_mount_sources<'a>(
     let root = normalize_path(seat_root);
     let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
     let pools = shielded_pools(workspace, kind);
+    super::session_mount_gate::check_host_volumes(state_dirs.iter().copied())?;
+    let others: Vec<_> = others.collect();
+    super::session_mount_gate::check_seat_secret_sources(others.iter().copied())?;
     // Every state directory is an RW bind, so each must be the seat's own
     // directory, not an alias (symlink) of another seat or a credential pool.
     for dir in state_dirs {
@@ -212,7 +215,11 @@ pub fn start_container<R: ContainerRunner + ?Sized>(
     requested: &Path,
     create: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    match runner.inspect(container)? {
+    let existing = runner.inspect(container)?;
+    if let Some(state) = &existing {
+        runner.check_existing_mounts(state)?;
+    }
+    match existing {
         // Checked before `running`: Docker reports `Running=true,
         // Restarting=true` while it backs off a crashed container, and a
         // runner is free to surface that pair as-is.

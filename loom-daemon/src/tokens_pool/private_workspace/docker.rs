@@ -197,6 +197,20 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
     {
         bail!("private session containment settings differ; refuse reuse and recreate the idle container");
     }
+    if let Some(bind) = &config.seat_secret {
+        // An unchanged mount can accompany a renamed or redirected variable.
+        // Require one unambiguous assignment without ever logging its value.
+        let entries = state["Config"]["Env"]
+            .as_array()
+            .context("missing private session environment")?;
+        let mut values = entries.iter().filter_map(|entry| {
+            let (key, value) = entry.as_str()?.split_once('=')?;
+            (key == bind.variable).then_some(value)
+        });
+        if values.next() != Some(crate::seat_env::IN_SEAT_PATH) || values.next().is_some() {
+            bail!("private session seat secret variable differs from the recorded bind");
+        }
+    }
     let mounts = state["Mounts"]
         .as_array()
         .context("missing actual mount inventory")?;

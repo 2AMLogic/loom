@@ -11854,6 +11854,11 @@ What each kind of session receives:
 | Host-mounted Codex, Claude or OpenCode seat container | Forwarded by name on the exec | Not set. These containers do not bind the file yet |
 | Ephemeral native containment (`runtimes.containment.native`) and contained Claude | Not forwarded | Not set |
 
+For a host-native Claude session started by `agent-spawn`, Loom checks the
+file before creating the tmux session. The first pane receives the current
+launcher's settings even on an existing tmux server. This applies to both
+`claude-wrapper.sh` and a direct Claude launch.
+
 **A class receives only its own file.** A session whose class has no file, or
 whose runtime is not one of the three classes, has the variable removed from
 its environment, so a value inherited from the launcher never names another
@@ -11880,9 +11885,11 @@ item and repository. For example, `/loom:guide` with no item in its launch
 context clears even an explicitly set `LOOM_REPO`, so forge commands in that
 session lose that repository override.
 
-A supervised `accounts session job` forwards the same passthrough names and
-takes its scope from the selected clone and `--issue`. It receives both scope
-variables only when Loom can identify both the repository and the issue.
+Private-clone workers use the selected clone's owner and repository, including
+on a forge hosted under a path prefix. A supervised `accounts session job`
+uses that same repository and takes its issue from `--issue`. Both paths
+forward the same passthrough names and set scope only when Loom can identify
+both the repository and the issue.
 
 **Secret file requirements**
 
@@ -11896,13 +11903,13 @@ variables only when Loom can identify both the repository and the issue.
 * Use mode `0600` or `0400`. The file owner must be the user consuming it,
   the launcher for host sessions or UID 1000 for a Linux private-clone seat.
 
-The shared `extraMounts` check protects both the default and overridden
-secrets directories. A mount cannot expose either directory, an ancestor
-or any file below it, even through a symlink or at another destination.
-For a private clone this also applies to the writable profile, its control
-files, the forge configuration and gateway directories, and object mirrors.
-Keep both secrets directories separate from those trees even if the seat
-receives no key. Each extra mount path and private bind source must fit in
+Only the dedicated read-only file bind can overlap the default or overridden
+secrets directories. Keep both directories separate from workspace roots,
+runtime homes, profiles, control files, forge and gateway directories, object
+mirrors and `extraMounts`, even if the seat receives no key. Loom checks
+ancestors, descendants and symlink targets, including the actual bind sources
+of host-mounted containers before restarting or reusing them. Each extra
+mount path and private bind source must fit in
 a single Docker field without commas, double quotes or line breaks.
 
 `passthrough` names and `secretFile.variable` must match `[A-Z_][A-Z0-9_]*`
@@ -11936,6 +11943,12 @@ recorded file must still meet the requirements above and resolve to the
 recorded path. You can still inspect or stop a refused seat to repair it.
 An image roll checks both the original bind needed for rollback and the new
 configuration before stopping the running seat. A refusal leaves it running.
+Loom saves both configurations in `image-roll.json` beside `workspace.json`
+before replacement. It verifies the mount and the variable pointing to
+`/run/loom-seat/secret`, then saves the replacement configuration before
+removing the original container. After an interruption, recovery uses the
+record for that original container ID to finish the roll or restore the
+previous seat, even if the host settings have since changed.
 An operator `start` over a running container logs a warning when the
 configured file differs from the bound one. Docker binds the file itself, so
 replace a key by writing the existing file in place. A file swapped in by

@@ -903,6 +903,14 @@ pub trait ContainerRunner: session_image::BundleProbe {
         Ok(())
     }
 
+    /// Check all existing binds before resuming or reusing a host session.
+    /// In-memory runners have only the extra mounts in their state.
+    fn check_existing_mounts(&self, state: &ContainerState) -> Result<()> {
+        super::session_mount_gate::check_seat_secret_sources(
+            state.extra_mounts.iter().map(|mount| mount.host.as_path()),
+        )
+    }
+
     /// `docker start` for an existing, stopped-but-not-removed container.
     fn start_existing(&self, container: &str) -> Result<()>;
 
@@ -996,6 +1004,7 @@ pub(super) fn resolve_host_session_mounts(
     }
     let env_gh = std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from);
     let credentials = gh_credential_dirs(&owners, env_gh.as_deref());
+    super::session_mount_gate::check_host_volumes(credentials.iter().map(PathBuf::as_path))?;
     // The configured extra read-only mounts are refused when a target
     // shadows the workspace, the profile, the bundle or a credential
     // path (issue #14019), and their host sources pass the same denials
@@ -1121,6 +1130,15 @@ pub fn parse_inspect_line(stdout: &str) -> Option<ContainerState> {
 }
 
 impl ContainerRunner for ProcessContainerRunner {
+    fn check_existing_mounts(&self, state: &ContainerState) -> Result<()> {
+        let (success, output, _) =
+            Self::run_capture(&["inspect", "--format", "{{json .Mounts}}", &state.id])?;
+        if !success {
+            bail!("cannot inspect the existing session's bind sources");
+        }
+        super::session_mount_gate::check_host_binds(&serde_json::from_str(&output)?)
+    }
+
     fn inspect(&self, container: &str) -> Result<Option<ContainerState>> {
         let label_format = format!("{{{{index .Config.Labels \"{WORKSPACE_LABEL}\"}}}}");
         let extra_format = format!("{{{{index .Config.Labels \"{EXTRA_MOUNTS_LABEL}\"}}}}");
@@ -1151,6 +1169,7 @@ impl ContainerRunner for ProcessContainerRunner {
         extra_mounts: &[ExtraMount],
     ) -> Result<()> {
         let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
+        super::session_mount_gate::check_codex_home(codex_home)?;
         let memory = session_memory_limit(workspace);
         let args = host_session_run_args(
             container,
@@ -1749,7 +1768,10 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
         let name = account.id.name.as_str();
         let container = container_name(name);
         match self.runner.inspect(&container)? {
-            Some(state) if state.running => Self::require_host_mode(&state)?,
+            Some(state) if state.running => {
+                Self::require_host_mode(&state)?;
+                self.runner.check_existing_mounts(&state)?;
+            }
             _ => bail!(
                 "session {name:?} is not running; run `loom-daemon accounts session start \
                  {name}` first"

@@ -624,15 +624,18 @@ fn exec_config() -> Option<SeatEnvConfig> {
     })
 }
 
-/// A supervised job has its own selected clone and optional issue, independent
-/// of the invoking shell. Keep the values on the Docker child and pass only
-/// bare names in argv, just as on the adapter route.
+/// Both private job paths know the selected clone at exec time. Prefer
+/// that authoritative repository over any launcher guess or parent scope.
+/// Keep values on the Docker child and pass only bare names in argv.
 pub(crate) fn extend_job_env(
     exec: &mut crate::session_exec::HostArgs,
-    scope: impl FnOnce() -> Option<(String, u64)>,
+    repository: &str,
+    issue: Option<u64>,
 ) {
     let Some(config) = exec_config() else { return };
-    let scope = scope();
+    let scope = issue.filter(|n| *n > 0).and_then(|issue| {
+        Some((crate::tokens_pool::private_workspace::clone_owner_name(repository)?, issue))
+    });
     extend_exec_env_with(&config, &mut exec.env, |name| match name {
         REPO_ENV | ISSUE_ENV => scope.is_some(),
         _ => is_set(name),
@@ -838,6 +841,43 @@ pub fn apply_to_launch(
     let Some(config) = read_host()? else {
         return Ok(());
     };
+    apply_config(&config, command, root, runtime, args, host_native)
+}
+
+/// tmux keeps a server environment that can predate the launcher. Explicitly
+/// carry passthrough variables (including removals) into its first pane.
+pub(crate) fn claude_pane(root: &Path, prompt: &str) -> Result<Vec<(String, Option<String>)>> {
+    let Some(config) = read_host()? else {
+        return Ok(Vec::new());
+    };
+    let mut command = Command::new("claude");
+    apply_config(&config, &mut command, root, "claude", &["-p".into(), prompt.into()], true)?;
+    for name in &config.passthrough {
+        match std::env::var_os(name) {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    command
+        .get_envs()
+        .map(|(key, value)| {
+            let name = key.to_str().context("invalid seat variable name")?;
+            let value = value
+                .map(|v| v.to_str().context("seat variable is not UTF-8"))
+                .transpose()?;
+            Ok((name.to_owned(), value.map(str::to_owned)))
+        })
+        .collect()
+}
+
+fn apply_config(
+    config: &SeatEnvConfig,
+    command: &mut Command,
+    root: &Path,
+    runtime: &str,
+    args: &[std::ffi::OsString],
+    host_native: bool,
+) -> Result<()> {
     let var = |name: &str| {
         std::env::var(name)
             .ok()
@@ -858,13 +898,15 @@ pub fn apply_to_launch(
         secrets_dir: dir.as_deref(),
         home: home.as_deref(),
     };
-    plan_launch(&config, command, runtime, args, host_native, &facts, || origin_repo(root))
+    plan_launch(config, command, runtime, args, host_native, &facts, || origin_repo(root))
 }
 
 /// `owner/name` of `root`'s `origin` remote, on any forge host.
 fn origin_repo(root: &Path) -> Option<String> {
     let url = crate::git_utils::origin_url_bounded(root, crate::cmd_out::DEFAULT_TIMEOUT)?;
-    crate::forge_cmd::parse_remote_url(&url).map(|(_, repo)| repo)
+    crate::forge_cmd::parse_remote_url(&url)
+        .map(|(_, repo)| repo)
+        .or_else(|| crate::tokens_pool::private_workspace::clone_owner_name(&url))
 }
 
 #[cfg(test)]

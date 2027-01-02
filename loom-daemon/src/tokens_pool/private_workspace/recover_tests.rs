@@ -32,6 +32,9 @@ enum ReplacementFailure {
     Start,
     Control,
     RemoveOriginal,
+    CrashAfterCreate,
+    CrashBeforeRemove,
+    CrashAfterRemove,
 }
 
 /// One fake engine: containers and volumes as `docker inspect` would report
@@ -277,6 +280,9 @@ impl Engine {
                     bail!("Docker run failed (fake: container created but failed to start)");
                 }
                 self.processes.insert(name, idle_processes());
+                if self.replacement_failure == Some(ReplacementFailure::CrashAfterCreate) {
+                    panic!("interrupted after creating the replacement");
+                }
                 Ok(id)
             }
             ["exec", .., "private-workspace", "setup"] => {
@@ -358,6 +364,9 @@ impl Engine {
                 Ok(String::new())
             }
             ["rm", container] | ["rm", "-f", container] => {
+                if self.replacement_failure == Some(ReplacementFailure::CrashBeforeRemove) {
+                    panic!("interrupted before removing the backup");
+                }
                 if self.replacement_failure == Some(ReplacementFailure::RemoveOriginal)
                     && self
                         .find(container)
@@ -368,6 +377,9 @@ impl Engine {
                 let name = self.find_name(container).context("no such container")?;
                 self.containers.remove(&name);
                 self.processes.remove(&name);
+                if self.replacement_failure == Some(ReplacementFailure::CrashAfterRemove) {
+                    panic!("interrupted after removing the backup");
+                }
                 Ok(String::new())
             }
             other => bail!("fake Docker: unexpected call {other:?}"),
@@ -471,6 +483,7 @@ fn volume_json(name: &str, labels: &BTreeMap<String, String>) -> Value {
 /// What a `docker run` asked for, enough to answer `docker inspect` for it.
 struct Run {
     name: String,
+    env: Vec<String>,
     user: String,
     read_only: bool,
     cap_drop: Vec<String>,
@@ -492,6 +505,7 @@ impl Run {
             "ExecIDs": null,
             "Config": {
                 "Image": self.image,
+                "Env": self.env,
                 "User": self.user,
                 "Entrypoint": [self.entrypoint],
                 "Cmd": self.cmd,
@@ -532,6 +546,7 @@ fn parse_mount(spec: &str) -> Value {
 fn parse_run(args: &[&str]) -> Run {
     let mut run = Run {
         name: String::new(),
+        env: vec![],
         user: String::new(),
         read_only: false,
         cap_drop: vec![],
@@ -574,8 +589,13 @@ fn parse_run(args: &[&str]) -> Run {
                 run.labels.insert(k.into(), v.into());
                 i += 2;
             }
-            "--tmpfs" | "--env" | "--network" | "--cap-add" | "--restart" | "--memory"
-            | "--memory-swap" => i += 2,
+            "--env" => {
+                run.env.push(args[i + 1].into());
+                i += 2;
+            }
+            "--tmpfs" | "--network" | "--cap-add" | "--restart" | "--memory" | "--memory-swap" => {
+                i += 2
+            }
             "--entrypoint" => {
                 run.entrypoint = args[i + 1].into();
                 i += 2;
@@ -639,6 +659,11 @@ fn session_container(config: &Config, id: &str, running: bool, image: &str) -> V
     }
     Run {
         name: config.container.clone(),
+        env: config
+            .seat_secret
+            .iter()
+            .map(|bind| bind.env_assignment())
+            .collect(),
         user: "1000:1000".into(),
         read_only: true,
         cap_drop: vec!["ALL".into()],
@@ -4228,6 +4253,134 @@ fn assert_sole_usable_owner(env: &Env) -> Value {
     assert_eq!(state["State"]["Running"], true);
     docker::validate_settings(&env.config, &state).unwrap();
     state
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_changed_seat_secret_survives_interruption_on_both_sides_of_backup_removal() {
+    use crate::env_test_support::EnvGuard;
+    use crate::seat_env::{SecretBind, DIR_ENV};
+    use std::os::unix::fs::PermissionsExt;
+    use ReplacementFailure::*;
+
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 1000 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = dir.join("codex.key");
+    std::fs::write(&source, "fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let _dir = EnvGuard::set(DIR_ENV, &dir);
+    let bind = SecretBind {
+        source,
+        variable: "NEW_KEY_FILE".into(),
+    };
+    for failure in [
+        CrashAfterCreate,
+        CrashBeforeRemove,
+        CrashAfterRemove,
+        RemoveOriginal,
+    ] {
+        let mut env = setup();
+        if failure != CrashAfterRemove {
+            // A variable-only change leaves the exact same mount.
+            env.config.seat_secret = Some(SecretBind {
+                variable: "OLD_KEY_FILE".into(),
+                ..bind.clone()
+            });
+            save(&env.dir.join("workspace.json"), &env.config).unwrap();
+        }
+        let defaults = env.workspace.path().join("defaults.json");
+        let _tier = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", &defaults);
+        std::fs::write(
+            &defaults,
+            json!({"accounts":{"session":{"seatEnv":{"secretFile":{
+                "variable": bind.variable, "classes":{"codex": bind.source}
+            }}}}})
+            .to_string(),
+        )
+        .unwrap();
+        env.seed_volume();
+        env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+        env.with(|e| e.replacement_failure = Some(failure));
+        if failure == RemoveOriginal {
+            let error = env.roll_to(&release()).unwrap_err();
+            assert!(message(&error).contains("Docker rm failed"), "{error:#}");
+            assert_eq!(recorded(&env), env.config);
+            assert_eq!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+            continue;
+        }
+        let lost =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.roll_to(&release())));
+        assert!(lost.is_err());
+        env.with(|e| e.replacement_failure = None);
+        assert_eq!(env.engine().containers.len(), if failure == CrashAfterRemove { 1 } else { 2 });
+        if failure == CrashAfterCreate {
+            assert_eq!(recorded(&env), env.config);
+        } else {
+            assert_eq!(recorded(&env).seat_secret.as_ref(), Some(&bind));
+        }
+        // Defaults may have changed since the crash. Recover the actual
+        // replacement and its planned settings, without consulting them.
+        std::fs::write(&defaults, "{}").unwrap();
+        assert!(env.recover(None).unwrap().running);
+        env.config.seat_secret = Some(bind.clone());
+        assert_eq!(recorded(&env), env.config);
+        assert_ne!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+        assert!(status(env.workspace.path(), "alice").unwrap().running);
+        assert!(operator_start(&env, None).unwrap().running);
+        assert!(!stop(env.workspace.path(), "alice", true).unwrap().running);
+    }
+}
+
+#[test]
+#[serial]
+fn a_missing_seat_variable_refuses_recovery_and_supervised_jobs() {
+    use crate::seat_env::{SecretBind, DIR_ENV};
+    use std::os::unix::fs::PermissionsExt;
+
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 1000 {
+        return;
+    }
+    let mut env = setup();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let _dir = crate::env_test_support::EnvGuard::set(DIR_ENV, &dir);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = dir.join("codex.key");
+    std::fs::write(&source, "fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    env.config.seat_secret = Some(SecretBind {
+        source,
+        variable: "EXAMPLE_KEY_FILE".into(),
+    });
+    save(&env.dir.join("workspace.json"), &env.config).unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.containers.get_mut(&env.config.container).unwrap()["Config"]["Env"] =
+            json!(["EXAMPLE_KEY_FILE=/missing"]);
+    });
+    let job = JobArgs {
+        name: "alice".into(),
+        kind: JobKind::Role,
+        owner: "test".into(),
+        issue: Some(42),
+        branch: None,
+        repository: None,
+        command: vec!["true".into()],
+    };
+    for error in [
+        env.recover(None).unwrap_err(),
+        lifecycle::run_job_with(env.workspace.path(), job, |_| panic!("admitted drifted seat"))
+            .unwrap_err(),
+    ] {
+        assert!(message(&error).contains("seat secret variable"), "{error:#}");
+    }
+    assert!(env.mutations().is_empty());
 }
 
 #[test]

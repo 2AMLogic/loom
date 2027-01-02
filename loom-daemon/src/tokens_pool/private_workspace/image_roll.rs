@@ -7,7 +7,7 @@
 //! or its restored original — so a record never says `present` for something
 //! that was not looked at.
 use super::super::session_lifecycle::{mark_session_managed, same_image};
-use super::{docker, lifecycle::reports_running, Config};
+use super::{docker, lifecycle::reports_running, load, save, Config};
 use crate::observability::ops::session_image_roll::{
     record, RollChecks, RollOutcome, RollReason, RollRecord,
 };
@@ -82,8 +82,71 @@ fn target_or_named<'a>(target: Option<&'a str>, named: Option<&'a Value>) -> Opt
     target.or_else(|| named.and_then(|named| named["Config"]["Image"].as_str()))
 }
 
+const JOURNAL: &str = "image-roll.json";
+
+/// The immutable backup ID fences the plan. Never infer the intended bind
+/// from live defaults or the replacement's own (unverified) inspection.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RollPlan {
+    id: String,
+    image: String,
+    original: Config,
+    replacement: Config,
+}
+
+impl RollPlan {
+    fn read(dir: &Path, id: &str, recorded: &Config) -> Result<Option<Self>> {
+        let path = dir.join(JOURNAL);
+        if !path.try_exists()? {
+            return Ok(None); // A roll started before journaling.
+        }
+        let plan: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        // Only the three settings an image roll refreshes can differ. In
+        // particular, a journal can never redirect a profile or volume.
+        let expected = Config {
+            gh_gateway: plan.replacement.gh_gateway.clone(),
+            seat_secret: plan.replacement.seat_secret.clone(),
+            session_image: plan.replacement.session_image.clone(),
+            ..plan.original.clone()
+        };
+        ensure!(
+            plan.id == id
+                && expected == plan.replacement
+                && (*recorded == plan.original || *recorded == plan.replacement),
+            "interrupted roll record differs from the backup or workspace"
+        );
+        Ok(Some(plan))
+    }
+}
+
+fn clear_plan(dir: &Path) {
+    // Once there is no backup the workspace record alone is authoritative.
+    // A subsequent roll atomically replaces any leftover journal.
+    if let Err(error) = std::fs::remove_file(dir.join(JOURNAL)) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("could not clear completed image roll record: {error}");
+        }
+    }
+}
+
+fn commit(dir: &Path, recorded: &Config, replacement: &Config, id: &str) -> Result<()> {
+    // Publish before removing the only rollback container. A crash on
+    // either side of rm now leaves a record matching the named container.
+    if recorded != replacement {
+        save(&dir.join("workspace.json"), replacement)?;
+    }
+    if let Err(error) = docker::command(&["rm", id]) {
+        if docker::inspect_id(id)?.is_some() {
+            return Err(error);
+        }
+    }
+    clear_plan(dir);
+    Ok(())
+}
+
 pub(super) fn replace(
     workspace: &Path,
+    dir: &Path,
     original_config: &Config,
     target_config: &Config,
     original: &Value,
@@ -97,6 +160,15 @@ pub(super) fn replace(
         .context("original image ID unavailable")?;
     let backup = format!("{}-previous-{id}", original_config.container);
 
+    save(
+        &dir.join(JOURNAL),
+        &RollPlan {
+            id: id.into(),
+            image: image.into(),
+            original: original_config.clone(),
+            replacement: target_config.clone(),
+        },
+    )?;
     let result = (|| {
         docker::command(&["stop", "--time", "15", id])?;
         let stopped = docker::inspect_id(id)?.context("original container disappeared")?;
@@ -115,12 +187,7 @@ pub(super) fn replace(
         );
         verify_running(target_config, &candidate, Some(id))?;
         mark_session_managed(&target_config.profile, &target_config.container)?;
-        // Commit point. An ambiguous rm result can still mean it committed.
-        if let Err(error) = docker::command(&["rm", id]) {
-            if docker::inspect_id(id)?.is_some() {
-                return Err(error);
-            }
-        }
+        commit(dir, original_config, target_config, id)?;
         Ok(candidate)
     })();
     match result {
@@ -129,7 +196,7 @@ pub(super) fn replace(
             // The record of a failed replacement is written where its two
             // endings are told apart: the original restored and verified, or
             // the rollback itself failed (which verifies nothing).
-            let checks = match restore(workspace, original_config, id, image_id) {
+            let checks = match restore(workspace, dir, original_config, id, image_id) {
                 Ok(checks) => checks,
                 Err(rollback) => {
                     note(
@@ -185,17 +252,18 @@ pub(crate) fn backup_id<'a>(name: &'a str, container: &str) -> Option<&'a str> {
 /// replacement's own image, else unknown.
 pub(super) fn recover_interrupted(
     workspace: &Path,
+    dir: &Path,
     config: &Config,
     held: &dyn Fn() -> Result<()>,
     target: Option<&str>,
-) -> Result<()> {
+) -> Result<Option<Config>> {
     let prefix = format!("{}-previous-", config.container);
     let names = docker::command(&["container", "ls", "-a", "--format", "{{.Names}}"])?;
     let mut backups = names
         .lines()
         .filter_map(|name| backup_id(name, &config.container));
     let Some(id) = backups.next() else {
-        return Ok(());
+        return Ok(None);
     };
     ensure!(
         backups.next().is_none(),
@@ -210,7 +278,10 @@ pub(super) fn recover_interrupted(
         original["State"]["Running"] == false,
         "interrupted roll's original is running under its backup name"
     );
-    docker::validate_settings(config, &original)?;
+    let plan = RollPlan::read(dir, id, config)?;
+    let before = plan.as_ref().map_or(config, |plan| &plan.original);
+    let after = plan.as_ref().map_or(config, |plan| &plan.replacement);
+    docker::validate_settings(before, &original)?;
     let image_id = original["Image"]
         .as_str()
         .context("original image ID unavailable")?;
@@ -218,23 +289,27 @@ pub(super) fn recover_interrupted(
     held()?;
     // Finishing a verified replacement can remove the backup just as
     // restoring the backup can remove the replacement. Gate both outcomes.
-    super::lifecycle::check_mounts(workspace, config)?;
+    super::lifecycle::check_mounts(workspace, before)?;
     let named = docker::inspect(&config.container)?;
-    let expected = target_or_named(target, named.as_ref());
+    let expected = plan
+        .as_ref()
+        .map(|plan| plan.image.as_str())
+        .or_else(|| target_or_named(target, named.as_ref()));
     if let Some(named) = named
         .as_ref()
         .filter(|named| named["Config"]["Labels"][docker::REPLACES_LABEL] == id)
     {
         let verified = reports_running(Some(named))
-            && verify_running(config, named, Some(id)).is_ok()
-            && mark_session_managed(&config.profile, &config.container).is_ok();
+            && plan.as_ref().is_none_or(|plan| {
+                named["Config"]["Image"]
+                    .as_str()
+                    .is_some_and(|image| same_image(image, &plan.image))
+            })
+            && super::lifecycle::check_mounts(workspace, after).is_ok()
+            && verify_running(after, named, Some(id)).is_ok()
+            && mark_session_managed(&after.profile, &after.container).is_ok();
         if verified {
-            // Commit point, as in `replace`: an ambiguous rm can still commit.
-            if let Err(error) = docker::command(&["rm", id]) {
-                if docker::inspect_id(id)?.is_some() {
-                    return Err(error);
-                }
-            }
+            commit(dir, config, after, id)?;
             log::warn!(
                 "private session {}: finished an interrupted image roll; removed original {id}",
                 config.account
@@ -245,9 +320,9 @@ pub(super) fn recover_interrupted(
                 RollReason::InterruptedFinished,
                 from,
                 expected,
-                kept(config, named),
+                kept(after, named),
             );
-            return Ok(());
+            return Ok(Some(after.clone()));
         }
     } else if named.is_some() {
         anyhow::bail!(
@@ -255,7 +330,7 @@ pub(super) fn recover_interrupted(
              leaving the interrupted roll's original {id} untouched"
         );
     }
-    let restored = match restore(workspace, config, id, image_id) {
+    let restored = match restore(workspace, dir, before, id, image_id) {
         Ok(checks) => checks,
         Err(error) => {
             note(
@@ -281,20 +356,34 @@ pub(super) fn recover_interrupted(
         expected,
         restored,
     );
-    Ok(())
+    Ok(Some(before.clone()))
 }
 
-fn restore(workspace: &Path, config: &Config, id: &str, image_id: &str) -> Result<RollChecks> {
+fn restore(
+    workspace: &Path,
+    dir: &Path,
+    config: &Config,
+    id: &str,
+    image_id: &str,
+) -> Result<RollChecks> {
     super::lifecycle::check_mounts(workspace, config)?;
     // Never touch a name's new occupant unless it was created to replace this
     // exact original. A failed docker run can leave a named, stopped container.
     let original = docker::inspect_id(id)?.context("original container unavailable")?;
-    if let Some(named) = docker::inspect(&config.container)? {
+    let named = docker::inspect(&config.container)?;
+    if let Some(named) = &named {
+        ensure!(
+            named["Id"] == id || named["Config"]["Labels"][docker::REPLACES_LABEL] == id,
+            "session name now belongs to another container"
+        );
+    }
+    // A failed rm or a directory sync failure can leave the new record
+    // published. Restore the old one before the backup loses its name.
+    if load(dir)? != *config {
+        save(&dir.join("workspace.json"), config)?;
+    }
+    if let Some(named) = named {
         if named["Id"] != id {
-            ensure!(
-                named["Config"]["Labels"][docker::REPLACES_LABEL] == id,
-                "session name now belongs to another container"
-            );
             let replacement = named["Id"].as_str().context("replacement ID unavailable")?;
             docker::command(&["rm", "-f", replacement])?;
         }
@@ -312,6 +401,7 @@ fn restore(workspace: &Path, config: &Config, id: &str, image_id: &str) -> Resul
     let restored = docker::inspect(&config.container)?.context("restored container disappeared")?;
     ensure!(restored["Id"] == id, "restored container identity changed");
     verify_running(config, &restored, None)?;
+    clear_plan(dir);
     Ok(kept(config, &restored))
 }
 

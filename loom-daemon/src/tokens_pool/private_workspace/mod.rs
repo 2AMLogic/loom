@@ -329,6 +329,11 @@ pub(super) struct RepoId {
     pub slug: String,
 }
 
+/// The issue scope of a selected private clone, including sub-path forges.
+pub(crate) fn clone_owner_name(repository: &str) -> Option<String> {
+    identify(repository).ok().map(|id| id.owner_name)
+}
+
 fn safe_segment(segment: &str) -> bool {
     segment
         .chars()

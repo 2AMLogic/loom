@@ -1075,14 +1075,21 @@ pub fn recover(
 ) -> Result<Status> {
     let (mut config, dir) = resolve(workspace, name)?;
     let lease = lease::Lease::acquire(&dir)?;
+    if load(&dir)? != config {
+        return Err(lease::AccountBusy(ROLL_CHANGED).into());
+    }
+    let profile = config.profile.clone();
     let held = || -> Result<()> {
-        if session_hold::held_across(std::slice::from_ref(&config.profile)) {
+        if session_hold::held_across(std::slice::from_ref(&profile)) {
             return Err(OperatorHeld.into());
         }
         check_hold()
     };
+    let recovered = image_roll::recover_interrupted(workspace, &dir, &config, &held, None)?;
+    if let Some(recovered) = recovered {
+        config = recovered;
+    }
     check_mounts(workspace, &config)?;
-    image_roll::recover_interrupted(workspace, &config, &held, None)?;
     let state = docker::inspect(&config.container)?;
     if let Some(state) = &state {
         docker::validate(&config, state)?;
@@ -1388,7 +1395,8 @@ fn roll_under_lease(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(workspace, config, &held, Some(image))?;
+    let recovered = image_roll::recover_interrupted(workspace, dir, config, &held, Some(image))?;
+    let config = recovered.as_ref().unwrap_or(config);
     let state = docker::inspect(&config.container)?;
     let Some(state) = state.filter(|state| reports_running(Some(state))) else {
         // Stopped, restarting or missing: `recover` brings it back in place,
@@ -1489,10 +1497,7 @@ fn roll_under_lease(
         // from the same image.
         target_config.session_image = Some(image.to_owned());
     }
-    let checks = image_roll::replace(workspace, config, &target_config, &now, image)?;
-    if target_config != *config {
-        save(&dir.join("workspace.json"), &target_config)?;
-    }
+    let checks = image_roll::replace(workspace, dir, config, &target_config, &now, image)?;
     log::warn!(
         "private session {}: ran {}; recreated it from {} against its existing volume, clones \
          and profile",
@@ -2226,10 +2231,7 @@ pub(super) fn run_job_with(
         codex_stdout_id: None,
         command: args.command,
     };
-    crate::seat_env::extend_job_env(&mut exec, || {
-        let issue = job.issue.filter(|n| *n > 0)?;
-        Some((identify(&target.repository).ok()?.owner_name, issue))
-    });
+    crate::seat_env::extend_job_env(&mut exec, &target.repository, job.issue);
     // The job's token is renewed while it runs, and not after (#17933).
     let code = super::job_token::supervise(
         exec,

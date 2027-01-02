@@ -122,14 +122,16 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         eprintln!("private session: {life}");
     }
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
-    // The host's `accounts.session.seatEnv` passthrough names and item scope,
-    // bare: `docker` copies each value from this process. The secret file's
-    // variable is not among them; the seat was created with it.
-    crate::seat_env::extend_exec_env(&mut args.env);
     // #18035: the step-end settings, resolved where the config tiers are.
     args.env
         .extend(crate::session_exec::seat_target::host_env(&root));
     args.child_env = auth.child_env();
+    // The prompt already selected the issue (or cleared it for a set).
+    // Pair it with this lease's clone, even for an inherited descriptor.
+    let issue = std::env::var(crate::seat_env::ISSUE_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok());
+    crate::seat_env::extend_job_env(&mut args, &target.repository, issue);
     carry_standing_authorizations(&mut args, &root);
     carry_writer_login(&mut args, &root, &auth);
     // Resolve hooks on the worker, using its private installed bridge. Never

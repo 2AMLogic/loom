@@ -70,6 +70,7 @@ impl Denials {
 pub fn accepted_roots(workspace: &Path, registered: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let roots = workspace_mount_roots(workspace, registered)?;
     Denials::load(workspace)?.check(&roots)?;
+    check_host_volumes(roots.iter().map(PathBuf::as_path))?;
     Ok(roots)
 }
 
@@ -145,6 +146,55 @@ pub(super) fn check_seat_secret_sources<'a>(
         seat_secret_dirs(dirs::home_dir().as_deref()),
         "session mount",
     )
+}
+
+/// Host-mode workspace, credentials and runtime homes use Docker's
+/// `-v source:destination[:ro]` syntax. Check the same path Docker will see.
+pub(super) fn check_host_volumes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    let paths: Vec<_> = paths.into_iter().collect();
+    for path in &paths {
+        if path.to_str().is_none_or(|s| s.contains(':')) {
+            bail!("refusing an ambiguous Docker volume path: {}", path.display());
+        }
+    }
+    check_seat_secret_sources(paths)
+}
+
+pub(super) fn check_codex_home(profile: &Path) -> Result<()> {
+    check_host_volumes([profile])?;
+    let controls = super::session_lifecycle::PROFILE_CONTROLS.map(|name| profile.join(name));
+    for path in &controls {
+        check_mount_path(path)?;
+    }
+    check_seat_secret_sources(controls.iter().map(PathBuf::as_path))
+}
+
+/// Reuse checks the actual bind inventory. The current registry and labels
+/// need not describe what Docker will reopen on an in-place restart.
+pub(crate) fn check_host_binds(mounts: &serde_json::Value) -> Result<()> {
+    use anyhow::Context;
+    let mut sources = Vec::new();
+    for mount in mounts
+        .as_array()
+        .context("missing session mount inventory")?
+    {
+        if mount["Type"] == "bind" {
+            let source = mount["Source"]
+                .as_str()
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+                .context("missing session bind source")?;
+            sources.push(source);
+            // Docker Desktop can report the Linux VM's name for a Mac path.
+            #[cfg(target_os = "macos")]
+            if let Some(host) = source.to_str().and_then(|s| s.strip_prefix("/host_mnt")) {
+                if host.starts_with('/') {
+                    sources.push(Path::new(host));
+                }
+            }
+        }
+    }
+    check_seat_secret_sources(sources)
 }
 
 /// Docker parses --mount as comma-separated fields. The engine must see

@@ -678,6 +678,43 @@ fn a_prompted_item_uses_its_own_origin_before_the_parent_repository() {
 }
 
 #[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_config_env)]
+fn private_prompt_and_exec_use_the_selected_clone_on_a_prefixed_forge() {
+    use crate::env_test_support::EnvGuard;
+    const REMOTE: &str = "https://forge.example/git/alice/tool.git";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = crate::test_git_helpers::run;
+    git(root, &["init", "-q"]);
+    git(root, &["remote", "add", "origin", REMOTE]);
+    let defaults = root.join("defaults.json");
+    std::fs::write(&defaults, tier(json!({})).to_string()).unwrap();
+    let _env = EnvGuard::set("LOOM_CONFIG_DEFAULTS_FILE", defaults)
+        .and_set(REPO_ENV, Some("parent/repo".as_ref()))
+        .and_set(ISSUE_ENV, Some("7".as_ref()));
+    let mut command = Command::new("agent");
+    apply_to_launch(&mut command, root, "codex", &args(&["-p", "/loom:judge 42"]), false).unwrap();
+    assert_eq!(child(&command, REPO_ENV), Some(Some("alice/tool".into())));
+    assert_eq!(child(&command, ISSUE_ENV), Some(Some("42".into())));
+
+    let mut exec = crate::session_exec::HostArgs {
+        owner_pid: None,
+        container: "fixture".into(),
+        workdir: "/workspace".into(),
+        env: vec![],
+        child_env: vec![],
+        stderr_file: None,
+        codex_stdout_id: None,
+        command: vec!["true".into()],
+    };
+    extend_job_env(&mut exec, REMOTE, Some(42));
+    let docker = crate::session_exec::exec_command(&exec, "fixture");
+    assert_eq!(child(&docker, REPO_ENV), Some(Some("alice/tool".into())));
+    assert_eq!(child(&docker, ISSUE_ENV), Some(Some("42".into())));
+}
+
+#[test]
 fn a_context_item_keeps_its_inherited_repository_and_an_unknown_one_clears_both_names() {
     let mut command = Command::new("agent");
     apply_scope(

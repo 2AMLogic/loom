@@ -662,6 +662,12 @@ fn run_supervised(
     // binds at their own paths.
     let relay = match preflight {
         Preflight::Ready(state) => {
+            if state["Config"]["Labels"]["loom.workspace-mode"]
+                != crate::tokens_pool::private_workspace::MODE
+                && state["Mounts"].is_array()
+            {
+                crate::tokens_pool::session_mount_gate::check_host_binds(&state["Mounts"])?;
+            }
             if let Some(seat) = seat {
                 seat.bind_launch(&mut args, &state)?;
             }
