@@ -455,6 +455,7 @@ fn http() -> Option<&'static reqwest::Client> {
 /// # Errors
 ///
 /// [`MirrorError`]; a missed deadline is [`MirrorError::Transport`].
+#[cfg(test)]
 pub fn get_json_conditional_blocking(
     active: &Active,
     path: &str,

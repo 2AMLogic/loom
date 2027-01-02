@@ -737,7 +737,7 @@ fn incomplete_worklist_rows_are_resolved_before_drawing_a_builder() {
         let (base, _) = serve(vec![(200, Some("\"w1\""), body)]);
         let mut discovery = Discovery::unseeded(BACKSTOP);
         let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(600));
-        let worklist = discovery.mirror.fetch_from(&active, &[slug.as_str()]);
+        let worklist = discovery.mirror.fetch_from(&active, [slug.as_str()]);
         let snap = discovery.snapshot(wl(), State::Mirror(worklist), now());
         let mut capabilities = crate::capability::HostCapabilities::default();
         if holds_profile {
@@ -819,7 +819,7 @@ fn a_shorter_worklist_bound_holds_builders_while_the_issue_remains_visible() {
 
     for (bound, stale) in [(600, false), (60, true)] {
         let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(bound));
-        let worklist = discovery.mirror.fetch_from(&active, &[slug]);
+        let worklist = discovery.mirror.fetch_from(&active, [slug]);
         assert_eq!(worklist.not_modified, stale);
         let snap = discovery.snapshot(wl(), State::Mirror(worklist), now());
         let gathered = gather::gather(
@@ -1339,13 +1339,13 @@ fn strslugs(slugs: &[String]) -> Vec<&str> {
 fn the_batches_name_each_distinct_target_once_and_an_empty_tick_asks_nothing() {
     use mirror::Identity;
     assert_eq!(
-        mirror::batches(&["Acme/Widgets", "acme/widgets", "acme/old"]),
+        mirror::batches(["Acme/Widgets", "acme/widgets", "acme/old"]),
         vec![Identity::Repos(vec![
             "acme/old".into(),
             "acme/widgets".into()
         ])]
     );
-    let asks = mirror::batches(&many(129));
+    let asks = mirror::batches(many(129));
     assert_eq!(asks.len(), 2);
     let (first, last) = (&asks[0], &asks[1]);
     assert!(matches!(first, Identity::Repos(s) if s.len() == 128));
