@@ -1113,7 +1113,8 @@ only when an App-authored record like this names its session and runtime.
   active hold, no live Judge lease) and clears only those; a live lease or a
   disabled backstop (`LOOM_JUDGE_BACKSTOP=0`) keeps it away. Exit 0 = done
   (a `BACKSTOP_CLEAR pr=<n> cleared=<k>` line per PR); 1 = a read, the write
-  target or a rewrite failed. `loom-tools` refuses the verb — it is an
+  target or a rewrite failed, or a fleet-mode captain did not confirm that it
+  cleared its own copy of the passes (#18047, below; run it again). `loom-tools` refuses the verb — it is an
   operator write verb of `loom-daemon`. The use case: after a runtime fault
   that no-verdict-recorded many PRs at once is fixed, one command releases
   them all instead of touching every PR.
@@ -1162,7 +1163,13 @@ only when an App-authored record like this names its session and runtime.
   records). The head, not the labels, is the evidence: a Doctor with nothing
   to repair may hand the PR straight back to review at the same head, and
   that hand-off is exactly the "nothing to act on" pass the bound counts.
-  Whatever the label digest, however old. When a
+  Whatever the label digest, however old. In fleet mode the captain keeps the
+  ordinary Judge passes too (#18047): a `release` that records a first review
+  without a verdict also sends it to `POST /v1/no-verdict`, and the count adds
+  the captain's passes at the head to the trusted comments, each pass once.
+  So a pass still counts when its comment cannot be seen, and after a captain
+  restart. Reaped, second-review and Doctor passes are on comments alone. With
+  no answer from the captain the comments decide. When a
   release or a reap makes that count reach
   `hyperparameters.rework.noChangePassesPerHead` (default 3,
   [`hyperparameters.md`](hyperparameters.md)), the PR is **held for the

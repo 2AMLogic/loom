@@ -21,7 +21,8 @@
 //! Every response, error or not, carries `server_epoch`. Nothing panics on a
 //! malformed request; a bad connection ends that connection only.
 //!
-//! State is soft ([`super::table`]): nothing is persisted, and a new process
+//! State is soft ([`super::table`]): nothing is persisted but the no-verdict
+//! ledger ([`super::no_verdict`], #18047), and a new process
 //! takes a new epoch and a grace window. [`spawn_maintenance`] expires rows
 //! and flushes counters on [`Options::sweep_interval`], and reloads the
 //! roster from its [`RosterSource`] on [`Options::roster_reload`], keeping the
@@ -78,15 +79,18 @@ use crate::install_compat::Version;
 use super::filing_slot::{ExpiredFiling, FilingSlot, LockDecision, UnlockOutcome};
 use super::identity::{Identity, IdentityError};
 use super::key_marks::Exchange;
+use super::no_verdict;
 use super::proto::{
     defers_lease, AckResponse, Assignment, BurstState, ClaimRequest, ClaimResponse, ErrorResponse,
     FilingLockRequest, FilingLockResponse, FilingUnlockRequest, HeartbeatRequest,
     HeartbeatResponse, HeldRequest, HeldResponse, HeldState, KeyMarksReadRequest,
     KeyMarksReadResponse, KeyMarksRequest, KeyMarksResponse, NextRequest, NextResponse,
-    ParkEndedRequest, RefusalReason, RefuseRequest, ReleaseRequest, RolePassDoneRequest,
-    RolePassRequest, RolePassResponse, TokensRefreshRequest, TokensRefreshResponse,
-    WritePermitRequest, WritePermitResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH,
-    HEARTBEAT_PATH, HELD_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH,
+    NoVerdictClearRequest, NoVerdictClearResponse, NoVerdictPass, NoVerdictReadRequest,
+    NoVerdictReadResponse, NoVerdictRequest, ParkEndedRequest, RefusalReason, RefuseRequest,
+    ReleaseRequest, RolePassDoneRequest, RolePassRequest, RolePassResponse, TokensRefreshRequest,
+    TokensRefreshResponse, WritePermitRequest, WritePermitResponse, CLAIM_PATH, FILING_LOCK_PATH,
+    FILING_UNLOCK_PATH, HEARTBEAT_PATH, HELD_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH,
+    MAX_HOLDER_LEN, NEXT_PATH, NO_VERDICT_CLEAR_PATH, NO_VERDICT_PATH, NO_VERDICT_READ_PATH,
     PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, ROLE_PASS_DONE_PATH, ROLE_PASS_IN_FLIGHT,
     ROLE_PASS_PATH, ROLE_PASS_UNCHANGED, TOKENS_REFRESH_PATH, WRITE_PERMIT_PATH,
 };
@@ -146,6 +150,8 @@ fn wall_now() -> DateTime<Utc> {
 pub const DEFAULT_PORT: u16 = 7433;
 /// Largest request body read.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Longest label digest a no-verdict pass may carry (#18047).
+const MAX_LABELS_LEN: usize = 2048;
 /// Largest request head read.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// How long a closing connection drains unread request bytes.
@@ -217,6 +223,10 @@ pub struct Server<I: Identity> {
     filing: Mutex<FilingSlot>,
     /// The fleet-wide Champion and Guide passes (#18026).
     role_passes: Mutex<PassLedger>,
+    /// The Judge passes that ended without a verdict (#18047), on disk.
+    /// `None` on a server built without one, or whose file could not be read:
+    /// its routes answer `503`, never an empty history.
+    no_verdicts: Option<Mutex<no_verdict::Ledger>>,
     queue: Mutex<Queue>,
     counters: Mutex<Counters>,
     seq: AtomicU64,
@@ -319,6 +329,7 @@ impl<I: Identity> Server<I> {
             table: Mutex::new(table),
             filing: Mutex::new(FilingSlot::new()),
             role_passes: Mutex::new(PassLedger::new()),
+            no_verdicts: None,
             queue: Mutex::new(Queue::new(Duration::from_secs(DEFAULT_REFRESH_SECS))),
             counters: Mutex::new(Counters::default()),
             seq: AtomicU64::new(0),
@@ -385,6 +396,13 @@ impl<I: Identity> Server<I> {
         if let Some(scheduler) = &self.burst {
             scheduler.reload();
         }
+    }
+
+    /// Keep the Judge's no-verdict passes in `ledger` (#18047).
+    #[must_use]
+    pub fn with_no_verdicts(mut self, ledger: no_verdict::Ledger) -> Self {
+        self.no_verdicts = Some(Mutex::new(ledger));
+        self
     }
 
     /// The default length of the fleet-wide write hold (#17575,
@@ -959,6 +977,9 @@ impl<I: Identity> Server<I> {
             ROLE_PASS_PATH => self.role_pass(host, body, &mut call),
             ROLE_PASS_DONE_PATH => self.role_pass_done(host, body, &mut call),
             HELD_PATH => self.held(host, body, &mut call),
+            NO_VERDICT_PATH => self.no_verdict(host, body, &mut call),
+            NO_VERDICT_READ_PATH => self.no_verdict_read(host, body, &mut call),
+            NO_VERDICT_CLEAR_PATH => self.no_verdict_clear(host, body, &mut call),
             _ => Err(self.error(404, "not found")),
         };
         let reply = reply.unwrap_or_else(|e| e);
@@ -1634,6 +1655,89 @@ impl<I: Identity> Server<I> {
         Ok(self.ok(&answer))
     }
 
+    /// The no-verdict ledger, for a call about PR `item` of `repo` at `head`.
+    fn no_verdicts(
+        &self,
+        call: &mut Call,
+        (repo, item, head): (&str, u64, &str),
+    ) -> Result<std::sync::MutexGuard<'_, no_verdict::Ledger>, Reply> {
+        if repo.trim().is_empty() || repo.len() > MAX_FIELD_LEN {
+            return Err(self.error(400, "repo must name one repository"));
+        }
+        if head.is_empty() || head.len() > 64 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.error(400, "head must be a commit id"));
+        }
+        call.item = Some((repo.to_string(), item, StepRole::Judge.as_str().to_string()));
+        let ledger = self
+            .no_verdicts
+            .as_ref()
+            .ok_or_else(|| self.error(503, "this captain keeps no no-verdict ledger"))?;
+        Ok(ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// The reply for a ledger write that did not reach the disk.
+    fn ledger_error(&self, e: &std::io::Error) -> Reply {
+        log::warn!("fleet-dispatch: the no-verdict ledger could not be written: {e}");
+        self.error(503, "the no-verdict ledger could not be written")
+    }
+
+    /// `POST /v1/no-verdict` (#18047): a Judge pass ended without a verdict.
+    /// Answered once the pass is on disk. Like the two routes below it is not
+    /// gated on the grace window: the ledger outlives the process.
+    fn no_verdict(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: NoVerdictRequest = self.parse(host, body)?;
+        check_pass_fields(&[&req.lease_host, &req.sweep])
+            .map_err(|_| self.error(400, "lease_host and sweep must be 1 to 200 bytes"))?;
+        if req.labels.len() > MAX_LABELS_LEN {
+            return Err(self.error(400, "labels is too long"));
+        }
+        let pass = NoVerdictPass {
+            head: req.head.to_ascii_lowercase(),
+            labels: req.labels,
+            lease_host: req.lease_host,
+            sweep: req.sweep,
+            lease: req.lease,
+            at: wall_now(),
+        };
+        let new = self
+            .no_verdicts(call, (&req.repo, req.item, &req.head))?
+            .record(&req.repo, req.item, pass)
+            .map_err(|e| self.ledger_error(&e))?;
+        call.reason = Some(if new { "recorded" } else { "known" }.to_string());
+        Ok(self.ok(&AckResponse {
+            server_epoch: self.epoch.clone(),
+            known: !new,
+            park: false,
+        }))
+    }
+
+    /// `POST /v1/no-verdict-read` (#18047): a PR's passes at one head.
+    fn no_verdict_read(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: NoVerdictReadRequest = self.parse(host, body)?;
+        let passes = self
+            .no_verdicts(call, (&req.repo, req.item, &req.head))?
+            .at_head(&req.repo, req.item, &req.head);
+        Ok(self.ok(&NoVerdictReadResponse {
+            server_epoch: self.epoch.clone(),
+            passes,
+        }))
+    }
+
+    /// `POST /v1/no-verdict-clear` (#18047): the operator's `backstop-clear`.
+    fn no_verdict_clear(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: NoVerdictClearRequest = self.parse(host, body)?;
+        let cleared = self
+            .no_verdicts(call, (&req.repo, req.item, &req.head))?
+            .clear(&req.repo, req.item, &req.head, wall_now())
+            .map_err(|e| self.ledger_error(&e))?;
+        Ok(self.ok(&NoVerdictClearResponse {
+            server_epoch: self.epoch.clone(),
+            cleared: cleared as u64,
+        }))
+    }
+
     /// `POST /v1/write-permit` (#17578): a content-creating write that stays
     /// direct asks for its permit, through the one gate a claim's lease
     /// comment passes — the hold, then the writer identity's budget. A
@@ -1948,7 +2052,10 @@ host_body!(
     WritePermitRequest,
     RolePassRequest,
     RolePassDoneRequest,
-    HeldRequest
+    HeldRequest,
+    NoVerdictRequest,
+    NoVerdictReadRequest,
+    NoVerdictClearRequest
 );
 
 /// A parsed request head.

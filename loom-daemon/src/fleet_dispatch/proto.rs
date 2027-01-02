@@ -22,6 +22,9 @@
 //! | [`ROLE_PASS_PATH`] | [`RolePassRequest`] | [`RolePassResponse`] |
 //! | [`ROLE_PASS_DONE_PATH`] | [`RolePassDoneRequest`] | [`AckResponse`] |
 //! | [`HELD_PATH`] | [`HeldRequest`] | [`HeldResponse`] |
+//! | [`NO_VERDICT_PATH`] | [`NoVerdictRequest`] | [`AckResponse`] |
+//! | [`NO_VERDICT_READ_PATH`] | [`NoVerdictReadRequest`] | [`NoVerdictReadResponse`] |
+//! | [`NO_VERDICT_CLEAR_PATH`] | [`NoVerdictClearRequest`] | [`NoVerdictClearResponse`] |
 //!
 //! A `claim` refusal is an **answer** (HTTP 200, `granted: false`), never a
 //! failure. Non-200 statuses carry an [`ErrorResponse`]: `400` malformed,
@@ -109,8 +112,17 @@ pub const ROLE_PASS_DONE_PATH: &str = "/v1/role-pass-done";
 /// `POST` path of a read of the captain's record for one item (#18047).
 pub const HELD_PATH: &str = "/v1/held";
 
+/// `POST` path a worker records a Judge's no-verdict pass on (#18047).
+pub const NO_VERDICT_PATH: &str = "/v1/no-verdict";
+
+/// `POST` path of a read of a PR's no-verdict passes at one head (#18047).
+pub const NO_VERDICT_READ_PATH: &str = "/v1/no-verdict-read";
+
+/// `POST` path of `backstop-clear` on those passes (#18047).
+pub const NO_VERDICT_CLEAR_PATH: &str = "/v1/no-verdict-clear";
+
 /// Every path.
-pub const PATHS: [&str; 15] = [
+pub const PATHS: [&str; 18] = [
     HEARTBEAT_PATH,
     CLAIM_PATH,
     REFUSE_PATH,
@@ -126,7 +138,80 @@ pub const PATHS: [&str; 15] = [
     ROLE_PASS_PATH,
     ROLE_PASS_DONE_PATH,
     HELD_PATH,
+    NO_VERDICT_PATH,
+    NO_VERDICT_READ_PATH,
+    NO_VERDICT_CLEAR_PATH,
 ];
+
+/// A Judge pass that ended without a verdict, as the captain keeps it
+/// ([`super::no_verdict`], #18047): what its released lease comment says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoVerdictPass {
+    /// The PR's head the pass left, lower-case hex.
+    pub head: String,
+    /// The PR's label digest then (`judge_backstop::label_digest`).
+    pub labels: String,
+    /// The `host=` and `sweep=` of the pass's lease, and its comment id.
+    pub lease_host: String,
+    pub sweep: String,
+    pub lease: u64,
+    /// When the captain recorded it.
+    pub at: DateTime<Utc>,
+}
+
+impl NoVerdictPass {
+    /// What [`super::no_verdict::same_pass`] compares at one head.
+    #[must_use]
+    pub fn key(&self) -> (&str, &str, u64) {
+        (&self.lease_host, &self.sweep, self.lease)
+    }
+}
+
+/// Record a no-verdict pass on PR `item`. Answered `known: true` when the
+/// captain had it already: a retry counts once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoVerdictRequest {
+    pub host_id: String,
+    pub repo: String,
+    pub item: u64,
+    pub head: String,
+    pub labels: String,
+    pub lease_host: String,
+    pub sweep: String,
+    pub lease: u64,
+}
+
+/// Ask for PR `item`'s passes at `head`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoVerdictReadRequest {
+    pub host_id: String,
+    pub repo: String,
+    pub item: u64,
+    pub head: String,
+}
+
+/// The passes, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoVerdictReadResponse {
+    pub server_epoch: String,
+    pub passes: Vec<NoVerdictPass>,
+}
+
+/// Drop PR `item`'s passes at `head` that are inside the backstop's window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoVerdictClearRequest {
+    pub host_id: String,
+    pub repo: String,
+    pub item: u64,
+    pub head: String,
+}
+
+/// How many passes that dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoVerdictClearResponse {
+    pub server_epoch: String,
+    pub cleared: u64,
+}
 
 /// A reader's question to the captain (#18047): who does its record hold
 /// for `(repo, item)`? The first reader of the assignment table in place of

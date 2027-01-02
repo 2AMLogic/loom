@@ -13,6 +13,7 @@ use crate::fleet_captain::CaptainGate;
 use crate::fleet_dispatch::{
     self,
     identity::{TailscaleWhois, DEFAULT_TAILSCALE_SOCKET},
+    no_verdict::{self, Ledger},
     roster::{FleetStoreRoster, RosterSource},
     server::{self, Options, Server, SystemClock},
     table::{Policy, DEFAULT_GRACE, DEFAULT_NO_PROGRESS_LADDER},
@@ -516,6 +517,21 @@ async fn serve(
         // #13943: and a `tokens refresh --fleet` request makes the captain
         // produce that probe on demand instead of waiting for the next tick.
         .with_token_refresh(probe);
+    // #18047: the Judge's no-verdict passes outlive this process. A file that
+    // cannot be read is never served as an empty history.
+    let no_verdicts = crate::autonomy_marker::resolve_loom_dir()
+        .ok_or_else(|| anyhow!("no home directory to keep it in"))
+        .and_then(|dir| {
+            let path = dir.join(no_verdict::LEDGER_FILE);
+            Ledger::open(&path).with_context(|| path.display().to_string())
+        });
+    let captain = match no_verdicts {
+        Ok(ledger) => captain.with_no_verdicts(ledger),
+        Err(e) => {
+            log::warn!("fleet-dispatch: serving no no-verdict ledger: {e:#}");
+            captain
+        }
+    };
     // #17559: the captain runs the store's burst calendar. Only the captain:
     // a host serving under `--no-captain-gate` never schedules a burst.
     let captain = match burst_scheduler(&gate, &root) {
