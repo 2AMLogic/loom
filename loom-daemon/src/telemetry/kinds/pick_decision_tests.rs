@@ -535,6 +535,7 @@ fn item_draws_split_in_order_with_their_header_on_every_chunk() {
 fn a_large_item_pool_splits_into_bounded_chunks_and_reassembles() {
     let pool: Vec<PickItemPoolEntry> = (0u32..600)
         .map(|i| PickItemPoolEntry {
+            precedes_holds: false,
             repo: "o/r".to_string(),
             index: i,
             number: 1000 + i,
@@ -657,6 +658,7 @@ fn a_worst_case_tick_keeps_every_chunk_under_the_ingest_cap() {
             .collect(),
         pools: (0u32..600)
             .map(|i| PickItemPoolEntry {
+                precedes_holds: false,
                 repo: repos[usize::try_from(i).unwrap() % 40].clone(),
                 index: i,
                 number: 1000 + i,
@@ -765,6 +767,7 @@ fn item_draw_with_200_repos_stays_within_chunk_bytes_and_round_trips() {
         .collect();
     let pools: Vec<PickItemPoolEntry> = (0..100u32)
         .map(|i| PickItemPoolEntry {
+            precedes_holds: false,
             repo: format!("2amlogic/fleet-service-repository-{:03}", i % 200),
             index: i,
             number: 1000 + i,
@@ -862,6 +865,7 @@ fn split_into_chunks_never_exceeds_max_bytes_across_wrapper_boundaries() {
                 .collect(),
             pools: (0..12u32)
                 .map(|i| PickItemPoolEntry {
+                    precedes_holds: false,
                     repo: format!("2amlogic/repo-{i:02}"),
                     index: i,
                     number: 100 + i,
@@ -991,6 +995,7 @@ fn measured_fleet_tick() -> PickDecisionRecord {
             .collect(),
         pools: (0..ITEMS)
             .map(|i| PickItemPoolEntry {
+                precedes_holds: false,
                 repo: repo(i),
                 index: u32::try_from(i).unwrap_or(u32::MAX),
                 number: u32::try_from(40_000 + i).unwrap_or(u32::MAX),

@@ -62,6 +62,8 @@
 //! store), `in_flight_repo` is how many of the repo's items someone works on
 //! right now (this host's live runs plus the live claims peers advertise), α
 //! is [`PoolKnobs::backlog_exponent`] and β is [`PoolKnobs::busy_exponent`].
+//! A hold recheck stays in the pool but contributes zero to this draw and
+//! to `S_r` while its repo has an ordinary merge to try first (#18145).
 //!
 //! - **α = 0** gives `w_repo × iw / S_r`: the repo's share is its `w_repo`
 //!   whatever its backlog, and `iw` splits it among its items. That is the
@@ -501,6 +503,18 @@ impl Candidate {
     pub fn target(&self) -> u32 {
         self.item.target().unwrap_or_default()
     }
+
+    /// Prefer an approved merge to a hold recheck in the same repo (#18145).
+    /// A known pending or failed check gets no preference. A missing input
+    /// (e.g. the comment budget ran out) does not disqualify a merge.
+    pub(crate) fn precedes_holds(&self) -> bool {
+        use super::input_fingerprint::CiSeen;
+        self.step == Step::ChampionMerge
+            && !matches!(
+                self.item.inputs.as_ref().map(|fp| fp.ci),
+                Some(CiSeen::Pending | CiSeen::Other)
+            )
+    }
 }
 
 /// A weight-0 item, kept by identity (#12918): [`Weighing::excluded`] only
@@ -792,6 +806,39 @@ pub struct PoolRow {
     pub item_weight: u64,
 }
 
+impl PoolRow {
+    fn for_draw(repo: usize, weight: u64, recheck: bool, merges: &BTreeSet<usize>) -> Self {
+        let defer = recheck && merges.contains(&repo);
+        Self {
+            repo,
+            item_weight: if defer { 0 } else { weight },
+        }
+    }
+}
+
+/// Recompute precedence on the remaining pool, before scaling by repo.
+/// A refused merge leaves the draw, so after the last refusal a recheck
+/// can use the slot in this very tick. A successful merge still closes
+/// both steps together when it fills the lane.
+pub(crate) fn candidate_rows<'a>(
+    pool: impl Iterator<Item = &'a Candidate> + Clone,
+) -> Vec<PoolRow> {
+    let merges = pool
+        .clone()
+        .filter(|c| c.precedes_holds())
+        .map(|c| c.workspace_idx)
+        .collect();
+    pool.map(|c| {
+        PoolRow::for_draw(
+            c.workspace_idx,
+            c.terms.weight,
+            c.step == Step::ChampionHoldReevaluate,
+            &merges,
+        )
+    })
+    .collect()
+}
+
 /// A repo's terms in one draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepoDrawTerms {
@@ -1036,14 +1083,7 @@ impl ItemDraw {
     pub fn try_next(&mut self) -> Result<Option<DrawRecord>, DrawError> {
         let seed = item_seed(&self.key, self.next_index);
         let pool_size = self.pool.len();
-        let rows: Vec<PoolRow> = self
-            .pool
-            .iter()
-            .map(|c| PoolRow {
-                repo: c.workspace_idx,
-                item_weight: c.terms.weight,
-            })
-            .collect();
+        let rows = candidate_rows(self.pool.iter());
         let weighed = pool_weights(&rows, &self.repos, &self.knobs);
         let total = total_weight(weighed.weights.iter().copied())?;
         if total == 0 {
@@ -1198,13 +1238,20 @@ pub fn replay_record(
                 live.len()
             ));
         }
+        let merges = live
+            .iter()
+            .filter(|row| row.precedes_holds)
+            .map(|row| row_repo(row))
+            .collect::<Result<_, _>>()?;
         let rows: Vec<PoolRow> = live
             .iter()
             .map(|row| {
-                Ok(PoolRow {
-                    repo: row_repo(row)?,
-                    item_weight: row.weight,
-                })
+                Ok(PoolRow::for_draw(
+                    row_repo(row)?,
+                    row.weight,
+                    row.step == Step::ChampionHoldReevaluate.as_str(),
+                    &merges,
+                ))
             })
             .collect::<Result<_, String>>()?;
         let weighed = pool_weights(&rows, &repos, &knobs);

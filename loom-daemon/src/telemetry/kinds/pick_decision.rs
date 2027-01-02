@@ -472,6 +472,10 @@ pub struct PickItemPoolEntry {
     pub pr: Option<u32>,
     /// The step (`builder`, `judge`, ...).
     pub step: String,
+    /// While this merge remains, its repo's hold rechecks weigh zero
+    /// (#18145). Older records replay without that preference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub precedes_holds: bool,
     /// The item weight `iw`: `priority × (divisor_min + min(age_min,
     /// cap_min))`.
     pub weight: u64,

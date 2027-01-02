@@ -5868,6 +5868,117 @@ esac"#,
                 .expect("the captain holds the triple")
         }
 
+        /// #18145: a recheck and a ready merge share the launch role. Drive
+        /// the actual draw into the captain, including the slot's lifetime.
+        #[test]
+        fn a_ready_merge_claims_the_slot_before_a_due_hold_recheck() {
+            use crate::step_dispatch::input_fingerprint::CiSeen;
+            use crate::step_dispatch::item_draw::{replay_record, PoolKnobs};
+            use crate::step_dispatch::tick::{
+                self as dispatch, SeedBase, SpawnResult, StepSpawner, StepTickLimits,
+            };
+            use crate::sweep_registry::step_spawn::StepSpawnRequest;
+
+            let Answered {
+                mut captain,
+                mut pr,
+                mut b,
+                ..
+            } = answered();
+            // After both timers, identical inputs must still cost no slot.
+            let due = tick(&pr, &b, 72).drawn.unwrap();
+            let (reason, _) = claim(&mut captain, &mut b, &due.item, 72).unwrap_err();
+            assert_eq!(reason, RefusalReason::Unchanged);
+            assert_eq!(captain.merge_holder(NWO), None);
+
+            // A new trusted reply makes a genuine recheck drawable.
+            pr.comments.push(comment(3, "Please reassess.", 73));
+            let held = tick(&pr, &b, 73).drawn.unwrap();
+            assert_eq!(held.step, Step::ChampionHoldReevaluate);
+            let rows = [pr_row(7, &["loom:pr"], 0)];
+            let (_, items, _, _) = fill_with(
+                classify_rows(&rows, &IssueFacts::default()),
+                &rows,
+                Reads {
+                    head: true,
+                    base: true,
+                    listing: Some(vec![]),
+                    reviews: Some(reviews()),
+                    summaries: Some(all_summaries()),
+                    ..Default::default()
+                },
+            );
+            let mut ws = dispatch::tests::workspace(0, NWO, &[]);
+            ws.weighing = weigh_gathered(
+                &Gathered {
+                    inputs: draw_inputs(items, &rows, |_, _| None),
+                    ..Default::default()
+                },
+                &b.ledger,
+                at(73),
+            );
+            assert_eq!(ws.weighing.pool[0].step, Step::ChampionMerge);
+            assert_eq!(ws.weighing.pool[0].item.inputs.as_ref().unwrap().ci, CiSeen::Green);
+            ws.weighing.pool.insert(0, held.clone());
+
+            struct Spawn<'a>(&'a mut Table);
+            impl StepSpawner for Spawn<'_> {
+                fn spawn(&mut self, _: usize, request: &StepSpawnRequest) -> SpawnResult {
+                    let (decision, _) = self.0.claim_with_inputs(
+                        captain_clock(73),
+                        "crew-b",
+                        NWO,
+                        u64::from(request.item),
+                        request.role.as_str(),
+                        request.inputs.as_ref(),
+                    );
+                    assert!(matches!(decision, ClaimDecision::Granted { .. }), "{decision:?}");
+                    SpawnResult::Spawned
+                }
+            }
+            // This seed used to pick the first of these two equal-weight PRs.
+            let result = dispatch::run(
+                vec![ws],
+                StepTickLimits {
+                    free_slots: 2,
+                    spawn_concurrency: 1,
+                    fallback: false,
+                },
+                &SeedBase {
+                    minute: 73,
+                    host: b.name.into(),
+                    tick_counter: 2,
+                },
+                &PoolKnobs::default(),
+                &mut Spawn(&mut captain),
+            );
+            let id = captain.merge_holder(NWO).unwrap().to_owned();
+            let ((_, owner), _) = captain.row_by_id(&id).unwrap();
+            assert_eq!(*owner, 7);
+            assert_eq!(result.merge_deferred, 1);
+            let picks = replay_record(result.report.item_draw.as_ref().unwrap()).unwrap();
+            assert_eq!(picks[0].pr, Some(7));
+            assert!(matches!(
+                captain.claim(captain_clock(73), "crew-a", NWO, 6, ROLE.as_str()),
+                ClaimDecision::Refused {
+                    reason: RefusalReason::Held,
+                    ..
+                }
+            ));
+            assert!(captain.release_outcome(captain_clock(74), b.name, &id, "verdict"));
+            assert_eq!(captain.merge_holder(NWO), None);
+
+            // Reassessment is still possible, and clearing the hold restores
+            // ordinary eligibility at the same head.
+            let id = claim(&mut captain, &mut b, &held.item, 75).unwrap();
+            end_held(&mut captain, &mut b, (&held.item, &id), &mut pr, 76);
+            assert_eq!(captain.merge_holder(NWO), None);
+            pr.labels = vec!["loom:pr"];
+            let cleared = tick(&pr, &b, 77).drawn.unwrap();
+            assert_eq!(cleared.step, Step::ChampionMerge);
+            assert!(claim(&mut captain, &mut b, &cleared.item, 77).is_ok());
+        }
+
         /// The base moves at minute 20 and nothing else does. No crew draws
         /// the PR, whichever tip it reads: the forge rung still binds. A
         /// crew that asks the captain all the same is refused, and the hold

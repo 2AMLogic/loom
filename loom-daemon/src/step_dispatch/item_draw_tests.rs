@@ -499,12 +499,32 @@ fn repos_of(terms: &[(usize, u32, usize)]) -> BTreeMap<usize, RepoTerms> {
 }
 
 fn rows_of(pool: &[Candidate]) -> Vec<PoolRow> {
-    pool.iter()
-        .map(|c| PoolRow {
-            repo: c.workspace_idx,
-            item_weight: c.terms.weight,
-        })
-        .collect()
+    candidate_rows(pool.iter())
+}
+
+#[test]
+fn only_a_merges_own_repo_defers_rechecks_and_known_non_green_ci_does_not() {
+    use crate::step_dispatch::input_fingerprint::{CiSeen, InputFingerprint};
+
+    let mut pool = pool_in(0, 2);
+    pool.extend(pool_in(1, 1));
+    pool[0].step = Step::ChampionHoldReevaluate;
+    pool[1].step = Step::ChampionMerge;
+    pool[2].step = Step::ChampionHoldReevaluate;
+    for (ci, deferred) in [
+        (CiSeen::Green, true),
+        (CiSeen::Pending, false),
+        (CiSeen::Other, false),
+    ] {
+        pool[1].item.inputs = Some(InputFingerprint {
+            ci,
+            ..Default::default()
+        });
+        let rows = rows_of(&pool);
+        assert_eq!(rows[0].item_weight == 0, deferred, "{ci:?}");
+        assert_eq!(rows[1].item_weight, pool[1].terms.weight);
+        assert_eq!(rows[2].item_weight, pool[2].terms.weight);
+    }
 }
 
 /// The probability each pooled item is drawn first.

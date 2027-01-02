@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::item_draw::{pool_weights, PoolKnobs, PoolRow, RepoTerms};
+use super::item_draw::{candidate_rows, pool_weights, PoolKnobs, RepoTerms};
 use super::reeval_ladder::Reeval;
 use super::tick::StepWorkspace;
 use crate::observability::dispatch_state::StateRow;
@@ -51,13 +51,7 @@ pub fn state_rows(
         })
         .collect();
     let candidates: Vec<_> = live.iter().flat_map(|w| w.weighing.pool.iter()).collect();
-    let pool_rows: Vec<PoolRow> = candidates
-        .iter()
-        .map(|c| PoolRow {
-            repo: c.workspace_idx,
-            item_weight: c.terms.weight,
-        })
-        .collect();
+    let pool_rows = candidate_rows(candidates.iter().copied());
     let weights = pool_weights(&pool_rows, &repos, knobs).weights;
 
     let reeval_of = |ws_idx: usize, number: u32| {

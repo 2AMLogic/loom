@@ -28,6 +28,7 @@ fn a_named_modifier_is_on_all_three_spans_and_in_the_digest() {
     let step = StepDispatch {
         item: 15017,
         role: StepRole::Judge,
+        queue_step: None,
         result: dispatch_step::RESULT_SPAWNED,
         reason: "ok",
         draw_attempt: 1,

@@ -793,7 +793,7 @@ fn a_hold_reevaluation_stays_serialised_behind_the_repos_merge() {
         .pool
         .iter()
         .all(|c| c.step != Step::ChampionHoldReevaluate));
-    // Mid-tick: whichever of the two is drawn first, the other is deferred.
+    // Mid-tick: the ordinary merge goes first and the recheck is deferred.
     let mut spawner = FakeSpawner::default();
     let tick = run_with(
         vec![as_hold(
@@ -809,8 +809,35 @@ fn a_hold_reevaluation_stays_serialised_behind_the_repos_merge() {
         .filter(|a| a.2 == StepRole::ChampionMerge)
         .count();
     assert_eq!(merges, 1, "{:?}", spawner.asked);
+    assert!(spawner.asked.iter().any(|a| a.1 == 101));
     assert_eq!(tick.merge_deferred, 1);
     assert!(tick.passes.is_empty());
+}
+
+#[test]
+fn a_refused_ordinary_merge_leaves_the_slot_for_a_recheck_in_the_same_tick() {
+    let mut ws = workspace(
+        0,
+        "acme/one",
+        &[
+            row(1, &["loom:pr"], "", true),
+            row(2, &["loom:pr"], "", true),
+        ],
+    );
+    let hold = &mut ws.weighing.pool[0];
+    hold.step = Step::ChampionHoldReevaluate;
+    hold.item.verdict = step_item::Verdict::Step(hold.step);
+    // Even without fingerprints the queue knows which step it requested.
+    let mut spawner = FakeSpawner {
+        refuse: vec![(2, REFUSAL_CAPTAIN_COOLDOWN)],
+        ..Default::default()
+    };
+    let tick = run_with(vec![ws], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.merge_deferred, 0);
+    let record = tick.report.item_draw.unwrap();
+    let picks = replay_record(&record).unwrap();
+    assert_eq!(picks.iter().map(|p| p.pr).collect::<Vec<_>>(), [Some(2), Some(1)]);
 }
 
 #[test]

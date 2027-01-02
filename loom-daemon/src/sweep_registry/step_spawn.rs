@@ -177,6 +177,9 @@ pub struct StepDrawTerms {
 pub struct StepSpawnRequest {
     pub item: u32,
     pub role: StepRole,
+    /// The classifier step, even for a draw without comparable inputs.
+    /// Several steps share a launch role. Absent on a standalone launch.
+    pub queue_step: Option<crate::work_finder::step_item::Step>,
     /// 1-based draw attempt within the slot (design §4.2 step 4).
     pub draw_attempt: u32,
     /// Which stage-entry source answered the item's age (design §4.3).
@@ -234,6 +237,7 @@ impl StepSpawnRequest {
         Self {
             item,
             role,
+            queue_step: None,
             draw_attempt: 1,
             age_source: "unknown".to_string(),
             resumed: false,
@@ -1416,6 +1420,7 @@ impl SweepRegistry {
             &StepDispatch {
                 item: request.item,
                 role: request.role,
+                queue_step: request.queue_step,
                 result,
                 reason,
                 draw_attempt: request.draw_attempt,
