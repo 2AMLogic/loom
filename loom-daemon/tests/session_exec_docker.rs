@@ -88,6 +88,12 @@ journal)
   printf '%s\n' '{"kind":"applied","at":"2026-12-06T21:00:01Z","number":17083,"is_pr":true,"action":"approved","by":"verdict-labels","head_sha":"aaa111"}' >> "$LOOM_PICK_JOURNAL"
   printf '%s\n' "$LOOM_PICK_JOURNAL" > /tmp/journal-seen
   exit 0;;
+trace)
+  # #18045: two writers as a session runs them, against whatever the launch gave.
+  loom-daemon forge journal-pr-opened 18045
+  printf 'rm -rf /' | loom-daemon guards verdict --verdict deny --rule rm-scope
+  printf '%s\n' "$LOOM_TRACE_CONTEXT_FILE" > /tmp/trace-seen
+  exit 0;;
 *)
   trap '' TERM
   echo $$ > "/tmp/$job-root"
@@ -475,3 +481,66 @@ fn adapter_fails_closed_without_container_protocol() {
 #[allow(dead_code)]
 #[path = "../src/live_gh_guard.rs"]
 mod live_gh_guard;
+
+/// #18045: a session container cannot reach the host's trace journal either,
+/// so no role attempt run in one recorded what it produced. What the run
+/// writes inside is on the host's attempt once the adapter returns.
+#[test]
+#[ignore = "disposable real Docker smoke; no credentials or model calls"]
+fn trace_writes_inside_the_session_reach_the_hosts_role_attempt() {
+    use loom_daemon::telemetry::trace::journal::Journal;
+    use loom_daemon::telemetry::trace::{SpanName, SpanStatus, TraceAttributes, TraceContext};
+
+    let fixture = Fixture::new(true);
+    let outside = tempfile::tempdir().unwrap();
+    let context_file = outside.path().join("0a1b.json");
+    let journal = Journal::for_context(&context_file);
+    let root =
+        TraceContext::parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
+    let attempt = journal
+        .start(
+            root.derived_child(&["attempt"]),
+            Some(&root),
+            SpanName::RoleAttempt,
+            chrono::Utc::now(),
+            TraceAttributes::new(),
+        )
+        .unwrap();
+    let traceparent = attempt.record.context.traceparent();
+    let mut child = fixture.adapter_with_env(
+        "trace",
+        true,
+        &[
+            ("LOOM_TRACEPARENT", &traceparent),
+            ("LOOM_TRACE_CONTEXT_FILE", context_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        fixture.wait(&mut child),
+        0,
+        "{}",
+        fs::read_to_string(fixture.path().join("trace.err")).unwrap()
+    );
+    let seen = docker(&["exec", &fixture.name, "cat", "/tmp/trace-seen"]);
+    let seen = String::from_utf8_lossy(&seen.stdout).into_owned();
+    assert!(seen.starts_with("/tmp/loom-trace-journal/"), "{seen}");
+    journal
+        .finish(&attempt, chrono::Utc::now(), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+    let completed = journal.completed().unwrap();
+    assert!(completed.iter().any(|s| s.name == SpanName::GuardVerdict), "{completed:?}");
+    let closed = completed
+        .iter()
+        .find(|s| s.name == SpanName::RoleAttempt)
+        .unwrap();
+    assert_eq!(
+        closed
+            .attributes
+            .get("loom.output.prs_opened")
+            .map(String::as_str),
+        Some("18045")
+    );
+    // …and the launch's copy is dropped once read.
+    let left = docker(&["exec", &fixture.name, "ls", "/tmp/loom-trace-journal"]);
+    assert!(left.stdout.is_empty(), "{}", String::from_utf8_lossy(&left.stdout));
+}

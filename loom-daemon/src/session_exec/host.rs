@@ -305,6 +305,10 @@ pub(crate) fn run_with_admission(args: HostArgs, codex: CodexAdmission) -> Resul
 pub(super) trait Seat {
     /// The runtime, for refusal messages (`claude`, `opencode`).
     fn runtime(&self) -> &'static str;
+    /// Whether this seat re-enters the native worker dispatcher.
+    fn redispatches_worker(&self) -> bool {
+        false
+    }
     /// Bind both the launch record and the exec to the inspected instance,
     /// after verifying the container is this kind of seat and mounts the
     /// seat's registered state. A container recreated under the same name
@@ -428,6 +432,10 @@ pub(super) fn seat_context_env() -> Vec<String> {
                 || matches!(
                     name,
                     "TRACEPARENT"
+                        // #18045: what the in-container journal writers need;
+                        // the relay repoints an unreachable context file.
+                        | "LOOM_TRACEPARENT"
+                        | "LOOM_TRACE_CONTEXT_FILE"
                         | "GH_TOKEN"
                         | "GITHUB_TOKEN"
                         | "LOOM_ROLE"
@@ -627,6 +635,12 @@ fn run_supervised(
             bail!("session launcher died before supervision started");
         }
     }
+    let cancelled = || {
+        SIGNAL.load(Ordering::Relaxed) != 0
+            || unsafe { libc::getppid() } != parent
+            || !owner.alive()
+            || shell_cancelled()
+    };
     // Held (shared) from before the first inspect until this function
     // returns, i.e. past the worker exec: a teardown of the container takes
     // it exclusively and defers while any dispatch holds it, including in
@@ -654,9 +668,9 @@ fn run_supervised(
         Ok(inspect) => preflight(&inspect, &args.workdir),
         Err(_) => Preflight::Unknown,
     };
-    // #17083: the launch's pick journal, when its container cannot reach the
-    // host's file. The same inspect says which host directories the container
-    // binds at their own paths.
+    // #17083, #18045: the launch's pick and trace journals, when its container
+    // cannot reach the host's files. The same inspect says which host
+    // directories the container binds at their own paths.
     let relay = match preflight {
         Preflight::Ready(state) => {
             if let Some(seat) = seat {
@@ -669,7 +683,11 @@ fn run_supervised(
             ) {
                 eprintln!("session-exec: {warning}");
             }
-            super::journal_relay::Relay::bind(&mut args, &state)
+            super::journal_relay::Relays::bind(
+                &mut args,
+                &state,
+                seat.is_some_and(Seat::redispatches_worker),
+            )
         }
         not_ready @ (Preflight::NotRunning | Preflight::Unknown) => {
             if not_ready == Preflight::NotRunning {
@@ -715,11 +733,7 @@ fn run_supervised(
     {
         bail!("session container '{}' requires loom-daemon session-exec protocol {PROTOCOL}; update/recreate the session image before dispatch (no unsupervised fallback)", args.container);
     }
-    if SIGNAL.load(Ordering::Relaxed) != 0
-        || unsafe { libc::getppid() } != parent
-        || !owner.alive()
-        || shell_cancelled()
-    {
+    if cancelled() {
         let trigger = if SIGNAL.load(Ordering::Relaxed) != 0 {
             "host-signal"
         } else if unsafe { libc::getppid() } != parent {
@@ -732,11 +746,9 @@ fn run_supervised(
         eprintln!("session-exec: refusing dispatch before start (trigger={trigger})");
         return Ok(143);
     }
-    // #17083: before anything runs, the container's copy of the pick journal
-    // has its directory, so the run's first journal write finds it.
-    if let Some(relay) = &relay {
-        relay.prepare(&args.container, parent);
-    }
+    // #17083: before anything runs, the container's copies of the journals
+    // are in place, so the run's first journal write finds them.
+    relay.prepare(&args.container, &cancelled);
     let id = uuid::Uuid::new_v4().to_string();
     // Seat timing is only for Claude (#14371 AC7) and OpenCode (#14370 AC6).
     let timing = seat.is_some().then(seat_timing::SeatTiming::dispatch);
@@ -781,12 +793,6 @@ fn run_supervised(
         };
         let _ = reader_done.send(result);
     });
-    let cancelled = || {
-        SIGNAL.load(Ordering::Relaxed) != 0
-            || unsafe { libc::getppid() } != parent
-            || !owner.alive()
-            || shell_cancelled()
-    };
     let mut last_beat = Instant::now() - Duration::from_secs(1);
     let mut stopping = None;
     loop {
@@ -796,13 +802,8 @@ fn run_supervised(
                 .ok()
                 .and_then(Result::ok)
                 .flatten();
-            // #17083: the exec has ended, so the container's copy of the pick
-            // journal is drained into the host's file before this transport
-            // returns — whatever the acknowledgement below then says.
-            if let Some(relay) = &relay {
-                relay.drain(&args.container, parent);
-            }
             if outcome.is_none() {
+                relay.drain(&args.container, &cancelled);
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.
                 std::thread::sleep(Duration::from_millis(LEASE_MS) + GRACE);
@@ -814,14 +815,17 @@ fn run_supervised(
             if let Some(timing) = &timing {
                 timing.finish();
             }
-            if stopping.is_some() {
-                return Ok(143);
-            }
             let code = status.code().unwrap_or(128 + status.signal().unwrap_or(1));
-            return match (reply, args.codex_stdout_id.as_deref()) {
+            // Finalize the worker's status and write the entire reply before
+            // collection. Cancellation during read-back only abandons the
+            // journal copies, and diagnostics follow the reply's closing fence.
+            let delivered = match (reply, args.codex_stdout_id.as_deref()) {
+                _ if stopping.is_some() || cancelled() => Ok(143),
                 (Some(stdout), Some(id)) => stdout.finish(id, code, cancelled),
                 _ => Ok(code),
             };
+            relay.drain(&args.container, &cancelled);
+            return delivered;
         }
         if stopping.is_none() && cancelled() {
             let trigger = if SIGNAL.load(Ordering::Relaxed) != 0 {

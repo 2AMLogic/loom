@@ -43,9 +43,9 @@ case "$_reply_format" in
 esac
 if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     # Wait for the host itself. It owns the stdout relay, heartbeats and the
-    # worker cleanup acknowledgement, including when the caller stops reading.
-    _session_cancelled=0
-    trap '_wait_interrupted=true; _session_cancelled=143; : > "$_stderr_file.cancel"' TERM INT HUP
+    # worker cleanup acknowledgement. The cancellation marker revokes a live
+    # worker without overwriting a result the host already acknowledged.
+    trap '_wait_interrupted=true; : > "$_stderr_file.cancel"' TERM INT HUP
     LOOM_SESSION_STDERR_FILE="$_stderr_file" "$@" </dev/null &
     _session_pid=$!
     while true; do
@@ -53,7 +53,6 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
         wait "$_session_pid"; _exit_code=$?
         [[ "$_wait_interrupted" == true ]] || break
     done
-    [[ "$_session_cancelled" -eq 0 ]] || _exit_code="$_session_cancelled"
     trap - TERM INT HUP
 elif [[ "$_reply_format" == capture ]]; then
     "$_capture_bin" session-exec capture-codex --id "$_capture_id" --monitor "$_stderr_file" \
@@ -68,7 +67,7 @@ fi
 if [[ "$_exit_code" -eq 0 ]]; then
     if [[ "$_reply_format" == text ]]; then
         printf '\n# LOOM_CODEX_TEXT_END %s\n' "$_capture_id" >&2
-    elif [[ "$_reply_format" == capture && "$CODEX_SESSION_EXEC" == true ]]; then
+    elif [[ "$_reply_format" == capture && "$CODEX_SESSION_EXEC" == true && "${_session_capture_flag:-}" == --codex-stdout-id ]]; then
         printf '# LOOM_CODEX_STDOUT_END %s\n' "$_capture_id" >&2
     fi
 fi

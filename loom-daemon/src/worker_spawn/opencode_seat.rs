@@ -106,8 +106,8 @@ pub(crate) fn route(runtime: &str) -> Result<Route, LaunchError> {
     })
 }
 
-/// The seat transport drops the host trace context. Bind the host attempt
-/// before logging the seat so its session lookup can see the selected store.
+/// Bind the host attempt before logging the seat so its session lookup can
+/// see the store that owns the attempt.
 pub(crate) fn write_launch_log(
     log: &mut impl std::io::Write,
     name: &str,

@@ -30,18 +30,22 @@
 //! Both execs are bounded, and a failure changes no exit code — a journal
 //! failure never changes what the caller prints or runs. Not covered: a
 //! transport killed outright (SIGKILL, no grace) drains nothing, as before.
+//!
+//! The launch's trace journal crosses the same way (#18045): [`trace`].
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::SIGNAL;
 use crate::observability::pick_journal::{self, PICK_JOURNAL_ENV};
+
+pub(crate) mod trace;
 
 /// Where a session container keeps its copy of a journal, whatever the
 /// host's own path is.
@@ -54,11 +58,110 @@ const READ_BACK_ARG0: &str = "loom-pick-journal";
 /// the transport's other pre-exec probes.
 const PREPARE_DEADLINE: Duration = Duration::from_secs(3);
 
-/// The step's end waits this long for the read-back: well past a loaded
-/// engine's `docker exec` round trip, short enough never to hold the end.
-const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+/// Upper bound for collecting both journals after the worker exits.
+pub(super) const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: pick journal not relayed from ";
+
+/// Kept free before the step deadline by trace collection, which is worth
+/// less than the step's result (#18045).
+const TRACE_RESERVE: Duration = Duration::from_secs(1);
+
+/// Time left before the launch's step deadline, when it has one.
+fn step_time_left() -> Option<Duration> {
+    let value = std::env::var(crate::launch_env::STEP_DEADLINE_UTC_ENV).ok()?;
+    let deadline = chrono::DateTime::parse_from_rfc3339(&value).ok()?;
+    let left = deadline.signed_duration_since(chrono::Utc::now());
+    Some(left.to_std().unwrap_or_default())
+}
+
+/// How long a trace exec may take: `limit`, cut to a `1/share` part of the
+/// time beyond [`TRACE_RESERVE`]. Zero, so skipped, inside the reserve.
+fn trace_budget(limit: Duration, share: u32) -> Duration {
+    step_time_left().map_or(limit, |left| limit.min(left.saturating_sub(TRACE_RESERVE) / share))
+}
+
+/// Leave time for the launcher to return. In the last two seconds, keep
+/// half the remaining budget available for a healthy journal relay.
+fn relay_budget(limit: Duration) -> Duration {
+    step_time_left().map_or(limit, |left| limit.min(left - (left / 2).min(Duration::from_secs(1))))
+}
+
+/// A filesystem operation may block inside the kernel. Wait only until the
+/// relay cutoff. An unfinished operation ends with this adapter process, and
+/// the flag lets it stop before taking a lock or writing again.
+fn host_io<T: Send + 'static>(
+    stopped: &dyn Fn() -> bool,
+    operation: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+) -> Option<T> {
+    if stopped() {
+        return None;
+    }
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&abandoned);
+    let (done, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = done.send(operation(&|| flag.load(Ordering::Relaxed)));
+        })
+        .ok()?;
+    loop {
+        match result.recv_timeout(Duration::from_millis(10)) {
+            Ok(value) => return Some(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if stopped() {
+            abandoned.store(true, Ordering::Relaxed);
+            return None;
+        }
+    }
+}
+
+/// Every journal one launch relays.
+#[derive(Default)]
+pub(super) struct Relays {
+    pick: Option<Relay>,
+    trace: Option<trace::TraceRelay>,
+}
+
+impl Relays {
+    /// Point the worker at container copies for the journals it must relay.
+    pub(super) fn bind(
+        args: &mut super::HostArgs,
+        state: &Value,
+        redispatches_worker: bool,
+    ) -> Self {
+        Self {
+            pick: Relay::bind(args, state),
+            trace: trace::TraceRelay::bind(args, state, redispatches_worker),
+        }
+    }
+
+    pub(super) fn prepare(&self, container: &str, cancelled: &dyn Fn() -> bool) {
+        if let Some(relay) = &self.pick {
+            relay.prepare(container, cancelled);
+        }
+        if let Some(relay) = &self.trace {
+            relay.prepare(container, cancelled);
+        }
+    }
+
+    pub(super) fn drain(&self, container: &str, cancelled: &dyn Fn() -> bool) {
+        let cutoff = Instant::now() + relay_budget(DRAIN_DEADLINE);
+        let remaining = || cutoff.saturating_duration_since(Instant::now());
+        let stopped = || cancelled() || remaining().is_zero();
+        if let Some(relay) = &self.pick {
+            relay.drain(container, remaining(), &stopped);
+        }
+        if let Some(relay) = &self.trace {
+            let cutoff = cutoff.min(Instant::now() + trace_budget(DRAIN_DEADLINE, 1));
+            let remaining = || cutoff.saturating_duration_since(Instant::now());
+            let stopped = || cancelled() || remaining().is_zero();
+            relay.drain(container, remaining(), &stopped);
+        }
+    }
+}
 
 /// One launch's pick journal: the host's file, and the copy its container
 /// writes.
@@ -80,16 +183,7 @@ impl Relay {
     /// by-name entry copies, and the file the private-clone env builder
     /// derived its entry from.
     fn bind_with(args: &mut super::HostArgs, state: &Value, own: Option<&OsStr>) -> Option<Self> {
-        // Docker resolves a duplicated name to its last entry.
-        let mut named: Option<Option<PathBuf>> = None;
-        for entry in &args.env {
-            if entry == PICK_JOURNAL_ENV {
-                named = Some(own.map(PathBuf::from));
-            } else if let Some(value) = journal_value(entry) {
-                named = Some(Some(PathBuf::from(value)));
-            }
-        }
-        let value = named??;
+        let value = PathBuf::from(effective(&args.env, PICK_JOURNAL_ENV, own)?);
         let in_container = container_copy(&value)?;
         let own = own.map(PathBuf::from);
         // An entry already naming the copy is the private-clone env
@@ -107,30 +201,16 @@ impl Relay {
         if reaches_host_file(state, &host) {
             return None;
         }
-        let copy = in_container.display().to_string();
-        let mut by_name = false;
-        for entry in &mut args.env {
-            if *entry == PICK_JOURNAL_ENV {
-                by_name = true;
-            } else if journal_value(entry).is_some() {
-                *entry = format!("{PICK_JOURNAL_ENV}={copy}");
-            }
-        }
-        if by_name {
-            // Set on the `docker` child alone (#13916): the bare entry copies
-            // it from there, so no value rides on argv.
-            args.child_env.retain(|(key, _)| key != PICK_JOURNAL_ENV);
-            args.child_env.push((PICK_JOURNAL_ENV.to_owned(), copy));
-        }
+        repoint(args, PICK_JOURNAL_ENV, &in_container.display().to_string());
         Some(Self { host, in_container })
     }
 
     /// Create the copy's directory in `container`, so the run's first
     /// journal write finds it. Best-effort: a failure is named on stderr and
     /// the launch goes on.
-    pub(super) fn prepare(&self, container: &str, parent: i32) {
+    pub(super) fn prepare(&self, container: &str, cancelled: &dyn Fn() -> bool) {
         let argv = prepare_argv(container);
-        if let Answer::Failed { why, .. } = exec(&argv, parent, PREPARE_DEADLINE) {
+        if let Answer::Failed { why, .. } = exec(&argv, PREPARE_DEADLINE, cancelled) {
             eprintln!(
                 "session-exec: pick journal directory not created in {container} ({why}); \
                  journal writes inside this run are lost"
@@ -141,24 +221,62 @@ impl Relay {
     /// Append what the run journaled in `container` to the host's file, then
     /// drop the copy. Best-effort: the complete lines that were read are
     /// relayed whatever else happened, and a failure is named on stderr.
-    pub(super) fn drain(&self, container: &str, parent: i32) {
+    pub(super) fn drain(&self, container: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) {
         let argv = read_back_argv(container, &self.in_container);
-        let (stdout, failed) = match exec(&argv, parent, DRAIN_DEADLINE) {
+        let (stdout, failed) = match exec(&argv, timeout, cancelled) {
             Answer::Done(stdout) => (stdout, None),
             Answer::Failed { why, stdout } => (stdout, Some(why)),
         };
-        pick_journal::append_relayed(&self.host, &stdout);
-        if let Some(why) = failed {
+        let host = self.host.clone();
+        let written = host_io(cancelled, move |_| {
+            pick_journal::append_relayed(&host, &stdout);
+        });
+        let pending = written
+            .is_none()
+            .then(|| "host journal write not finished".to_owned());
+        if let Some(why) = failed.or(pending) {
             eprintln!("{DRAIN_FAILURE_PREFIX}{container} ({why})");
         }
     }
 }
 
-/// The value of an explicit `LOOM_PICK_JOURNAL=<path>` entry.
-fn journal_value(entry: &str) -> Option<&str> {
+/// The value of an explicit `<key>=<value>` entry.
+fn entry_value<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
     entry
-        .strip_prefix(PICK_JOURNAL_ENV)
+        .strip_prefix(key)
         .and_then(|rest| rest.strip_prefix('='))
+}
+
+/// The value `key` has inside the exec `env` describes: docker resolves a
+/// duplicated name to its last entry, and a bare one copies `own`.
+fn effective(env: &[String], key: &str, own: Option<&OsStr>) -> Option<OsString> {
+    let mut value = None;
+    for entry in env {
+        if entry == key {
+            value = own.map(OsStr::to_os_string);
+        } else if let Some(given) = entry_value(entry, key) {
+            value = Some(given.into());
+        }
+    }
+    value
+}
+
+/// Make every entry naming `key` give `value` inside the container.
+fn repoint(args: &mut super::HostArgs, key: &str, value: &str) {
+    let mut by_name = false;
+    for entry in &mut args.env {
+        if entry == key {
+            by_name = true;
+        } else if entry_value(entry, key).is_some() {
+            *entry = format!("{key}={value}");
+        }
+    }
+    if by_name {
+        // Set on the `docker` child alone (#13916): the bare entry copies it
+        // from there, so no value rides on argv.
+        args.child_env.retain(|(name, _)| name != key);
+        args.child_env.push((key.to_owned(), value.to_owned()));
+    }
 }
 
 /// The `LOOM_PICK_JOURNAL=` entry a private-clone exec carries for a launch
@@ -251,16 +369,17 @@ impl Answer {
     }
 }
 
-/// Run `docker exec <argv>` under `deadline`, giving up early once the host
-/// is being signalled or the launcher `parent` is gone.
-fn exec(argv: &[String], parent: i32, deadline: Duration) -> Answer {
+/// Run `docker exec <argv>` under the worker's cancellation and a deadline.
+fn exec(argv: &[String], deadline: Duration, cancelled: &dyn Fn() -> bool) -> Answer {
+    if deadline.is_zero() || cancelled() {
+        return Answer::failed("execution cancelled before journal exec");
+    }
     let Ok(program) = super::host::probe_program() else {
         return Answer::failed("docker CLI could not be resolved");
     };
     let mut command = Command::new(program);
     command.arg("exec").args(argv).stdin(Stdio::null());
-    let gone = || SIGNAL.load(Ordering::Relaxed) != 0 || unsafe { libc::getppid() } != parent;
-    match crate::proc_exec::run_bounded_cancellable(command, deadline, gone) {
+    match crate::proc_exec::run_bounded_tight(command, deadline, cancelled) {
         Ok(crate::proc_exec::Completion::Exited(output)) => {
             if output.status.success() {
                 return Answer::Done(output.stdout);

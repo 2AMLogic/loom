@@ -1673,3 +1673,34 @@ Because `forge_call_stats.rs` is a host-wide hourly sink with no trace or
 attempt identity, counting bypasses at `agent_gh` (inside the attempt's own
 process tree with `LOOM_TRACEPARENT` + `LOOM_TRACE_CONTEXT_FILE`) attributes
 each bypass to the exact attempt that ran it.
+
+### 18.3 Session containers (#18045)
+
+A session container that cannot reach the host's journal gets a copy under
+`/tmp/loom-trace-journal/`, and `LOOM_TRACE_CONTEXT_FILE` names it. This covers
+private-clone seats and containers without a writable same-path workspace bind.
+OpenCode seats also use a copy with a writable bind. The host passes the role
+attempt as `LOOM_TRACEPARENT`, and the in-seat dispatcher sees only the
+relayed journal, outside the workspace's saved execution contexts. The host
+therefore owns the one role attempt with existing seat binaries. The relay is
+`session_exec::journal_relay::trace`, beside the pick journal's (#17083):
+
+- **Seed.** Before the exec the copy gets the ancestor chain from the caller's
+  span to its open `loom.role_attempt` (ids, names, start times; no attribute),
+  so the in-container writers need no change. The host reads complete records
+  under a shared lock. If the read exceeds 250 ms or its step budget, the
+  worker starts with an empty seed and can still record completed spans.
+- **Absorb.** After the exec the host folds the copy's `loom.output.*` values
+  into the original attempt if it is still open. It appends the spans the
+  container completed under the same host journal lock and size cap.
+
+Other containers with a writable same-path bind write directly to the host
+journal. The Codex transport publishes the acknowledged worker's complete
+reply before collecting either journal. A failed relay is named on stderr
+after the reply and preserves the worker status. When a step has a deadline,
+collection gives the pick journal first use of the remaining time and
+reserves time for the launcher to return the worker status. Later launches
+can reclaim an idle copy identified by its launch directory, ownership
+marker and journal filename. They remove the directory once it is empty.
+A span still open when the container exec exits cannot be collected, and
+SIGKILL prevents the drain.

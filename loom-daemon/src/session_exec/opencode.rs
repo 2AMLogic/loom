@@ -118,6 +118,10 @@ impl host::Seat for OpenCodeSeat<'_> {
         seat::RUNTIME
     }
 
+    fn redispatches_worker(&self) -> bool {
+        true
+    }
+
     /// Bind both the log record and the exec to the same inspected instance.
     /// A container recreated under the same name cannot receive this launch.
     fn bind_launch(&self, args: &mut HostArgs, state: &Value) -> Result<()> {

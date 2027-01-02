@@ -1451,6 +1451,10 @@ fn prepare_worker<'a>(
                 opencode_seat::exec_command(&daemon, root, &selection, &args.args, &|name| {
                     nonempty_env(name).is_some()
                 });
+            // #18045: seed the seat's trace journal from the host attempt.
+            if let Some(span) = attempt {
+                span.command(&mut command);
+            }
             let mut log = attach_log(&mut command, options.log.as_deref())
                 .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
             opencode_seat::write_launch_log(&mut log, &name, attempt.map(|span| span.context()))

@@ -1401,7 +1401,13 @@ if [[ "$_reply_format" == capture ]]; then
     _capture_id="$$-$RANDOM-$RANDOM-$RANDOM"
     # requires-daemon: session-exec optional — older hosts use completion-bound text.
     if [[ "$CODEX_SESSION_EXEC" == true ]]; then
-        "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec host --codex-stdout-id probe --help >/dev/null 2>&1 || _reply_format=text
+        if "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec host --codex-capture-id probe --help >/dev/null 2>&1; then
+            _session_capture_flag=--codex-capture-id
+        elif "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec host --codex-stdout-id probe --help >/dev/null 2>&1; then
+            _session_capture_flag=--codex-stdout-id
+        else
+            _reply_format=text
+        fi
     else
         _capture_bin="$(loom_resolve_self_daemon_bin 2>/dev/null)" || _capture_bin=""
         if [[ -z "$_capture_bin" ]] || ! "$_capture_bin" session-exec capture-codex --help >/dev/null 2>&1; then
@@ -1459,9 +1465,10 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     # its own copy of the file and appends that copy to the host's once the
     # run exits. Forwarding it by any other name would strand the session's
     # journal writes (a Judge's `forge verdict-labels --sha`) inside the
-    # container.
-    for _v in LOOM_ROLE LOOM_RUNTIME LOOM_TERMINAL_ID LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT LOOM_PROJECT_ROOT LOOM_SWEEP_CLAIM_OWNED LOOM_SWEEP_LEASE_RENEW_DISPATCHED GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL LOOM_ACCOUNT_NAME LOOM_ACCOUNT_PROVIDER LOOM_DAEMON_ITEM_ID LOOM_HOST_ID LOOM_LEASE_HOST_ID LOOM_LEASE_PUBLISH_HOSTNAME LOOM_ROLE_PR_LEASE_FILE LOOM_PICK_JOURNAL LOOM_ROLL_PAUSE_DIR LOOM_ROLL_PAUSE_BIN LOOM_MERGE_QUEUE_BROKER_REQUIRED CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do [[ -n "${!_v:-}" ]] && CODEX_INVOKE+=(--env "$_v=${!_v}"); done
-    [[ "$_reply_format" != capture ]] || CODEX_INVOKE+=(--codex-stdout-id "$_capture_id")
+    # container. LOOM_TRACE_CONTEXT_FILE is relayed the same way (#18045), with
+    # LOOM_TRACEPARENT naming the span those writes belong to.
+    for _v in LOOM_ROLE LOOM_RUNTIME LOOM_TERMINAL_ID LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT LOOM_PROJECT_ROOT LOOM_SWEEP_CLAIM_OWNED LOOM_SWEEP_LEASE_RENEW_DISPATCHED GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL LOOM_ACCOUNT_NAME LOOM_ACCOUNT_PROVIDER LOOM_DAEMON_ITEM_ID LOOM_HOST_ID LOOM_LEASE_HOST_ID LOOM_LEASE_PUBLISH_HOSTNAME LOOM_ROLE_PR_LEASE_FILE LOOM_PICK_JOURNAL LOOM_TRACEPARENT LOOM_TRACE_CONTEXT_FILE LOOM_ROLL_PAUSE_DIR LOOM_ROLL_PAUSE_BIN LOOM_MERGE_QUEUE_BROKER_REQUIRED CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do [[ -n "${!_v:-}" ]] && CODEX_INVOKE+=(--env "$_v=${!_v}"); done
+    [[ "$_reply_format" != capture ]] || CODEX_INVOKE+=("$_session_capture_flag" "$_capture_id")
     CODEX_INVOKE+=(--)
 fi
 CODEX_INVOKE+=("$_codex_program" ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})

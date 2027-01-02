@@ -18,9 +18,11 @@ pub mod role_session;
 
 /// #16653: the forge outputs a closing `loom.role_attempt` carries.
 pub mod forge_output;
+/// #18045: seeding and absorbing a session container's copy of a journal.
+pub mod relay;
 
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ENTRY_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_ENTRY_BYTES: usize = 32 * 1024;
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
 
 // Test-only counters for the durability barriers this module issues *besides*
@@ -124,11 +126,14 @@ impl Journal {
     /// from under the descriptor it had just locked (#15911).
     const LINK_RETRIES: usize = 3;
     fn lock(&self) -> Result<File> {
-        let file = self.lock_file()?;
+        self.lock_cancellable(&|| false)
+    }
+    fn lock_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Result<File> {
+        let file = self.lock_file(cancelled)?;
         anyhow::ensure!(file.metadata()?.len() <= MAX_JOURNAL_BYTES, "trace journal full");
         Ok(file)
     }
-    fn lock_file(&self) -> Result<File> {
+    fn lock_file(&self, cancelled: &dyn Fn() -> bool) -> Result<File> {
         let parent = self.path.parent().context("journal has no parent")?;
         std::fs::create_dir_all(parent)?;
         // #15911: `retire_if_drained` unlinks a drained journal while holding
@@ -147,7 +152,7 @@ impl Journal {
                 options.mode(0o600);
             }
             let file = options.open(&self.path)?;
-            Self::try_lock_for(&file, "trace journal busy")?;
+            Self::try_lock_for(|| file.try_lock(), "trace journal busy", cancelled)?;
             if !Self::is_at_path(&file, &self.path) {
                 continue;
             }
@@ -191,6 +196,19 @@ impl Journal {
         }
     }
     fn entries(file: &mut File) -> Result<Vec<Entry>> {
+        let (entries, tail) = Self::read_entries(file)?;
+        if let Some(complete_bytes) = tail {
+            // The lock excludes a writer still appending. Repair its crashed
+            // predecessor's tail before another record can be appended.
+            file.set_len(complete_bytes)?;
+            file.sync_data()?;
+            log::warn!("observability: recovered incomplete trace journal tail");
+        }
+        Ok(entries)
+    }
+
+    /// Complete records and the offset of any unterminated final record.
+    fn read_entries(file: &mut File) -> Result<(Vec<Entry>, Option<u64>)> {
         file.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::new(&mut *file);
         let mut entries = Vec::new();
@@ -202,22 +220,15 @@ impl Journal {
                 .take(MAX_ENTRY_BYTES as u64 + 1)
                 .read_until(b'\n', &mut line)?;
             if size == 0 {
-                break;
+                return Ok((entries, None));
             }
             anyhow::ensure!(size <= MAX_ENTRY_BYTES, "trace journal entry exceeds bound");
             if line.last() != Some(&b'\n') {
-                // Holding the file lock proves no writer is still appending.
-                // Keep every complete record; discard only a crashed write's
-                // unterminated tail so subsequent starts/completions can recover.
-                reader.get_mut().set_len(complete_bytes)?;
-                reader.get_mut().sync_data()?;
-                log::warn!("observability: recovered incomplete trace journal tail");
-                break;
+                return Ok((entries, Some(complete_bytes)));
             }
             entries.push(serde_json::from_slice(&line)?);
             complete_bytes += size as u64;
         }
-        Ok(entries)
     }
     fn append(file: &mut File, entry: &Entry) -> Result<()> {
         let mut bytes = serde_json::to_vec(entry)?;
@@ -824,17 +835,22 @@ impl Journal {
             options.mode(0o600);
         }
         let lock = options.open(self.path.with_extension("drain-lock"))?;
-        Self::try_lock_for(&lock, "trace journal drain busy")?;
+        Self::try_lock_for(|| lock.try_lock(), "trace journal drain busy", &|| false)?;
         Ok(lock)
     }
 
     /// Poll `try_lock` for a bounded interval so a lock held only briefly (for
     /// example by a forked child's inherited descriptor until it execs) is
     /// waited out instead of failing at once (Issue #10302).
-    fn try_lock_for(file: &File, context: &'static str) -> Result<()> {
+    fn try_lock_for(
+        try_lock: impl Fn() -> std::result::Result<(), std::fs::TryLockError>,
+        context: &'static str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
-            match file.try_lock() {
+            anyhow::ensure!(!cancelled(), "trace journal lock cancelled");
+            match try_lock() {
                 Ok(()) => return Ok(()),
                 Err(error) if std::time::Instant::now() >= deadline => {
                     log::warn!("observability: {context}: lock retry budget exhausted; record deferred or omitted");
@@ -1043,7 +1059,7 @@ impl Journal {
 
         // Even an oversized or empty journal can have a failed batch. Keep
         // the bytes and the cursor together for the full retry window.
-        let file = self.lock_file()?;
+        let file = self.lock_file(&|| false)?;
         if file.metadata()?.modified()?.elapsed().unwrap_or_default() < quarantine_after
             || running_step()
         {

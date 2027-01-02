@@ -46,7 +46,10 @@ fn fixture_command(program: impl AsRef<std::ffi::OsStr>, dir: &Path) -> Command 
 }
 
 fn wait_for_exit(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_until_exit(child, Instant::now() + Duration::from_secs(10))
+}
+
+fn wait_until_exit(child: &mut Child, deadline: Instant) -> ExitStatus {
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().unwrap() {
             return status;
@@ -416,13 +419,42 @@ case "$1" in
 esac
 while [ "$1" != fixture ] && [ "$1" != loom-codex-session-fixture ]; do
     case "$1" in
-        --env) export "$2"; shift 2 ;;
+        --env)
+            case "$2" in
+                LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/*) export LOOM_PICK_JOURNAL="$PWD/seat/${2##*/}" ;;
+                *) export "$2" ;;
+            esac
+            shift 2 ;;
         --workdir) cd "$2"; shift 2 ;;
         -i) shift ;;
         *) exit 2 ;;
     esac
 done
 shift
+if [ "$1" = /bin/mkdir ] && [ "$3" = /tmp/loom-pick-journal ]; then
+    exec mkdir -p "$PWD/seat"
+fi
+if [ "$1" = /bin/sh ] && [ "$4" = loom-pick-journal ]; then
+    exec "$1" "$2" "$3" "$4" "$PWD/seat/${5##*/}"
+fi
+if [ "$1" = /bin/sh ] && [ "$4" = loom-trace-journal ]; then
+    case "$3" in
+        *'head -c'*)
+            touch draining
+            if [ "$(cat drain-action)" = empty ]; then exit 0; fi
+            if [ "$(cat drain-action)" = span ]; then cat span.jsonl; exit 0; fi
+            if [ "$(cat drain-action)" = fail ]; then
+                echo 'read-back failed' >&2
+                exit 125
+            fi
+            # The CLI succeeds while a helper keeps its output pipe open.
+            if [ "$(cat drain-action)" = held-pipe ]; then sleep 5 & exit 0; fi
+            exec sleep 20 ;;
+    esac
+    if [ -f stall-seed ]; then exec sleep 20; fi
+    printf %s "$7" > seed.jsonl
+    exit 0
+fi
 test "$1" = loom-daemon
 shift
 if [ "$2" = worker ]; then
@@ -492,6 +524,435 @@ fn supervised_codex_cancels_while_the_stdout_pipe_stays_full() {
             .evaluated_head,
         Some("a".repeat(40))
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_launcher_delivers_the_reply_when_trace_collection_fails_or_is_cancelled() {
+    const ID: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    exec_support::write_executable(&dir.join("codex"), "#!/bin/sh\ncat reply\n");
+    fs::write(dir.join("reply"), format!("{HELD} head={HEAD}\n")).unwrap();
+    let profile = dir.join("fixture");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("auth.json"), "{}").unwrap();
+    let log = dir.join("step.log");
+
+    for (action, signal_group) in [
+        ("fail", None),
+        ("group", Some(true)),
+        ("shell", Some(false)),
+        ("deadline", None),
+    ] {
+        let marker = dir.join("draining");
+        if marker.exists() {
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::write(dir.join("drain-action"), action).unwrap();
+        let mut sink = File::create(&log).unwrap();
+        sink.write_all(dispatch_header(ID).as_bytes()).unwrap();
+        let mut launch = fixture_command(script("spawn-codex.sh"), dir);
+        launch
+            .env_remove("LOOM_SPAWN_NO_EXPORT")
+            .env("CODEX_HOME", &profile)
+            .env("LOOM_CODEX_CONTAINER_SANDBOX", "codex")
+            .env("LOOM_CODEX_SESSION_EXEC", "1")
+            .env("LOOM_DOCKER_BIN", dir.join("docker"))
+            .env("TEST_DAEMON", DAEMON)
+            .env("LOOM_TRACE_CONTEXT_FILE", dir.join("trace.json"))
+            .env("LOOM_TRACEPARENT", format!("00-{}-{}-01", "1".repeat(32), "2".repeat(16)))
+            .args(["-p", "/loom:champion --pr 7"])
+            .process_group(0)
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink);
+        let start = Instant::now();
+        let budget = Duration::from_secs(6);
+        if action == "deadline" {
+            let deadline = chrono::Utc::now() + budget;
+            launch.env("LOOM_STEP_DEADLINE_UTC", deadline.to_rfc3339());
+        }
+        let mut child = launch.spawn().unwrap();
+        if let Some(signal_group) = signal_group {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !marker.exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "{}",
+                    fs::read_to_string(&log).unwrap()
+                );
+                assert!(Instant::now() < deadline, "trace drain did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid = child.id() as i32;
+            let target = if signal_group { -pid } else { pid };
+            assert_eq!(unsafe { libc::kill(target, libc::SIGTERM) }, 0);
+        }
+        let status = wait_for_exit(&mut child);
+        let output = fs::read_to_string(&log).unwrap();
+        if action == "deadline" {
+            assert!(start.elapsed() < budget, "{action}: {output}");
+        }
+        assert!(marker.exists(), "{action}: {output}");
+        assert_eq!(status.code(), Some(0), "{action}: {output}");
+        let (outcome, row) = project_log(&log, ID, vec![]);
+        assert_eq!(outcome.evaluated_head.as_deref(), Some(HEAD), "{action}: {output}");
+        assert_eq!(row.reason.as_deref(), Some("held"), "{action}: {output}");
+        let fence = output.find("# LOOM_CODEX_STDOUT_END ").unwrap();
+        let diagnostic = output.find("trace journal not relayed").unwrap();
+        assert!(fence < diagnostic, "{action}: {output}");
+    }
+}
+
+/// A host journal whose `fdatasync` blocks: a slow disk, injected into the
+/// real adapter for that one file.
+#[cfg(target_os = "linux")]
+const STALL_SYNC: &str = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static void stall_journal(int fd) {
+    char link[64], path[4096] = {0};
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    if (readlink(link, path, sizeof path - 1) > 0 && strstr(path, "stalled-trace")) {
+        close(open(getenv("STALL_MARKER"), O_CREAT | O_WRONLY, 0600));
+        sleep(30);
+    }
+}
+int fdatasync(int fd) {
+    stall_journal(fd);
+    return syscall(SYS_fdatasync, fd);
+}
+ssize_t read(int fd, void *buf, size_t count) {
+    if (getenv("STALL_READ")) stall_journal(fd);
+    return syscall(SYS_read, fd, buf, count);
+}
+"#;
+
+#[cfg(target_os = "linux")]
+fn install_journal_stall(dir: &Path) {
+    fs::write(dir.join("stall.c"), STALL_SYNC).unwrap();
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(dir.join("stall.so"))
+        .arg(dir.join("stall.c"))
+        .status()
+        .unwrap();
+    assert!(built.success());
+}
+
+#[cfg(target_os = "linux")]
+fn session_codex(dir: &Path, prompt: &str) -> Command {
+    let profile = dir.join("fixture");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("auth.json"), "{}").unwrap();
+    let mut launch = fixture_command(script("spawn-codex.sh"), dir);
+    launch
+        .env_remove("LOOM_SPAWN_NO_EXPORT")
+        .env("CODEX_HOME", profile)
+        .env("LOOM_CODEX_CONTAINER_SANDBOX", "codex")
+        .env("LOOM_CODEX_SESSION_EXEC", "1")
+        .env("LOOM_DOCKER_BIN", dir.join("docker"))
+        .env("TEST_DAEMON", DAEMON)
+        .args(["-p", prompt])
+        .process_group(0);
+    launch
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stalled_host_journal_sync_does_not_hold_the_result_past_the_deadline() {
+    use chrono::Utc;
+    use loom_daemon::telemetry::trace::journal::Journal as TraceJournal;
+    use loom_daemon::telemetry::trace::{
+        SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext,
+    };
+
+    const ID: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    exec_support::write_executable(&dir.join("codex"), "#!/bin/sh\ncat reply\n");
+    fs::write(dir.join("reply"), format!("{HELD} head={HEAD}\n")).unwrap();
+    fs::write(dir.join("drain-action"), "span").unwrap();
+
+    // What the container hands back: one span it completed.
+    let caller = TraceContext::derived("test", &["stalled-sync"]);
+    let span = SpanRecord {
+        context: caller.derived_child(&["inner"]),
+        parent_span_id: Some(caller.span_id.clone()),
+        name: SpanName::RuntimeRun,
+        started_at: Utc::now(),
+        ended_at: Utc::now(),
+        status: SpanStatus::Ok,
+        attributes: TraceAttributes::new(),
+        events: Vec::new(),
+        links: Vec::new(),
+    };
+    let copy = TraceJournal::for_context(&dir.join("copy.json"));
+    copy.append_completed(span).unwrap();
+    fs::copy(copy.path(), dir.join("span.jsonl")).unwrap();
+
+    install_journal_stall(dir);
+
+    let log = dir.join("step.log");
+    let mut sink = File::create(&log).unwrap();
+    sink.write_all(dispatch_header(ID).as_bytes()).unwrap();
+    let context = dir.join("stalled-trace.json");
+    let budget = Duration::from_secs(6);
+    let mut launch = session_codex(dir, "/loom:champion --pr 7");
+    launch
+        .env("LOOM_TRACE_CONTEXT_FILE", &context)
+        .env("LOOM_TRACEPARENT", caller.traceparent())
+        .env("LD_PRELOAD", dir.join("stall.so"))
+        .env("STALL_MARKER", dir.join("stalled"))
+        .stdout(sink.try_clone().unwrap())
+        .stderr(sink);
+    let start = Instant::now();
+    launch.env("LOOM_STEP_DEADLINE_UTC", (Utc::now() + budget).to_rfc3339());
+    let mut child = launch.spawn().unwrap();
+    let status = wait_for_exit(&mut child);
+    let output = fs::read_to_string(&log).unwrap();
+    assert!(dir.join("stalled").exists(), "the sync never stalled: {output}");
+    assert!(start.elapsed() < budget, "{output}");
+    assert_eq!(status.code(), Some(0), "{output}");
+    let (outcome, row) = project_log(&log, ID, vec![]);
+    assert_eq!(outcome.evaluated_head.as_deref(), Some(HEAD), "{output}");
+    assert_eq!(row.reason.as_deref(), Some("held"), "{output}");
+    assert!(output.contains("host journal write not finished"), "{output}");
+    // The line reached the file before the barrier that stalled.
+    let journal = TraceJournal::for_context(&context);
+    assert_eq!(journal.completed().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_torn_or_stalled_host_journal_does_not_hold_up_worker_launch() {
+    use loom_daemon::telemetry::trace::journal::Journal as TraceJournal;
+    use loom_daemon::telemetry::trace::{SpanName, TraceAttributes, TraceContext};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    install_journal_stall(dir);
+    exec_support::write_executable(&dir.join("codex"), "#!/bin/sh\ncat reply\n");
+    fs::write(dir.join("reply"), HELD).unwrap();
+    fs::write(dir.join("drain-action"), "empty").unwrap();
+    let context = dir.join("stalled-trace.json");
+    let journal = TraceJournal::for_context(&context);
+    let caller = TraceContext::derived("test", &["seed-before-launch"]);
+    journal
+        .start(
+            caller.clone(),
+            None,
+            SpanName::RoleAttempt,
+            chrono::Utc::now(),
+            TraceAttributes::new(),
+        )
+        .unwrap();
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(journal.path())
+        .unwrap();
+    file.write_all(b"{unfinished").unwrap();
+    drop(file);
+    let before = fs::read(journal.path()).unwrap();
+
+    for stall_read in [false, true] {
+        let budget = Duration::from_secs(5);
+        let log = dir.join("step.log");
+        let sink = File::create(&log).unwrap();
+        let marker = dir.join("stalled");
+        let mut launch = session_codex(dir, "/loom:champion --pr 7");
+        launch
+            .env("LOOM_TRACE_CONTEXT_FILE", &context)
+            .env("LOOM_TRACEPARENT", caller.traceparent())
+            .env("LD_PRELOAD", dir.join("stall.so"))
+            .env("STALL_MARKER", &marker)
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink);
+        if stall_read {
+            launch.env("STALL_READ", "1");
+        }
+        let deadline = Instant::now() + budget;
+        launch.env("LOOM_STEP_DEADLINE_UTC", (chrono::Utc::now() + budget).to_rfc3339());
+        let mut child = launch.spawn().unwrap();
+        let status = wait_until_exit(&mut child, deadline);
+        let output = fs::read_to_string(log).unwrap();
+        assert!(status.success(), "{output}");
+        assert!(dir.join("worker-exited").is_file(), "{output}");
+        fs::remove_file(dir.join("worker-exited")).unwrap();
+        assert!(parse_champion_line(&output, StepRole::ChampionMerge, 7).is_some(), "{output}");
+        assert_eq!(fs::read(journal.path()).unwrap(), before, "seeding must not repair the tail");
+        assert_eq!(marker.exists(), stall_read, "{output}");
+        let seed = fs::read_to_string(dir.join("seed.jsonl")).unwrap();
+        if stall_read {
+            assert!(
+                seed.is_empty() && output.contains("host journal read did not finish"),
+                "{output}"
+            );
+        } else {
+            assert!(seed.contains(caller.span_id.as_str()), "{seed}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_successful_worker_in_the_last_second_delivers_its_pick_verdict() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    let verdict = JournalEntry::Applied {
+        at: chrono::Utc::now(),
+        number: 7,
+        is_pr: true,
+        action: "approved".into(),
+        by: "verdict-labels".into(),
+        head_sha: Some("a".repeat(40)),
+    };
+    fs::write(dir.join("verdict"), serde_json::to_string(&verdict).unwrap() + "\n").unwrap();
+    exec_support::write_executable(
+        &dir.join("codex"),
+        r#"#!/bin/sh
+set -eu
+cat verdict >> "$LOOM_PICK_JOURNAL"
+touch ready
+while [ ! -f finish ]; do sleep 0.02; done
+echo reviewed
+"#,
+    );
+    let budget = Duration::from_secs(6);
+    let journal = dir.join("judge.jsonl");
+    let log = dir.join("step.log");
+    let sink = File::create(&log).unwrap();
+    let mut launch = session_codex(dir, "/loom:judge 7");
+    let deadline = Instant::now() + budget;
+    let mut child = launch
+        .env("LOOM_PICK_JOURNAL", &journal)
+        .env("LOOM_STEP_DEADLINE_UTC", (chrono::Utc::now() + budget).to_rfc3339())
+        .stdout(sink.try_clone().unwrap())
+        .stderr(sink)
+        .spawn()
+        .unwrap();
+    let release = deadline - Duration::from_millis(750);
+    std::thread::sleep(release.saturating_duration_since(Instant::now()));
+    let ready = dir.join("ready").exists();
+    fs::write(dir.join("finish"), "").unwrap();
+    let status = wait_until_exit(&mut child, deadline);
+    let output = fs::read_to_string(log).unwrap();
+    assert!(ready && status.success(), "{output}");
+    let relayed = fs::read_to_string(journal).unwrap_or_else(|err| panic!("{err}: {output}"));
+    assert_eq!(serde_json::from_str::<JournalEntry>(&relayed).unwrap(), verdict);
+}
+
+/// A stalled container seed, or a read-back whose output pipe never closes,
+/// must not take a successful step past its deadline.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stalled_trace_seed_or_held_read_back_pipe_keeps_the_step_inside_its_deadline() {
+    use loom_daemon::telemetry::trace::TraceContext;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    exec_support::write_executable(
+        &dir.join("codex"),
+        "#!/bin/sh\ntouch ready\nwhile [ ! -f finish ]; do sleep 0.02; done\ncat reply\n",
+    );
+    fs::write(dir.join("reply"), HELD).unwrap();
+    let caller = TraceContext::derived("test", &["bounded-collection"]);
+
+    // The seed stalls under a short deadline; the read-back's pipe is held
+    // with a little more than the trace reserve left.
+    for (stall_seed, budget) in [(true, 3600), (false, 6000)] {
+        let budget = Duration::from_millis(budget);
+        fs::write(dir.join("drain-action"), if stall_seed { "empty" } else { "held-pipe" })
+            .unwrap();
+        if stall_seed {
+            fs::write(dir.join("stall-seed"), "").unwrap();
+            fs::write(dir.join("finish"), "").unwrap();
+        }
+        let log = dir.join("step.log");
+        let sink = File::create(&log).unwrap();
+        let mut launch = session_codex(dir, "/loom:champion --pr 7");
+        launch
+            .env("LOOM_TRACE_CONTEXT_FILE", dir.join("trace.json"))
+            .env("LOOM_TRACEPARENT", caller.traceparent())
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink);
+        let deadline = Instant::now() + budget;
+        launch.env("LOOM_STEP_DEADLINE_UTC", (chrono::Utc::now() + budget).to_rfc3339());
+        let mut child = launch.spawn().unwrap();
+        if !stall_seed {
+            let release = deadline - Duration::from_millis(1500);
+            std::thread::sleep(release.saturating_duration_since(Instant::now()));
+            fs::write(dir.join("finish"), "").unwrap();
+        }
+        let status = wait_until_exit(&mut child, deadline);
+        let output = fs::read_to_string(log).unwrap();
+        assert!(status.success(), "{output}");
+        assert!(dir.join("worker-exited").is_file(), "{output}");
+        assert!(parse_champion_line(&output, StepRole::ChampionMerge, 7).is_some(), "{output}");
+        let diagnostic = if stall_seed {
+            "trace journal not seeded"
+        } else {
+            "trace journal not relayed"
+        };
+        assert!(output.contains(diagnostic), "{output}");
+        for name in ["worker-exited", "ready", "finish", "draining"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_file(dir.join("stall-seed"));
+    }
+}
+
+/// The Claude launcher's plain-text fallback reads the last line that is not
+/// a launcher trailer: a failed trace read-back must count as one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_trace_read_back_keeps_a_plain_text_champion_reply() {
+    const ID: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    exec_support::write_executable(&dir.join("claude"), "#!/bin/sh\ncat reply\n");
+    fs::write(dir.join("reply"), format!("{HELD} head={HEAD}\n")).unwrap();
+    fs::write(dir.join("drain-action"), "fail").unwrap();
+    let log = dir.join("step.log");
+    let mut sink = File::create(&log).unwrap();
+    sink.write_all(dispatch_header(ID).as_bytes()).unwrap();
+    let status = fixture_command(DAEMON, dir)
+        .env("LOOM_DOCKER_BIN", dir.join("docker"))
+        .env("TEST_DAEMON", DAEMON)
+        // No `capture-claude`: the launcher announces plain text.
+        .env("LOOM_DAEMON_SELF_BIN", "/usr/bin/false")
+        .env("LOOM_TRACE_CONTEXT_FILE", dir.join("trace.json"))
+        .env("LOOM_TRACEPARENT", format!("00-{}-{}-01", "1".repeat(32), "2".repeat(16)))
+        .args(["session-exec", "host", "--container", "fixture", "--workdir"])
+        .arg(dir)
+        .args(["--env", "LOOM_TRACE_CONTEXT_FILE", "--env", "LOOM_TRACEPARENT", "--"])
+        .arg(script("spawn-claude.sh"))
+        .args(["-p", "/loom:champion --pr 7"])
+        .stdout(sink.try_clone().unwrap())
+        .stderr(sink)
+        .status()
+        .unwrap();
+    let output = fs::read_to_string(&log).unwrap();
+    assert!(status.success(), "{output}");
+    assert!(output.contains("output_format=text"), "{output}");
+    assert!(output.contains("trace journal not relayed"), "{output}");
+    let (outcome, row) = project_log(&log, ID, vec![]);
+    assert_eq!(outcome.evaluated_head.as_deref(), Some(HEAD), "{output}");
+    assert_eq!(row.reason.as_deref(), Some("held"), "{output}");
 }
 
 fn project_log(
