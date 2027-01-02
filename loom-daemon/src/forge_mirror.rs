@@ -116,6 +116,34 @@ pub fn resolve_repo(cwd: Option<&std::path::Path>, repo: Option<&str>) -> Option
     valid_slug(&slug).then_some(slug)
 }
 
+/// Why the mirror cannot hold the repo a listing of `slug` from `root` reads
+/// (#18139): that listing's host, or `None` for a `github.com` repo.
+///
+/// The step gather lists an explicit `slug`, so the read goes to `GH_HOST`
+/// when it is set. Unless `LOOM_REPO` named the slug it was resolved from
+/// `root`'s own remote, so that host must be `github.com` too, as must the
+/// forge `root` is configured for. A slug GitHub does not allow is refused:
+/// the mirror would reject the whole request that named it.
+#[must_use]
+pub fn off_mirror_host(root: &std::path::Path, slug: &str) -> Option<String> {
+    use crate::forge_etag_store::{host_scope, remote_identity, resolve_target};
+    const GITHUB: &str = "github.com";
+    let listed = host_scope(&resolve_target(None, Some(slug))).to_ascii_lowercase();
+    if listed != GITHUB {
+        return Some(listed);
+    }
+    let named = std::env::var("LOOM_REPO").is_ok_and(|r| r == slug);
+    let origin = remote_identity(root).map(|(host, _)| host.to_ascii_lowercase());
+    if let Some(host) = origin.filter(|host| !named && host != GITHUB) {
+        return Some(host);
+    }
+    let forge = crate::forge_cmd::detect_forge(Some(root));
+    if forge != crate::forge_cmd::ForgeType::GitHub {
+        return Some(format!("{forge:?}").to_ascii_lowercase());
+    }
+    (!valid_slug(slug)).then_some(listed)
+}
+
 /// `owner/name` as GitHub allows them: the shared slug rule plus GitHub's
 /// stricter owner rule (the mirror is github.com-only).
 #[must_use]

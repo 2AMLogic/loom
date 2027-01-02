@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -479,8 +479,9 @@ pub fn get_json_conditional_blocking(
 
 /// [`get_json_conditional`] for every one of `gets` at once, from
 /// synchronous code (#18139): the requests go out together and share one
-/// `deadline`, so any number of slow batches costs one wait, never one each.
-/// One answer per get, in the order given; a get that did not finish in time
+/// `deadline`, fixed before any is scheduled, so any number of slow batches
+/// costs one wait, never one each. One answer per get, in the order given. An
+/// answer is kept as it arrives; only a get still unanswered at the deadline
 /// is a [`MirrorError::Transport`].
 pub fn get_json_conditional_all_blocking(
     active: &Active,
@@ -488,17 +489,19 @@ pub fn get_json_conditional_all_blocking(
     gets: Vec<ConditionalGet>,
     deadline: Duration,
 ) -> Vec<Result<Conditional, MirrorError>> {
-    let n = gets.len();
-    let failed = |e: &BridgeError| vec![Err(MirrorError::Transport(e.to_string())); n];
+    let by = Instant::now() + deadline;
+    let failed = |e: BridgeError| Err(MirrorError::Transport(e.to_string()));
     let Some(http) = http() else {
-        return failed(&BridgeError::NoRuntime);
+        return gets
+            .iter()
+            .map(|_| failed(BridgeError::NoRuntime))
+            .collect();
     };
-    let (http, active, path) = (http.clone(), active.clone(), path.to_string());
-    http_bridge::run_blocking(deadline + Duration::from_secs(1), async move {
-        let mut handles = Vec::with_capacity(n);
-        for get in gets {
-            let (http, active, path) = (http.clone(), active.clone(), path.clone());
-            handles.push(tokio::spawn(async move {
+    let requests = gets
+        .into_iter()
+        .map(|get| {
+            let (http, active, path) = (http.clone(), active.clone(), path.to_string());
+            async move {
                 get_json_conditional(
                     &http,
                     &active,
@@ -508,17 +511,13 @@ pub fn get_json_conditional_all_blocking(
                     deadline,
                 )
                 .await
-            }));
-        }
-        let mut out = Vec::with_capacity(n);
-        for handle in handles {
-            out.push(handle.await.unwrap_or_else(|e| {
-                Err(MirrorError::Transport(format!("the mirror request did not finish: {e}")))
-            }));
-        }
-        out
-    })
-    .unwrap_or_else(|e| failed(&e))
+            }
+        })
+        .collect();
+    http_bridge::run_all_blocking(by, requests)
+        .into_iter()
+        .map(|answer| answer.unwrap_or_else(failed))
+        .collect()
 }
 
 /// [`post_json`] fired off the calling thread: this returns at once, and

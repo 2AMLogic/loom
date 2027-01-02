@@ -51,13 +51,12 @@ pub fn list_repo(
     reads: &AtomicU64,
     tier: Tier,
 ) -> Result<RepoSnapshot> {
+    // `gh` sends a bare slug to its default host. A repo on its remote's own
+    // GitHub host is read through that remote, which names the host (#18139).
+    let repo = (!(forge == crate::forge_cmd::ForgeType::GitHub && on_own_remote(target)))
+        .then_some(target.slug.as_str());
     reads.fetch_add(1, Ordering::Relaxed);
-    let rows = listing::list_all_open_on(
-        forge,
-        &target.gh_bin,
-        Some(&target.root_dir),
-        Some(&target.slug),
-    )?;
+    let rows = listing::list_all_open_on(forge, &target.gh_bin, Some(&target.root_dir), repo)?;
     // As the gather always did, the open-PR listing is read only once the
     // item listing answered.
     reads.fetch_add(1, Ordering::Relaxed);
@@ -66,7 +65,7 @@ pub fn list_repo(
         CALLER,
         &target.gh_bin,
         Some(&target.root_dir),
-        Some(&target.slug),
+        repo,
         PULL_PAGES,
     );
     Ok(RepoSnapshot {
@@ -78,6 +77,16 @@ pub fn list_repo(
         pulls: pulls.ok(),
         extras: BTreeMap::new(),
         watermark: None,
+    })
+}
+
+/// Whether `target` is off the mirror because its checkout's own remote names
+/// this repo on another host ([`Target::off_mirror`]).
+fn on_own_remote(target: &Target) -> bool {
+    target.off_mirror.as_deref().is_some_and(|off| {
+        crate::forge_etag_store::remote_identity(&target.root_dir).is_some_and(|(host, repo)| {
+            host.eq_ignore_ascii_case(off) && repo.eq_ignore_ascii_case(&target.slug)
+        })
     })
 }
 

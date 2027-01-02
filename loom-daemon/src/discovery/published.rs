@@ -14,7 +14,7 @@
 //! failed listing, never as an empty one, unless it can ask for one
 //! ([`on_demand`], #12314).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -69,15 +69,14 @@ fn lookup_slug(slug: Option<&str>) -> Lookup {
 }
 
 /// How long an on-demand snapshot is reused by a later reader of the same
-/// startup pass, so the N roots [`prime`] named cost one worklist round, not
-/// N requests.
+/// repo.
 const ON_DEMAND_TTL: Duration = Duration::from_secs(30);
 
 /// The discovery state of snapshots taken outside the step tick (#12314).
 struct OnDemand {
     discovery: Discovery,
-    /// Per repo (lowercase slug): when the snapshot whose requests named it
-    /// was taken, and the snapshot (#18139).
+    /// Per repo (lowercase slug) [`on_demand`] asked for alone: when, and the
+    /// snapshot (#18139).
     ticks: BTreeMap<String, (Instant, Arc<TickSnapshot>)>,
 }
 
@@ -89,14 +88,9 @@ impl OnDemand {
         }
     }
 
-    /// One snapshot naming `slugs` (lowercase), kept for each of them.
-    fn take(&mut self, chain: Chain, slugs: Vec<String>) -> Arc<TickSnapshot> {
-        let tick = Arc::new(self.discovery.begin_tick(chain, chrono::Utc::now(), &slugs));
-        let at = Instant::now();
-        for slug in slugs {
-            self.ticks.insert(slug, (at, tick.clone()));
-        }
-        tick
+    /// One snapshot naming `slugs`.
+    fn take(&mut self, chain: Chain, slugs: &[String]) -> Arc<TickSnapshot> {
+        Arc::new(self.discovery.begin_tick(chain, chrono::Utc::now(), slugs))
     }
 }
 
@@ -110,42 +104,85 @@ fn on_demand_state() -> std::sync::MutexGuard<'static, Option<OnDemand>> {
 
 /// The workspace's part of a snapshot taken now, for a reader that runs
 /// before the first step tick (quarantine reconciliation's startup pass,
-/// #12314). This is the one place a snapshot is taken outside the tick.
+/// #12314). A pass over several roots names them together first ([`prime`])
+/// and comes here only for a root that did not.
 ///
 /// The repo is published like a tick's, and the mirror's worklist and ETag
 /// stay behind for the step driver ([`take_mirror_seed`]), so its first tick
 /// asks conditionally and gets a `304` instead of a second full worklist
-/// when it names exactly the same repos. A pass over several roots names them
-/// together first ([`prime`]); a root it did not name is asked for alone.
+/// when it names exactly the same repos.
 ///
 /// # Errors
 ///
 /// The workspace has no `github.com` slug, or no tier answered for it.
 pub fn on_demand(gh_bin: &Path, root: &Path) -> anyhow::Result<Arc<RepoSnapshot>> {
-    let slug =
-        crate::forge_mirror::resolve_repo(Some(root), None).ok_or_else(|| absent_error(root))?;
-    let target = Target {
-        slug: slug.clone(),
-        gh_bin: gh_bin.to_path_buf(),
-        root_dir: root.to_path_buf(),
-    };
-    let key = slug.to_ascii_lowercase();
+    let target = github_target(gh_bin, root)?;
+    let key = target.key();
     let mut state = on_demand_state();
     let state = state.get_or_insert_with(OnDemand::new);
     let tick = match state.ticks.get(&key) {
         Some((at, tick)) if at.elapsed() < ON_DEMAND_TTL => tick.clone(),
-        _ => state.take(Chain::for_root(root), vec![key]),
+        _ => {
+            let tick = state.take(Chain::for_root(root), std::slice::from_ref(&key));
+            state.ticks.insert(key, (Instant::now(), tick.clone()));
+            tick
+        }
     };
-    let repo = tick.repo(&target);
-    publish(&tick);
+    read(&tick, &target)
+}
+
+/// The workspace's `github.com` repo.
+fn github_target(gh_bin: &Path, root: &Path) -> anyhow::Result<Target> {
+    let slug =
+        crate::forge_mirror::resolve_repo(Some(root), None).ok_or_else(|| absent_error(root))?;
+    Ok(Target {
+        slug,
+        gh_bin: gh_bin.to_path_buf(),
+        root_dir: root.to_path_buf(),
+        off_mirror: None,
+    })
+}
+
+/// `target`'s part of `tick`, published.
+fn read(tick: &TickSnapshot, target: &Target) -> anyhow::Result<Arc<RepoSnapshot>> {
+    let repo = tick.repo(target);
+    publish(tick);
     repo
+}
+
+/// The one snapshot of a startup pass over several roots (#18139), held by
+/// the pass itself: however long its earlier roots take, and whenever the
+/// step driver takes the mirror seed ([`take_mirror_seed`]), its later roots
+/// are still served from it.
+#[derive(Default)]
+pub struct Primed {
+    /// The lowercase slugs the snapshot's requests named.
+    slugs: BTreeSet<String>,
+    tick: Option<Arc<TickSnapshot>>,
+}
+
+impl Primed {
+    /// The workspace's part of the pass's snapshot, or of one taken now
+    /// ([`on_demand`]) when the pass did not name it.
+    ///
+    /// # Errors
+    ///
+    /// As [`on_demand`].
+    pub fn repo(&self, gh_bin: &Path, root: &Path) -> anyhow::Result<Arc<RepoSnapshot>> {
+        let target = github_target(gh_bin, root)?;
+        match &self.tick {
+            Some(tick) if self.slugs.contains(&target.key()) => read(tick, &target),
+            _ => on_demand(gh_bin, root),
+        }
+    }
 }
 
 /// Ask for every mirror-mode root of a startup pass at once (#18139): a
 /// worklist request answers only for the repos it names, so without this each
 /// root's [`on_demand`] would be a request, and a slow mirror a wait, of its
 /// own. Sends nothing when no root is on the mirror's worklist.
-pub fn prime(roots: &[PathBuf]) {
+#[must_use]
+pub fn prime(roots: &[PathBuf]) -> Primed {
     let mut chain = None;
     let mut slugs = Vec::new();
     for root in roots {
@@ -154,14 +191,19 @@ pub fn prime(roots: &[PathBuf]) {
             continue;
         }
         if let Some(slug) = crate::forge_mirror::resolve_repo(Some(root), None) {
-            slugs.push(slug.to_ascii_lowercase());
+            slugs.push(slug);
             chain.get_or_insert(own);
         }
     }
-    if let Some(chain) = chain {
-        on_demand_state()
-            .get_or_insert_with(OnDemand::new)
-            .take(chain, slugs);
+    let Some(chain) = chain else {
+        return Primed::default();
+    };
+    let tick = on_demand_state()
+        .get_or_insert_with(OnDemand::new)
+        .take(chain, &slugs);
+    Primed {
+        slugs: slugs.into_iter().collect(),
+        tick: Some(tick),
     }
 }
 
@@ -347,6 +389,7 @@ mod tests {
             slug: "acme/widgets".to_string(),
             gh_bin: std::path::PathBuf::from("gh"),
             root_dir: std::path::PathBuf::from("."),
+            off_mirror: None,
         };
         assert_eq!(snap.repo(&target).unwrap().rows.len(), 1, "the 304 reused the worklist");
         assert_eq!(snap.stats().not_modified, Some(true));
@@ -376,16 +419,21 @@ mod tests {
         let roots = [MirrorRoot::new("Acme/Widgets"), MirrorRoot::new("acme/old")];
         let direct = tempfile::tempdir().unwrap();
 
-        prime(&[direct.path().to_path_buf()]);
+        let none = prime(&[direct.path().to_path_buf()]);
+        assert!(none.tick.is_none());
         assert!(seen.lock().unwrap().is_empty(), "no mirror root, no request");
 
         let mut paths: Vec<PathBuf> = roots.iter().map(|r| r.path().to_path_buf()).collect();
         paths.push(direct.path().to_path_buf());
-        prime(&paths);
+        let primed = prime(&paths);
         for root in &roots {
-            let repo = on_demand(&root.gh, root.path()).unwrap();
+            let repo = primed.repo(&root.gh, root.path()).unwrap();
             assert_eq!((repo.tier, repo.rows.len()), (crate::discovery::Tier::Mirror, 1));
             assert_eq!(root.gh_calls(), "", "a vouched root lists nothing");
+            // The step driver starts mid-pass and takes the seed, and with it
+            // the process-wide on-demand state: the pass keeps its snapshot.
+            let _driver = Discovery::default();
+            assert!(on_demand_state().is_none());
         }
 
         reset_on_demand();

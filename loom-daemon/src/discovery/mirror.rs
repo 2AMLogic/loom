@@ -38,6 +38,16 @@ pub const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 /// The most repos one worklist request names (the mirror's limit).
 pub const MAX_REPOS_PER_REQUEST: usize = 128;
 
+impl super::Target {
+    /// This target with [`Self::off_mirror`] decided: the host its listing
+    /// reads when that is not `github.com`.
+    #[must_use]
+    pub fn checked_for_mirror(mut self) -> Self {
+        self.off_mirror = crate::forge_mirror::off_mirror_host(&self.root_dir, &self.slug);
+        self
+    }
+}
+
 /// What one worklist request answered, and how long it took.
 pub struct Fetched {
     pub outcome: Result<Conditional, MirrorError>,
@@ -188,7 +198,7 @@ pub enum Miss {
     /// `304`.
     NoWorklist(&'static str),
     /// The worklist omits the repo: the key may not read it, or the tick's
-    /// requests did not name it.
+    /// requests did not name it (it may not be a `github.com` repo).
     NotInWorklist,
     /// The worklist names the repo with a `status` that is not `ok`.
     Status(RepoStatus),

@@ -2054,6 +2054,7 @@ esac
         slug: format!("acme/gitea-tick-{}", std::process::id()),
         gh_bin: gh,
         root_dir: dir.path().to_path_buf(),
+        off_mirror: None,
     };
     let snap = crate::discovery::direct::list_repo(
         crate::forge_cmd::ForgeType::Gitea,

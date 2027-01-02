@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use crate::discovery::BackendKind;
+
 use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
     GUARANTEED_FLOOR,
@@ -536,18 +538,24 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The repos the tick's gather jobs will list: the listing target each job's
-/// registry resolves, the same one [`super::gather::list`] reads through. The
-/// Mirror tier asks the worklist for exactly these (#18139); a job whose repo
-/// does not resolve lists nothing and is not a target.
-fn listing_targets(jobs: &[GatherJob], registries: &[Arc<Mutex<SweepRegistry>>]) -> Vec<String> {
-    jobs.iter()
-        .filter_map(|job| {
-            lock(&registries[job.idx])
-                .open_pr_listing_target()
-                .map(|(_, _, slug)| slug)
-        })
-        .collect()
+/// A gather job's repo, and when it is resolved (#18139).
+enum JobTarget {
+    /// By the gather, under its own deadline and concurrency (Direct).
+    InGather,
+    /// Before the gather, because the worklist request names it (Mirror).
+    /// The gather lists this answer, even when it is `None`, so what the tick
+    /// asked for and what it lists cannot differ.
+    Resolved(Option<crate::discovery::Target>),
+}
+
+impl JobTarget {
+    /// The slug the tick's worklist request names for this job.
+    fn mirror_slug(&self) -> Option<&str> {
+        match self {
+            Self::Resolved(Some(target)) => target.mirror_slug(),
+            _ => None,
+        }
+    }
 }
 
 /// Split marked roles into those still excluded and those allowed to retry.
@@ -607,7 +615,7 @@ struct GatherJob {
 fn list_one(
     input: &TickInputs<'_>,
     registry: &Arc<Mutex<SweepRegistry>>,
-    idx: usize,
+    (idx, target): (usize, JobTarget),
     guaranteed: bool,
     snapshot: &crate::discovery::TickSnapshot,
     capabilities: &crate::capability::HostCapabilities,
@@ -623,7 +631,11 @@ fn list_one(
         let mut dispatcher = RegistryDispatcher::new(registry.clone());
         crate::work_finder::main_red_fix::evaluate(lane, &mut fixes, &mut dispatcher)
     };
-    super::gather::list(root, registry, snapshot, red, capabilities)
+    let target = match target {
+        JobTarget::InGather => super::gather::listing_target(registry, snapshot.kind()),
+        JobTarget::Resolved(target) => target,
+    };
+    super::gather::list(root, registry, target, snapshot, red, capabilities)
 }
 
 pub(crate) fn occupancy(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
@@ -925,28 +937,54 @@ impl StepDriver {
         for root in input.roots {
             (self.intake)(Path::new(&gh_bin), root);
         }
-        // One snapshot per tick (#12306): the Mirror backend asks the
-        // worklist for the repos the jobs will list, in batches (#18139);
-        // Direct lists each repo as the gather asks.
-        let snapshot =
-            self.discovery
-                .begin_tick(input.discovery, now, listing_targets(&jobs, &registries));
         let read_scope = crate::gh_invocation::read_deadline::snapshot();
         let parent = crate::gh_invocation::telemetry::thread_parent();
         let runtime = tokio::runtime::Handle::try_current().ok();
         let concurrency = input.gather_concurrency.max(1);
-        let job_meta: Vec<usize> = jobs.iter().map(|j| j.idx).collect();
+        let scope = || {
+            (
+                crate::gh_invocation::read_deadline::install(read_scope),
+                crate::gh_invocation::telemetry::enter_parent(parent.clone()),
+                runtime.as_ref().map(tokio::runtime::Handle::enter),
+            )
+        };
+        let indices: Vec<usize> = jobs.iter().map(|j| j.idx).collect();
+        let backend = input.discovery.backend();
+        let job_targets: Vec<(usize, JobTarget)> = match backend {
+            BackendKind::Direct => indices
+                .into_iter()
+                .map(|idx| (idx, JobTarget::InGather))
+                .collect(),
+            BackendKind::Mirror => {
+                super::gather_budget::run_ordered(indices, concurrency, scope, |pos, idx| {
+                    // The first repo is the one the gather always admits, so
+                    // its resolve gets the same floor (#12074).
+                    let _floor = (pos == 0).then(|| {
+                        crate::gh_invocation::read_deadline::at_least(
+                            Instant::now() + GUARANTEED_FLOOR,
+                        )
+                    });
+                    let target = super::gather::listing_target(&registries[idx], backend);
+                    Some((idx, JobTarget::Resolved(target)))
+                })
+                .into_iter()
+                .map(|(_, job)| job)
+                .collect()
+            }
+        };
+        // One snapshot per tick (#12306): the Mirror backend asks the
+        // worklist for the repos the jobs will list, in batches (#18139);
+        // Direct lists each repo as the gather asks.
+        let snapshot = self.discovery.begin_tick(
+            input.discovery,
+            now,
+            job_targets.iter().filter_map(|(_, t)| t.mirror_slug()),
+        );
         let listed = super::gather_budget::run_ordered(
-            job_meta,
+            job_targets,
             concurrency,
-            || {
-                (
-                    crate::gh_invocation::read_deadline::install(read_scope),
-                    crate::gh_invocation::telemetry::enter_parent(parent.clone()),
-                    runtime.as_ref().map(tokio::runtime::Handle::enter),
-                )
-            },
-            |_, idx| {
+            scope,
+            |_, (idx, target)| {
                 let guaranteed = {
                     let mut walk = lock(&walk);
                     if !walk.admit(idx, deadline_passed(input.deadline, Instant::now())) {
@@ -954,7 +992,14 @@ impl StepDriver {
                     }
                     walk.is_guaranteed()
                 };
-                Some(list_one(input, &registries[idx], idx, guaranteed, &snapshot, &capabilities))
+                Some(list_one(
+                    input,
+                    &registries[idx],
+                    (idx, target),
+                    guaranteed,
+                    &snapshot,
+                    &capabilities,
+                ))
             },
         );
         let listing_ms = millis(listing_started.elapsed());

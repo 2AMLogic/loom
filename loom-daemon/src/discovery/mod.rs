@@ -60,6 +60,31 @@ pub struct Target {
     pub slug: String,
     pub gh_bin: PathBuf,
     pub root_dir: PathBuf,
+    /// The host this repo is listed on when the mirror cannot hold it
+    /// ([`Self::checked_for_mirror`]): it is never named to the mirror nor
+    /// served a worklist row, even one under the same slug (#18139). `None`
+    /// for a `github.com` repo, and on the direct backend, which asks no
+    /// mirror.
+    pub off_mirror: Option<String>,
+}
+
+impl Target {
+    /// What caches know this repo by: the lowercase slug, under its host when
+    /// it is off the mirror, so equal slugs on two forges stay apart.
+    #[must_use]
+    pub fn key(&self) -> String {
+        let slug = self.slug.to_ascii_lowercase();
+        match &self.off_mirror {
+            Some(host) => format!("{host}/{slug}"),
+            None => slug,
+        }
+    }
+
+    /// The slug to name to the mirror, or `None` when it cannot hold the repo.
+    #[must_use]
+    pub fn mirror_slug(&self) -> Option<&str> {
+        self.off_mirror.is_none().then_some(self.slug.as_str())
+    }
 }
 
 /// Lists one repo through the direct backend: `(target, reads counter, tier
@@ -103,7 +128,8 @@ impl Discovery {
     }
 
     /// Start a tick's snapshot from `chain`. `targets` are the repos the
-    /// gather will list: the Mirror tier asks the worklist for them now, in
+    /// gather will list that the mirror can hold ([`Target::mirror_slug`]):
+    /// the Mirror tier asks the worklist for them now, in
     /// batches (#18139; none for no target), and the direct backend reads
     /// each repo when the gather asks for it (its listings keep the gather's
     /// per-repo read deadline and concurrency).
@@ -236,7 +262,7 @@ impl TickSnapshot {
     /// tier failed for this repo (tier `none`): the caller draws nothing
     /// from it this tick.
     pub fn repo(&self, target: &Target) -> Result<Arc<RepoSnapshot>> {
-        let key = target.slug.to_ascii_lowercase();
+        let key = target.key();
         if let Some(hit) = self.lock(&self.repos).get(&key) {
             return Ok(hit.clone());
         }
@@ -244,7 +270,11 @@ impl TickSnapshot {
         // gathered at once (#12256).
         let read = match &self.state {
             State::Direct => self.read_direct(target, &key),
-            State::Mirror(w) => match w.repo_with_freshness(&target.slug, self.now) {
+            State::Mirror(w) => match target
+                .mirror_slug()
+                .ok_or(mirror::Miss::NotInWorklist)
+                .and_then(|slug| w.repo_with_freshness(slug, self.now))
+            {
                 Ok((repo, freshness)) => {
                     let mut notes = self.lock(&self.notes);
                     if freshness == mirror::Freshness::Stale {
@@ -262,11 +292,12 @@ impl TickSnapshot {
     }
 
     /// Whether this tick served stale rows. They cannot verify a current
-    /// PR head and the draw holds Builder steps from this repo.
-    pub(crate) fn stale_listing(&self, slug: &str) -> bool {
+    /// PR head and the draw holds Builder steps from this repo. `key` is the
+    /// repo's [`Target::key`].
+    pub(crate) fn stale_listing(&self, key: &str) -> bool {
         self.lock(&self.notes)
             .stale
-            .contains(&slug.to_ascii_lowercase())
+            .contains(&key.to_ascii_lowercase())
     }
 
     fn read_direct(&self, target: &Target, key: &str) -> Result<Arc<RepoSnapshot>> {
@@ -388,16 +419,23 @@ impl TickSnapshot {
         }
     }
 
-    /// Every repo read so far this tick, for other readers (#12307).
+    /// Every repo read so far this tick, for other readers (#12307). They
+    /// know a repo by its bare slug, so one that is off the mirror
+    /// ([`Target::off_mirror`]) is left out: it could pass for the
+    /// `github.com` repo of the same name.
     #[must_use]
     pub fn repos(&self) -> Vec<Arc<RepoSnapshot>> {
-        self.lock(&self.repos).values().cloned().collect()
+        self.lock(&self.repos)
+            .iter()
+            .filter(|(key, repo)| key.eq_ignore_ascii_case(&repo.slug))
+            .map(|(_, repo)| repo.clone())
+            .collect()
     }
 
     /// What the tick span records.
     #[must_use]
     pub fn stats(&self) -> SnapshotStats {
-        let repos = self.repos();
+        let items = self.lock(&self.repos).values().map(|r| r.rows.len()).sum();
         let notes = self.lock(&self.notes);
         let worst = notes.tiers.values().copied().max();
         let mut stats = SnapshotStats {
@@ -410,7 +448,7 @@ impl TickSnapshot {
                 })
                 .as_str(),
             repos: notes.tiers.len(),
-            items: repos.iter().map(|r| r.rows.len()).sum(),
+            items,
             discovery_forge_reads: self.direct_reads.load(Ordering::Relaxed),
             live_reads: LiveReads {
                 landed: self.live_landed.load(Ordering::Relaxed),

@@ -34,6 +34,7 @@ fn target(slug: &str) -> Target {
         slug: slug.to_string(),
         gh_bin: PathBuf::from("gh"),
         root_dir: PathBuf::from("."),
+        off_mirror: None,
     }
 }
 
@@ -1791,5 +1792,107 @@ fn only_the_step_tick_and_its_reporting_name_the_snapshot() {
     assert_eq!(
         users, expected,
         "a new snapshot reader needs review against ADR-0021 invariant 3"
+    );
+}
+
+/// #18139: a repo the mirror cannot hold is listed on its own forge, even
+/// when a `github.com` repo of the same name is in the tick, and neither is
+/// served the other's rows, in whichever order they are read.
+#[test]
+fn a_repo_on_another_forge_is_never_served_the_same_named_github_repo() {
+    let github = target("acme/widgets");
+    let foreign = Target {
+        off_mirror: Some("git.enterprise.example".into()),
+        ..target("Acme/Widgets")
+    };
+    assert_eq!(foreign.key(), "git.enterprise.example/acme/widgets");
+    assert_eq!((foreign.mirror_slug(), github.mirror_slug()), (None, Some("acme/widgets")));
+
+    for order in [[&github, &foreign], [&foreign, &github]] {
+        let mut d = Discovery::unseeded(BACKSTOP);
+        let calls = Arc::new(AtomicU64::new(0));
+        let named = order.iter().filter_map(|t| t.mirror_slug());
+        let snap = d
+            .begin_mirror_tick_with(wl(), now(), named, |slugs, _| {
+                assert_eq!(slugs, ["acme/widgets"]);
+                modified("\"w1\"")
+            })
+            .with_lister(counting(calls.clone()));
+        for t in order {
+            let tier = if t.off_mirror.is_some() {
+                Tier::Gateway
+            } else {
+                Tier::Mirror
+            };
+            assert_eq!(snap.repo(t).unwrap().tier, tier, "{}", t.key());
+            // Again, from the tick's own cache.
+            assert_eq!(snap.repo(t).unwrap().tier, tier, "{}", t.key());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the foreign repo is listed");
+        let stats = snap.stats();
+        assert_eq!((stats.repos, stats.repos_ok, stats.repos_unknown), (2, 1, 1));
+        assert_eq!(stats.fallback_repos, [foreign.key()]);
+        // Readers of the tick know repos by bare slug: only GitHub's is theirs.
+        let read: Vec<Tier> = snap.repos().iter().map(|r| r.tier).collect();
+        assert_eq!(read, [Tier::Mirror]);
+    }
+}
+
+/// #18139: a repo is the mirror's only when the listing that would otherwise
+/// read it goes to `github.com`, whatever its slug.
+#[test]
+#[serial]
+fn a_repo_listed_on_another_host_is_off_the_mirror() {
+    use super::published::test_support::MirrorRoot;
+    use crate::env_test_support::EnvGuard;
+    const ENTERPRISE: &str = "git.enterprise.example";
+
+    let _env = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let at = |root: &MirrorRoot, slug: &str| {
+        Target {
+            slug: slug.into(),
+            gh_bin: root.gh.clone(),
+            root_dir: root.path().to_path_buf(),
+            off_mirror: None,
+        }
+        .checked_for_mirror()
+    };
+    let root = MirrorRoot::new("acme/one");
+    let host = |slug: &str| at(&root, slug).off_mirror;
+    assert_eq!(host("acme/one"), None);
+    assert_eq!(host("acme/one,acme/two").as_deref(), Some("github.com"), "not a slug");
+    {
+        let _gh_host = EnvGuard::set("GH_HOST", ENTERPRISE);
+        assert_eq!(host("acme/one").as_deref(), Some(ENTERPRISE));
+        let _repo = EnvGuard::set("LOOM_REPO", "acme/one");
+        assert_eq!(host("acme/one").as_deref(), Some(ENTERPRISE));
+    }
+    {
+        let _gitea = EnvGuard::set("LOOM_FORGE_TYPE", "gitea");
+        assert_eq!(host("acme/one").as_deref(), Some("gitea"));
+    }
+    let root = MirrorRoot::new("acme/one");
+    let out = std::process::Command::new("git")
+        .args(["remote", "set-url", "origin"])
+        .arg(format!("https://{ENTERPRISE}/acme/one"))
+        .current_dir(root.path())
+        .status()
+        .unwrap();
+    assert!(out.success());
+    let target = at(&root, "acme/one");
+    assert_eq!(target.off_mirror.as_deref(), Some(ENTERPRISE), "the slug came from that remote");
+
+    // Its fallback listing names that host: a bare slug would be read from
+    // the `github.com` repo of the same name.
+    let reads = AtomicU64::new(0);
+    let listed = direct::read_repo(&target, &reads, Tier::Gateway);
+    assert!(listed.is_err(), "the fixture's gh fails");
+    let calls = root.gh_calls();
+    assert!(!calls.is_empty());
+    assert!(
+        calls
+            .lines()
+            .all(|l| l.contains(&format!("--hostname {ENTERPRISE}"))),
+        "{calls}"
     );
 }

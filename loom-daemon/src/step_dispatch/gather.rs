@@ -1546,7 +1546,8 @@ pub fn gather(
     provider: &mut StageEntryProvider,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Gathered>> {
-    Ok(list(root, registry, snapshot, main_red, capabilities)?
+    let target = listing_target(registry, snapshot.kind());
+    Ok(list(root, registry, target, snapshot, main_red, capabilities)?
         .map(|l| finish(l, root, provider, now)))
 }
 
@@ -1612,24 +1613,46 @@ pub struct Listed {
     heads: HashMap<u32, String>,
 }
 
-/// [`gather`]'s forge half (module docs, [`Listed`]).
+/// The repo `registry`'s workspace lists, or `None` when it has no forge
+/// target. Resolving it can read the forge. On the Mirror backend it also
+/// says whether the mirror can hold the repo ([`Target::off_mirror`]).
+pub fn listing_target(
+    registry: &Arc<Mutex<SweepRegistry>>,
+    backend: crate::discovery::BackendKind,
+) -> Option<Target> {
+    let (gh_bin, root_dir, slug) = registry
+        .lock()
+        .ok()
+        .and_then(|reg| reg.open_pr_listing_target())?;
+    let target = Target {
+        slug,
+        gh_bin,
+        root_dir,
+        off_mirror: None,
+    };
+    Some(match backend {
+        crate::discovery::BackendKind::Mirror => target.checked_for_mirror(),
+        crate::discovery::BackendKind::Direct => target,
+    })
+}
+
+/// [`gather`]'s forge half (module docs, [`Listed`]), for the repo
+/// [`listing_target`] resolved.
 ///
 /// # Errors
 /// The listing's: the set is all-or-nothing.
 pub fn list(
     root: &Path,
     registry: &Arc<Mutex<SweepRegistry>>,
+    target: Option<Target>,
     snapshot: &TickSnapshot,
     main_red: impl FnOnce(Vec<crate::work_finder::WorkItem>) -> bool,
     capabilities: &crate::capability::HostCapabilities,
 ) -> anyhow::Result<Option<Listed>> {
-    let target = registry
-        .lock()
-        .ok()
-        .and_then(|reg| reg.open_pr_listing_target());
-    let Some((gh_bin, root_dir, slug)) = target else {
+    let Some(target) = target else {
         return Ok(None);
     };
+    let key = target.key();
     // #16781: a CI read at a Judge head before this instant is an earlier
     // pass's, never this draw's input.
     let gather_start = Instant::now();
@@ -1637,17 +1660,19 @@ pub fn list(
     // #12310: the open-PR listing is discovery.
     let repo_snapshot = {
         let _discovery = crate::gh_invocation::purpose::discovery();
-        snapshot.repo(&Target {
-            slug: slug.clone(),
-            gh_bin: gh_bin.clone(),
-            root_dir: root_dir.clone(),
-        })
+        snapshot.repo(&target)
     };
-    let snapshot_stale = snapshot.stale_listing(&slug);
+    let Target {
+        slug,
+        gh_bin,
+        root_dir,
+        ..
+    } = target;
+    let snapshot_stale = snapshot.stale_listing(&key);
     let (rows, stale_listing) = match &repo_snapshot {
         Ok(r) if snapshot_stale => (r.rows.clone(), true),
         other => listing_or_last_good(
-            &slug,
+            &key,
             other
                 .as_ref()
                 .map(|r| r.rows.clone())
@@ -1675,7 +1700,7 @@ pub fn list(
     let (pulls, verified_heads) = if snapshot_stale {
         (pull_listing.unwrap_or_default(), None)
     } else {
-        pulls_or_last_good(&slug, pull_listing)
+        pulls_or_last_good(&key, pull_listing)
     };
     let pulls_complete = verified_heads.is_some();
     let heads = verified_heads.unwrap_or_default();

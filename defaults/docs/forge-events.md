@@ -96,8 +96,14 @@ returns, per repo, a `status` (`ok` | `unknown` | `backfilling` | `error`),
 the watermark, and every open issue and PR with the fields discovery uses
 (#18139). A request names at most 128 repos: a tick with more targets sends
 its batches together under one 20-second deadline, so any number of slow
-batches costs one wait, never one each. A tick with nothing to list sends no
-request.
+batches costs one wait, never one each: batches answered by the deadline are
+served, and only the unanswered ones fail. A tick with nothing to list sends
+no request.
+
+Only `github.com` repos are named. A repo whose listing goes to another host
+(`GH_HOST`, its `origin`, or a Gitea forge) is never sent to the mirror. It
+is listed on its own forge at the fallback pace, and is not served the rows of
+a `github.com` repo with the same name.
 
 Every request is ETagged and conditional, but only on the ETag of the last
 request that named **exactly the same repos**. The daemon keeps one

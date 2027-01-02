@@ -490,8 +490,11 @@ fn fixture_capacity_registry(root: &std::path::Path, repo: &str) -> SweepRegistr
         &gh,
         format!(
             r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.log"
 case "$*" in
-  'repo view'*) printf '%s\n' '{repo}' ;;
+  'repo view'*)
+    if [ -e "$0.fail-view" ]; then rm "$0.fail-view"; exit 1; fi
+    printf '%s\n' '{repo}' ;;
   *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{issues}' ;;
   *'/pulls?state=open'*)
     printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{row}' ;;
@@ -1715,4 +1718,97 @@ fn a_worklist_tick_names_exactly_the_repos_its_gather_lists() {
     case.halted = [true, true];
     let _ = fixture.tick(&case, 1, None);
     assert!(named().is_empty(), "nothing to list, nothing asked");
+}
+
+/// [`CapacityFixture`] on the worklist chain, each resolve of a repo being
+/// one `gh repo view` in `fixture-gh.log`, and no repo resolved yet.
+fn worklist_fixture(
+    case: &FleetCapacityCase,
+) -> (CapacityFixture, crate::env_test_support::EnvGuard) {
+    use crate::discovery::{Chain, Mode, Tier};
+    let env = crate::env_test_support::EnvGuard::clear(&["GH_HOST", "LOOM_FORGE_TYPE"])
+        .and_set("LOOM_REPO_FACTS", Some("0".as_ref()));
+    let mut fixture = CapacityFixture::new(case, |_| {});
+    fixture.discovery = Chain::fleet(Mode::Worklist, Tier::Gateway);
+    // A registry's first reap adopts forge holds, which resolves (and caches)
+    // its repo. Let that one fail: it is not retried within the test.
+    for root in &fixture.roots {
+        let fail = root.join("fixture-gh.fail-view");
+        std::fs::write(&fail, "").unwrap();
+        occupancy(&fixture.pool.get_or_provision(root));
+        assert!(!fail.exists());
+        std::fs::remove_file(root.join("fixture-gh.log")).unwrap();
+    }
+    (fixture, env)
+}
+
+/// #18139: a worklist tick resolves each job's repo once. One that does not
+/// resolve is neither named nor listed that tick, though asking again would
+/// have answered.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_lists_only_what_it_resolved_for_its_request() {
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, _env) = worklist_fixture(&case);
+    let fail = fixture.roots[0].join("fixture-gh.fail-view");
+    std::fs::write(&fail, "").unwrap();
+
+    let report = fixture.tick(&case, 1, None);
+
+    assert!(!fail.exists(), "the first resolve failed");
+    let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+    assert_eq!(named, [Some(vec![fixture.repos[1].to_ascii_lowercase()])]);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok, stats.discovery_forge_reads), (1, 1, 0));
+}
+
+/// #18139: with `GH_HOST` naming another forge, every listing goes there, so
+/// the tick names nothing to the mirror and serves none of its rows.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_names_no_repo_of_another_forge() {
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, env) = worklist_fixture(&case);
+    let _env = env.and_set("GH_HOST", Some("git.enterprise.example".as_ref()));
+
+    let report = fixture.tick(&case, 1, None);
+
+    assert!(seen.lock().unwrap().is_empty(), "another forge's repo was disclosed");
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok), (2, 0));
+    let mut own: Vec<String> = fixture
+        .repos
+        .iter()
+        .map(|r| format!("git.enterprise.example/{}", r.to_ascii_lowercase()))
+        .collect();
+    own.sort();
+    let mut listed = stats.fallback_repos.clone();
+    listed.sort();
+    assert_eq!(listed, own, "each was listed on its own forge");
+}
+
+/// #18139: on the direct chain a repo is resolved by its own gather, so one
+/// the deadline skips costs no resolve.
+#[test]
+#[serial_test::serial]
+fn a_direct_tick_resolves_no_repo_its_deadline_skips() {
+    let case = FleetCapacityCase {
+        truncate: true,
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+    fixture.discovery = crate::discovery::Chain::standalone();
+
+    let _ = fixture.tick(&case, 1, None);
+
+    let resolved = fixture.roots.each_ref().map(|root| {
+        std::fs::read_to_string(root.join("fixture-gh.log"))
+            .unwrap_or_default()
+            .contains("repo view")
+    });
+    assert_eq!(resolved, [true, false]);
 }

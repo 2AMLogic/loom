@@ -24,6 +24,7 @@ fn target(dir: &std::path::Path, gh: std::path::PathBuf, tag: &str) -> Target {
         slug: format!("acme/direct-{tag}-{}", std::process::id()),
         gh_bin: gh,
         root_dir: dir.to_path_buf(),
+        off_mirror: None,
     }
 }
 
@@ -176,6 +177,7 @@ printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'
                     slug: slug.into(),
                     gh_bin: gh.clone(),
                     root_dir: dir.path().to_path_buf(),
+                    off_mirror: None,
                 })
                 .unwrap();
             assert_eq!(repo.tier, Tier::Gateway);
