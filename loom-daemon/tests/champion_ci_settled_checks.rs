@@ -2,17 +2,11 @@
 //! condition on a check run GitHub left at `status: in_progress` after it
 //! finished.
 //!
-//! Runs the shipped reader (`read_ci_checks`) and both shipped decision
-//! snippets from `champion-pr-merge.md` against the real
-//! `loom-daemon forge settle-checks` and a synthetic forge. The fixture `gh`
-//! answers `gh pr checks` the way `gh` does (a run that is not `completed`
-//! is `pending`, whatever else it carries), so a finished run and a running
-//! one reach the reader as the same `pending` row; only the raw check-run
-//! read tells them apart.
-//!
-//! Both decisions read every reported check, so `build` blocks whether or
-//! not the base branch requires it, and the base's required set is never
-//! read here.
+//! Exercise the real CLI with independent `gh pr checks` and REST responses.
+//! A test-only adapter connects it to the shipped reader and both decision
+//! snippets until a release provides the command to the installed prompt.
+//! Both decisions check every row, including the required `build` check.
+//! Neither decision consults the branch's required set.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -35,6 +29,7 @@ const GH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$CALLS"
 if [ "$1 $2" = "pr checks" ]; then
   [ "$*" = "pr checks 7 --json bucket,name" ] || { echo "unexpected fixture call: $*" >&2; exit 64; }
+  echo pull > "$CASE/next-pull"
   cat "$CASE/checks.out"
   cat "$CASE/checks.err" >&2
   exit "$(cat "$CASE/checks.rc")"
@@ -42,7 +37,9 @@ fi
 url=""
 for a in "$@"; do case "$a" in repos/*) url="$a" ;; esac; done
 case "$url" in
-  repos/o/r/pulls/7) f=pull ;;
+  repos/o/r/pulls/7)
+    f=$(cat "$CASE/next-pull")
+    if [ -f "$CASE/moved.json" ]; then echo moved > "$CASE/next-pull"; fi ;;
   "repos/o/r/commits/$SHA/check-runs?per_page=100") f=runs ;;
   "repos/o/r/commits/$SHA/status?per_page=100") f=status ;;
   *) echo "unexpected fixture call: $*" >&2; exit 64 ;;
@@ -59,6 +56,16 @@ cat "$CASE/$f.json"
 /// Both decisions, each on its own fresh read, as Champion makes them.
 const DECIDE: &str = r#"set -u
 source "$FIXTURE/reader"
+read_ci_checks() {
+  local resolved rc
+  read_gh_checks "$1" || return 1
+  if [ "$NO_CHECKS" = false ] && printf '%s\n' "$CHECKS" | jq -e 'any(.[]; .bucket == "pending")' >/dev/null; then
+    resolved=$(printf '%s\n' "$CHECKS" | "$LOOM_DAEMON_BIN" forge settle-checks "$1" --expected-head-sha "$SHA" 2>>"$CASE/settle.err")
+    rc=$?
+    printf '%s %s\n' "$rc" "$resolved" >> "$CASE/settle.out"
+    if [ "$rc" = 0 ]; then CHECKS=$resolved; fi
+  fi
+}
 ( source "$FIXTURE/ci-green" ) > "$CASE/ci-green.out" 2>&1
 echo "rc=$?" >> "$CASE/ci-green.out"
 PR_NUMBER=7
@@ -74,7 +81,7 @@ fn write_file(path: &Path, body: &str, mode: u32) {
 
 /// A raw check run.
 fn run(name: &str, status: &str, conclusion: Option<&str>, completed_at: Option<&str>) -> Value {
-    json!({"name": name, "status": status, "conclusion": conclusion,
+    json!({"head_sha": SHA, "name": name, "status": status, "conclusion": conclusion,
            "started_at": "2026-11-10T03:20:00Z", "completed_at": completed_at,
            "details_url": format!("https://ci.invalid/{name}")})
 }
@@ -87,6 +94,24 @@ fn stuck(name: &str, conclusion: &str) -> Value {
 /// A complete check-runs document for `runs`.
 fn check_runs(runs: &[Value]) -> Value {
     json!({"total_count": runs.len(), "check_runs": runs})
+}
+
+fn combined(statuses: &[(&str, &str)]) -> Value {
+    let rows: Vec<Value> = statuses
+        .iter()
+        .map(|(context, state)| json!({"context": context, "state": state}))
+        .collect();
+    let state = if statuses
+        .iter()
+        .any(|(_, s)| matches!(*s, "error" | "failure"))
+    {
+        "failure"
+    } else if statuses.is_empty() || statuses.iter().any(|(_, s)| *s == "pending") {
+        "pending"
+    } else {
+        "success"
+    };
+    json!({"sha": SHA, "state": state, "total_count": rows.len(), "statuses": rows})
 }
 
 /// The rows `gh pr checks --json bucket,name` prints for these runs and
@@ -120,8 +145,8 @@ fn gh_rows(runs: &[Value], statuses: &[(&str, &str)]) -> String {
 struct Forge {
     root: tempfile::TempDir,
     cases: usize,
-    /// Leave the next case's legacy-status read failing with a forge error.
-    no_status: bool,
+    /// PR head returned on each of the two reads, independently of the requested SHA.
+    heads: [&'static str; 2],
 }
 
 struct Outcome {
@@ -131,6 +156,17 @@ struct Outcome {
     green_ci: bool,
     /// Every fixture `gh` call, one argv per line.
     calls: String,
+    /// One exit code and stdout per invocation, including refusals.
+    settlement: String,
+    errors: String,
+}
+
+impl Outcome {
+    fn assert_refused(&self) {
+        assert_eq!(self.ci_green, skip("build"));
+        assert!(!self.green_ci);
+        assert_eq!(self.settlement, "1 \n1 \n", "{}", self.errors);
+    }
 }
 
 impl Forge {
@@ -144,13 +180,9 @@ impl Forge {
         // The shipped reader, with only its retry pause shortened.
         let (_, reader) = PROMPT.split_once("\nread_ci_checks() {\n").unwrap();
         let (reader, _) = reader.split_once("\n}\n").unwrap();
-        assert!(
-            reader.contains("forge settle-checks"),
-            "the shipped reader settles pending rows"
-        );
         assert_eq!(reader.matches("sleep 3").count(), 1);
         let reader = reader.replace("sleep 3", "sleep 0");
-        fs::write(root.path().join("reader"), format!("read_ci_checks() {{\n{reader}\n}}\n"))
+        fs::write(root.path().join("reader"), format!("read_gh_checks() {{\n{reader}\n}}\n"))
             .unwrap();
 
         // The `ci-green` criterion's decision, from its own read to its PASS.
@@ -169,7 +201,7 @@ impl Forge {
         Self {
             root,
             cases: 0,
-            no_status: false,
+            heads: [SHA, SHA],
         }
     }
 
@@ -177,25 +209,18 @@ impl Forge {
     /// checks` printing what `gh` prints for them.
     fn head(&mut self, runs: &[Value], statuses: &[(&str, &str)]) -> Outcome {
         let checks = gh_rows(runs, statuses);
-        self.decide(&checks, "", 0, Some(check_runs(runs)), statuses)
-    }
-
-    /// [`Forge::decide`] over `checks_out`, with the legacy-status read
-    /// failing with a forge error.
-    fn decide_without_status(&mut self, checks_out: &str, runs: Value) -> Outcome {
-        self.no_status = true;
-        self.decide(checks_out, "", 0, Some(runs), &[])
+        self.decide(&checks, "", 0, Some(check_runs(runs)), Some(combined(statuses)))
     }
 
     /// Run both decisions with `gh pr checks` answering `checks_*` and the
-    /// head's check-runs read answering `runs` (`None`: a forge error).
+    /// raw reads answering `runs` and `status` (`None` simulates HTTP 500).
     fn decide(
         &mut self,
         checks_out: &str,
         checks_err: &str,
         checks_rc: i32,
         runs: Option<Value>,
-        statuses: &[(&str, &str)],
+        status: Option<Value>,
     ) -> Outcome {
         self.cases += 1;
         let root = self.root.path();
@@ -204,18 +229,18 @@ impl Forge {
         fs::write(case.join("checks.out"), checks_out).unwrap();
         fs::write(case.join("checks.err"), checks_err).unwrap();
         fs::write(case.join("checks.rc"), checks_rc.to_string()).unwrap();
-        let pull = json!({"number": 7, "head": {"ref": "feature/x", "sha": SHA},
-                          "base": {"ref": "main"}});
-        fs::write(case.join("pull.json"), pull.to_string()).unwrap();
+        let pull = |sha| {
+            json!({"number": 7, "head": {"ref": "feature/x", "sha": sha},
+                                "base": {"ref": "main"}})
+        };
+        fs::write(case.join("pull.json"), pull(self.heads[0]).to_string()).unwrap();
+        if self.heads[0] != self.heads[1] {
+            fs::write(case.join("moved.json"), pull(self.heads[1]).to_string()).unwrap();
+        }
         if let Some(runs) = runs {
             fs::write(case.join("runs.json"), runs.to_string()).unwrap();
         }
-        let rows: Vec<Value> = statuses
-            .iter()
-            .map(|(context, state)| json!({"context": context, "state": state}))
-            .collect();
-        let status = json!({"state": "pending", "total_count": rows.len(), "statuses": rows});
-        if !std::mem::take(&mut self.no_status) {
+        if let Some(status) = status {
             fs::write(case.join("status.json"), status.to_string()).unwrap();
         }
 
@@ -243,11 +268,12 @@ impl Forge {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let read = |name: &str| fs::read_to_string(case.join(name)).unwrap_or_default();
         let calls = read("calls");
-        assert!(!calls.contains("unexpected"), "{calls}");
         Outcome {
             ci_green: read("ci-green.out").trim_end().to_string(),
             green_ci: read("green-ci.out").trim() == "1",
             calls,
+            settlement: read("settle.out"),
+            errors: read("settle.err"),
         }
     }
 }
@@ -272,7 +298,7 @@ fn a_check_left_in_progress_is_decided_by_its_completion_evidence() {
     let done = [stuck("build", "success")];
     assert_eq!(gh_rows(&done, &[]), PENDING_BUILD, "gh itself still reports pending");
     let out = forge.head(&done, &[]);
-    assert_eq!(out.ci_green, PASS);
+    assert_eq!(out.ci_green, PASS, "{}", out.errors);
     assert!(out.green_ci);
 
     // Finished and failed: named as failing, never deferred.
@@ -302,7 +328,7 @@ fn a_check_left_in_progress_is_decided_by_its_completion_evidence() {
 
     // The same run at `status: completed` needs no second read at all.
     let out = forge.head(&[run("build", "completed", Some("success"), Some(DONE_AT))], &[]);
-    assert_eq!(out.ci_green, PASS);
+    assert_eq!(out.ci_green, PASS, "{}", out.errors);
     assert!(out.green_ci);
     assert!(!out.calls.contains("api"), "{}", out.calls);
 }
@@ -339,7 +365,7 @@ fn a_settled_success_hides_no_pending_or_failing_check() {
     // With every other check green, the settled success passes.
     let docs = run("docs", "completed", Some("skipped"), Some(DONE_AT));
     let out = forge.head(&[build, docs], &[("ci/legacy", "success")]);
-    assert_eq!(out.ci_green, PASS);
+    assert_eq!(out.ci_green, PASS, "{}", out.errors);
     assert!(out.green_ci);
 }
 
@@ -355,25 +381,75 @@ fn a_finished_cancellation_left_in_progress_still_fails() {
 #[test]
 fn unreadable_evidence_never_turns_a_pending_check_green() {
     let mut forge = Forge::new();
+    let out = forge.decide(PENDING_BUILD, "", 0, None, Some(combined(&[])));
+    out.assert_refused();
+    assert!(out.calls.contains("check-runs"), "{}", out.calls);
 
-    // The raw check-run read fails: the row stands as `gh` reported it.
-    let out = forge.decide(PENDING_BUILD, "", 0, None, &[]);
-    assert_eq!(out.ci_green, skip("build"));
-    assert!(!out.green_ci);
-    assert!(out.calls.contains("check-runs"), "the read was attempted: {}", out.calls);
-
-    // A read short of the forge's own count could hide a run still going.
     let short = json!({"total_count": 2, "check_runs": [stuck("build", "success")]});
-    let out = forge.decide(PENDING_BUILD, "", 0, Some(short), &[]);
-    assert_eq!(out.ci_green, skip("build"));
-    assert!(!out.green_ci);
+    forge
+        .decide(PENDING_BUILD, "", 0, Some(short), Some(combined(&[])))
+        .assert_refused();
 
-    // The legacy-status read is evidence too: with it unreadable, a pending
-    // status of the same name cannot be ruled out.
     let complete = check_runs(&[stuck("build", "success")]);
-    let out = forge.decide_without_status(PENDING_BUILD, complete);
-    assert_eq!(out.ci_green, skip("build"));
-    assert!(!out.green_ci);
+    for status in [
+        None,
+        Some(Value::Null),
+        Some(json!([])),
+        Some(json!({})),
+        Some(json!({"total_count": "2", "statuses": []})),
+        Some(json!({"sha": SHA, "state": "pending", "total_count": 1, "statuses": []})),
+    ] {
+        let out = forge.decide(PENDING_BUILD, "", 0, Some(complete.clone()), status);
+        out.assert_refused();
+        assert!(out.calls.contains("/status?"), "{}", out.calls);
+    }
+}
+
+#[test]
+fn a_later_blocker_invalidates_the_whole_read() {
+    let mut forge = Forge::new();
+    let build = stuck("build", "success");
+    let runs = check_runs(std::slice::from_ref(&build));
+    let initial = gh_rows(std::slice::from_ref(&build), &[("ci/legacy", "success")]);
+    for state in ["failure", "pending", "error"] {
+        let status = Some(combined(&[("ci/legacy", state)]));
+        // The legacy row is present in the original read with the wrong bucket,
+        // or was entirely absent from that read.
+        for rows in [initial.as_str(), PENDING_BUILD] {
+            forge
+                .decide(rows, "", 0, Some(runs.clone()), status.clone())
+                .assert_refused();
+        }
+    }
+
+    let lint = run("lint", "completed", Some("success"), Some(DONE_AT));
+    let initial = gh_rows(&[build.clone(), lint], &[]);
+    for blocker in [
+        run("lint", "completed", Some("failure"), Some(DONE_AT)),
+        run("lint", "in_progress", None, None),
+        stuck("lint", "cancelled"),
+        run("build", "completed", Some("failure"), Some(DONE_AT)),
+    ] {
+        let later = check_runs(&[build.clone(), blocker]);
+        for rows in [initial.as_str(), PENDING_BUILD] {
+            forge
+                .decide(rows, "", 0, Some(later.clone()), Some(combined(&[])))
+                .assert_refused();
+        }
+    }
+}
+
+#[test]
+fn the_evaluated_head_must_still_be_current_after_reading_checks() {
+    const OTHER: &str = "a1234567a1234567a1234567a1234567a1234567";
+    let mut forge = Forge::new();
+    for heads in [[OTHER, OTHER], [SHA, OTHER]] {
+        forge.heads = heads;
+        let out = forge.head(&[stuck("build", "success")], &[]);
+        out.assert_refused();
+        assert_eq!(out.calls.contains("check-runs"), heads[0] == SHA, "{}", out.calls);
+        assert!(out.errors.contains("PR head changed"), "{}", out.errors);
+    }
 }
 
 #[test]
@@ -383,14 +459,14 @@ fn absent_checks_pass_ci_green_only_and_an_ambiguous_read_skips() {
     // Confirmed absence: `ci-green` passes, `greenCi` does not hold, and
     // nothing is settled.
     let none = "no checks reported on the 'feature/x' branch\n";
-    let out = forge.decide("", none, 1, Some(check_runs(&[])), &[]);
+    let out = forge.decide("", none, 1, None, None);
     assert_eq!(out.ci_green, "PASS: No CI checks required\nrc=0");
     assert!(!out.green_ci);
     assert!(!out.calls.contains("api"), "{}", out.calls);
 
     // An ambiguous empty read: one retry per decision, then skip.
     let done = check_runs(&[stuck("build", "success")]);
-    let out = forge.decide("", "unexpected EOF\n", 1, Some(done), &[]);
+    let out = forge.decide("", "unexpected EOF\n", 1, Some(done), Some(combined(&[])));
     assert!(
         out.ci_green
             .starts_with("SKIP: gh pr checks returned an ambiguous empty read twice"),

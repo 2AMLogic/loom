@@ -8138,44 +8138,40 @@ settles `GREEN` past it. An empty rollup with unreadable statuses ends
 `ERROR statuses-unreadable: …`, never `NONE`. The HTTP status is also on the
 `invoke github` span (`github.http.status`, #10343).
 
-### Champion's stale-pending settle: `forge settle-checks` (#18135)
+### Reconcile pending checks with the PR head (#18135)
 
-GitHub sometimes leaves a finished check run at `status: in_progress` with a
-string `conclusion` and a `completed_at` (#13758). `gh pr checks` reads the
-conclusion only of a `completed` run, so it buckets that row `pending` for as
-long as the head stands, and Champion's `ci-green` criterion and `greenCi`
-condition, which see only the bucket, deferred an approved PR on `ci_pending`
-indefinitely.
+GitHub can leave a finished check run at `status: in_progress`. In that case
+`gh pr checks` reports `pending` even when the run has a conclusion and a
+completion time. The read-only command below lets a caller recover that result.
 
-`loom-daemon forge settle-checks <PR> [--repo O/R]` takes the rows
-`gh pr checks <PR> --json bucket,name` printed on stdin, reads the PR's head,
-that commit's check runs and its legacy statuses (the `forge wait-checks`
-reads: ETag'd, paginated, a short read refused; caller `forge_settle_checks`),
-and prints the same rows with each provably finished `pending` row re-bucketed.
-It is the merge path's own settled rule (`check_runs_rollup::is_settled`, which
-the required-check gate and the merge queue already use), applied to Champion's
-read. `read_ci_checks` in `champion-pr-merge.md` calls it only when a row is
-`pending`.
+```text
+loom-daemon forge settle-checks <PR> --expected-head-sha <SHA> [--repo O/R]
+```
 
-The `pending` rows named `N` are re-bucketed only when no legacy status with
-context `N` is unfinished, every check run named `N` that the forge does not
-list as `completed` carries both a string `conclusion` and a non-null
-`completed_at`, and there are at least as many such runs as `pending` rows
-named `N`. They take the worst bucket among those runs, through `gh`'s own
-table: `success` is `pass`, `skipped`/`neutral` `skipping`,
-`failure`/`timed_out`/`action_required` `fail`, `cancelled` `cancel`; a
-conclusion `gh` has no terminal bucket for stays `pending`. Every other row is
-printed as read, so Champion's policy on each bucket is unchanged and a settled
-success hides no other check.
+Capture the full head SHA **before** reading `gh pr checks <PR> --json bucket,name`.
+If that read contains pending rows, pass the JSON array on stdin and the same
+SHA to the command. It verifies the live PR head before and after reading the
+commit's check runs and combined status. Each run and the combined status must
+name that SHA. Both lists must be complete and the combined state must agree
+with its contexts. An empty status list requires an explicit count of zero.
 
-| outcome | stdout | exit |
-|---|---|---|
-| rows read and evidence read | the rows, finished `pending` ones re-bucketed | 0 |
-| anything else (unreadable or truncated read, rows or payload outside the contract, Gitea) | nothing; the reason is on stderr | 1 |
+The raw results must reproduce every input name and bucket, including duplicate
+counts, in any order. A new failure, a changed legacy status, or an ambiguous
+difference between the two APIs invalidates the read. The command uses the
+same conditional REST reads as `forge wait-checks` (caller `forge_settle_checks`).
 
-A caller keeps the rows `gh` reported on any non-zero exit (clap's `2` from a
-daemon without the verb included), so evidence that cannot be read never turns
-a pending check green.
+On success (exit 0), stdout contains the input rows in order. Only pending
+rows for finished `in_progress` runs can change. The merge path's
+`check_runs_rollup::is_settled` checks for both a conclusion and completion
+time. The usual `gh` buckets apply, including `cancel` for a cancellation.
+Indistinguishable pending rows take the worst terminal bucket of their name.
+An unfinished run, unknown conclusion, or pending legacy status of that name
+keeps those rows pending.
+
+On any error, including a moved head, malformed response, or unsupported forge,
+the command exits nonzero with a diagnostic on stderr and no rows on stdout.
+Keep the original pending rows in that case. Champion prompt adoption follows
+the first release containing this command, per [release cadence](release-cadence.md).
 
 ### Agent CI re-run: `forge rerun` (#10633)
 

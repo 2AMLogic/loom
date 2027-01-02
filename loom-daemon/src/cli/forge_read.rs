@@ -152,8 +152,8 @@ impl ForgeAction {
             // #16709: new, read-only; served by `loom-daemon` only until a
             // consumer (#16712) needs it on the tools path.
             Self::VerdictProof { .. } | Self::DcoGate(_) => false,
-            // #18135: new, read-only; Champion runs it through `loom-daemon`.
-            Self::SettleChecks { .. } => false,
+            // #18135: daemon only, ahead of Champion adoption.
+            Self::SettleChecks(_) => false,
             Self::Issue { .. }
             | Self::Pr { .. }
             | Self::Auth { .. }
@@ -243,7 +243,7 @@ impl ForgeAction {
             Self::JournalCiRefusal { .. } => "journal-ci-refusal",
             Self::DcoGate(_) => "dco-gate",
             Self::WaitChecks { .. } => "wait-checks",
-            Self::SettleChecks { .. } => "settle-checks",
+            Self::SettleChecks(_) => "settle-checks",
             Self::Rerun { .. } => "rerun",
             Self::CheckClaim { .. } => "check-claim",
             Self::CheckBranch { .. } => "check-branch",

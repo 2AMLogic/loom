@@ -39,6 +39,7 @@ use serde_json::Value;
 use super::go_sort::sort_slice;
 use super::Served;
 use crate::forge_wait_checks::reads::GhReads;
+use crate::merge_pr::check_runs_rollup::gh_bucket;
 
 /// `--json` fields served. `event` and `workflow` need a workflow-run read
 /// per check suite and are passed through.
@@ -278,7 +279,7 @@ fn rows(runs: &Value, status: &Value) -> Option<Vec<Row>> {
             return None;
         }
         rows.push(Row {
-            bucket: bucket(&state),
+            bucket: gh_bucket(&state),
             state,
             link: opt_str(r.get("details_url"))?,
             description: String::new(),
@@ -301,7 +302,7 @@ fn rows(runs: &Value, status: &Value) -> Option<Vec<Row>> {
             return None;
         }
         rows.push(Row {
-            bucket: bucket(&state),
+            bucket: gh_bucket(&state),
             state,
             link: opt_str(s.get("target_url"))?,
             description: opt_str(s.get("description"))?,
@@ -312,17 +313,6 @@ fn rows(runs: &Value, status: &Value) -> Option<Vec<Row>> {
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.start_key()));
     Some(rows)
-}
-
-/// `gh`'s bucket table (`aggregateChecks`).
-pub(crate) fn bucket(state: &str) -> &'static str {
-    match state {
-        "SUCCESS" => "pass",
-        "SKIPPED" | "NEUTRAL" => "skipping",
-        "ERROR" | "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" => "fail",
-        "CANCELLED" => "cancel",
-        _ => "pending",
-    }
 }
 
 /// A string-or-null field as Go reads it (`null` → `""`); `None` for any
