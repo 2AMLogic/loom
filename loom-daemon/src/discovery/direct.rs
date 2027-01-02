@@ -56,7 +56,7 @@ pub fn list_repo(
     if target.is_ambiguous() {
         anyhow::bail!(
             "{} has remotes on several hosts and it is unknown which one {} is on; \
-             pin one with `gh repo set-default`",
+             pin one as the default repo (see forge-events.md)",
             target.root_dir.display(),
             target.slug
         );
