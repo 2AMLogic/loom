@@ -544,15 +544,20 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
 - **The seat pass's second look** (#18062): a checkout that only a fetch
   could clear (a merged PR head the clone lacks, or saved work in `ORIG_HEAD`,
   a root ref or a reflog that nothing local proves published) is inspected
-  again after every removal that needs no fetch. Until then a partial clone
-  fetches nothing implicitly either. Every gate runs again, and the forge is
+  again after every removal that needs no fetch. A partial clone uses only
+  local objects to check publication. A missing origin-tracking tip supplies
+  no evidence and triggers no lazy fetch. Every gate runs again, and the forge is
   asked again unless the checkout is still on the same branch (or PR number)
   and commit. The fetch reads objects from the clone's verified origin and
   writes no ref. A failed fetch keeps the checkout and the pass goes on. A
   commit in no advertised ref and no merged PR history still stays (#17513).
+  On both looks the pass checks the admission budget again after scanning
+  the checkout, immediately before asking Git to remove it.
 - **What a walk keeps is sized** (#18062): after the removals, each kept
-  checkout is measured (a kept checkout inside another is counted once), and
-  the host logs `holds, by keep reason:` per seat and for the whole walk. A
+  checkout is measured separately from any kept checkout nested inside it.
+  If several registrations name the same canonical path in a seat, all their
+  diagnostics remain and only the first counts toward the totals.
+  The host logs `holds, by keep reason:` per seat and for the whole walk. A
   checkout that could not be measured is `unsized`, never zero, as is every
   checkout reported by an older session image. Checkouts a spent budget left
   unevaluated are not listed. Sizing takes at most 90s a seat. Neither

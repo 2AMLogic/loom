@@ -201,7 +201,6 @@
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
 //! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]).
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -339,9 +338,9 @@ pub struct CheckoutNote {
     pub disposition: String,
     /// The gate's fixed wording, or the removal failure.
     pub reason: String,
-    /// What the checkout holds on disk (#18062). `None` when it was not
-    /// sized (the pass's time ran out, or it could not all be read) and from
-    /// a seat image that predates sizing: unknown, never zero.
+    /// What the checkout holds on disk (#18062), on the first note for
+    /// this path. A missing size there means unknown, including on a seat
+    /// image that predates sizing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
 }
@@ -541,25 +540,6 @@ impl SeatReclaimOutcome {
         self.checkouts
             .iter()
             .map(|note| format!("{}: {} ({})", note.path, note.reason, note.disposition))
-            .collect()
-    }
-
-    /// A record of each linked checkout left in place, for totalling
-    /// (#18062). An image that predates the identified records reports only
-    /// the preserve wording: each of those becomes a record with no path and
-    /// no size, so it counts as unsized instead of going missing.
-    fn kept_notes(&self) -> Cow<'_, [CheckoutNote]> {
-        if !self.checkouts.is_empty() {
-            return Cow::Borrowed(&self.checkouts);
-        }
-        self.preserved
-            .iter()
-            .map(|reason| CheckoutNote {
-                path: String::new(),
-                disposition: PRESERVED.into(),
-                reason: reason.clone(),
-                bytes: None,
-            })
             .collect()
     }
 }
@@ -1598,7 +1578,10 @@ fn inspect_entry(
             return Ok(Inspected::Kept);
         }
     };
-    let head = repository::head_commit(path)?;
+    let Some(tip) = repository::head_commit(path)? else {
+        preserve(outcome, id, "worktree HEAD unreadable");
+        return Ok(Inspected::Kept);
+    };
     let fetch_window = |limit: Duration| match look {
         Look::Local => None,
         Look::Fetching { until, .. } => deferred::time_left(budget, until, limit),
@@ -1610,7 +1593,7 @@ fn inspect_entry(
         }
     };
     let mut deferred_root_work: Option<String> = None;
-    match repository::unpublished_root_work(path, &admin_dir, head.as_deref(), &mut origin)? {
+    match repository::unpublished_root_work(path, &admin_dir, Some(&tip), &mut origin)? {
         None => {}
         Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
             preserve(outcome, id, "Git operation in progress");
@@ -1656,9 +1639,16 @@ fn inspect_entry(
     };
 
     let target = if let Some(branch) = branch.as_deref() {
-        if repository::ahead_of_origin(path, "HEAD")? > 0 {
-            keep_or(outcome, "unpushed commits on HEAD");
-            return Ok(Inspected::Kept);
+        match repository::ahead_of_origin(path, &tip) {
+            Ok(0) => {}
+            Ok(_) => {
+                keep_or(outcome, "unpushed commits on HEAD");
+                return Ok(Inspected::Kept);
+            }
+            Err(_) => {
+                keep_or(outcome, "worktree history unreadable");
+                return Ok(Inspected::Kept);
+            }
         }
         PrTarget::Branch(branch.to_owned())
     } else {
@@ -1686,9 +1676,6 @@ fn inspect_entry(
         keep_or(outcome, INDEX_FLAGS_REASON);
         return Ok(Inspected::Kept);
     }
-    let tip = repository::git(path, &["rev-parse", "HEAD"])?
-        .trim()
-        .to_owned();
     // The second look reuses the first's answer while the checkout stands for
     // the pull request, and at the commit, it was asked about.
     let state = match (look.answer_for(&target, &tip), &target) {
@@ -1770,7 +1757,7 @@ fn inspect_entry(
         return Ok(Inspected::Kept);
     }
     if let Some(root_reason) = &deferred_root_work {
-        let mut anchors: Vec<&str> = head.as_deref().into_iter().collect();
+        let mut anchors = vec![tip.as_str()];
         anchors.extend(verified_merged_heads(path, &tip, &merges, args.grace_secs, now));
         if repository::unpublished_root_work_with_anchors(path, &admin_dir, &anchors, &mut origin)?
             .is_some()
@@ -1795,7 +1782,15 @@ fn inspect_entry(
         return Ok(Inspected::Kept);
     }
     let held = crate::fs_util::dir_size_bytes(canonical).unwrap_or(0);
-    match repository::git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
+    #[cfg(test)]
+    tests::removal_measured(budget);
+    // The nested repository and size walks can spend the rest of the
+    // admission window on either look. Check again at the point of removal.
+    if budget.stops(outcome) {
+        preserve(outcome, id, "worktree removal budget exhausted");
+        return Ok(Inspected::Kept);
+    }
+    match repository::git_local(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
         Ok(_) => {
             outcome.worktrees_removed += 1;
             outcome.bytes += held;
@@ -2788,7 +2783,7 @@ pub(super) fn report_seat(
             note.reason.escape_debug()
         );
     }
-    let held = kept_by_reason(outcome.kept_notes().iter());
+    let held = kept_by_reason([outcome]);
     if !held.is_empty() {
         log::info!(
             "private_workspace seat_reclaim: seat {account} holds, by keep reason{}: {}",
@@ -3153,13 +3148,12 @@ fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
         report.summary(),
         per_seat.join(", "),
     );
-    let notes: Vec<_> = report
-        .seats
-        .iter()
-        .filter_map(|seat| seat.result.as_ref().ok())
-        .map(SeatReclaimOutcome::kept_notes)
-        .collect();
-    let kept = kept_by_reason(notes.iter().flat_map(|notes| notes.iter()));
+    let kept = kept_by_reason(
+        report
+            .seats
+            .iter()
+            .filter_map(|seat| seat.result.as_ref().ok()),
+    );
     if !kept.is_empty() {
         log::info!(
             "private_workspace seat_reclaim: walk holds, by keep reason: {}",
@@ -11250,7 +11244,7 @@ mod tests {
         (budget.0 == Some(deadline)).then_some(measurements_left == 0)
     }
 
-    /// [`evict_idle_trees`] has finished measuring one more removal under
+    /// The pass has finished measuring one more removal under
     /// `budget`: one measurement closer to spent, when it is the scripted
     /// budget.
     pub(super) fn removal_measured(budget: &Budget) {
@@ -11263,13 +11257,12 @@ mod tests {
     }
 
     /// A budget that runs out while the bytes of the `nth` eligible
-    /// additional clone (from 1) are measured: the last thing
-    /// [`evict_idle_trees`] does to a clone before it starts removing it,
-    /// after the listing and the Git inspection. Every read answers "not
+    /// worktree or clone (from 1) are measured, after the listing and
+    /// the Git inspection. Every read answers "not
     /// spent" until that measurement has run and "spent" from then on,
     /// however many reads the pass makes and wherever it makes them — so a
     /// pass that reads the budget anywhere earlier and not again goes on to
-    /// remove the clone. Its own deadline is an hour away: only the script
+    /// remove the item. Its own deadline is an hour away: only the script
     /// ever spends it.
     fn spent_while_measuring(nth: usize) -> Budget {
         let budget = Budget::parse(Some("3600000"));

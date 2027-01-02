@@ -81,19 +81,11 @@ fn a_checkout_that_needs_a_fetch_is_removed_after_those_that_do_not() {
     assert_eq!(asked.get(), 2, "the second look reuses the forge's answer");
 }
 
-#[test]
-fn a_budget_spent_on_removals_leaves_nothing_to_fetch_with() {
-    let _fork = super::super::super::tests::fork_guard();
-    let volume = Volume::new();
-    let (behind, head, ready) = behind_listed_before_ready(&volume);
-    let budget = Budget::parse(Some("3600000"));
-    // The last removal of the first look is under way when time runs out.
+fn expire_during_measurement(volume: &Volume, head: &str, nth: usize) -> SeatReclaimOutcome {
+    let budget = spent_while_measuring(nth);
     let lookup = |_: &Path, _: &str, branch: &str, _: &str| match branch {
-        "feature/issue-a" => beyond(30, &head),
-        _ => {
-            SCRIPTED_BUDGET.set(Some((budget.0.unwrap(), 0)));
-            PrAtHead::Merged(merged_days_ago(30))
-        }
+        "feature/issue-a" => beyond(30, head),
+        _ => PrAtHead::Merged(merged_days_ago(30)),
     };
 
     let outcome = seat_reclaim_with(
@@ -107,13 +99,36 @@ fn a_budget_spent_on_removals_leaves_nothing_to_fetch_with() {
     )
     .unwrap();
     SCRIPTED_BUDGET.set(None);
+    outcome
+}
 
-    assert!(behind.exists() && !ready.exists(), "{outcome:?}");
+#[test]
+fn a_budget_spent_on_removals_leaves_nothing_to_fetch_with() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
+    let outcome = expire_during_measurement(&volume, &head, 1);
+
+    assert!(behind.exists() && ready.exists(), "{outcome:?}");
     assert!(!holds(&volume.repo(), &head), "nothing was fetched");
     assert!(outcome.budget_exhausted, "{outcome:?}");
-    assert_eq!(outcome.preserved, [MERGED_PR_HEAD_MISSING], "{outcome:?}");
-    assert_eq!(outcome.checkouts.len(), 1, "{outcome:?}");
-    assert_eq!(outcome.checkouts[0].bytes, None, "unsized, not zero");
+    assert_eq!(outcome.preserved, ["worktree removal budget exhausted", MERGED_PR_HEAD_MISSING]);
+    assert!(outcome.checkouts.iter().all(|note| note.bytes.is_none()));
+}
+
+#[test]
+fn a_budget_spent_measuring_the_last_retry_keeps_the_checkout() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
+    let outcome = expire_during_measurement(&volume, &head, 2);
+
+    assert!(behind.exists() && !ready.exists(), "{outcome:?}");
+    assert!(holds(&volume.repo(), &head), "the retry reached the fetch");
+    assert_eq!(outcome.worktrees_removed, 1);
+    assert!(outcome.budget_exhausted, "{outcome:?}");
+    assert_eq!(outcome.preserved, ["worktree removal budget exhausted"]);
+    assert_eq!(outcome.checkouts[0].bytes, None);
 }
 
 fn note(path: &str, reason: &str, bytes: Option<u64>) -> CheckoutNote {
@@ -145,7 +160,10 @@ fn a_checkout_there_was_no_time_to_size_is_unsized_not_zero() {
     measure(&root, &mut notes, &Budget::parse(Some("0")), later);
     measure(&root, &mut notes, &Budget::parse(None), Instant::now());
     assert_eq!(notes[0].bytes, None);
-    let totals = kept_by_reason(&notes);
+    let totals = kept_by_reason([&SeatReclaimOutcome {
+        checkouts: notes.clone(),
+        ..SeatReclaimOutcome::default()
+    }]);
     assert_eq!(totals["PR still open"], held(1, 0, 1));
     assert_eq!(describe_kept(&totals), "\"PR still open\": 1 worktree(s), unsized");
 
@@ -168,7 +186,7 @@ fn fetching_and_sizing_stop_with_the_window_and_with_the_budget() {
 fn held_bytes_are_totalled_by_reason() {
     let mut failed = note("f", "workspace Git worktree failed", Some(5));
     failed.disposition = REMOVAL_FAILED.into();
-    let notes = [
+    let notes = vec![
         note("a", "PR still open", Some(10)),
         note("b", "PR still open", Some(20)),
         note("c", "PR still open", None),
@@ -176,7 +194,10 @@ fn held_bytes_are_totalled_by_reason() {
         note("e", "contains a nested Git repository (target/b)", Some(2)),
         failed,
     ];
-    let totals = kept_by_reason(&notes);
+    let totals = kept_by_reason([&SeatReclaimOutcome {
+        checkouts: notes,
+        ..SeatReclaimOutcome::default()
+    }]);
     assert_eq!(totals.len(), 3, "{totals:?}");
     assert_eq!(totals["PR still open"], held(3, 30, 1));
     assert_eq!(totals["contains a nested Git repository"], held(2, 3, 0));
@@ -213,11 +234,44 @@ fn a_walk_sizes_each_kept_checkout_once() {
     let (outer, inner) = (bytes("issue-38"), bytes("issue-38/inner"));
     assert!((100_000..200_000).contains(&outer), "the inner checkout is not in it: {outer}");
     assert!((300_000..400_000).contains(&inner), "{inner}");
-    let total: u64 = kept_by_reason(&outcome.checkouts)
+    let total: u64 = kept_by_reason([&outcome])
         .values()
         .map(|held| held.bytes)
         .sum();
     assert_eq!(total, outer + inner);
+}
+
+#[test]
+fn duplicate_registrations_keep_both_diagnostics_but_charge_the_path_once_per_seat() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let path = volume.worktree("issue-1", true).canonicalize().unwrap();
+    raw_git(&path, &["worktree", "lock", path.to_str().unwrap()]);
+    volume.worktree("stale", true);
+    // The old registration points at the same directory as the live one.
+    std::fs::write(
+        volume.repo().join(".git/worktrees/stale/gitdir"),
+        format!("{}/.git\n", path.display()),
+    )
+    .unwrap();
+    ignore_locally(&volume.repo(), "output");
+    std::fs::write(path.join("output"), vec![0u8; 100_000]).unwrap();
+    let lookup = |_: &Path, _: &str, _: &str, _: &str| PrAtHead::Open;
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    let notes = &outcome.checkouts;
+    assert_eq!(notes.len(), 2, "{outcome:?}");
+    assert_eq!(notes[0].path, notes[1].path);
+    assert_ne!(notes[0].reason, notes[1].reason);
+    let bytes = crate::fs_util::dir_size_bytes(&path).unwrap();
+    assert_eq!(notes[0].bytes, Some(bytes));
+    assert_eq!(notes[1].bytes, None);
+    let seat = kept_by_reason([&outcome]);
+    assert_eq!(seat.len(), 1);
+    assert_eq!(seat[&notes[0].reason], held(1, bytes, 0));
+    let other = outcome.clone();
+    let walk = kept_by_reason([&outcome, &other]);
+    assert_eq!(walk[&notes[0].reason], held(2, bytes * 2, 0));
 }
 
 /// #17893: another branch at the same commit has a merge record of its own, so
@@ -268,13 +322,7 @@ fn stores(repo: &Path, commit: &str) -> bool {
     raw_git(repo, &["cat-file", "--batch-all-objects", "--batch-check"]).contains(commit)
 }
 
-#[test]
-fn a_partial_clone_fetches_nothing_before_the_second_look() {
-    let _fork = super::super::super::tests::fork_guard();
-    let volume = Volume::new();
-    let repo = volume.repo();
-    let ready = volume.worktree("issue-z", true);
-    let (behind, merge) = orig_head_behind_an_unfetched_merge(&volume);
+fn enable_lazy_fetch(volume: &Volume) {
     for (key, value) in [
         ("uploadpack.allowFilter", "true"),
         ("uploadpack.allowAnySHA1InWant", "true"),
@@ -287,8 +335,55 @@ fn a_partial_clone_fetches_nothing_before_the_second_look() {
         ("remote.origin.promisor", "true"),
         ("remote.origin.partialCloneFilter", "blob:none"),
     ] {
-        raw_git(&repo, &["config", key, value]);
+        raw_git(&volume.repo(), &["config", key, value]);
     }
+}
+
+#[test]
+fn a_missing_tracking_tip_never_fetches_ahead_of_a_ready_sibling() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let repo = volume.repo();
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
+    let unpublished = volume.worktree("issue-b", false);
+    // Only update-ref may see the object. The tracking ref survives in a
+    // partial clone that would normally fetch its tip during rev-list.
+    assert!(git_command(&repo, &["update-ref", "refs/remotes/origin/newer", &head])
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", volume.remote.join(".git/objects"))
+        .status()
+        .unwrap()
+        .success());
+    enable_lazy_fetch(&volume);
+    // A missing positive input must still fail the reachability check.
+    assert!(repository::ahead_of_origin(&repo, &head).is_err());
+    assert!(!stores(&repo, &head));
+    let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
+        assert!(!stores(&repo, &head), "lazy fetch before looking up {branch}");
+        match branch {
+            "feature/issue-a" => beyond(30, &head),
+            "feature/issue-z" => PrAtHead::Merged(merged_days_ago(30)),
+            _ => panic!("unpublished checkout reached the forge"),
+        }
+    };
+
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    assert!(!ready.exists() && !behind.exists(), "{outcome:?}");
+    assert!(unpublished.exists());
+    assert_eq!(outcome.preserved, ["unpushed commits on HEAD"]);
+    assert!(stores(&repo, &head));
+    assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/issue-z");
+    assert_eq!(outcome.removed[1].path, "repo/.loom/worktrees/issue-a");
+}
+
+#[test]
+fn a_partial_clone_fetches_nothing_before_the_second_look() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let repo = volume.repo();
+    let ready = volume.worktree("issue-z", true);
+    let (behind, merge) = orig_head_behind_an_unfetched_merge(&volume);
+    enable_lazy_fetch(&volume);
     let fetched_early = Cell::new(None);
     let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
         if branch == "feature/issue-z" {
@@ -312,10 +407,11 @@ fn an_origin_that_stalls_the_second_look_is_cut_off_with_the_budget() {
     let _fork = super::super::super::tests::fork_guard();
     let volume = Volume::new();
     let (path, _) = orig_head_behind_an_unfetched_merge(&volume);
-    let repository = volume.remote.to_str().unwrap();
-    let listing = volume.root.parent().unwrap().join("listing");
-    let stall = format!("touch '{}'; sleep 60; git-upload-pack", listing.display());
-    raw_git(&volume.repo(), &["config", &format!("remote.{repository}.uploadpack"), &stall]);
+    // Leave the Git connection queued without a reply. Close the listener
+    // after ten seconds even if the listing regresses to an unbounded read.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let repository = format!("git://{}/repo", listener.local_addr().unwrap());
+    raw_git(&volume.repo(), &["remote", "set-url", "origin", &repository]);
 
     let root = volume.root.canonicalize().unwrap();
     let repo = root.join("repo");
@@ -327,7 +423,7 @@ fn an_origin_that_stalls_the_second_look_is_cut_off_with_the_budget() {
     let clone = CloneUnderInspection {
         root: &root,
         path: &repo,
-        repository,
+        repository: &repository,
         checkout_ancestors: &BTreeSet::new(),
     };
     let checkout = RegisteredCheckout {
@@ -342,8 +438,14 @@ fn an_origin_that_stalls_the_second_look_is_cut_off_with_the_budget() {
         panic!("the first look defers");
     };
     let retries = vec![Retry::new(&clone, &checkout, deferred)];
+    let (done, wait) = std::sync::mpsc::channel();
+    let origin = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(StdDuration::from_secs(10));
+        listener.set_nonblocking(true).unwrap();
+        listener.accept().is_ok()
+    });
     let started = Instant::now();
-    let budget = Budget(Some(started + StdDuration::from_secs(5)));
+    let budget = Budget(Some(started + StdDuration::from_secs(2)));
     let pass = Pass {
         root: &root,
         args: &args(0, 3600),
@@ -355,8 +457,9 @@ fn an_origin_that_stalls_the_second_look_is_cut_off_with_the_budget() {
     };
     second_look(&pass, retries, &mut outcome);
 
-    assert!(started.elapsed() < StdDuration::from_secs(40), "{:?}", started.elapsed());
-    assert!(listing.exists(), "the origin was never asked: {outcome:?}");
+    let _ = done.send(());
+    assert!(origin.join().unwrap(), "the origin was never asked: {outcome:?}");
+    assert!(started.elapsed() < StdDuration::from_secs(8), "{:?}", started.elapsed());
     assert!(path.exists(), "{outcome:?}");
     assert_eq!(outcome.preserved, ["first reason"], "{outcome:?}");
     assert!(outcome.budget_exhausted, "{outcome:?}");

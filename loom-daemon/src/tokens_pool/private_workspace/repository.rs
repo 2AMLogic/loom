@@ -1902,10 +1902,14 @@ pub(super) fn linked_admin_dir(repo: &Path, path: &Path) -> Result<Option<PathBu
     )
 }
 
-/// The commit a checkout's HEAD names, or `None` for an unborn HEAD.
+/// The local commit a checkout's HEAD names, or `None` for an unborn or
+/// missing HEAD.
 pub(super) fn head_commit(path: &Path) -> Result<Option<String>> {
-    let output =
-        git_command(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).output()?;
+    let output = local_objects_only(&mut git_command(
+        path,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    ))
+    .output()?;
     Ok(output
         .status
         .success()
@@ -1921,6 +1925,11 @@ fn local_objects_only(command: &mut Command) -> &mut Command {
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
+}
+
+/// Like [`git`], but a missing object cannot trigger a network operation.
+pub(super) fn git_local(path: &Path, args: &[&str]) -> Result<String> {
+    git_output(local_objects_only(&mut git_command(path, args)), args)
 }
 
 /// Verify every candidate before using it as a positive rev-list input.
@@ -2922,10 +2931,23 @@ pub(super) fn unpublished_branches(repo: &Path) -> Result<Vec<UnpublishedBranch>
 }
 
 pub(super) fn ahead_of_origin(repo: &Path, revision: &str) -> Result<u64> {
-    git(repo, &["rev-list", "--count", revision, "--not", "--remotes=origin"])?
-        .trim()
-        .parse::<u64>()
-        .context("workspace Git returned a non-numeric ahead count")
+    // Resolve the positive revision strictly. Only then allow a missing
+    // tracking tip to supply no evidence, without fetching it (#18062).
+    git_local(
+        repo,
+        &[
+            "rev-list",
+            "--count",
+            revision,
+            "--ignore-missing",
+            "--not",
+            "--remotes=origin",
+            "--",
+        ],
+    )?
+    .trim()
+    .parse::<u64>()
+    .context("workspace Git returned a non-numeric ahead count")
 }
 /// The clone paths a `recover` call acts on. Unlike `additional_paths` this
 /// never creates anything: a clone that was never materialized has nothing
@@ -3314,7 +3336,7 @@ pub(super) fn has_unpublished_refs(path: &Path, remove_whole: bool) -> Result<bo
     if !remove_whole {
         return Ok(false);
     }
-    let head = git(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let head = git_local(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     tips.insert(head.trim());
     let mut live = HashSet::new();
     for row in published {
@@ -3338,7 +3360,7 @@ pub(super) fn has_unpublished_refs(path: &Path, remove_whole: bool) -> Result<bo
 fn live_ref_contains(path: &Path, tip: &str, live: &[&str]) -> Result<bool> {
     // Resolve the positive commit strictly. --ignore-missing below only
     // permits advertised tips the clone never fetched to supply no evidence.
-    let commit = git(path, &["rev-parse", "--verify", &format!("{tip}^{{commit}}")])?;
+    let commit = git_local(path, &["rev-parse", "--verify", &format!("{tip}^{{commit}}")])?;
     if commit.trim() != tip {
         return Ok(false); // Peeling a tag would discard its annotation.
     }
@@ -4169,7 +4191,7 @@ const DIRTY_PATH_LIMIT: usize = 10;
 /// a quoted path, so status of any tracked edit is preserved verbatim.
 pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
     let evicted = is_tree_evicted(path);
-    let status = git(
+    let status = git_local(
         path,
         &[
             "-c",
