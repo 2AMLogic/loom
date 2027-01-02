@@ -1127,6 +1127,7 @@ pub(crate) fn run_with_role_holds(
         let request = StepSpawnRequest {
             item: key.number,
             role: StepRole::from(c.step),
+            queue_step: Some(c.step),
             draw_attempt: 1,
             age_source: c.terms.age_source.as_str().to_string(),
             resumed: false,
@@ -1346,6 +1347,7 @@ pub(crate) fn run_with_role_holds(
                     request: StepSpawnRequest {
                         item: key.number,
                         role: StepRole::from(picked.step),
+                        queue_step: Some(picked.step),
                         draw_attempt: *attempts,
                         age_source: picked.terms.age_source.as_str().to_string(),
                         resumed: false,

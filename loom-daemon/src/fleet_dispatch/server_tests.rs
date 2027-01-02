@@ -1295,6 +1295,21 @@ fn offered(answer: &Value) -> Vec<(String, u64)> {
 }
 
 #[test]
+fn next_skips_the_known_hold_before_reserving_the_only_merge_slot() {
+    // #18145: the captain lacks the trusted thread needed to offer rechecks.
+    let s = open_server("node-a");
+    let mut snapshot = merge_snapshot("acme/w", &[6, 7, 8]);
+    snapshot.rows[0].labels.push("loom:blocked".into());
+    snapshot.pulls.as_mut().unwrap()[0]
+        .labels
+        .push("loom:blocked".into());
+    s.queue().refresh_repos([&snapshot]);
+    let first = ask_next(&s, A, 2, &["champion"]);
+    assert_eq!(offered(&first), [("acme/w".into(), 7)]);
+    assert!(offered(&ask_next(&s, B, 1, &["champion"])).is_empty());
+}
+
+#[test]
 fn a_marked_builder_remains_offerable_to_a_peer_after_a_local_pool_refusal() {
     for reason in [
         "pool_exhausted",

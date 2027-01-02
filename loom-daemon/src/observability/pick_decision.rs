@@ -36,7 +36,7 @@ use super::pick_journal::{
 use crate::forge_listing::RestIssue;
 use crate::role_runner::RoleTickOutcome;
 use crate::step_dispatch::item_draw::{
-    pool_weights, DrawRecord, Exclusion, ItemDraw, PoolRow, ITEM_DRAW_SEED_SCHEME,
+    candidate_rows, pool_weights, DrawRecord, Exclusion, ItemDraw, ITEM_DRAW_SEED_SCHEME,
 };
 use crate::telemetry::kinds::pick_decision::{
     source, split_into_chunks, PickAction, PickCandidate, PickDecisionRecord, PickDraw,
@@ -426,6 +426,7 @@ pub fn item_draw_record(
             issue: c.item.issue,
             pr: c.item.pr,
             step: c.step.as_str().to_string(),
+            precedes_holds: c.precedes_holds(),
             weight: c.terms.weight,
             priority: c.terms.priority,
             age_permille: c.terms.age_permille,
@@ -433,13 +434,7 @@ pub fn item_draw_record(
         })
         .collect();
     // The starting pool's repos, in pool order (a replay indexes them so).
-    let start_rows: Vec<PoolRow> = start
-        .iter()
-        .map(|c| PoolRow {
-            repo: c.workspace_idx,
-            item_weight: c.terms.weight,
-        })
-        .collect();
+    let start_rows = candidate_rows(start.iter());
     let at_start = pool_weights(&start_rows, pool.draw.repos(), pool.draw.knobs());
     let mut order: Vec<usize> = Vec::new();
     for c in start {

@@ -248,6 +248,15 @@ A step that wrote its verdict and died still holding its claim only loses the cl
 
 - **Promotion** is one terminal verdict per step (#11885). Promotion volume is whatever the draw selects. `tier2Cap` and the promotion slices do not apply in step mode. The capacity deferral is already gone in every mode (#11860).
 - **Merge** is one PR per step. Champion runs `champion-pr-merge.md`'s criteria and then tries the merge-queue handoff. Its Step 3 calls `forge merge-queue step` before every Champion merge, batch or targeted, as of #10256 Phase B3 (`defaults/.claude/commands/loom/champion-pr-merge.md:1879`). When the handoff answers `LOOM-MERGE-QUEUE-DIRECT`, Champion uses `merge-pr.sh --expected-head`. The daemon never merges by itself.
+- **Hold rechecks** (#18145) can merge the PR when the hold clears, so they
+  take the same slot as an ordinary merge. On each worker draw a recheck
+  weighs zero while an eligible ordinary merge remains in that repository.
+  An ordinary merge with pending or unsuccessful CI in its fingerprint gets
+  no preference. A missing fingerprint leaves it eligible. The draw records
+  this choice as `pools[].precedes_holds` for replay. A refusal removes the
+  merge from this tick's pool, so a recheck can still run when all preferred
+  merges were refused. The captain's mirror alone lacks the trusted hold
+  thread and cannot offer a known blocked PR for recheck via `/v1/next`.
 - **Merge serialisation**:
   - Until queue mode is on, serialisation within one host comes from the PR lease and a repo-keyed mesh advertisement. Across hosts it is best-effort.
   - The correctness guards are `--expected-head` and `_head_moved_or_resync`.
@@ -257,6 +266,16 @@ A step that wrote its verdict and died still holding its claim only loses the cl
 ## 7. Telemetry and alerts
 
 **Signals.**
+- To measure merge occupancy (#18145), take a 24-hour window after rollout
+  and group captain `loom.fleet_dispatch.call` spans for `champion_merge`
+  by `loom.assignment.id`. Pair the first granted `/v1/claim` naming that
+  assignment as `loom.fleet_dispatch.merge_slot_holder` with its successful
+  `/v1/release` showing the slot freed. Join the worker's `loom.dispatch.step`
+  by assignment ID for `loom.queue.step`. Report counts and elapsed minutes
+  by that requested step and the release's `loom.fleet_dispatch.reason`.
+  Keep unknown steps and unmatched endpoints separate. A grant made only
+  through `/v1/next` has no individual claim span. A `champion_held` release
+  can also be an ordinary merge placing a new hold.
 - `loom.dispatch.step` span: repo, item, role, admission result, reason, draw attempt, `age_source`, resumed, and (#12185) the drawn item's draw weight, the pool's total weight at that draw, and its repo's `n_items` and `in_flight_repo` (`loom.step.weight`, `loom.step.total_weight`, `loom.step.repo_items`, `loom.step.in_flight_repo`; `observability/ops/dispatch_step.rs`). One per spawn attempt, spawned or refused.
 - `pick.decision`'s `item_draw`: the `loom-draw/v3` seed inputs, the two exponents, each repo's `w_repo`, `in_flight` and `n_items`, the weight-0 counts by reason, the starting pool and every draw, enough to replay the tick (`item_draw::replay_record`), and the repos in the pool when a `WeightOverflow` stopped the draws. Work-finder rows carry their step as `stage` and in the dispatch plan's `step` field.
 - `loom.step.actionable{repo}`: the drawable depth per repo, each tick.

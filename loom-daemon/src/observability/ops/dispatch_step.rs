@@ -32,6 +32,8 @@ pub const STORY_POINTS: &str = "loom.story_points";
 pub struct StepDispatch<'a> {
     pub item: u32,
     pub role: StepRole,
+    /// The step requested by the queue, before mapping it to a launch role.
+    pub queue_step: Option<crate::work_finder::step_item::Step>,
     /// [`RESULT_SPAWNED`] or [`RESULT_REFUSED`].
     pub result: &'a str,
     /// A closed token: `ok`, or why the step was refused.
@@ -146,6 +148,9 @@ pub fn span(step: &StepDispatch<'_>, repo: Option<(&str, &str)>, at: DateTime<Ut
     attributes.insert("loom.step.item".into(), item);
     attributes.insert("loom.role".into(), step.role.role_name().to_string());
     attributes.insert("loom.step.role".into(), step.role.as_str().to_string());
+    if let Some(requested) = step.queue_step {
+        attributes.insert("loom.queue.step".into(), requested.as_str().to_string());
+    }
     if let Some(runtime) = step.runtime {
         attributes.insert("loom.runtime".into(), runtime.to_string());
     }
@@ -283,6 +288,7 @@ mod tests {
         StepDispatch {
             item: 42,
             role: StepRole::Judge,
+            queue_step: None,
             result,
             reason,
             draw_attempt: 3,
@@ -898,6 +904,28 @@ mod tests {
         assert!(crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS.contains(&"loom.assignment.id"));
         let none = super::span(&judge(RESULT_SPAWNED, "ok"), None, Utc::now());
         assert!(!none.attributes.contains_key("loom.assignment.id"));
+    }
+
+    #[test]
+    fn a_merge_assignment_names_the_requested_step_even_without_inputs() {
+        use crate::work_finder::step_item::Step;
+
+        for requested in [
+            Step::ChampionMerge,
+            Step::ChampionHoldReevaluate,
+            Step::ChampionTriage,
+        ] {
+            let step = StepDispatch {
+                role: requested.into(),
+                queue_step: Some(requested),
+                assignment_id: Some("a-7"),
+                ..judge(RESULT_SPAWNED, "ok")
+            };
+            let attrs = span(&step, None, Utc::now()).bounded().attributes;
+            assert_eq!(attrs["loom.assignment.id"], "a-7");
+            assert_eq!(attrs["loom.step.role"], "champion_merge");
+            assert_eq!(attrs["loom.queue.step"], requested.as_str());
+        }
     }
 
     /// #12875: a re-granted step names the attempt it replaces; a first
