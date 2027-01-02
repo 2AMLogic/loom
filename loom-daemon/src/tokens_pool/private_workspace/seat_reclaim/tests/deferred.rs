@@ -23,6 +23,23 @@ fn worktree_behind_its_merged_head(volume: &Volume, name: &str) -> (PathBuf, Str
     (path, head)
 }
 
+/// `issue-a`, which needs a fetch, and `issue-z`, which does not. Git lists
+/// `issue-a` first, so fetching inline would put it ahead of the other.
+fn behind_listed_before_ready(volume: &Volume) -> (PathBuf, String, PathBuf) {
+    // First: making a pushed worktree fetches the origin's branches, which
+    // would bring in the head the other one must lack.
+    let ready = volume.worktree("issue-z", true);
+    let (behind, head) = worktree_behind_its_merged_head(volume, "issue-a");
+    let listed: Vec<PathBuf> = repository::worktree_entries(&volume.repo())
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    let position = |name: &str| listed.iter().position(|path| path.ends_with(name)).unwrap();
+    assert!(position("issue-a") < position("issue-z"), "{listed:?}");
+    (behind, head, ready)
+}
+
 fn holds(repo: &Path, commit: &str) -> bool {
     git_command(repo, &["cat-file", "-e", commit])
         .status()
@@ -34,9 +51,7 @@ fn holds(repo: &Path, commit: &str) -> bool {
 fn a_checkout_that_needs_a_fetch_is_removed_after_those_that_do_not() {
     let _fork = super::super::super::tests::fork_guard();
     let volume = Volume::new();
-    // Listed first, so inline fetching would put it ahead of the other.
-    let (behind, head) = worktree_behind_its_merged_head(&volume, "issue-a");
-    let ready = volume.worktree("issue-z", true);
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
     let asked = Cell::new(0);
     let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
         asked.set(asked.get() + 1);
@@ -70,8 +85,7 @@ fn a_checkout_that_needs_a_fetch_is_removed_after_those_that_do_not() {
 fn a_budget_spent_on_removals_leaves_nothing_to_fetch_with() {
     let _fork = super::super::super::tests::fork_guard();
     let volume = Volume::new();
-    let (behind, head) = worktree_behind_its_merged_head(&volume, "issue-a");
-    let ready = volume.worktree("issue-z", true);
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
     let budget = Budget::parse(Some("3600000"));
     // The last removal of the first look is under way when time runs out.
     let lookup = |_: &Path, _: &str, branch: &str, _: &str| match branch {
