@@ -280,6 +280,19 @@ fn last_good_pulls() -> &'static Mutex<LastGoodPulls> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Each PR's head, as its listing names it.
+fn heads_of(pulls: &[RestPull]) -> HashMap<u32, String> {
+    pulls
+        .iter()
+        .filter_map(|p| {
+            p.head_sha
+                .as_ref()
+                .filter(|sha| !sha.is_empty())
+                .map(|sha| (p.number, sha.clone()))
+        })
+        .collect()
+}
+
 /// Keep the last good rows for discovery after a failed listing. Only a
 /// successful listing supplies verified heads, including a valid empty map.
 fn pulls_or_last_good(
@@ -291,15 +304,7 @@ fn pulls_or_last_good(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match listing {
         Some(pulls) => {
-            let heads = pulls
-                .iter()
-                .filter_map(|p| {
-                    p.head_sha
-                        .as_ref()
-                        .filter(|sha| !sha.is_empty())
-                        .map(|sha| (p.number, sha.clone()))
-                })
-                .collect();
+            let heads = heads_of(&pulls);
             cache.insert(slug.to_string(), (Instant::now(), pulls.clone()));
             (pulls, Some(heads))
         }
@@ -1666,8 +1671,8 @@ pub fn list(
         snapshot.repo(&target)
     };
     // #18139: every tier of the mirror's chain failed for this repo, so the
-    // tick draws nothing from it. The last good rows below are direct mode's:
-    // here they can be an earlier worklist's.
+    // tick draws nothing from it. The last good rows and pulls below are
+    // direct mode's: here they can be an earlier worklist's.
     let on_mirror = snapshot.kind() == crate::discovery::BackendKind::Mirror;
     let repo_snapshot = match repo_snapshot {
         Err(e) if on_mirror => return Err(e),
@@ -1721,6 +1726,12 @@ pub fn list(
     let pull_listing = repo_snapshot.ok().and_then(|r| r.pulls.clone());
     let (pulls, verified_heads) = if snapshot_stale {
         (pull_listing.unwrap_or_default(), None)
+    } else if on_mirror {
+        // #18139: with no pull facts this tick each PR is read from its
+        // current issue row. An earlier tick's pull carries earlier labels,
+        // which could undo a hold that row shows.
+        let heads = pull_listing.as_deref().map(heads_of);
+        (pull_listing.unwrap_or_default(), heads)
     } else {
         pulls_or_last_good(&key, pull_listing)
     };

@@ -104,10 +104,14 @@ Only repos known to be on `github.com` are named. The host is that of the
 remote `gh` resolves the repo from, which may be a `gh repo set-default` pin or
 `upstream` rather than `origin`. Both the host and the name come from that
 remote's URL after git's `url.*.insteadOf` rewrites, and a remembered rename is
-used only on the host it was verified on. A repo on another host (by
-that remote, `GH_HOST` or a Gitea forge), or whose host cannot be told, is never sent to
+used only on the host it was verified on, and only until it expires or a later
+response contradicts it. A repo on another host (by
+that remote, `GH_HOST` or a Gitea forge) is never sent to
 the mirror. It is listed on its own forge at the fallback pace, and is not
-served the rows of a `github.com` repo with the same name. When that host is
+served the rows of a `github.com` repo with the same name. When the remotes are
+on several hosts, none is pinned, and the name `gh` gives does not settle which
+one it used (after a rename, say), the repo is a failed listing: nothing is read
+or drawn until `gh repo set-default` pins one. When that host is
 not the one `gh` uses by default, the tick's per-item reads name it too. A head's CI
 is read from the repo that listed it, also when `origin` is another one. The
 PR-side reconciliation passes read `origin` by themselves, so they take no rows
@@ -133,7 +137,9 @@ A failed batch (a non-2xx, a timeout or a malformed body) reuses nothing,
 even with a cached body: only its repos fall to the next tier, and the tick's
 other batches still serve, under the per-repo `status` and watermark checks.
 A repo the fallback cannot list either is a failed listing: the tick draws
-nothing from it, and an earlier worklist's rows do not stand in.
+nothing from it, and an earlier worklist's rows do not stand in. When the
+fallback lists a repo's items but not its PRs, each PR is taken from its current
+item row, never from an earlier tick's PR facts.
 The tick span records the combination
 ([`telemetry-schema.md`](telemetry-schema.md)): `loom.discovery.worklist.outcome`
 is `error` when any batch failed, `not_modified` only when every batch

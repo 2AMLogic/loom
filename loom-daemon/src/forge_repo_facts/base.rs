@@ -67,26 +67,33 @@ impl BaseRepo {
     /// remotes naming it. `None` when those are on several hosts (gh's choice
     /// then depends on which it is logged in to) or there is none.
     pub(super) fn chosen_host(&self) -> Option<&str> {
-        match &self.pinned {
-            Some(pin) => self
-                .remotes
-                .iter()
-                .find(|(name, ..)| name == pin)
-                .map(|(_, host, _)| host.as_str()),
-            None => self.host_naming(&self.nwo),
-        }
+        self.only_host().or_else(|| {
+            one_host(
+                self.remotes
+                    .iter()
+                    .filter(|(.., nwo)| nwo.eq_ignore_ascii_case(&self.nwo)),
+            )
+        })
     }
 
-    /// The one host whose remotes name `slug`; `None` for none or several.
-    pub(super) fn host_naming(&self, slug: &str) -> Option<&str> {
-        let mut hosts = self
-            .remotes
-            .iter()
-            .filter(|(.., nwo)| nwo.eq_ignore_ascii_case(slug))
-            .map(|(_, host, _)| host.as_str());
-        let first = hosts.next()?;
-        hosts.all(|h| h == first).then_some(first)
+    /// The host of whatever repo gh names from here, by any name: the pinned
+    /// remote's, else the one host every remote is on.
+    pub(super) fn only_host(&self) -> Option<&str> {
+        match &self.pinned {
+            Some(pin) => one_host(self.remotes.iter().filter(|(name, ..)| name == pin)),
+            None => one_host(self.remotes.iter()),
+        }
     }
+}
+
+/// The host all of `remotes` are on; `None` for none or several.
+fn one_host<'a>(
+    mut remotes: impl Iterator<Item = &'a (String, String, String)>,
+) -> Option<&'a str> {
+    let (_, first, _) = remotes.next()?;
+    remotes
+        .all(|(_, host, _)| host == first)
+        .then_some(first.as_str())
 }
 
 /// One `git config` entry: `(origin, key, value)`.

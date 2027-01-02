@@ -410,7 +410,10 @@ fn mirror_rows_are_not_served_when_the_passes_would_read_another_repo() {
     use crate::discovery::published::test_support::{repo, set, MirrorRoot};
     use crate::env_test_support::EnvGuard;
     use crate::forge_repo_facts::test_support::{Env, Forge};
-    use crate::forge_repo_facts::{canonical_with, GhRepoEnv};
+    use crate::forge_repo_facts::{
+        advance_test_clock, canonical_with, observe, own_reads_reach, remembered_slug, GhRepoEnv,
+        VERIFY_TTL_DEFAULT_SECS,
+    };
 
     let _env = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
     let snapshot = |slug: &str| {
@@ -438,8 +441,31 @@ fn mirror_rows_are_not_served_when_the_passes_would_read_another_repo() {
     let facts = Env::new(&[]);
     let forge = Forge::new(facts.tmp.path(), "acme/renamed");
     let known = facts.repo("known", &[("origin", "https://github.com/acme/old")]);
-    let _ = canonical_with(&forge.gh, &known, GhRepoEnv::Ignore);
+    let verify = || {
+        let _ = canonical_with(&forge.gh, &known, GhRepoEnv::Ignore);
+    };
     let renamed = MirrorRoot::new("acme/old");
-    assert_eq!(list_open_prs(&renamed.gh, renamed.path()).unwrap().len(), 1);
+    let resolved = || remembered_slug(renamed.path());
+    let used = |why: &str| {
+        assert_eq!(list_open_prs(&renamed.gh, renamed.path()).unwrap().len(), 1, "{why}");
+        assert_eq!(resolved().as_deref(), Some("acme/renamed"), "{why}");
+    };
+    // A rename that may no longer hold is not followed: PR 7 of the other repo
+    // is not served, and the configured name is what is asked for.
+    let refused = |why: &str| {
+        assert!(!own_reads_reach(renamed.path(), "acme/renamed"), "{why}");
+        assert!(list_open_prs(&renamed.gh, renamed.path()).is_err(), "{why}");
+        assert_eq!(resolved().as_deref(), Some("acme/old"), "{why}");
+    };
+    verify();
+    used("verified");
+    let later = chrono::Utc::now().timestamp() + 1;
+    observe("github.com", "acme/old", "acme/old", later);
+    refused("contradicted");
+    verify();
+    used("verified again");
+    advance_test_clock(VERIFY_TTL_DEFAULT_SECS + 1);
+    refused("expired");
+    advance_test_clock(-(VERIFY_TTL_DEFAULT_SECS + 1));
     set(Vec::new());
 }

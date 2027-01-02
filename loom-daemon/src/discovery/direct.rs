@@ -45,13 +45,22 @@ pub fn read_repo_fleet(target: &Target, reads: &AtomicU64, tier: Tier) -> Result
 ///
 /// # Errors
 ///
-/// As [`read_repo`].
+/// As [`read_repo`], and for a repo whose host cannot be told
+/// ([`Target::is_ambiguous`]), which is not read.
 pub fn list_repo(
     forge: crate::forge_cmd::ForgeType,
     target: &Target,
     reads: &AtomicU64,
     tier: Tier,
 ) -> Result<RepoSnapshot> {
+    if target.is_ambiguous() {
+        anyhow::bail!(
+            "{} has remotes on several hosts and it is unknown which one {} is on; \
+             pin one with `gh repo set-default`",
+            target.root_dir.display(),
+            target.slug
+        );
+    }
     let (gh, root) = (&target.gh_bin, Some(target.root_dir.as_path()));
     // `gh` sends a bare slug to its default host, so a repo known to be on
     // another GitHub host is listed there by name, in both reads (#18139).

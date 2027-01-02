@@ -90,6 +90,12 @@ impl Target {
         }
     }
 
+    /// Whether no read may name this repo, because its host is unknown.
+    #[must_use]
+    pub fn is_ambiguous(&self) -> bool {
+        self.off_mirror == Some(crate::forge_mirror::OffMirror::Ambiguous)
+    }
+
     /// The slug to name to the mirror, or `None` when it cannot hold the repo.
     #[must_use]
     pub fn mirror_slug(&self) -> Option<&str> {

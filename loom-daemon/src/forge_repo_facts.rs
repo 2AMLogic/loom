@@ -95,22 +95,31 @@ pub(crate) fn is_legacy_pinned(root: &Path, env: GhRepoEnv) -> bool {
 }
 
 /// What is remembered of the repo `gh repo view` names from `root`: the local
-/// base repo and its post-redirect name when a record holds one. `None` when
-/// there is none, or gh is known to name another repo than the local answer.
-/// A record is one host's, so none is used when the repo's host cannot be
-/// told (#18139).
+/// base repo and its post-redirect name when a usable record holds one
+/// ([`redirect`]). `None` when there is none, or gh is known to name another
+/// repo than the local answer. A record is one host's, so none is used when
+/// the repo's host cannot be told (#18139).
 fn remembered(root: &Path) -> Option<(base::BaseRepo, Option<String>)> {
     let base = base_repo(root, GhRepoEnv::Ignore)?;
     if is_legacy_pinned(root, GhRepoEnv::Ignore) {
         return None;
     }
-    let renamed = enabled()
-        .then(|| base.chosen_host())
-        .flatten()
-        .and_then(|host| record::load(&record::record_key(host, &base.nwo)))
-        .map(|r| r.full_name())
-        .filter(|name| !name.starts_with('/') && !name.ends_with('/'));
+    let renamed = base
+        .chosen_host()
+        .and_then(|host| redirect(host, &base.nwo));
     Some((base, renamed))
+}
+
+/// The name `host` last gave for `nwo`, or `None` when no record may be used:
+/// facts are off, or the record is missing, expired or contradicted since. It
+/// is the rule a verifying lookup uses ([`canonical_with`]), without the read.
+fn redirect(host: &str, nwo: &str) -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    record::load(&record::record_key(host, nwo))
+        .filter(|r| r.usable(state::now(), verify_ttl_secs()))
+        .map(|r| r.full_name())
 }
 
 /// The `owner/name` `gh repo view` answers from `root`, without asking the
@@ -120,25 +129,30 @@ pub(crate) fn remembered_slug(root: &Path) -> Option<String> {
 }
 
 /// The host `slug` is on, where `slug` is the repo `gh` named from `root`
-/// (#18139): the host of the remote it was named from, never `origin`'s by
-/// default. No forge read. `None` when that remote cannot be told.
+/// (#18139): the host of the remote it was named from. No forge read. `None`
+/// when that remote cannot be told.
+///
+/// gh answers with the repo's current name, which after a rename is no
+/// remote's, or is that of an unrelated remote on another host. So the name
+/// alone never picks the remote: a pinned remote or the only host settles it,
+/// and otherwise `slug` must be the local answer or its known rename.
 pub(crate) fn host_of(root: &Path, slug: &str) -> Option<String> {
-    if let Some((base, renamed)) = remembered(root) {
-        let is = |name: &str| name.eq_ignore_ascii_case(slug);
-        if is(&base.nwo) || renamed.as_deref().is_some_and(is) {
-            return base.chosen_host().map(str::to_string);
-        }
+    let base = base_repo(root, GhRepoEnv::Ignore)?;
+    if let Some(host) = base.only_host() {
+        return Some(host.to_string());
     }
-    // gh chose another remote than the local order does.
-    base_repo(root, GhRepoEnv::Ignore)?
-        .host_naming(slug)
-        .map(str::to_string)
+    let (base, renamed) = remembered(root)?;
+    let is = |name: &str| name.eq_ignore_ascii_case(slug);
+    (is(&base.nwo) || renamed.as_deref().is_some_and(is))
+        .then(|| base.chosen_host().map(str::to_string))
+        .flatten()
 }
 
 /// Whether a read from `root` that names no repo of its own asks the
 /// `github.com` repo `slug` (#18139). Such a read goes to `LOOM_REPO`, else to
 /// `origin`, which need not be the repo `gh` works on. An `origin` known to
-/// have been renamed to `slug` is that repo. No forge read.
+/// have been renamed to `slug` is that repo, while the record of it is usable.
+/// No forge read.
 pub(crate) fn own_reads_reach(root: &Path, slug: &str) -> bool {
     use crate::forge_etag_store as store;
     let named = std::env::var("LOOM_REPO").ok();
@@ -149,9 +163,7 @@ pub(crate) fn own_reads_reach(root: &Path, slug: &str) -> bool {
     };
     host.eq_ignore_ascii_case("github.com")
         && (nwo.eq_ignore_ascii_case(slug)
-            || (enabled()
-                && record::load(&record::record_key(&host, &nwo))
-                    .is_some_and(|r| r.full_name().eq_ignore_ascii_case(slug))))
+            || redirect(&host, &nwo).is_some_and(|name| name.eq_ignore_ascii_case(slug)))
 }
 
 /// How long a verified record is used without a re-read

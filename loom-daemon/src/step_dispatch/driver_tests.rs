@@ -1927,27 +1927,146 @@ fn a_worklist_tick_reads_ci_from_the_forge_that_listed_the_head() {
     assert!(!log.contains("--hostname github.com"), "{log}");
 }
 
+/// A mirror whose fresh worklist has one review request, PR 7, per repo.
+fn mirror_with_a_review_request() -> String {
+    let body = |repos: &[String]| {
+        let mut body = crate::discovery::tests::vouched(repos, 7);
+        let now = chrono::Utc::now().to_rfc3339();
+        for slug in repos {
+            let repo = &mut body["repos"][slug];
+            repo["watermark"]["served_at"] = now.clone().into();
+            repo["watermark"]["last_reconciled_at"] = now.clone().into();
+            repo["items"] = serde_json::json!([{
+                "number": 7, "type": "pr", "state": "open", "draft": false,
+                "labels": ["loom:review-requested"], "author_association": "OWNER",
+                "head_ref": "fixture", "head_sha": "fixture-head", "head_repo": slug,
+                "base_ref": "main"
+            }]);
+        }
+        body
+    };
+    crate::discovery::tests::strict_mirror_of(|_| Duration::ZERO, body).0
+}
+
+/// #18139: after a rename `gh` names the repo by a name its pinned enterprise
+/// remote does not have, and `origin` may have. Its rows, and every read of
+/// them, still come from the enterprise host.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_keeps_a_renamed_enterprise_repo_on_its_host() {
+    const ENTERPRISE: &str = "git.enterprise.example";
+    for origin in [None, Some("https://github.com/fork-owner/app")] {
+        let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+        let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+        let case = FleetCapacityCase::default();
+        let (mut fixture, _env) = worklist_fixture(&case);
+        let gh = fixture.roots[0].join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let review = script.replace(r#"{"name":"loom:pr"}"#, r#"{"name":"loom:review-requested"}"#);
+        assert_ne!(script, review);
+        std::fs::write(&gh, review).unwrap();
+        let _gh_bin = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
+        let previous = format!("https://{ENTERPRISE}/previous/app");
+        let git = |args: &[&str]| {
+            let out = crate::test_git_helpers::git_out(&fixture.roots[0], args);
+            assert!(out.status.success());
+        };
+        git(&["remote", "add", "upstream", &previous]);
+        git(&["config", "--local", "remote.upstream.gh-resolved", "base"]);
+        if let Some(url) = origin {
+            git(&["remote", "set-url", "origin", url]);
+        }
+
+        let report = fixture.tick(&case, 1, None);
+
+        let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+        assert_eq!(named, [Some(vec![fixture.repos[1].to_ascii_lowercase()])], "{origin:?}");
+        let stats = report.discovery.as_ref().unwrap();
+        let key = format!("{ENTERPRISE}/{}", fixture.repos[0].to_ascii_lowercase());
+        assert_eq!(stats.fallback_repos, [key], "{origin:?}");
+        let log = std::fs::read_to_string(fixture.roots[0].join("fixture-gh.log")).unwrap();
+        for read in [
+            "/issues?state=open",
+            "/pulls?state=open",
+            "/commits/fixture-head/check-runs",
+        ] {
+            assert!(log.contains(read), "{origin:?}: {read}: {log}");
+        }
+        let there = format!("--hostname {ENTERPRISE}");
+        // The stub is `LOOM_GH_BIN`, so the other repo's reads are logged too.
+        let own = format!("repos/{}/", fixture.repos[0]);
+        let mut reads = log.lines().filter(|l| l.contains(&own));
+        assert!(reads.all(|l| l.contains(&there)), "{origin:?}: {log}");
+    }
+}
+
+/// #18139: when the worklist fails and the fallback lists a repo's items but
+/// not its PRs, a PR is what its current issue row says. An earlier worklist's
+/// pull does not undo a freeze.
+#[test]
+#[serial_test::serial]
+fn an_earlier_worklists_pull_does_not_override_a_live_freeze() {
+    use crate::discovery::tests::LiveMirror;
+    let base = mirror_with_a_review_request();
+    let mut case = FleetCapacityCase {
+        halted: [false, true],
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+    // The second repo's PR is not frozen, so its row alone is drawn.
+    let rows = [
+        r#"{"name":"loom:review-requested"},{"name":"loom:frozen"}"#,
+        r#"{"name":"loom:review-requested"}"#,
+    ];
+    for (root, labels) in fixture.roots.iter().zip(rows) {
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let partial = script
+            .replace(r#"{"name":"loom:pr"}"#, labels)
+            .replace("case \"$*\" in\n", "case \"$*\" in\n  *'/pulls?state=open'*) exit 1 ;;\n");
+        assert_ne!(script, partial);
+        std::fs::write(&gh, partial).unwrap();
+    }
+    // The first tick has no slot, so it only reads.
+    fixture.max_concurrent = 0;
+    {
+        let _mirror = LiveMirror::at(&base);
+        let report = fixture.tick(&case, 1, None);
+        let stats = report.discovery.as_ref().unwrap();
+        assert_eq!((stats.repos_ok, stats.items, stats.stale_repos), (1, 1, 0));
+    }
+
+    fixture.max_concurrent = 2;
+    case.halted = [false, false];
+    let (malformed, _seen) = crate::discovery::tests::strict_mirror_of(
+        |_| Duration::ZERO,
+        |_| serde_json::json!({ "repos": false }),
+    );
+    let _mirror = LiveMirror::at(&malformed);
+    let report = fixture.tick(&case, 1, None);
+
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.worklist_outcome, stats.repos_ok), (Some("error"), 0));
+    assert!(report.listing_failed.is_empty(), "{:?}", report.listing_failed);
+    let claims = fixture
+        .captain
+        .requests_to(crate::fleet_dispatch::proto::CLAIM_PATH);
+    let claimed = |repo: &str| {
+        claims
+            .iter()
+            .any(|c| c["item"] == 7 && c["repo"].as_str() == Some(repo))
+    };
+    assert!(!claimed(&fixture.repos[0]), "the frozen PR: {claims:?}");
+    assert!(claimed(&fixture.repos[1]), "its current row is enough: {claims:?}");
+}
+
 /// #18139: when the worklist and the fallback both fail for a repo, the tick
 /// draws nothing from it, though an earlier worklist's rows are minutes old.
 #[test]
 #[serial_test::serial]
 fn a_repo_no_tier_answered_for_is_not_drawn_from_an_earlier_worklist() {
-    use crate::discovery::tests::{strict_mirror_of, LiveMirror};
-    let (base, _seen) = strict_mirror_of(
-        |_| Duration::ZERO,
-        |repos| {
-            let mut body = crate::discovery::tests::vouched(repos, 7);
-            for slug in repos {
-                body["repos"][slug]["items"] = serde_json::json!([{
-                    "number": 7, "type": "pr", "state": "open", "draft": false,
-                    "labels": ["loom:review-requested"], "author_association": "OWNER",
-                    "head_ref": "fixture", "head_sha": "fixture-head", "head_repo": slug,
-                    "base_ref": "main"
-                }]);
-            }
-            body
-        },
-    );
+    use crate::discovery::tests::LiveMirror;
+    let base = mirror_with_a_review_request();
     let mut case = FleetCapacityCase {
         halted: [false, true],
         ..Default::default()
@@ -1967,7 +2086,7 @@ fn a_repo_no_tier_answered_for_is_not_drawn_from_an_earlier_worklist() {
         let _mirror = LiveMirror::at(&base);
         let report = fixture.tick(&case, 1, None);
         let stats = report.discovery.as_ref().unwrap();
-        assert_eq!((stats.repos_ok, stats.items), (1, 1));
+        assert_eq!((stats.repos_ok, stats.items, stats.stale_repos), (1, 1, 0));
     }
 
     fixture.max_concurrent = 2;

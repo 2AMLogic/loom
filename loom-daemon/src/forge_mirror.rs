@@ -107,10 +107,13 @@ impl Outcome {
 pub enum OffMirror {
     /// The repo is on this GitHub host, which its listings name.
     Host(String),
-    /// No `gh` host was established for it: a Gitea repo, one whose remote
-    /// cannot be told, or a slug GitHub does not allow. Listed by its slug
+    /// A Gitea repo, or a slug GitHub does not allow. Listed by its slug
     /// alone, as the direct backend does. Carries a name to key it under.
     Unverified(String),
+    /// A GitHub repo whose remotes are on several hosts, with nothing to say
+    /// which one `gh` named it from. It is not listed: its slug alone could
+    /// reach another forge's repo.
+    Ambiguous,
 }
 
 impl OffMirror {
@@ -119,6 +122,7 @@ impl OffMirror {
     pub fn label(&self) -> &str {
         match self {
             Self::Host(name) | Self::Unverified(name) => name,
+            Self::Ambiguous => "ambiguous",
         }
     }
 }
@@ -157,7 +161,7 @@ pub fn off_mirror(root: &std::path::Path, slug: &str) -> Option<OffMirror> {
         return Some(OffMirror::Host(host));
     }
     match host {
-        None => Some(OffMirror::Unverified("unverified".into())),
+        None => Some(OffMirror::Ambiguous),
         Some(host) if host != GITHUB => Some(OffMirror::Host(host)),
         Some(host) => (!valid_slug(slug)).then_some(OffMirror::Unverified(host)),
     }

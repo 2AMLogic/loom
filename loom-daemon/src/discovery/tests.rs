@@ -1879,10 +1879,7 @@ fn a_repo_on_another_host_is_off_the_mirror() {
     let off = |slug: &str| placed(&root, slug).off_mirror;
     assert_eq!(off("acme/one"), None);
     assert!(off("acme/one,acme/two").is_some(), "not a slug");
-    assert!(
-        matches!(off("acme/elsewhere"), Some(OffMirror::Unverified(_))),
-        "no remote names it, so its host is unknown"
-    );
+    assert_eq!(off("acme/elsewhere"), None, "a new name of a repo on the only host");
     {
         let _gh_host = EnvGuard::set("GH_HOST", ENTERPRISE);
         assert_eq!(off("acme/one"), on_enterprise());
@@ -1952,7 +1949,7 @@ fn a_repo_is_placed_by_the_remote_gh_chose() {
     }
 
     // A rewrite to another `github.com` repo: the repo is the one git fetches,
-    // pinned or not, and the configured name is nobody's.
+    // pinned or not.
     let moved = MirrorRoot::new("before/app");
     moved.git(&[
         "config",
@@ -1966,7 +1963,6 @@ fn a_repo_is_placed_by_the_remote_gh_chose() {
         let named = crate::forge_mirror::resolve_repo(moved.path());
         assert_eq!(named.as_deref(), Some("after/app"), "pinned: {pinned}");
         assert_eq!(placed(&moved, "after/app").off_mirror, None, "pinned: {pinned}");
-        assert!(placed(&moved, "before/app").off_mirror.is_some(), "pinned: {pinned}");
     }
     // An explicit pin names the repo itself.
     moved.git(&["config", "remote.origin.gh-resolved", "acme/app"]);
@@ -1982,7 +1978,36 @@ fn a_repo_is_placed_by_the_remote_gh_chose() {
     // Unpinned remotes naming one slug on two hosts: gh's choice is unknown.
     let torn = MirrorRoot::new("acme/app");
     torn.git(&["remote", "add", "mirror", &ent("acme/app")]);
-    assert!(matches!(placed(&torn, "acme/app").off_mirror, Some(OffMirror::Unverified(_))));
+    assert_eq!(placed(&torn, "acme/app").off_mirror, Some(OffMirror::Ambiguous));
+}
+
+/// #18139: after a rename `gh` names a repo no remote is called, or one an
+/// unrelated remote is called. With no record of the rename, the repo is on
+/// the pinned or only host, and is not read at all when that is unknown.
+#[test]
+#[serial]
+fn a_new_name_from_gh_does_not_move_a_repo_to_another_host() {
+    use super::published::test_support::MirrorRoot;
+    use crate::env_test_support::EnvGuard;
+
+    let _env = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let previous = format!("https://{ENTERPRISE}/previous/app");
+    for origin in ["acme/app", "fork-owner/app"] {
+        let root = MirrorRoot::new(origin);
+        root.git(&["remote", "add", "upstream", &previous]);
+        if origin != "acme/app" {
+            let unpinned = placed(&root, "acme/app");
+            assert_eq!(unpinned.off_mirror, Some(OffMirror::Ambiguous));
+            assert!(direct::read_repo(&unpinned, &AtomicU64::new(0), Tier::Gateway).is_err());
+            assert_eq!(root.gh_calls(), "", "its slug alone could name another repo");
+        }
+
+        root.git(&["config", "remote.upstream.gh-resolved", "base"]);
+        assert_eq!(placed(&root, "acme/app").off_mirror, on_enterprise(), "{origin}");
+    }
+    let only = MirrorRoot::new("previous/app");
+    only.git(&["remote", "set-url", "origin", &previous]);
+    assert_eq!(placed(&only, "acme/app").off_mirror, on_enterprise());
 }
 
 /// #18139: a verified rename is one host's. With two hosts holding the slug,
