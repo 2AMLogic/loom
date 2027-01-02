@@ -1839,6 +1839,100 @@ fn a_worklist_tick_keeps_a_pinned_enterprise_upstream_off_the_mirror() {
     assert!(calls.iter().all(|l| l.contains(&there)), "{log}");
 }
 
+/// #18139: the transport name is never an API endpoint. A GitHub alias and
+/// GitHub's SSH-over-443 host are mirror targets. An enterprise alias uses
+/// that API, and an unknown alias keeps the bare-slug fallback.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_lists_ssh_remotes_on_their_api_hosts() {
+    use crate::discovery::tests::{strict_mirror, LiveMirror};
+    use crate::env_test_support::EnvGuard;
+
+    let config = tempfile::tempdir().unwrap();
+    let ssh = crate::forge_repo_facts::test_support::ssh_config(config.path());
+    let _ssh = EnvGuard::set("LOOM_TEST_SSH_CONFIG", ssh);
+    for (prefix, upstream, api) in [
+        ("git@gh-work:", false, Some("github.com")),
+        ("ssh://git@ssh.github.com:443/", false, Some("github.com")),
+        ("git@gh-work:", true, Some("github.com")),
+        ("git@corp:", false, Some("git.enterprise.example")),
+        ("git@unknown-alias:", false, None),
+    ] {
+        let (base, seen) = strict_mirror(|_| Duration::ZERO);
+        let _mirror = LiveMirror::at(&base);
+        let case = FleetCapacityCase {
+            halted: [false, true],
+            ..Default::default()
+        };
+        let (mut fixture, _env) = worklist_fixture(&case);
+        let root = fixture.roots[0].clone();
+        let slug = fixture.repos[0].clone();
+        let git = |args: &[&str]| {
+            assert!(crate::test_git_helpers::git_out(&root, args)
+                .status
+                .success());
+        };
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{prefix}{slug}.git"),
+        ]);
+        if upstream {
+            git(&[
+                "remote",
+                "add",
+                "upstream",
+                &format!("https://github.com/{slug}"),
+            ]);
+        }
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        std::fs::write(&gh, script.replace("loom:pr", "loom:review-requested")).unwrap();
+        let _gh = EnvGuard::set("LOOM_GH_BIN", gh);
+
+        let report = fixture.tick(&case, 1, None);
+        assert!(report.listing_failed.is_empty(), "{prefix}: {:?}", report.listing_failed);
+        let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+        if api == Some("github.com") {
+            assert_eq!(named, [Some(vec![slug.to_ascii_lowercase()])], "{prefix}");
+            assert_eq!(report.discovery.unwrap().discovery_forge_reads, 0);
+        } else {
+            assert!(named.is_empty(), "{prefix}: {named:?}");
+        }
+
+        // Make even a GitHub target fall back. Both listings and the
+        // subsequent head check must use the same repo.
+        drop(_mirror);
+        let _down = LiveMirror::at("http://127.0.0.1:0");
+        let _ = fixture.tick(&case, 1, None);
+        let log = std::fs::read_to_string(root.join("fixture-gh.log")).unwrap();
+        for path in [
+            "/issues?state=open",
+            "/pulls?state=open",
+            "/commits/fixture-head/check-runs",
+        ] {
+            let call = log
+                .lines()
+                .find(|l| l.contains(path))
+                .unwrap_or_else(|| panic!("{prefix}: missing {path}: {log}"));
+            assert!(call.contains(&format!("repos/{slug}/")), "{prefix}: {call}");
+            let host = call
+                .split_once("--hostname ")
+                .and_then(|(_, rest)| rest.split_whitespace().next());
+            if path.contains("state=open") {
+                assert_eq!(host, api.filter(|h| *h != "github.com"), "{prefix}: {call}");
+            } else {
+                assert_eq!(
+                    host.unwrap_or("github.com"),
+                    api.unwrap_or("github.com"),
+                    "{prefix}: {call}"
+                );
+            }
+        }
+    }
+}
+
 /// #18139: on the direct chain a repo is resolved by its own gather, so one
 /// the deadline skips costs no resolve.
 #[test]

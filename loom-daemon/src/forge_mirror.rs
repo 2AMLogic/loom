@@ -107,8 +107,8 @@ impl Outcome {
 pub enum OffMirror {
     /// The repo is on this GitHub host, which its listings name.
     Host(String),
-    /// A Gitea repo, or a slug GitHub does not allow. Listed by its slug
-    /// alone, as the direct backend does. Carries a name to key it under.
+    /// A Gitea repo, an unresolved SSH alias or a slug GitHub does not allow.
+    /// Listed by its slug alone, with a separate cache key.
     Unverified(String),
     /// A GitHub repo whose remotes are on several hosts, with nothing to say
     /// which one `gh` named it from. It is not listed: its slug alone could
@@ -144,14 +144,15 @@ fn env_value(name: &str) -> Option<String> {
 /// request that named it.
 #[must_use]
 pub fn off_mirror(root: &std::path::Path, slug: &str) -> Option<OffMirror> {
+    use crate::forge_repo_facts::Host;
     let host = if env_value("LOOM_REPO").as_deref() == Some(slug) {
-        Some(GITHUB.to_string())
+        Some(Host::Api(GITHUB.to_string()))
     } else {
         crate::forge_repo_facts::host_of(root, slug)
     };
     let forge = crate::forge_cmd::detect_forge(Some(root));
     if forge != crate::forge_cmd::ForgeType::GitHub {
-        let name = host.filter(|h| h != GITHUB);
+        let name = host.map(|h| h.name().to_owned()).filter(|h| h != GITHUB);
         return Some(OffMirror::Unverified(
             name.unwrap_or_else(|| format!("{forge:?}").to_ascii_lowercase()),
         ));
@@ -162,8 +163,9 @@ pub fn off_mirror(root: &std::path::Path, slug: &str) -> Option<OffMirror> {
     }
     match host {
         None => Some(OffMirror::Ambiguous),
-        Some(host) if host != GITHUB => Some(OffMirror::Host(host)),
-        Some(host) => (!valid_slug(slug)).then_some(OffMirror::Unverified(host)),
+        Some(Host::UnresolvedSsh(alias)) => Some(OffMirror::Unverified(format!("ssh:{alias}"))),
+        Some(Host::Api(host)) if host != GITHUB => Some(OffMirror::Host(host)),
+        Some(Host::Api(host)) => (!valid_slug(slug)).then_some(OffMirror::Unverified(host)),
     }
 }
 

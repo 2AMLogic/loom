@@ -10,6 +10,17 @@ use std::process::Command;
 
 use super::state;
 
+/// Give the local SSH config lookup a fixture instead of the user's config.
+pub(crate) fn ssh_config(dir: &Path) -> PathBuf {
+    let path = dir.join("ssh_config");
+    std::fs::write(
+        &path,
+        "Host gh-work\n  HostName GitHub.com\nHost corp\n  HostName git.enterprise.example\n",
+    )
+    .unwrap();
+    path
+}
+
 /// Facts on for this test thread, with an isolated environment; everything
 /// is reset when dropped.
 pub(crate) struct Env {

@@ -47,7 +47,7 @@
 //!
 //! `LOOM_REPO_FACTS=0` makes every migrated site issue exactly its previous
 //! forge call ([`Lookup::Legacy`]) and restores the ETag store's
-//! process-lifetime `origin` memo.
+//! process-lifetime `origin` memo except for SSH host resolution.
 
 mod base;
 mod confirm;
@@ -65,7 +65,7 @@ mod tests_sites;
 
 use std::path::Path;
 
-pub(crate) use base::{base_repo, origin_identity};
+pub(crate) use base::{base_repo, origin_from_url, origin_identity, Host};
 pub(crate) use confirm::{confirm_owner, confirmed_in_pass, PassScope};
 pub(crate) use record::{invalidate, observe};
 #[cfg(test)]
@@ -106,6 +106,7 @@ fn remembered(root: &Path) -> Option<(base::BaseRepo, Option<String>)> {
     }
     let renamed = base
         .chosen_host()
+        .and_then(Host::api)
         .and_then(|host| redirect(host, &base.nwo));
     Some((base, renamed))
 }
@@ -129,22 +130,22 @@ pub(crate) fn remembered_slug(root: &Path) -> Option<String> {
 }
 
 /// The host `slug` is on, where `slug` is the repo `gh` named from `root`
-/// (#18139): the host of the remote it was named from. No forge read. `None`
-/// when that remote cannot be told.
+/// (#18139), keeping an unresolved SSH alias distinct from an API host.
+/// No forge read. `None` when the remote cannot be determined.
 ///
 /// gh answers with the repo's current name, which after a rename is no
 /// remote's, or is that of an unrelated remote on another host. So the name
 /// alone never picks the remote: a pinned remote or the only host settles it,
 /// and otherwise `slug` must be the local answer or its known rename.
-pub(crate) fn host_of(root: &Path, slug: &str) -> Option<String> {
-    let base = base_repo(root, GhRepoEnv::Ignore)?;
+pub(crate) fn host_of(root: &Path, slug: &str) -> Option<Host> {
+    let base = base::checkout(root, GhRepoEnv::Ignore)?;
     if let Some(host) = base.only_host() {
-        return Some(host.to_string());
+        return Some(host.clone());
     }
     let (base, renamed) = remembered(root)?;
     let is = |name: &str| name.eq_ignore_ascii_case(slug);
     (is(&base.nwo) || renamed.as_deref().is_some_and(is))
-        .then(|| base.chosen_host().map(str::to_string))
+        .then(|| base.chosen_host().cloned())
         .flatten()
 }
 

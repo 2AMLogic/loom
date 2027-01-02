@@ -2061,7 +2061,10 @@ fn a_rename_is_used_only_on_the_host_it_was_verified_on() {
     let to_ent = pinned(hub, &ent);
     let slug = remembered_slug(to_ent.path()).unwrap();
     assert_eq!(slug, "enterprise-private/transferred");
-    assert_eq!(host_of(to_ent.path(), &slug).as_deref(), Some(ENTERPRISE));
+    assert_eq!(
+        host_of(to_ent.path(), &slug),
+        Some(crate::forge_repo_facts::Host::Api(ENTERPRISE.into()))
+    );
     assert_eq!(crate::forge_mirror::resolve_repo(to_ent.path()), None);
     let resolved = crate::forge_mirror::resolve_repo(to_hub.path());
     assert_eq!(resolved.as_deref(), Some("acme/renamed"));

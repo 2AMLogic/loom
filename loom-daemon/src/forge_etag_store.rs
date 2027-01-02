@@ -555,7 +555,8 @@ pub(crate) use crate::forge_cmd::parse_remote_url;
 /// With repo facts on ([`crate::forge_repo_facts::enabled`]) the memo is
 /// invalidated by the checkout's git-config fingerprint, so an origin moved
 /// with `git remote set-url` is seen without a restart. `LOOM_REPO_FACTS=0`
-/// restores the process-lifetime memo below exactly.
+/// restores the process-lifetime memo except for SSH hosts that depend on
+/// the current SSH configuration.
 pub(crate) fn remote_identity(cwd: &Path) -> Option<(String, String)> {
     if crate::forge_repo_facts::enabled() {
         return crate::forge_repo_facts::origin_identity(cwd);
@@ -566,7 +567,13 @@ pub(crate) fn remote_identity(cwd: &Path) -> Option<(String, String)> {
         return Some(hit);
     }
     // Bounded (#9715): a hung `git` must not stall the caller.
-    let resolved = parse_remote_url(&crate::forge_cmd::get_remote_url(cwd)?)?;
+    let url = crate::forge_cmd::get_remote_url(cwd)?;
+    let resolved = parse_remote_url(&url)?;
+    if crate::forge_cmd::uses_ssh(&url) && resolved.0 != "github.com" {
+        // The SSH configuration can change while git's URL stays the same.
+        // Reuse the configuration-bound memo, even with facts switched off.
+        return crate::forge_repo_facts::origin_from_url(cwd, &url);
+    }
     if let Ok(mut m) = memo.lock() {
         m.insert(cwd.to_path_buf(), resolved.clone());
     }

@@ -100,27 +100,33 @@ batches costs one wait, never one each: batches answered by the deadline are
 served, and only the unanswered ones fail. A tick with nothing to list sends
 no request, and a repo the tick's own deadline will skip is not named.
 
-Only repos known to be on `github.com` are named. The host is that of the
-remote `gh` resolves the repo from, which may be a `gh repo set-default` pin or
-`upstream` rather than `origin`. Both the host and the name come from that
-remote's URL after git's `url.*.insteadOf` rewrites, and a remembered rename is
-used only on the host it was verified on, and only until it expires or a later
-response contradicts it. A repo on another host (by
-that remote, `GH_HOST` or a Gitea forge) is never sent to
-the mirror. It is listed on its own forge at the fallback pace, and is not
-served the rows of a `github.com` repo with the same name. When the remotes are
-on several hosts, none is pinned, and the name `gh` gives does not settle which
-one it used (after a rename, say), the repo is a failed listing: nothing is read
-or drawn until `gh repo set-default` pins one. When that host is
-not the one `gh` uses by default, the tick's per-item reads name it too. A head's CI
-is read from the repo that listed it, also when `origin` is another one. The
-PR-side reconciliation passes read `origin` by themselves, so they take no rows
-for a workspace whose listed repo is not its `origin`. The
-passes that write through `gh`'s default host (the no-change hold release, the
-review-lane park, the thrash and grant cap records) and the landed-issue check
-skip the repo. The startup
-quarantine pass, the loops that read the published snapshot and the change
-stream follow the same rule.
+Only repos known to be on `github.com` are named. Unless `LOOM_REPO` supplies
+the slug, the worker uses the remote selected by `gh`, which may be a
+`gh repo set-default` pin or `upstream`. The worker takes the host and name
+from the fetch URL after Git applies `url.*.insteadOf`. A remembered rename
+applies only on the host that verified it, until it expires or a later
+response contradicts it.
+
+For SSH remotes, the worker resolves aliases locally with `ssh -G` and maps
+`ssh.github.com` to `github.com`. An alias for GitHub and an HTTPS GitHub
+remote therefore count as one host. An enterprise alias uses its enterprise
+API. An unresolved short alias stays off the mirror and the worker lists its
+slug on the default `gh` host. The alias never becomes a `--hostname` argument.
+
+Repos on other hosts (including those selected by `GH_HOST` or a Gitea
+configuration) use paced listings on their own forge. They cannot receive a
+same-named GitHub repo's rows. If unpinned remotes on different hosts leave
+the selection ambiguous, including two hosts with the same slug, the worker
+reports a failed listing and draws nothing. Use `gh repo set-default` to
+pin the intended remote.
+
+Per-item reads, including head CI, follow the listing's host and slug.
+PR reconciliation skips a snapshot if its own reads would reach a different
+repo through `origin`. When the listed host differs from the default `gh`
+host, the worker skips the landed-issue check and writes that rely on that
+default (no-change hold release, review-lane park, thrash and grant cap
+records). Startup quarantine, published snapshots and the change stream
+share the worker's mirror eligibility rules.
 
 Every request is ETagged and conditional, but only on the ETag of the last
 request that named **exactly the same repos**. The daemon keeps one

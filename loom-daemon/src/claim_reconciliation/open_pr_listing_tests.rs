@@ -424,10 +424,30 @@ fn mirror_rows_are_not_served_when_the_passes_would_read_another_repo() {
         snapshot
     };
     set(vec![snapshot("acme/app"), snapshot("acme/renamed")]);
-    let own = MirrorRoot::new("acme/app");
-    assert_eq!(list_open_prs(&own.gh, own.path()).unwrap().len(), 1);
+    let config = tempfile::tempdir().unwrap();
+    let ssh = crate::forge_repo_facts::test_support::ssh_config(config.path());
+    let _ssh = EnvGuard::set("LOOM_TEST_SSH_CONFIG", ssh);
+    for origin in [
+        "https://github.com/acme/app",
+        "git@gh-work:acme/app.git",
+        "ssh://git@ssh.github.com:443/acme/app.git",
+    ] {
+        let own = MirrorRoot::new("acme/app");
+        own.git(&["remote", "set-url", "origin", origin]);
+        own.git(&["remote", "add", "upstream", "https://github.com/acme/app"]);
+        assert_eq!(list_open_prs(&own.gh, own.path()).unwrap().len(), 1, "{origin}");
+        assert_eq!(own.gh_calls(), "", "{origin}");
+        let _ = mergeable_of(&own.gh, own.path(), 7, None);
+        let log = own.gh_calls();
+        assert!(
+            log.contains("repos/acme/app/pulls/7") && log.contains("--hostname github.com"),
+            "{origin}: {log}"
+        );
+    }
     for origin in [
         "https://git.enterprise.example/acme/app",
+        "git@corp:acme/app.git",
+        "git@unknown-alias:acme/app.git",
         "https://github.com/me/app",
     ] {
         let fixture = MirrorRoot::new("acme/app");

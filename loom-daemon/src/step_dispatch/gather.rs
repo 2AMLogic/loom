@@ -1681,13 +1681,10 @@ pub fn list(
     let repo = ForgeRepo::listed(root, &target.slug, target.host());
     // #18139: a head's CI is read from the repo that listed it. `Some` when
     // the checkout's own CI read would ask another one.
-    let ci_host = (on_mirror && target.off_mirror.is_none())
-        .then_some("github.com")
-        .or_else(|| target.host())
-        .filter(|host| {
-            repo.is_github()
-                && !crate::pr_planning::ci_reads_reach(&target.root_dir, host, &target.slug)
-        })
+    let ci_host = repo
+        .github_host()
+        .filter(|_| on_mirror)
+        .filter(|host| !crate::pr_planning::ci_reads_reach(&target.root_dir, host, &target.slug))
         .map(str::to_string);
     let Target {
         slug,
