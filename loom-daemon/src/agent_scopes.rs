@@ -4,7 +4,7 @@
 //! `host.health.active_sweep_ids` comes from the daemon's in-memory registry,
 //! so a scope that outlives its registry entry (daemon restart, a dropped
 //! stalled sweep) is invisible there. This module reads the same scopes from
-//! the cgroup tree instead, reusing [`crate::ram_peaks::list_agent_scopes`]
+//! the cgroup tree instead, reusing `crate::ram_peaks::try_list_agent_scopes`
 //! (which already skips probe scopes), and reports per scope whether an agent
 //! process is still alive, the oldest leftover process, cumulative CPU time and
 //! the age of the newest transcript write. Observation only: reaping residue is
@@ -141,7 +141,7 @@ pub fn summarize_scope(
 
 /// Census of every agent scope under `slice_dir`, capped at
 /// [`MAX_AGENT_SCOPES`]; returns `(listed, total)`. `None` when the slice
-/// directory does not exist (non-Linux, no systemd user manager): no field,
+/// directory cannot be opened (non-Linux, no systemd user manager): no field,
 /// no error.
 #[must_use]
 pub fn census_in(
@@ -149,10 +149,7 @@ pub fn census_in(
     now: SystemTime,
     probe: &ProcProbe<'_>,
 ) -> Option<(Vec<AgentScopeSummary>, u32)> {
-    if !slice_dir.is_dir() {
-        return None;
-    }
-    let scopes = crate::ram_peaks::list_agent_scopes(slice_dir);
+    let scopes = crate::ram_peaks::try_list_agent_scopes(slice_dir).ok()?;
     let total = u32::try_from(scopes.len()).unwrap_or(u32::MAX);
     let listed = scopes
         .iter()
@@ -367,9 +364,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_slice_is_none() {
+    fn only_a_readable_empty_slice_measures_zero() {
         let t = tempfile::tempdir().unwrap();
         assert!(probe_with(|p| census_in(&t.path().join("nope"), SystemTime::now(), p)).is_none());
+        assert_eq!(probe_with(|p| census_in(t.path(), SystemTime::now(), p)), Some((vec![], 0)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(t.path(), fs::Permissions::from_mode(0o100)).unwrap();
+            // Privileged test runners can still open mode-100 directories.
+            if fs::read_dir(t.path()).is_err() {
+                assert!(probe_with(|p| census_in(t.path(), SystemTime::now(), p)).is_none());
+            }
+            fs::set_permissions(t.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]

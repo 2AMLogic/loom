@@ -47,6 +47,7 @@ fn table(now: u64) -> Table {
 fn fp() -> InputFingerprint {
     InputFingerprint {
         head: Some("head-1".into()),
+        blockers: None,
         base: Some("base-1".into()),
         labels: Some(labels_field(["loom:pr"])),
         checks: Some("p0:aaaa".into()),
@@ -155,8 +156,15 @@ fn progress_and_environment_releases_store_nothing() {
         let mut t = table(100);
         run(&mut t, 100, A, 9, "judge", outcome, Some(inputs("judge", fp())));
         assert_eq!(stored(&t, 9, "judge"), None, "{outcome}");
-        // So a claim with the same inputs is decided as today: granted.
-        granted(&claim(&mut t, 100, B, 9, "judge", Some(&inputs("judge", fp()))));
+        // So a claim with the same inputs is decided as today: granted (past
+        // the 90s soft-affinity window for a progressing release, or at once
+        // for the releasing host and for environment releases).
+        let when = if release_progressed(outcome) {
+            100 + DEFAULT_SOFT_AFFINITY.as_secs()
+        } else {
+            100
+        };
+        granted(&claim(&mut t, when, B, 9, "judge", Some(&inputs("judge", fp()))));
     }
 }
 

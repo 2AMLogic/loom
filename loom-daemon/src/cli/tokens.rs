@@ -630,10 +630,6 @@ fn print_monitor_import(result: &crate::tokens_pool::monitor_db::MonitorImportRe
 /// `total == 0` cannot reach here through `read_ranking` (it returns `None`
 /// instead), but it is matched explicitly anyway so this function can never
 /// divide by zero regardless of who constructs the snapshot.
-///
-/// `guide create-docs-pr` (Step 5) renders the same fraction in-process
-/// through this function (#15851), so the reading never depends on which
-/// daemon a shell `loom-daemon` resolves to.
 pub(crate) fn format_pressure(snapshot: Option<crate::capacity::RankingSnapshot>) -> String {
     match snapshot {
         Some(s) if s.total > 0 => {
@@ -1130,6 +1126,16 @@ pub(crate) fn handle_tokens_command(action: TokensAction) -> Result<()> {
             if !outcome.excluded.is_empty() {
                 std::process::exit(3);
             }
+            Ok(())
+        }
+
+        TokensAction::CurrentName { workspace } => {
+            let ws = resolve_tokens_workspace(&workspace)?;
+            let name = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                .ok()
+                .and_then(|token| crate::tokens_pool::select::account_for_token(&ws, &token))
+                .ok_or_else(|| anyhow!("no matching Claude account in the effective pool"))?;
+            println!("{name}");
             Ok(())
         }
 

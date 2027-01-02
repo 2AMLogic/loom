@@ -819,9 +819,12 @@ pub fn read_scope_sample(slice_dir: &Path, scope: &str) -> Option<ScopeSample> {
 /// directory except `spawn-claude.sh`'s probe scopes, sorted.
 #[must_use]
 pub fn list_agent_scopes(slice_dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(slice_dir) else {
-        return Vec::new();
-    };
+    try_list_agent_scopes(slice_dir).unwrap_or_default()
+}
+
+/// The host census must distinguish an unreadable slice from an empty one.
+pub(crate) fn try_list_agent_scopes(slice_dir: &Path) -> std::io::Result<Vec<String>> {
+    let entries = std::fs::read_dir(slice_dir)?;
     let mut out: Vec<String> = entries
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -833,7 +836,7 @@ pub fn list_agent_scopes(slice_dir: &Path) -> Vec<String> {
         })
         .collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The workspace a scope's processes run in: the first pid in its

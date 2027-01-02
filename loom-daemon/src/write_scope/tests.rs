@@ -1232,7 +1232,6 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("cli/forge_action.rs", Gated),
-        ("cli/guide_docs_pr.rs", Gated),
         ("cli/forge_verdict_cmd.rs", ShellVetted("post-verdict.sh")),
         ("cli/forge_verdict_cmd/held_review.rs", Gated),
         ("role_runner/launch.rs", Gated),
@@ -1546,7 +1545,6 @@ fn shell_write_paths_are_vetted() {
         ("check-duplicate.sh", "`gh issue create` appears only in its usage text"),
         ("land-resync-commit.sh", "`gh pr create` appears only in a printed hint"),
         ("worktree.sh", "`gh pr create` appears only in a printed hint"),
-        ("docs-guide-lock.sh", "`gh pr create` appears only in its usage text"),
     ];
     let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts");
     let writes = regex::Regex::new(

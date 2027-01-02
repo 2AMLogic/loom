@@ -57,7 +57,8 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// a seat (`accounts session start --provider claude`), and on such a daemon
 /// it refuses the step with exit 78 instead of degrading.
 /// No hard floor covers a verb a shipped role prompt calls directly
-/// (`defaults/.claude/commands/loom/*.md`), so those are dated here instead:
+/// (`defaults/.claude/commands/loom/*.md`, `defaults/roles/minimal/*.md`), so
+/// those are dated here instead:
 /// 0.20.30 is the first release with `guide work-plan-splice` and
 /// `guide work-plan-receipt`, which the Guide role runs (#14204, #14259), and
 /// 0.20.34 the first with `forge workflow-secrets-check`, which the Champion
@@ -141,11 +142,14 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// one the default `auto` profile runs, gates every merge on
 /// `champion-hold recency` (#17869). Daemon 0.20.188 lacks the verb, so the
 /// provisional floor is 0.20.189 (`VERSION` + 1, #14985).
+/// 0.20.217 first shipped `tokens current-name`. Without it,
+/// `claude-wrapper.sh` cannot mark a failed account before rotating when
+/// the launch omitted `LOOM_TOKEN_NAME` (#18132).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.189";
+pub const REQUIRES_DAEMON: &str = "0.20.217";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -177,8 +181,6 @@ pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[
     ".loom/scripts/claude-wrapper.sh",
     ".loom/scripts/sweep-lease-publish.sh",
     ".loom/scripts/sweep-lease-renew.sh",
-    ".loom/scripts/docs-guide-lock.sh",
-    ".loom/scripts/guide-docs-telemetry.sh",
 ];
 // compat:invoked-files:end
 

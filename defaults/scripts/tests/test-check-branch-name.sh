@@ -42,6 +42,21 @@
 # Hermetic: every fixture is a `mktemp -d` git repo with a path-based origin.
 # Nothing touches the network, a forge, or `gh` (merge-pr.sh is driven through
 # a stub `gh` on PATH).
+#
+# LAYOUT (#18131)
+#
+# This suite ships into an installing repo as .loom/scripts/tests/, where
+# $REPO_ROOT is the CONSUMER's root. AC2's sink audit reads Loom's own source
+# tree — the tracked files under defaults/scripts/, three modules under
+# loom-daemon/src/, two installer scripts under scripts/ — and none of those
+# paths exist there, so every named sink used to be reported as an unguarded
+# branch-name sink (13 FAILs) and the scan reported a pass over zero files.
+# The audit therefore runs only where this suite is Loom's own
+# defaults/scripts/tests/ copy and is SKIPped, part by part, everywhere else.
+# AC1, the scan's synthetic self-test, the resolver checks on the shipped
+# lib/default-branch.sh, AC3 and AC4 read only what ships beside the suite
+# and run in every layout. The closing section runs this suite from scratch
+# copies in both shapes, since CI only ever runs it from the source tree.
 
 set -uo pipefail
 
@@ -58,6 +73,36 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 # shellcheck source=../lib/default-branch.sh
 source "$LIB"
+
+# The layout is read from where this suite itself lives — `-ef`, so the repo's
+# `.loom/scripts -> ../defaults/scripts` link counts as the source tree too —
+# never from a file or directory merely being present. An installing repo's
+# own, unrelated defaults/ or scripts/ therefore does not switch the audit on,
+# and a sink missing from Loom's source tree stays a FAIL rather than folding
+# into a skip (#18131; the same rule as test-strict-mode-entry-points.sh).
+SOURCE_TREE=0
+if [[ "$SCRIPTS_DIR" -ef "$REPO_ROOT/defaults/scripts" ]]; then
+    SOURCE_TREE=1
+fi
+
+# source_audit_skip <part> — say which part of the source-tree audit an
+# installed copy is not running. One counted SKIP per part, so the summary
+# shows how much of AC2 did not run here.
+AUDIT_SKIP="the source-tree sink audit is source-tree-only"
+source_audit_skip() {
+    loom_test_skip "$AUDIT_SKIP, skipping $1 (Loom's defaults/, loom-daemon/src/ and scripts/ are not shipped into an installed repo, #18131)"
+}
+
+# This suite collects assertion failures without errexit. Never construct a
+# fixture path from an empty directory name or a failed mktemp's output.
+allocate_fixture() {
+    local dir
+    if ! dir="$(mktemp -d "/tmp/loom-cbn-$1.XXXXXX")" || [[ ! -d "$dir" ]]; then
+        echo "FATAL: could not allocate the $1 fixture directory" >&2
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
 
 # ───────────────────────────────────────────────────────────────────────────
 # AC1 — the predicate
@@ -188,10 +233,22 @@ assert_contains "$REFUSAL" '#9106' "refusal cites the issue"
 echo ""
 echo "AC2: no unguarded 'git fetch/rebase <variable ref>' survives"
 
+# The files the scan reads, listed first so that "nothing unguarded" can be
+# told apart from "nothing scanned" — an empty list used to print the pass
+# below (#18131).
+SCAN_FILES=""
+if [[ "$SOURCE_TREE" -eq 1 ]]; then
+    SCAN_FILES="$(
+        cd "$REPO_ROOT" || exit 1
+        git ls-files 'defaults/scripts/*.sh' 'defaults/scripts/**/*.sh' 2>/dev/null \
+            | grep -v '^defaults/scripts/tests/'
+    )"
+fi
+
 SCAN_REPORT="$(
     cd "$REPO_ROOT" || exit 1
-    git ls-files 'defaults/scripts/*.sh' 'defaults/scripts/**/*.sh' 2>/dev/null \
-        | grep -v '^defaults/scripts/tests/' \
+    [[ -n "$SCAN_FILES" ]] || exit 0
+    printf '%s\n' "$SCAN_FILES" \
         | while IFS= read -r f; do
             awk -v FNAME="$f" '
               { line = $0 }
@@ -222,7 +279,11 @@ SCAN_REPORT="$(
           done
 )"
 
-if [[ -z "$SCAN_REPORT" ]]; then
+if [[ "$SOURCE_TREE" -eq 0 ]]; then
+    source_audit_skip "the defaults/scripts fetch/rebase scan"
+elif [[ -z "$SCAN_FILES" ]]; then
+    fail "the scan found no tracked script under defaults/scripts — it audited nothing (is $REPO_ROOT a git checkout?)"
+elif [[ -z "$SCAN_REPORT" ]]; then
     pass "every git fetch/rebase with a variable ref operand carries a '--' separator"
 else
     fail "unguarded git fetch/rebase call site(s) found — add '--' before the ref operands:"
@@ -230,7 +291,7 @@ else
 fi
 
 # The scan must be able to FAIL — a pattern test that cannot fire is decoration.
-SELFTEST_DIR="$(mktemp -d /tmp/loom-cbn-selftest.XXXXXX)"
+SELFTEST_DIR="$(allocate_fixture selftest)" || exit 1
 mkdir -p "$SELFTEST_DIR/defaults/scripts"
 cat > "$SELFTEST_DIR/defaults/scripts/offender.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -275,7 +336,11 @@ DIRECT_SINKS=(
     'defaults/scripts/worktree.sh'
     'defaults/scripts/lib/worktree-forge-pr-check.sh'
 )
-for sink in "${DIRECT_SINKS[@]}"; do
+if [[ "$SOURCE_TREE" -eq 0 ]]; then
+    source_audit_skip "the route-1 sinks under defaults/scripts/"
+    DIRECT_SINKS=()
+fi
+for sink in ${DIRECT_SINKS[@]+"${DIRECT_SINKS[@]}"}; do
     if grep -q 'check_branch_name' "$REPO_ROOT/$sink" 2>/dev/null; then
         pass "$sink calls check_branch_name"
     else
@@ -304,10 +369,16 @@ case "$LDB_BODY" in
     *check_branch_name*) pass "loom_default_branch validates its own result before echoing it" ;;
     *) fail "loom_default_branch no longer validates its result — every route-2 sink below is unguarded" ;;
 esac
-for sink in 'defaults/scripts/check-main-freshness.sh' \
-            'defaults/scripts/docs-worktree.sh' \
-            'defaults/scripts/pr-worktree.sh' \
-            'defaults/scripts/land-resync-commit.sh'; do
+RESOLVER_SINKS=(
+    'defaults/scripts/check-main-freshness.sh'
+    'defaults/scripts/pr-worktree.sh'
+    'defaults/scripts/land-resync-commit.sh'
+)
+if [[ "$SOURCE_TREE" -eq 0 ]]; then
+    source_audit_skip "the route-2 sinks under defaults/scripts/"
+    RESOLVER_SINKS=()
+fi
+for sink in ${RESOLVER_SINKS[@]+"${RESOLVER_SINKS[@]}"}; do
     if grep -q 'loom_default_branch' "$REPO_ROOT/$sink" 2>/dev/null; then
         pass "$sink takes its branch name from loom_default_branch"
     else
@@ -336,9 +407,16 @@ fi
 # (#9479 — this suite's awk scan only ever saw defaults/scripts/*.sh, which is
 # how four unguarded Rust sinks survived #9474). What is asserted here is the
 # validator half, for each module that receives a FORGE-derived name.
-for rust_sink in 'loom-daemon/src/reconcile_stack.rs' \
-                 'loom-daemon/src/merge_pr/version_policy.rs' \
-                 'loom-daemon/src/merge_pr/stacked_children.rs'; do
+RUST_SINKS=(
+    'loom-daemon/src/reconcile_stack.rs'
+    'loom-daemon/src/merge_pr/version_policy.rs'
+    'loom-daemon/src/merge_pr/stacked_children.rs'
+)
+if [[ "$SOURCE_TREE" -eq 0 ]]; then
+    source_audit_skip "the Rust sinks under loom-daemon/src/"
+    RUST_SINKS=()
+fi
+for rust_sink in ${RUST_SINKS[@]+"${RUST_SINKS[@]}"}; do
     if grep -qE 'refname::check_(all|refname)' "$REPO_ROOT/$rust_sink" 2>/dev/null; then
         pass "$rust_sink validates its refs (refname::check_all/check_refname)"
     else
@@ -355,7 +433,12 @@ done
 # defaults/scripts).
 echo ""
 echo "AC2: dependency-free sinks outside defaults/scripts carry '--'"
-for standalone in 'scripts/install/create-worktree.sh' 'scripts/uninstall-loom.sh'; do
+STANDALONE_SINKS=('scripts/install/create-worktree.sh' 'scripts/uninstall-loom.sh')
+if [[ "$SOURCE_TREE" -eq 0 ]]; then
+    source_audit_skip "the installer sinks under scripts/"
+    STANDALONE_SINKS=()
+fi
+for standalone in ${STANDALONE_SINKS[@]+"${STANDALONE_SINKS[@]}"}; do
     if grep -qE 'git fetch origin -- "\$\{DEFAULT_BRANCH\}"' "$REPO_ROOT/$standalone" 2>/dev/null; then
         pass "$standalone fetches with the '--' end-of-options separator"
     elif grep -qE 'git fetch origin "\$\{DEFAULT_BRANCH\}"' "$REPO_ROOT/$standalone" 2>/dev/null; then
@@ -372,7 +455,7 @@ done
 echo ""
 echo "AC3: path-origin + --upload-pack= payload"
 
-REPRO="$(mktemp -d /tmp/loom-cbn-repro.XXXXXX)"
+REPRO="$(allocate_fixture repro)" || exit 1
 MARKER="$REPRO/PAYLOAD-EXECUTED"
 cat > "$REPRO/payload.sh" <<EOF
 #!/bin/sh
@@ -451,7 +534,7 @@ rm -rf "$REPRO"
 echo ""
 echo "AC4: merge-pr.sh denies a PR whose headRefName fails validation"
 
-MP="$(mktemp -d /tmp/loom-cbn-mergepr.XXXXXX)"
+MP="$(allocate_fixture mergepr)" || exit 1
 MP_MARKER="$MP/PAYLOAD-EXECUTED"
 MP_EVIL="--upload-pack=$MP/payload.sh"
 cat > "$MP/payload.sh" <<EOF
@@ -529,6 +612,132 @@ else
 fi
 
 rm -rf "$MP"
+
+# ───────────────────────────────────────────────────────────────────────────
+# Layout (#18131) — this suite from scratch copies, in both shapes
+# ───────────────────────────────────────────────────────────────────────────
+#
+# CI runs this suite from the Loom source tree only, which is how AC2 could
+# read source-tree-only paths and still ship into every installing repo. So
+# the layout guard is exercised here, both ways round: from an installed copy
+# the audit must SKIP and everything the shipped files support must still
+# run; from a source-tree copy nothing may fold into a skip.
+#
+# Each copy runs with the daemon pinned at the top of this run (it inherits
+# LOOM_DAEMON_SELF_BIN) and with LOOM_CBN_LAYOUT_COPY set, which stops the
+# source-tree copy from making copies of its own. Source-tree only: an
+# installed copy has no defaults/ payload to lay the two shapes out from.
+
+echo ""
+echo "Layout: this suite from an installed copy and from a source-tree copy"
+
+# run_layout_copy <repo-root> <scripts-dir, relative> — sets COPY_RC and
+# COPY_OUT (colour codes stripped, so PASS:/FAIL: match as plain text).
+run_layout_copy() {
+    local raw
+    raw="$(cd "$1" && LOOM_CBN_LAYOUT_COPY=1 bash "$2/tests/test-check-branch-name.sh" 2>&1)"
+    COPY_RC=$?
+    COPY_OUT="$(printf '%s' "$raw" | sed $'s/\x1b\\[[0-9;]*m//g')"
+}
+
+layout_setup_failed() {
+    echo "FATAL: layout fixture setup failed: $1" >&2
+    rm -rf "$LAYOUT"
+    exit 1
+}
+
+prepare_installed_copy() {
+    LAYOUT="$(allocate_fixture layout)" || exit 1
+    CONSUMER="$LAYOUT/consumer"
+    mkdir -p "$CONSUMER/.loom/scripts" || layout_setup_failed "create .loom/scripts"
+    cp -R "$SCRIPTS_DIR/." "$CONSUMER/.loom/scripts" || layout_setup_failed "copy installed scripts"
+    git init -q "$CONSUMER" || layout_setup_failed "initialize the consumer repo"
+}
+
+stage_consumer_script() {
+    mkdir -p "$CONSUMER/defaults/scripts" || layout_setup_failed "create defaults/scripts"
+    cat > "$CONSUMER/defaults/scripts/own.sh" <<'EOF' || layout_setup_failed "write own.sh"
+#!/usr/bin/env bash
+git fetch origin "$BRANCH"
+EOF
+    git -C "$CONSUMER" add defaults || layout_setup_failed "stage own.sh"
+}
+
+if [[ "$SOURCE_TREE" -eq 0 ]]; then
+    loom_test_skip "the layout copies are source-tree-only (they are laid out from the defaults/ payload)"
+elif [[ -n "${LOOM_CBN_LAYOUT_COPY:-}" ]]; then
+    loom_test_skip "the layout copies: this run is one of them (LOOM_CBN_LAYOUT_COPY is set)"
+else
+    # L1: the installed layout as the resync writes it — the scripts tree at
+    # .loom/scripts/ of a git repo with no defaults/, loom-daemon/ or scripts/.
+    prepare_installed_copy
+    run_layout_copy "$CONSUMER" .loom/scripts
+    assert_eq "0" "$COPY_RC" "an installed copy exits 0"
+    assert_contains "$COPY_OUT" "SKIP: $AUDIT_SKIP" "…with a SKIP line for the source-tree audit"
+    assert_not_contains "$COPY_OUT" "FAIL:" "…and no FAIL for a source path the install never ships"
+    assert_not_contains "$COPY_OUT" "PASS: every git fetch/rebase with a variable ref operand" "…and no pass reported for a scan of zero files"
+    assert_contains "$COPY_OUT" ", Failed: 0, " "…ending in a zero-failure summary"
+    # What the shipped files support still runs there: AC1, the scan's
+    # self-test, the resolver checks, AC3 and AC4 (to its last assertion).
+    for kept in \
+        "rejects --upload-pack=/x" \
+        "the scan detects a synthetic unguarded sink" \
+        "loom_default_branch validates its own result before echoing it" \
+        "loom_default_branch refuses an unsafe LOOM_DEFAULT_BRANCH" \
+        "worktree.sh --base <payload-ref> refuses, naming which operand" \
+        "…and no git command executed the payload"; do
+        assert_contains "$COPY_OUT" "PASS: $kept" "an installed copy still checks: $kept"
+    done
+
+    # L2: the skip keys on the layout, not on defaults/ being absent. An
+    # installing repo's own defaults/scripts/ is not Loom's: its tracked
+    # script, unguarded fetch and all, must be neither scanned nor taken as
+    # the tree the named sinks are missing from.
+    stage_consumer_script
+    run_layout_copy "$CONSUMER" .loom/scripts
+    assert_eq "0" "$COPY_RC" "an installed copy beside the repo's own defaults/scripts/ exits 0"
+    assert_contains "$COPY_OUT" "SKIP: $AUDIT_SKIP" "…still skipping the source-tree audit"
+    assert_not_contains "$COPY_OUT" "FAIL:" "…and auditing none of the repo's own scripts"
+
+    # L3: the other way round. In the source-tree shape the layout says
+    # nothing is missing, so every audited path is still required: a sink
+    # withheld from a present defaults/scripts/ is a FAIL by name, as is a
+    # source path the copy never had, and a scan that lists no tracked script
+    # (this copy is not a git checkout) fails instead of passing over nothing.
+    SRC_COPY="$LAYOUT/source"
+    mkdir -p "$SRC_COPY/defaults/scripts" || layout_setup_failed "create the source tree"
+    cp -R "$SCRIPTS_DIR/." "$SRC_COPY/defaults/scripts" || layout_setup_failed "copy source scripts"
+    rm -f "$SRC_COPY/defaults/scripts/check-main-freshness.sh" || layout_setup_failed "withhold a source sink"
+    run_layout_copy "$SRC_COPY" defaults/scripts
+    assert_eq "1" "$COPY_RC" "a source-tree copy with a sink withheld exits 1"
+    assert_not_contains "$COPY_OUT" "SKIP: $AUDIT_SKIP" "…without skipping any part of the audit"
+    assert_contains "$COPY_OUT" "FAIL: defaults/scripts/check-main-freshness.sh no longer resolves its branch via loom_default_branch" "…naming the withheld sink"
+    assert_contains "$COPY_OUT" "FAIL: loom-daemon/src/reconcile_stack.rs hands a forge-derived branch name to git" "…and a source path the copy never had"
+    assert_contains "$COPY_OUT" "FAIL: the scan found no tracked script under defaults/scripts" "…and failing a scan that audited nothing"
+    assert_contains "$COPY_OUT" "PASS: defaults/scripts/pr-worktree.sh takes its branch name from loom_default_branch" "…while the sinks that are present still pass"
+
+    # Exercise the fatal paths in subshells. A failed mktemp may still print
+    # a directory. Intercept the first write even if the guard regresses.
+    (
+        mktemp() { echo "$LAYOUT"; return 1; }
+        mkdir() { exit 2; }
+        prepare_installed_copy
+        exit 0
+    ) 2>/dev/null
+    assert_eq 1 "$?" "a failed layout allocation stops before the first write"
+
+    STAGE_ERROR="$(
+        LAYOUT="$LAYOUT/staging-failure"
+        CONSUMER="$LAYOUT/consumer"
+        git() { return 1; }
+        stage_consumer_script 2>&1
+        exit 0
+    )"
+    assert_eq 1 "$?" "a failed git add stops the layout tests"
+    assert_contains "$STAGE_ERROR" "stage own.sh" "…naming the failed staging step"
+
+    rm -rf "$LAYOUT"
+fi
 
 # --- Summary ----------------------------------------------------------------
 echo ""

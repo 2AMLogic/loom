@@ -2025,9 +2025,11 @@ pub fn select_healthy_for_class_at(
 ) -> Result<AccountDescriptor> {
     let model_class = model_class.and_then(normalize_class);
     let model_class = model_class.as_deref();
-    // Bounded, read-only rollout reads (#14585) — done before the health-state
-    // lock is taken so file I/O never extends the critical section.
+    // Bounded, read-only rollout and git-config reads (#14585, #18122) — done
+    // before the health-state lock is taken so file I/O never extends the
+    // critical section.
     let weekly = weekly_utilization_by_account(provider, inventory, now);
+    let affinity_slug = super::repo_affinity::repo_affinity_slug(workspace);
     with_state(workspace, |state| {
         for entry in &mut state.accounts {
             if entry.reason == HealthReason::TransientFailure
@@ -2128,7 +2130,15 @@ pub fn select_healthy_for_class_at(
         narrow_to_lowest_weekly_utilization(&mut candidates, &weekly);
         let cursor_key = format!("{provider:?}").to_ascii_lowercase();
         let cursor = state.cursors.entry(cursor_key).or_default();
-        let chosen = candidates[*cursor as usize % candidates.len()].clone();
+        let chosen = match affinity_slug.as_deref().filter(|_| candidates.len() > 1) {
+            Some(slug) => {
+                candidates.sort_by(|a, b| a.id.name.cmp(&b.id.name));
+                let index = (super::repo_affinity::repo_affinity_hash(slug)
+                    % (candidates.len() as u64)) as usize;
+                candidates[index].clone()
+            }
+            None => candidates[*cursor as usize % candidates.len()].clone(),
+        };
         *cursor = cursor.saturating_add(1);
         Ok(chosen)
     })

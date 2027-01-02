@@ -48,9 +48,10 @@
 //!
 //! Direction B also covers the shipped Markdown prompts (#15644,
 //! `prompt_calls`): the role and command prompts under
-//! `defaults/.claude/commands/loom/` call `loom-daemon <verb>` directly, in
-//! prose examples as much as in pasted shell, and the shell detector cannot
-//! see them. Every call they make is resolved against the NEW daemon's
+//! `defaults/.claude/commands/loom/` and the minimal role contracts under
+//! `defaults/roles/minimal/` call `loom-daemon <verb>` directly, in prose
+//! examples as much as in pasted shell, and the shell detector cannot see
+//! them. Every call they make is resolved against the NEW daemon's
 //! command tree and the resolved path is probed on the floor binary through
 //! the same cache, so a prompt that adopts a verb newer than
 //! `REQUIRES_DAEMON` fails direction B and names the prompt.
@@ -341,7 +342,8 @@ fn direction_a(
     let prev_tree = scratch.path().join("defaults");
     let scripts = installed_shell_files(&prev_tree)?;
     let label = format!("A ({prev_ref} installed files vs new daemon)");
-    let gaps = probe.missing_subcommands(&opts.repo_root, &opts.new_daemon, &scripts)?;
+    let pairs = script_pairs(&opts.repo_root, &scripts)?;
+    let gaps = probe.gaps(&opts.new_daemon, hard_pairs(pairs));
     record_gaps(&label, &opts.new_daemon, &gaps, &prev_tree, report);
     record_absent_files(&label, &opts.invoked_files, &prev_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
@@ -409,7 +411,7 @@ fn direction_b(
             None
         }
     };
-    let (label, daemon, invoked) = if let Some((bin, v)) = old {
+    let (label, daemon, mut invoked) = if let Some((bin, v)) = old {
         let label = if v == req {
             format!("B (new installed files vs daemon {req})")
         } else {
@@ -427,12 +429,29 @@ fn direction_b(
         report.notes.push(stand_in_note(&label, req, &skipped));
         (label, opts.new_daemon.clone(), opts.invoked_files.clone())
     };
-    let gaps = probe.missing_subcommands(&opts.repo_root, &daemon, scripts)?;
+    let calls = prompt_calls::scan(prompts, &opts.command_tree)?;
+    let pairs = script_pairs(&opts.repo_root, scripts)?;
+    // Only `guide create-docs-pr` used these helpers (#15851, #18124).
+    // Check before dropping optional probes: an old daemon that supports
+    // the verb can still run it. Unfloored scripts and dynamic calls may
+    // resolve only to `guide`, which cannot rule out the docs-PR verb.
+    let may_create_docs_pr = pairs.iter().chain(&calls.pairs).any(|(_, path)| {
+        let mut words = path.split_whitespace();
+        words.next() == Some("guide") && matches!(words.next(), None | Some("create-docs-pr"))
+    });
+    if !may_create_docs_pr {
+        invoked.retain(|f| {
+            !matches!(
+                f.as_str(),
+                ".loom/scripts/docs-guide-lock.sh" | ".loom/scripts/guide-docs-telemetry.sh"
+            )
+        });
+    }
+    let gaps = probe.gaps(&daemon, hard_pairs(pairs));
     record_gaps(&label, &daemon, &gaps, new_tree, report);
     record_absent_files(&label, &invoked, new_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
     if !prompts.is_empty() {
-        let calls = prompt_calls::scan(prompts, &opts.command_tree)?;
         let gaps = probe.gaps(&daemon, calls.pairs.clone());
         record_gaps(&label, &daemon, &gaps, new_tree, report);
         report.notes.push(calls.summary(&label, &gaps));
@@ -738,17 +757,6 @@ impl Probe {
         }
         gaps
     }
-
-    /// What `daemon` lacks, or could not answer, of the hard subcommand
-    /// dependencies of `scripts`.
-    fn missing_subcommands(
-        &mut self,
-        repo_root: &Path,
-        daemon: &Path,
-        scripts: &[PathBuf],
-    ) -> Result<Gaps> {
-        Ok(self.gaps(daemon, hard_pairs(repo_root, scripts)?))
-    }
 }
 
 /// Whether a daemon's stderr is clap refusing the subcommand itself.
@@ -757,13 +765,10 @@ pub fn subcommand_unrecognized(stderr: &str) -> bool {
     stderr.contains("unrecognized subcommand")
 }
 
-/// Every `(file, subcommand)` the detector finds in `scripts`, minus the
-/// subcommands a file marks `optional`. A pair's subcommand may be a verb
-/// path (`session-exec claude-seat`, #14985); the marker grammar floors the
-/// SUBCOMMAND, so the skip matches the path's first token.
-fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf, String)>> {
+/// Every detected script call, including those marked `optional`.
+fn script_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
     if scripts.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(Vec::new());
     }
     let out = Command::new("bash")
         .arg(repo_root.join(DETECTOR_PATH))
@@ -777,9 +782,15 @@ fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf
         "{DETECTOR_PATH} --list failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
+    Ok(parse_detector_list(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Skip optional subcommands for version probes. Markers apply to the
+/// first token even when the detector reports a nested verb (#14985).
+fn hard_pairs(calls: Vec<(PathBuf, String)>) -> BTreeSet<(PathBuf, String)> {
     let mut optional: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
     let mut pairs = BTreeSet::new();
-    for (file, sub) in parse_detector_list(&String::from_utf8_lossy(&out.stdout)) {
+    for (file, sub) in calls {
         let skip = optional.entry(file.clone()).or_insert_with(|| {
             std::fs::read_to_string(&file)
                 .map(|t| optional_subs(&t))
@@ -790,7 +801,7 @@ fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf
             pairs.insert((file, sub));
         }
     }
-    Ok(pairs)
+    pairs
 }
 
 /// Parse the detector's `--list` output: `<file>:<line>\t<subcommand>`.
@@ -888,19 +899,19 @@ pub fn installed_shell_files(tree: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The shipped Markdown prompts under `tree` (a `defaults/` directory): the
-/// command prompts, which `defaults/roles/*.md` symlink to and which call the
-/// daemon directly (#15644). Sorted; symlinks are not followed. Empty where
-/// none ship.
+/// command prompts, which `defaults/roles/*.md` symlink to, and the minimal
+/// role contracts. Both call the daemon directly (#15644, #18124). Sorted;
+/// symlinks are not followed. Empty where none ship.
 ///
 /// # Errors
-/// A directory under the prompt directory could not be read.
+/// A directory under a prompt directory could not be read.
 pub fn shipped_prompts(tree: &Path) -> Result<Vec<PathBuf>> {
-    let root = tree.join(prompt_calls::PROMPT_DIR);
     let mut out = Vec::new();
-    if !root.is_dir() {
-        return Ok(out);
-    }
-    let mut stack = vec![root];
+    let mut stack: Vec<PathBuf> = prompt_calls::PROMPT_DIRS
+        .iter()
+        .map(|dir| tree.join(dir))
+        .filter(|dir| dir.is_dir())
+        .collect();
     while let Some(dir) = stack.pop() {
         for entry in
             std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?

@@ -569,7 +569,9 @@ fn expired_survives_all_later_runtime_feedback_until_explicit_clear() {
 }
 
 #[test]
+#[serial_test::serial]
 fn expired_transient_backoff_restores_fair_rotation() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = tempfile::tempdir().unwrap();
     let accounts = vec![
         descriptor(AccountProvider::Codex, "a"),
@@ -760,7 +762,9 @@ fn probe_records_survive_a_read_write_round_trip_and_reject_empty_identity() {
 }
 
 #[test]
+#[serial_test::serial]
 fn round_robin_is_persistent_and_capacity_is_honest() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = tempfile::tempdir().unwrap();
     let accounts = vec![
         descriptor(AccountProvider::Codex, "a"),
@@ -1223,7 +1227,9 @@ fn lowest_weekly_utilization_wins_at_every_cursor_position() {
 }
 
 #[test]
+#[serial_test::serial]
 fn seats_tied_for_lowest_weekly_utilization_still_rotate() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = tempfile::tempdir().unwrap();
     let accounts = vec![
         seat_with_usage(tmp.path(), "a", None, Some(5.0)),
@@ -1247,7 +1253,9 @@ fn a_measured_zero_is_a_reading_not_unknown() {
 }
 
 #[test]
+#[serial_test::serial]
 fn missing_partial_or_five_hour_only_evidence_keeps_round_robin() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = tempfile::tempdir().unwrap();
     let rotates = |accounts: &[AccountDescriptor]| {
         let picks: HashSet<String> = (0..4).map(|_| pick(tmp.path(), accounts)).collect();
@@ -1275,7 +1283,9 @@ fn missing_partial_or_five_hour_only_evidence_keeps_round_robin() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_rolled_over_weekly_window_is_unknown() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = tempfile::tempdir().unwrap();
     let accounts = vec![
         seat_with_usage(tmp.path(), "a", None, Some(49.0)),
@@ -1295,7 +1305,9 @@ fn a_rolled_over_weekly_window_is_unknown() {
 }
 
 #[test]
+#[serial_test::serial]
 fn weekly_preference_does_not_borrow_shared_rollouts() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = tempfile::tempdir().unwrap();
     let a = seat_with_usage(tmp.path(), "a", None, None);
     let b = seat_with_usage(tmp.path(), "b", None, Some(5.0));
@@ -1323,7 +1335,9 @@ fn weekly_preference_does_not_borrow_shared_rollouts() {
 }
 
 #[test]
+#[serial_test::serial]
 fn weekly_preference_ages_out_a_malformed_reset_using_its_window() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
     let tmp = tempfile::tempdir().unwrap();
     let accounts = [
         seat_with_usage(tmp.path(), "a", None, None),
@@ -2422,4 +2436,69 @@ fn no_healthy_account_error_names_reasons_only_when_there_are_any() {
         error.to_string(),
         "no healthy Codex account is available (no eligible accounts)"
     );
+}
+
+// ============================================================================
+// Repo-sticky tie breaking among equally healthy/loaded Codex seats (#18122)
+// ============================================================================
+
+#[test]
+#[serial_test::serial]
+fn tied_codex_seats_stick_to_repo_and_worktree_while_respecting_health_and_headroom() {
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("klayout-tools");
+    let wt_a = repo_a.join(".loom").join("worktrees").join("issue-101");
+    fs::create_dir(&repo_a).unwrap();
+    crate::tokens_pool::repo_affinity::init_with_origin(&repo_a, "2AMLogic/klayout-tools");
+    crate::test_git_helpers::run(&repo_a, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    crate::test_git_helpers::run(
+        &repo_a,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".loom/worktrees/issue-101",
+        ],
+    );
+
+    // Three seats tied at 5% weekly usage plus one heavier 49% seat.
+    let accounts = vec![
+        seat_with_usage(tmp.path(), "seat-c", None, Some(5.0)),
+        seat_with_usage(tmp.path(), "seat-a", None, Some(5.0)),
+        seat_with_usage(tmp.path(), "seat-d", None, Some(49.0)),
+        seat_with_usage(tmp.path(), "seat-b", None, Some(5.0)),
+    ];
+
+    // Consecutive draws on the repo — and on a linked worktree of the same
+    // repo, even with shuffled inventory order — stick to one tied seat.
+    let first = pick(&repo_a, &accounts);
+    assert!(first == "seat-a" || first == "seat-b" || first == "seat-c");
+    for _ in 0..6 {
+        assert_eq!(pick(&repo_a, &accounts), first);
+        assert_eq!(pick(&wt_a, &accounts), first);
+    }
+
+    // Putting the sticky seat on cooldown immediately spills over to one of
+    // the remaining 5%-tied seats (still never the 49% seat).
+    let now = now_epoch_secs();
+    let held_id = AccountId {
+        provider: AccountProvider::Codex,
+        name: first.clone(),
+    };
+    record_terminal_at(
+        &repo_a,
+        &held_id,
+        TerminalClassification::TokenExhausted,
+        "adapter_v1",
+        now,
+    )
+    .unwrap();
+    let spilled = select_healthy_at(&repo_a, AccountProvider::Codex, &accounts, now + 1)
+        .unwrap()
+        .id
+        .name;
+    assert_ne!(spilled, first);
+    assert_ne!(spilled, "seat-d");
 }

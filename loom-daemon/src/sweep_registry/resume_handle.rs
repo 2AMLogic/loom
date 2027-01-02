@@ -94,9 +94,11 @@ pub(crate) struct RollResumeLaunch {
     pub(crate) account: Option<String>,
     /// The session container the agent ran in, for a session-exec item.
     pub(crate) container: Option<String>,
-    /// The Codex sandbox mode of the ORIGINAL launch. The resume asks for the
-    /// same one rather than re-deriving it (see [`Self::requested_sandbox`]).
+    /// The Codex sandbox mode of the original launch.
     pub(crate) sandbox: Option<String>,
+    /// A new step inherits current sandbox policy after checking compatibility.
+    /// Only a paused run replays its request (see [`Self::requested_sandbox`]).
+    pub(crate) inherit_codex_sandbox: bool,
     /// The sweep id the claim's lease record is published under (the first
     /// dispatch's), which the resumed run keeps renewing.
     pub(crate) lease_sweep_id: Option<String>,
@@ -218,8 +220,7 @@ impl DispatchSession {
             .env(resume::RESUME_PROMPT_ENV, &launch.prompt);
         if launch.runtime == "codex" {
             // The rollout lives in the paused session's own CODEX_HOME, and a
-            // session-exec item in that account's container: pin both, and
-            // ask for the sandbox mode the session was launched with.
+            // session-exec item in that account's container. Pin both.
             match &launch.session_store {
                 Some(home) => cmd.env("LOOM_CODEX_HOME", home),
                 None => cmd.env_remove("LOOM_CODEX_HOME"),
@@ -230,10 +231,12 @@ impl DispatchSession {
             if launch.container.is_some() {
                 cmd.env("LOOM_CODEX_SESSION_EXEC", "1");
             }
-            match launch.requested_sandbox() {
-                Some(mode) => cmd.env("LOOM_CODEX_SANDBOX", mode),
-                None => cmd.env_remove("LOOM_CODEX_SANDBOX"),
-            };
+            if !launch.inherit_codex_sandbox {
+                match launch.requested_sandbox() {
+                    Some(mode) => cmd.env("LOOM_CODEX_SANDBOX", mode),
+                    None => cmd.env_remove("LOOM_CODEX_SANDBOX"),
+                };
+            }
         } else {
             // A Claude transcript lives in the config dir of the account that
             // wrote it (a persistent seat's private home), so the resume pins

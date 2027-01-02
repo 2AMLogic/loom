@@ -5703,7 +5703,7 @@ repository is now the parallelism boundary:
   next admission after `eventTriggers.maxQuietSecs` (default 24 hours) has
   elapsed since its last successful pass for that repository. This lets
   Champion check rollout markers on closed issues and Guide inspect stack
-  roots and maintain living documents when the label queues are empty.
+  roots and backlog holds when the label queues are empty.
   With event triggers enabled, Guide's existing backlog-change trigger and
   quiet ceiling decide its full passes. Hermit and Architect keep their idle
   trigger.
@@ -6222,14 +6222,18 @@ The shell pattern tables were deleted; the Rust suite and
 start another *simultaneous* session right now). This is a **capacity** signal,
 not quota exhaustion, so `classify-error.sh` classifies it distinctly as
 `SESSION_LIMIT` (checked *before* `TOKEN_EXHAUSTED` so the "session limit" wording
-is not swallowed by the exhaustion regex). `claude-wrapper.sh` responds by
-re-selecting a **different** account and retrying **without** appending the
-current token to `.bad_tokens` — a capacity fault must never poison the healthy
-pool. Re-selection advances the rotation cursor so a healthy sibling is preferred,
-which backs off stacking for the saturated account; a bounded
-`LOOM_MAX_SESSION_LIMIT_RETRIES` (default 10) guards a fully-saturated pool from
-spinning, after which it falls through to normal transient backoff (still without
-marking the token bad).
+is not swallowed by the exhaustion regex). A capacity fault never adds a
+token to `.bad_tokens`. If any Claude seat is registered, `claude-wrapper.sh`
+returns the fault to the host even for accounts running outside a seat.
+The host rotates unpinned dispatches with the pool cursor so it can choose
+a sibling in the same epoch. Resume pins still require the named account.
+
+On other hosts, `claude-wrapper.sh` selects a different account and retries.
+Each launch tries unvisited eligible accounts before revisiting a sibling.
+This also applies when the active window is disabled. The egress proxy keeps
+this history on the host. After `LOOM_MAX_SESSION_LIMIT_RETRIES` retries
+(default 10), the wrapper returns to normal transient backoff without marking
+the token bad.
 
 **Per-model limit handling + one retry verdict (#4501).** The CLI also emits a
 **per-model** ceiling — `You've reached your Fable 5 limit. Run /usage-credits to

@@ -215,6 +215,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | `loom.queue.oldest_wait`, `loom.queue.starved[.by_reason]`, `loom.queue.dispatch_wait[.samples]` ([`metric.points`](#metricpoints)) | metric | `observability/ops/dwell.rs` |
 | [`loom.dispatch.disposition`](#loomdispatchdisposition-issue-9222-per-issue-why-is-it-waiting) rows (`loom.queue.*` attributes) and `loom.queue.disposition_rows_dropped` | span + metric, OTLP only | `observability/ops/disposition.rs` |
 | [`host.health`](#hosthealth) | gauges, native + OTLP | `observability/collector.rs` (+ `exporter.rs`, `sender.rs`) |
+| [`scope.orphans`](#scopeorphans) | log, OTLP only | `observability/collector.rs` |
 | [`host.export`](#hostexport) | log, OTLP only | `observability/collector.rs` |
 | [`host.status`](#hoststatus) | gauges, OTLP only | `host_status.rs` (sampler), `observability/collector.rs`, `observability/otlp/mapping/host_status.rs` |
 | [`checkout.freshness`](#checkoutfreshness) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_freshness.rs` |
@@ -4292,6 +4293,7 @@ absent measurement as "unknown", never as zero/full.
 | Field | OTLP carrier |
 | --- | --- |
 | `active_sweep_ids` | `loom.host.active_sweeps`: value = count (0 when none), `sweep_ids` = sorted, comma-joined, at most 32 ids; fewer ids than the value means truncated |
+| `agent_scopes_total`, `agent_scopes[]` | `loom.host.agent_scopes` (uncapped total), `loom.host.agent_scopes_orphaned` (listed orphans), `loom.host.agent_scope_orphan_max_age_seconds` (maximum known orphan age). See [`scope.orphans`](#scopeorphans) for unit names. |
 | `managed_repos[]` | `loom.host.managed_repo` (1 per repo, `repo`, `visibility`); `weight` as `loom.host.managed_repo_weight` (`repo`), only when known |
 | `protection.state` | `loom.host.protection` (1, `state`) |
 | `built_at` | `loom.host.built_at_seconds` (Unix seconds) |
@@ -4508,6 +4510,76 @@ like `worktree_root_free_gb`. The same fields ride **span-boundary trace
 attributes** (`loom.host.*`) on role attempts — see
 [tracing.md](tracing.md) — so the state is captured at the decision moment,
 not only on each 30 s sampling cadence.
+
+### `scope.orphans`
+
+Each measured `host.health` census produces one OTLP log with
+`loom.kind = 'scope.orphans'` (#18128). The JSON body lists only cgroup scopes
+where the probe saw no agent process, even if the sweep registry is empty
+after a restart. A scope can still have child processes. This observation
+does not authorize cleanup.
+
+```json
+{
+  "captured_at": "2026-09-21T12:00:01Z",
+  "total": 2,
+  "listed": 2,
+  "truncated": false,
+  "orphans": [
+    {
+      "scope": "loom-agent-x.scope",
+      "age_sec": 18000,
+      "oldest_pid": 23,
+      "oldest_comm": "ngspice",
+      "oldest_age_sec": 17995,
+      "cpu_usec": 9123456,
+      "transcript_age_sec": 17890
+    }
+  ]
+}
+```
+
+Each row carries the exact unit name. Unknown measurements are omitted.
+`oldest_comm` is a short process name, `cpu_usec` is cumulative CPU time,
+and `transcript_age_sec` is time since the newest write. The log excludes
+command lines, paths and transcript text.
+
+To retrieve the latest names in SigNoz, select the newest **whole snapshot**
+per host before reading its array. This keeps empty lists and makes late
+copies of older samples harmless.
+
+```sql
+SELECT host, emitted_ns, JSONExtractString(snapshot, 'captured_at') AS captured_at,
+       JSONExtractUInt(snapshot, 'total') AS total,
+       JSONExtractUInt(snapshot, 'listed') AS listed,
+       arrayMap(row -> JSONExtractString(row, 'scope'),
+                JSONExtractArrayRaw(snapshot, 'orphans')) AS names
+FROM (
+    SELECT resources_string['host.id'] AS host, max(timestamp) AS emitted_ns,
+           argMax(body, timestamp) AS snapshot
+    FROM signoz_logs.distributed_logs_v2
+    WHERE attributes_string['loom.kind'] = 'scope.orphans'
+      AND timestamp >= toUnixTimestamp64Nano(now64(9) - INTERVAL 15 MINUTE)
+    GROUP BY host
+)
+```
+
+1. Check freshness against `captured_at` (UTC). The normal cadence is five
+   minutes. This example allows three intervals. Deduplicate retries by
+   `loom.record_id`. A missing or stale sample leaves the current state unknown.
+2. Match Resource `host.id` and the log's `timeUnixNano` (`emitted_ns`) to
+   the latest `loom.host.uptime_seconds` point and the scope gauges. They
+   share the envelope emission time, which can be later than `captured_at`.
+   Use the same precision on both sides if the metric store rounds times.
+   An unmeasured census has a host heartbeat but no scope gauges or snapshot.
+   If either signal is missing or delayed, do not carry old names forward.
+3. `total` must equal `loom.host.agent_scopes` and the array length must
+   equal `loom.host.agent_scopes_orphaned`. The maximum age gauge is absent
+   when no listed orphan has a known age. A mismatch is inconclusive.
+4. `listed` counts up to 50 scopes including live agents. When `truncated`
+   is true (e.g. 50 of 55), a missing unit may be outside the list. Only a
+   fresh complete sample can clear an earlier orphan. An empty array clears
+   all orphans in such a sample, including when the measured total is zero.
 
 ### `host.status`
 

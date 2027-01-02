@@ -79,6 +79,7 @@
 
 use super::registry::{Refusal, Registry};
 use super::PLACEHOLDER_PREFIX;
+use crate::tokens_pool::select::{RotateFrom, RotationHistory};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -296,8 +297,9 @@ impl AuthProbe {
 pub trait AccountPool: Send + Sync {
     /// Append a `.bad_tokens` entry for `account`.
     fn mark_bad(&self, account: &str, reason: &str, model_scoped: bool) -> Result<(), String>;
-    /// Select an eligible account (the just-marked one is no longer eligible).
-    fn select(&self) -> Result<Selected, String>;
+    /// Prefer untried eligible accounts and always skip the current one. An
+    /// operator allowlist bounds the choice.
+    fn select(&self, history: &RotationHistory) -> Result<Selected, String>;
     /// Independently probe `credential` (the launch's CURRENT credential, held
     /// host-side) with a request the host builds itself. Gates every
     /// permanent mark.
@@ -307,8 +309,7 @@ pub trait AccountPool: Send + Sync {
 /// Timeout for the host's `auth-dead` re-probe (same as `tokens check`).
 const AUTH_PROBE_TIMEOUT_SECS: f64 = 15.0;
 
-/// The real host pool: `<workspace>/.loom/tokens`, falling back to the shared
-/// pool exactly as `tokens select --workspace` does.
+/// The real host pool, resolved exactly as `tokens select --workspace` does.
 pub struct HostPool {
     pub workspace: PathBuf,
     /// The host's `LOOM_MODEL`: the class a scoped mark narrows to and the
@@ -326,11 +327,12 @@ impl AccountPool for HostPool {
         crate::tokens_pool::bad_tokens::mark_bad_for_model(&self.workspace, account, reason, model)
     }
 
-    fn select(&self) -> Result<Selected, String> {
-        crate::tokens_pool::select::select_token_for_model(
+    fn select(&self, history: &RotationHistory) -> Result<Selected, String> {
+        crate::tokens_pool::select::select_token_for_model_rotating(
             &self.workspace,
             None,
             self.model.as_deref(),
+            RotateFrom::Tried(history),
         )
         .map(|sel| Selected::new(sel.name, sel.key))
         .map_err(|e| e.to_string())
@@ -434,7 +436,7 @@ impl Registry {
             .unwrap_or_else(|e| e.into_inner());
         // Snapshot under the map lock; pool I/O happens without it so proxied
         // traffic is never stalled behind a `.bad_tokens` lock.
-        let (key, launch_id, from, generation, credential) = {
+        let (key, launch_id, from, generation, credential, mut history) = {
             let guard = self.lock();
             let (key, record) = presented
                 .iter()
@@ -463,7 +465,14 @@ impl Registry {
             // re-probe below; it is never logged or returned.
             let credential =
                 (request.reason == Reason::AuthDead).then(|| record.credential.clone());
-            (key.clone(), record.launch_id.clone(), from, record.generation, credential)
+            (
+                key.clone(),
+                record.launch_id.clone(),
+                from,
+                record.generation,
+                credential,
+                record.rotation_history.clone(),
+            )
         };
 
         // A permanent mark needs the host's independent confirmation: the
@@ -502,13 +511,15 @@ impl Registry {
             None => false,
         };
 
+        history.record(&from);
         let selected = control
             .pool
-            .select()
+            .select(&history)
             .map_err(|_| ControlRefusal::PoolExhausted)?;
         // A pool entry that is itself a placeholder, or blank, or whose name
         // cannot be returned safely is not an account this proxy will send.
-        if selected.credential.trim().is_empty()
+        if selected.name == from
+            || selected.credential.trim().is_empty()
             || selected.credential.starts_with(PLACEHOLDER_PREFIX)
             || !is_account_name(&selected.name)
         {
@@ -524,6 +535,7 @@ impl Registry {
         }
         record.credential = selected.credential;
         record.account = Some(selected.name.clone());
+        record.rotation_history = history;
         record.generation = record.generation.wrapping_add(1);
         record.rotations += 1;
         record.evidence = super::registry::Evidence::default();

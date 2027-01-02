@@ -127,7 +127,7 @@ impl SweepRegistry {
     /// the real registry and vice versa. Nothing else is copied: the twin has
     /// no entries, children or cooldown state and must never be used for
     /// anything but those guards.
-    pub(in crate::sweep_registry) fn forge_twin(&self) -> Self {
+    pub(crate) fn forge_twin(&self) -> Self {
         let mut twin = Self::new(self.config.clone());
         twin.open_pr_memo = Arc::clone(&self.open_pr_memo);
         twin.owner_repo_cache = Arc::clone(&self.owner_repo_cache);

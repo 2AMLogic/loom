@@ -209,6 +209,8 @@ fn samples() -> Vec<TelemetryRecord> {
                     "workspace": "loom", "role": "builder", "limit_source": "none",
                     "peak_bytes": 1, "events_max": 0, "oom_kills": 0, "clipped": false,
                     "observed_at": AT, "loom": p})),
+        wire(json!({"kind": "scope.orphans", "captured_at": AT, "total": 0,
+                    "listed": 0, "orphans": []})),
         wire(json!({"kind": "step.stderr", "sweep_id": "step-builder-7-1", "role": "builder",
                     "stage": "builder", "issue": 7, "failure_class": "exit-1",
                     "failure_category": "no-report", "redaction": "producer/v1",

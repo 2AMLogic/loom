@@ -758,4 +758,5 @@ async fn redirects_are_permanent_responses_not_hidden_reposts() {
     assert!(target.requests().is_empty());
 }
 mod headers_file;
+mod scope_orphans;
 mod trace_transport;

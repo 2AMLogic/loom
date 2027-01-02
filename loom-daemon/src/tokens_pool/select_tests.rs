@@ -946,6 +946,7 @@ fn load_gate_readmits_in_fallback_when_all_loaded() {
 #[test]
 #[serial]
 fn load_gate_unknown_util_is_never_gated() {
+    let _identity = super::super::repo_affinity::clear_overrides();
     std::env::remove_var("LOOM_TOKEN_5H_LOAD_GATE");
     std::env::remove_var("LOOM_TOKEN_SPREAD_TOP_N");
     let tmp = make_pool(&["a", "b", "c"]);
@@ -1387,4 +1388,1089 @@ fn empty_pool_errors_identically_with_a_class() {
     let err = select_token_for_class(tmp.path(), None, Some("sonnet")).unwrap_err();
     assert!(err.0.contains("No .token files"), "{}", err.0);
     std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+}
+
+// =======================================================================
+// #18122 — rotating active window and repo-sticky selection
+// =======================================================================
+
+fn make_git_workspace(slug: &str) -> tempfile::TempDir {
+    let ws = tempfile::tempdir().unwrap();
+    super::super::repo_affinity::init_with_origin(ws.path(), slug);
+    ws
+}
+
+fn make_shared_pool(names: &[&str]) -> tempfile::TempDir {
+    let shared = tempfile::tempdir().unwrap();
+    for n in names {
+        fs::write(shared.path().join(format!("{n}.token")), format!("key-{n}")).unwrap();
+    }
+    shared
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_registered_claude_seat_rotates_all_tiers_and_preserves_resume_pins() {
+    use crate::env_test_support::EnvGuard;
+
+    let ws = make_git_workspace("a/c");
+    let pool = make_shared_pool(&["alpha", "beta", "gamma"]);
+    let seats = tempfile::tempdir().unwrap();
+    let _identity = super::super::repo_affinity::clear_overrides();
+    let _env = EnvGuard::clear(&[
+        ACTIVE_WINDOW_SIZE_ENV,
+        ACTIVE_WINDOW_ROTATE_SECS_ENV,
+        "LOOM_TOKEN_SPREAD_TOP_N",
+    ])
+    .and_set(super::super::paths::SHARED_TOKENS_DIR_ENV, Some(pool.path().as_os_str()))
+    .and_set(claude_seat::SEAT_ROOT_ENV, Some(seats.path().as_os_str()));
+    let dir = pool.path();
+    let cursor = dir.join(".rotation_cursor");
+    let seat = seats.path().join("gamma");
+    fs::create_dir(&seat).unwrap();
+    fs::write(dir.join(".ranking"), "beta|available\nalpha|available\ngamma|exhausted\n").unwrap();
+    fs::write(&cursor, "0").unwrap();
+    let draw = || select_token_for_class_at(ws.path(), None, None, 0).unwrap();
+    // An empty seat directory alone must not disable repository affinity.
+    assert_eq!(draw().name, "alpha");
+    assert_eq!(draw().name, "alpha");
+    super::super::session_lifecycle::mark_session_managed(&seat, "loom-claude-session-gamma")
+        .unwrap();
+
+    let pin = |name| {
+        select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                pin_account: Some(name),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(draw().name, "alpha");
+    assert_eq!(pin("alpha").unwrap().name, "alpha");
+    assert!(pin("gamma").is_err());
+    assert_eq!(draw().name, "beta", "pins leave the next fresh dispatch alone");
+
+    // A missing ranking must not strand unpinned launches on the same
+    // account either. Gamma is now eligible and has its own seat.
+    fs::remove_file(dir.join(".ranking")).unwrap();
+    fs::write(dir.join(".allowlist"), "beta\nalpha\nbeta\n").unwrap();
+    for name in ["alpha", "beta"] {
+        let selected = draw();
+        assert_eq!((selected.mode, selected.name.as_str()), ("allowlist", name));
+    }
+    fs::remove_file(dir.join(".allowlist")).unwrap();
+    let visited: HashSet<_> = (0..3).map(|_| draw().name).collect();
+    assert_eq!(visited.len(), 3);
+    assert!(!dir.join(".bad_tokens").exists());
+}
+
+/// Cross-host determinism: two hosts holding the same 21 healthy accounts in
+/// different local `.ranking` row orders (with 2-field `name|available` rows,
+/// matching `loom-crew-*`) pick the exact same account for a repository in a
+/// given epoch, and multiple repos map within the `W`-wide active window.
+#[test]
+#[serial]
+fn active_window_is_deterministic_across_hosts_with_different_ranking_order() {
+    let names: Vec<String> = (1..=21).map(|i| format!("acct-{i:02}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    let ws_a = make_git_workspace("2AMLogic/klayout-tools");
+    let pool_a = make_shared_pool(&name_refs);
+    let forward_ranking: String = names.iter().map(|n| format!("{n}|available\n")).collect();
+    fs::write(pool_a.path().join(".ranking"), forward_ranking).unwrap();
+
+    let ws_b = make_git_workspace("2amlogic/klayout-tools");
+    let pool_b = make_shared_pool(&name_refs);
+    let reverse_ranking: String = names
+        .iter()
+        .rev()
+        .map(|n| format!("{n}|available\n"))
+        .collect();
+    fs::write(pool_b.path().join(".ranking"), reverse_ranking).unwrap();
+
+    let now_secs = 1_798_761_600; // deterministic epoch
+    let mut rng_a = Rng::seeded(1);
+    let mut rng_b = Rng::seeded(999);
+
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool_a.path());
+    let pick_a =
+        select_token_for_class_at(ws_a.path(), Some(&mut rng_a), Some("opus"), now_secs).unwrap();
+    // Repeated draws within the same 30-minute epoch stick to the same account
+    // even as `.rotation_cursor` would otherwise advance.
+    for _ in 0..5 {
+        let again =
+            select_token_for_class_at(ws_a.path(), Some(&mut rng_a), Some("opus"), now_secs + 60)
+                .unwrap();
+        assert_eq!(again.name, pick_a.name);
+    }
+
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool_b.path());
+    let pick_b =
+        select_token_for_class_at(ws_b.path(), Some(&mut rng_b), Some("opus"), now_secs).unwrap();
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+
+    assert_eq!(pick_a.name, pick_b.name);
+    assert_eq!(pick_a.mode, "ranked");
+
+    // Across many repos in the same epoch, at most `DEFAULT_ACTIVE_WINDOW_SIZE`
+    // (4) distinct accounts are active at once.
+    let mut active_in_epoch = HashSet::new();
+    for i in 0..40 {
+        let idx = pick_active_window_index(
+            names.len(),
+            DEFAULT_ACTIVE_WINDOW_SIZE,
+            DEFAULT_ACTIVE_WINDOW_ROTATE_SECS,
+            now_secs,
+            &format!("2amlogic/repo-{i}"),
+        );
+        active_in_epoch.insert(names[idx].clone());
+    }
+    assert_eq!(active_in_epoch.len(), DEFAULT_ACTIVE_WINDOW_SIZE);
+}
+
+/// Uniform duty cycle: over `M` rotation epochs (`M = 21`, `W = 4`), every one
+/// of the `M` healthy accounts is visited once by any fixed repository and
+/// appears in exactly `W` active windows across the cycle (no front-of-list
+/// hammering like static `spreadTopN`).
+#[test]
+fn active_window_gives_every_account_a_uniform_duty_cycle() {
+    let m = 21usize;
+    let w = 4usize;
+    let rotate = 1800u64;
+    let mut repo_visits = vec![0usize; m];
+    let mut window_membership = vec![0usize; m];
+
+    for epoch in 0..m {
+        let now = (epoch as u64) * rotate;
+        let idx = pick_active_window_index(m, w, rotate, now, "2amlogic/loom");
+        repo_visits[idx] += 1;
+
+        let offset = epoch % m;
+        for slot in 0..w {
+            window_membership[(offset + slot) % m] += 1;
+        }
+    }
+
+    assert!(
+        repo_visits.iter().all(|&count| count == 1),
+        "fixed repo must visit each of the {m} accounts once per full cycle: {repo_visits:?}"
+    );
+    assert!(
+        window_membership.iter().all(|&count| count == w),
+        "every account must spend {w}/{m} epochs in the active window: {window_membership:?}"
+    );
+}
+
+/// Immediate spillover: when a repo's sticky account acquires a class-scoped
+/// `.bad_tokens` mark (or a `.ranking` hard exclusion), selection for that
+/// class immediately spills over to a healthy account while leaving other
+/// classes unaffected.
+#[test]
+#[serial]
+fn active_window_spills_over_immediately_on_class_bad_mark_or_ranking_exclusion() {
+    let names = ["acct-a", "acct-b", "acct-c", "acct-d", "acct-e", "acct-f"];
+    let ws = make_git_workspace("2AMLogic/kicad-tools");
+    let pool = make_shared_pool(&names);
+    let ranking: String = names.iter().map(|n| format!("{n}|available\n")).collect();
+    fs::write(pool.path().join(".ranking"), ranking).unwrap();
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+
+    let now_secs = 1_798_761_600;
+    let primary = select_token_for_class_at(ws.path(), None, Some("opus"), now_secs)
+        .unwrap()
+        .name;
+
+    // Mark the sticky account bad for `opus` only: `opus` spills over at once,
+    // while `sonnet` stays sticky on `primary`.
+    super::super::bad_tokens::mark_bad_for_model(
+        ws.path(),
+        &primary,
+        "exhausted: out of usage credits",
+        Some("opus"),
+    )
+    .unwrap();
+    let opus_spill = select_token_for_class_at(ws.path(), None, Some("opus"), now_secs)
+        .unwrap()
+        .name;
+    let sonnet_keep = select_token_for_class_at(ws.path(), None, Some("sonnet"), now_secs)
+        .unwrap()
+        .name;
+
+    // If `.ranking` marks `primary` exhausted, `sonnet` spills over too.
+    let updated_ranking: String = names
+        .iter()
+        .map(|&n| {
+            if n == primary {
+                format!("{n}|exhausted\n")
+            } else {
+                format!("{n}|available\n")
+            }
+        })
+        .collect();
+    fs::write(pool.path().join(".ranking"), updated_ranking).unwrap();
+    let sonnet_spill = select_token_for_class_at(ws.path(), None, Some("sonnet"), now_secs)
+        .unwrap()
+        .name;
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+
+    assert_ne!(opus_spill, primary);
+    assert_eq!(sonnet_keep, primary);
+    assert_ne!(sonnet_spill, primary);
+}
+
+/// Config & env precedence: `LOOM_TOKEN_ACTIVE_WINDOW_SIZE` > config
+/// `tokens.activeWindowSize` > default 4 (`0` restores legacy round-robin), and
+/// `LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS` > config
+/// `tokens.activeWindowRotateSecs` > default 1800 (clamped `>= 60`).
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn active_window_honors_config_and_env_knobs_and_zero_restores_round_robin() {
+    std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    std::env::remove_var(ACTIVE_WINDOW_SIZE_ENV);
+    std::env::remove_var(ACTIVE_WINDOW_ROTATE_SECS_ENV);
+
+    let ws = make_git_workspace("2AMLogic/klayout-tools");
+    let pool = make_shared_pool(&["a", "b", "c"]);
+    fs::write(pool.path().join(".ranking"), "a|available\nb|available\nc|available\n").unwrap();
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+
+    // Defaults: (Some(4), 1800).
+    assert_eq!(
+        resolve_active_window_knobs(ws.path()),
+        (Some(DEFAULT_ACTIVE_WINDOW_SIZE), DEFAULT_ACTIVE_WINDOW_ROTATE_SECS)
+    );
+
+    // Config overrides defaults, and rotateSecs < 60 clamps to 60.
+    write_legacy_config(
+        ws.path(),
+        r#"{"tokens": {"activeWindowSize": 2, "activeWindowRotateSecs": 15}}"#,
+    );
+    assert_eq!(resolve_active_window_knobs(ws.path()), (Some(2), MIN_ACTIVE_WINDOW_ROTATE_SECS));
+
+    // Env overrides config.
+    std::env::set_var(ACTIVE_WINDOW_SIZE_ENV, "3");
+    std::env::set_var(ACTIVE_WINDOW_ROTATE_SECS_ENV, "900");
+    assert_eq!(resolve_active_window_knobs(ws.path()), (Some(3), 900));
+
+    // Setting window size to 0 restores legacy full-pool cursor rotation even
+    // when the workspace has a git origin slug.
+    std::env::set_var(ACTIVE_WINDOW_SIZE_ENV, "0");
+    fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+    let mut rng = Rng::seeded(7);
+    let picks: Vec<String> = (0..3)
+        .map(|_| {
+            select_token_for_class_at(ws.path(), Some(&mut rng), None, 1_798_761_600)
+                .unwrap()
+                .name
+        })
+        .collect();
+
+    std::env::remove_var(ACTIVE_WINDOW_SIZE_ENV);
+    std::env::remove_var(ACTIVE_WINDOW_ROTATE_SECS_ENV);
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+    std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
+
+    assert_eq!(picks, vec!["a", "b", "c"]);
+}
+
+/// Tiers 2 (`.allowlist`) and 3 (no `.ranking`) also select deterministically
+/// from the rotating active window when repo affinity resolves.
+#[test]
+#[serial]
+fn unranked_tiers_use_active_window_when_repo_affinity_resolves() {
+    let ws = make_git_workspace("2AMLogic/saleae-tools");
+    let pool = make_shared_pool(&["acct-1", "acct-2", "acct-3", "acct-4", "acct-5"]);
+    std::env::set_var(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+    let now_secs = 1_798_761_600;
+
+    // Tier 3 (no .ranking): repeated selections with distinct RNG seeds stay
+    // sticky on the same windowed account.
+    let mut rng1 = Rng::seeded(1);
+    let mut rng2 = Rng::seeded(42);
+    let first = select_token_for_class_at(ws.path(), Some(&mut rng1), None, now_secs).unwrap();
+    let second = select_token_for_class_at(ws.path(), Some(&mut rng2), None, now_secs).unwrap();
+    assert_eq!(first.mode, "random");
+    assert_eq!(first.name, second.name);
+
+    // Tier 2 (.allowlist): restricted to pinned subset, still deterministic.
+    fs::write(pool.path().join(".allowlist"), "acct-2\nacct-4\n").unwrap();
+    let pin1 = select_token_for_class_at(ws.path(), Some(&mut rng1), None, now_secs).unwrap();
+    let pin2 = select_token_for_class_at(ws.path(), Some(&mut rng2), None, now_secs).unwrap();
+    std::env::remove_var(super::super::paths::SHARED_TOKENS_DIR_ENV);
+
+    assert_eq!(pin1.mode, "allowlist");
+    assert_eq!(pin1.name, pin2.name);
+    assert!(pin1.name == "acct-2" || pin1.name == "acct-4");
+}
+
+#[test]
+#[serial]
+fn rotation_visits_all_siblings_before_repeating_in_every_tier() {
+    use crate::env_test_support::EnvGuard;
+
+    let ws = make_git_workspace("a/b");
+    let pool = make_shared_pool(&["alpha", "beta", "gamma"]);
+    let _pool = EnvGuard::set(super::super::paths::SHARED_TOKENS_DIR_ENV, pool.path());
+    let _env = EnvGuard::clear(&[
+        "LOOM_REPO",
+        super::super::repo_affinity::REPO_AFFINITY_SLUG_ENV,
+        ACTIVE_WINDOW_SIZE_ENV,
+        ACTIVE_WINDOW_ROTATE_SECS_ENV,
+        "LOOM_TOKEN_SPREAD_TOP_N",
+    ]);
+    let now = 1_800;
+    let launch = Draw {
+        workspace: ws.path(),
+        model_class: Some("opus"),
+        tried: &[],
+        unreported_from: None,
+    };
+    for mode in ["random", "allowlist", "ranked"] {
+        match mode {
+            "allowlist" => {
+                fs::write(pool.path().join(".allowlist"), "alpha\nbeta\ngamma\n").unwrap()
+            }
+            "ranked" => fs::write(
+                pool.path().join(".ranking"),
+                "alpha|available\nbeta|available\ngamma|available\n",
+            )
+            .unwrap(),
+            _ => {}
+        }
+        let first = select_inner(launch, None, now).unwrap();
+        assert_eq!(first.mode, mode);
+        let mut history = RotationHistory::default();
+        let mut current = first.name.clone();
+        for _ in 0..2 {
+            let mut visited = HashSet::new();
+            for _ in 0..3 {
+                assert!(visited.insert(current.clone()), "repeated {current} in {mode}");
+                history.record(&current);
+                let retry = Draw {
+                    tried: &history.0,
+                    ..launch
+                };
+                let sibling = select_inner(retry, None, now + 5).unwrap();
+                assert_eq!(sibling.mode, mode);
+                assert_ne!(sibling.name, current);
+                current = sibling.name;
+            }
+        }
+        assert_eq!(select_inner(launch, None, now + 10).unwrap().name, first.name);
+        assert!(!pool.path().join(".bad_tokens").exists());
+    }
+}
+
+#[test]
+#[serial]
+fn rotation_does_not_readmit_the_current_account_on_stale_ranking_fallback() {
+    let ws = make_pool(&["alpha", "beta"]);
+    let ranking = pool_dir(ws.path()).join(".ranking");
+    fs::write(&ranking, "alpha|rate_limited\nbeta|exhausted\n").unwrap();
+    fs::File::open(&ranking)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(700))
+        .unwrap();
+    let mut history = RotationHistory::default();
+    history.record("beta");
+    history.record("alpha");
+    let request = LaunchSeatRequest {
+        rotate_from: RotateFrom::Tried(&history),
+        ..Default::default()
+    };
+    let err = select_launch_seat(ws.path(), request).unwrap_err();
+    assert!(
+        err.0
+            .contains("alpha: current account skipped for this rotation"),
+        "{err}"
+    );
+    assert!(err.0.contains("beta: hard-excluded"), "{err}");
+    assert_eq!(
+        select_launch_seat(ws.path(), LaunchSeatRequest::default())
+            .unwrap()
+            .name,
+        "alpha"
+    );
+}
+
+#[test]
+#[serial]
+fn unnamed_account_lookup_matches_only_the_effective_pool() {
+    use crate::env_test_support::EnvGuard;
+
+    let ws = make_git_workspace("a/c");
+    let shared = make_shared_pool(&["alpha", "beta"]);
+    let _pool = EnvGuard::set(super::super::paths::SHARED_TOKENS_DIR_ENV, shared.path());
+    fs::write(shared.path().join("alpha.token"), "key-alpha\n").unwrap();
+    assert_eq!(account_for_token(ws.path(), "key-alpha").as_deref(), Some("alpha"));
+
+    let retired = pool_dir(ws.path());
+    fs::create_dir_all(&retired).unwrap();
+    fs::write(retired.join("obsolete.token"), "key-alpha").unwrap();
+    fs::write(retired.join("local.token"), "key-local").unwrap();
+    assert_eq!(account_for_token(ws.path(), "key-alpha").as_deref(), Some("alpha"));
+    assert_eq!(account_for_token(ws.path(), "key-local"), None);
+    assert_eq!(account_for_token(ws.path(), ""), None);
+}
+
+/// A git checkout of `a/c` over a shared pool, with every knob that could move
+/// a draw cleared. Of two names at epoch zero `a/c` picks the first.
+fn rotation_fixture(
+    names: &[&str],
+    window_size: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, crate::env_test_support::EnvGuard) {
+    let ws = make_git_workspace("a/c");
+    let pool = make_shared_pool(names);
+    let env = super::super::repo_affinity::clear_overrides()
+        .and_set("LOOM_TOKEN_SPREAD_TOP_N", None)
+        .and_set(claude_seat::SEAT_ROOT_ENV, None)
+        .and_set(ACTIVE_WINDOW_SIZE_ENV, Some(window_size.as_ref()))
+        .and_set(ACTIVE_WINDOW_ROTATE_SECS_ENV, Some("4000000000".as_ref()))
+        .and_set(super::super::paths::SHARED_TOKENS_DIR_ENV, Some(pool.path().as_os_str()));
+    (ws, pool, env)
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_retry_never_leaves_the_operator_allowlist() {
+    for window in ["4", "0"] {
+        let (ws, pool, _env) = rotation_fixture(&["alpha", "beta", "gamma"], window);
+        let allowlist = pool.path().join(".allowlist");
+        let retry = |history: &RotationHistory| {
+            select_launch_seat(
+                ws.path(),
+                LaunchSeatRequest {
+                    rotate_from: RotateFrom::Tried(history),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // Only the current account is allowed, so there is no alternative.
+        fs::write(&allowlist, "alpha\n").unwrap();
+        let mut history = RotationHistory::default();
+        history.record("alpha");
+        let err = retry(&history).unwrap_err();
+        for reason in [
+            "alpha: current account skipped for this rotation",
+            "gamma: outside the operator allowlist",
+        ] {
+            assert!(err.0.contains(reason), "window={window}: {err}");
+        }
+
+        // A full pass over the allowed pair revisits the other member.
+        fs::write(&allowlist, "alpha\nbeta\n").unwrap();
+        let mut history = RotationHistory::default();
+        let mut current = "beta".to_string();
+        for expected in ["alpha", "beta", "alpha", "beta"] {
+            history.record(&current);
+            let next = retry(&history).unwrap();
+            assert_eq!((next.mode, next.name.as_str()), ("allowlist", expected), "window={window}");
+            current = next.name;
+        }
+
+        // Stale advice about the one untried allowed account yields before
+        // the pin does.
+        let ranking = pool.path().join(".ranking");
+        fs::write(&ranking, "alpha|rate_limited\nbeta|available\ngamma|available\n").unwrap();
+        fs::File::open(&ranking)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(700))
+            .unwrap();
+        let mut history = RotationHistory::default();
+        history.record("beta");
+        assert_eq!(retry(&history).unwrap().name, "alpha", "window={window}");
+        assert!(!pool.path().join(".bad_tokens").exists());
+
+        // Nor does a fresh ranking's fallback pass open the pool once history
+        // has used up the healthy rows.
+        fs::write(&ranking, "alpha|available\nbeta|rate_limited\ngamma|rate_limited\n").unwrap();
+        let mut history = RotationHistory::default();
+        for (current, expected) in [("alpha", "beta"), ("beta", "alpha")] {
+            history.record(current);
+            assert_eq!(retry(&history).unwrap().name, expected, "window={window}");
+        }
+        fs::write(&allowlist, "alpha\n").unwrap();
+        let mut history = RotationHistory::default();
+        history.record("alpha");
+        assert!(retry(&history).is_err(), "window={window}");
+        fs::write(&allowlist, "alpha\nbeta\n").unwrap();
+
+        // A pin with no usable account still yields to the pool, as it does
+        // for a fresh launch. History alone must not trigger that.
+        fs::remove_file(&ranking).unwrap();
+        for name in ["alpha", "beta"] {
+            super::super::bad_tokens::mark_bad(ws.path(), name, "exhausted: test").unwrap();
+        }
+        assert_eq!(retry(&history).unwrap().name, "gamma", "window={window}");
+    }
+}
+
+/// A wrapper released before #18122 reports no history. Its retries must
+/// walk the pool in every tier while fresh launches stay on their account.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn an_unreported_retry_walks_the_pool_and_leaves_launches_sticky() {
+    let (ws, pool, _env) = rotation_fixture(&["alpha", "beta", "gamma"], "4");
+    let draw = |rotate_from: RotateFrom<'_>| {
+        select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                rotate_from,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    for (file, rows, mode) in [
+        (".unused", "", "random"),
+        (".allowlist", "gamma\nbeta\nalpha\n", "allowlist"),
+        (".ranking", "gamma|available\nbeta|available\nalpha|available\n", "ranked"),
+    ] {
+        fs::write(pool.path().join(file), rows).unwrap();
+        // The sticky launch leaves the cursor wherever other work put it.
+        for cursor in ["0", "1", "2"] {
+            fs::write(pool.path().join(".rotation_cursor"), cursor).unwrap();
+            let launched = draw(RotateFrom::Launch).name;
+            let mut current = launched.clone();
+            let mut visited = HashSet::from([current.clone()]);
+            for _ in 0..3 {
+                let next = draw(RotateFrom::Unreported(&current));
+                assert_eq!(next.mode, mode);
+                assert_ne!(next.name, current, "{mode} from cursor {cursor}");
+                current = next.name;
+                visited.insert(current.clone());
+            }
+            assert_eq!(visited.len(), 3, "{mode} from cursor {cursor}");
+            assert_eq!(draw(RotateFrom::Launch).name, launched);
+        }
+    }
+    // With nowhere to go it returns the account it has, as its release did.
+    fs::remove_file(pool.path().join(".ranking")).unwrap();
+    fs::write(pool.path().join(".allowlist"), "alpha\n").unwrap();
+    assert_eq!(draw(RotateFrom::Unreported("alpha")).name, "alpha");
+    assert!(!pool.path().join(".bad_tokens").exists());
+}
+
+/// Review finding 1: with a fresh all-healthy `.ranking` (`alpha, beta, gamma`)
+/// and `spreadTopN` caps (as well as uncapped), retries never widen past a
+/// usable operator pin (`tokens pin set`), including after a full pass over a
+/// two-account pin (`alpha -> beta -> alpha`), for both window sizes 4 and 0 —
+/// while unpinned draws still spill over past `spreadTopN` caps.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn capped_ranked_retries_stay_inside_operator_pin_and_unpinned_draws_spill_over() {
+    for window in ["4", "0"] {
+        let (ws, pool, _env) = rotation_fixture(&["alpha", "beta", "gamma"], window);
+        fs::write(
+            pool.path().join(".ranking"),
+            "alpha|available\nbeta|available\ngamma|available\n",
+        )
+        .unwrap();
+
+        let launch = || select_launch_seat(ws.path(), LaunchSeatRequest::default()).unwrap();
+        let retry = |history: &RotationHistory| {
+            select_launch_seat(
+                ws.path(),
+                LaunchSeatRequest {
+                    rotate_from: RotateFrom::Tried(history),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // 1) Pin `alpha` (`tokens pin set alpha`), cap 1 and uncapped:
+        //    capped launch draws `alpha`; any retry from `alpha` finds no
+        //    alternative instead of escaping to `beta` or `gamma`.
+        super::super::allowlist::write_allowlist(ws.path(), &["alpha".to_string()]).unwrap();
+        for cap in [Some("1"), None] {
+            let _cap = crate::env_test_support::EnvGuard::clear(&["LOOM_TOKEN_SPREAD_TOP_N"])
+                .and_set("LOOM_TOKEN_SPREAD_TOP_N", cap.map(std::ffi::OsStr::new));
+            fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+            if cap == Some("1") || window == "0" {
+                assert_eq!(launch().name, "alpha", "window={window} cap={cap:?}");
+            }
+            let mut history = RotationHistory::default();
+            history.record("alpha");
+            let err = retry(&history).unwrap_err();
+            assert!(
+                err.0
+                    .contains("alpha: current account skipped for this rotation")
+                    && err.0.contains("beta: outside the operator allowlist")
+                    && err.0.contains("gamma: outside the operator allowlist"),
+                "window={window} cap={cap:?}: {err}"
+            );
+            // Legacy unreported wrapper stays on `alpha` rather than widening.
+            let legacy = select_launch_seat(
+                ws.path(),
+                LaunchSeatRequest {
+                    rotate_from: RotateFrom::Unreported("alpha"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(legacy.name, "alpha", "window={window} cap={cap:?}");
+        }
+
+        // 2) Pin `alpha, beta` (`tokens pin set alpha beta`), cap 2, cap 1,
+        //    and uncapped: retries from `alpha` bounce `alpha -> beta ->
+        //    alpha -> beta` and never escape into `gamma` even after a full
+        //    pass.
+        super::super::allowlist::write_allowlist(
+            ws.path(),
+            &["alpha".to_string(), "beta".to_string()],
+        )
+        .unwrap();
+        for cap in [Some("2"), Some("1"), None] {
+            let _cap = crate::env_test_support::EnvGuard::clear(&["LOOM_TOKEN_SPREAD_TOP_N"])
+                .and_set("LOOM_TOKEN_SPREAD_TOP_N", cap.map(std::ffi::OsStr::new));
+            fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+            if cap.is_some() || window == "0" {
+                assert_eq!(launch().name, "alpha", "window={window} cap={cap:?}");
+            }
+            let mut history = RotationHistory::default();
+            let mut current = "alpha".to_string();
+            for expected in ["beta", "alpha", "beta", "alpha"] {
+                history.record(&current);
+                let next = retry(&history).unwrap();
+                assert_eq!(
+                    (next.mode, next.name.as_str()),
+                    ("ranked", expected),
+                    "window={window} cap={cap:?}"
+                );
+                current = next.name;
+            }
+        }
+
+        // 3) Unpinned (`tokens unpin`), cap 1 and cap 2: spillover visits all
+        //    three accounts in one pass.
+        super::super::allowlist::clear_allowlist(ws.path()).unwrap();
+        for cap in ["1", "2"] {
+            let _cap = crate::env_test_support::EnvGuard::set("LOOM_TOKEN_SPREAD_TOP_N", cap);
+            fs::write(pool.path().join(".rotation_cursor"), "0").unwrap();
+            let first = launch().name;
+            let mut history = RotationHistory::default();
+            let mut current = first;
+            let mut visited = HashSet::from([current.clone()]);
+            for _ in 0..2 {
+                history.record(&current);
+                let next = retry(&history).unwrap();
+                assert_eq!(next.mode, "ranked");
+                assert!(
+                    visited.insert(next.name.clone()),
+                    "window={window} cap={cap}: repeated {}",
+                    next.name
+                );
+                current = next.name;
+            }
+            assert_eq!(visited.len(), 3, "window={window} cap={cap}");
+        }
+    }
+}
+
+/// Review finding 2: atomically replacing `.ranking` immediately after its
+/// first read/close (`alpha|rate_limited, beta|available` ->
+/// `alpha|blocked, beta|exhausted`) must never mix old hard exclusions with
+/// empty ranked passes from the new file to return blocked `alpha` in `random`
+/// mode.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn atomic_ranking_replacement_never_mixes_old_exclusions_with_new_ranked_rows() {
+    let (ws, pool, _env) = rotation_fixture(&["alpha", "beta"], "4");
+    let ranking_path = pool.path().join(".ranking");
+    let initial = "alpha|rate_limited\nbeta|available\n";
+    let replacement = "alpha|blocked\nbeta|exhausted\n";
+
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = ResetHook;
+
+    // 1) Deterministic `IN_CLOSE_NOWRITE`-equivalent trigger: replace
+    //    `.ranking` atomically the instant `RankingSnapshot::read` closes it.
+    for _ in 0..10 {
+        crate::fs_util::write_atomic(
+            &ranking_path,
+            initial.as_bytes(),
+            crate::fs_util::AtomicOpts::default(),
+        )
+        .unwrap();
+        let path_for_hook = ranking_path.clone();
+        AFTER_RANKING_READ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                crate::fs_util::write_atomic(
+                    &path_for_hook,
+                    replacement.as_bytes(),
+                    crate::fs_util::AtomicOpts::default(),
+                )
+                .unwrap();
+            }));
+        });
+        let selected = select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((selected.mode, selected.name.as_str()), ("ranked", "beta"));
+    }
+    AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+
+    // Once the replacement snapshot itself is observed, selection exits closed
+    // naming both hard exclusions.
+    let err = select_launch_seat(
+        ws.path(),
+        LaunchSeatRequest {
+            auto_unpin: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.0
+            .contains("alpha: hard-excluded by .ranking status (blocked)"),
+        "{err}"
+    );
+    assert!(
+        err.0
+            .contains("beta: hard-excluded by .ranking status (exhausted)"),
+        "{err}"
+    );
+
+    // 2) Concurrent atomic-rename writer vs selector loop: every draw sees
+    //    either `Ok(ranked beta)` or `Err(all hard-excluded)`, never `alpha`.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stop = stop.clone();
+    let writer_path = ranking_path.clone();
+    let writer = std::thread::spawn(move || {
+        let mut flip = false;
+        while !writer_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let body = if flip { initial } else { replacement };
+            let _ = crate::fs_util::write_atomic(
+                &writer_path,
+                body.as_bytes(),
+                crate::fs_util::AtomicOpts::default(),
+            );
+            flip = !flip;
+        }
+    });
+
+    for _ in 0..100 {
+        match select_launch_seat(
+            ws.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        ) {
+            Ok(sel) => assert_eq!((sel.mode, sel.name.as_str()), ("ranked", "beta")),
+            Err(e) => {
+                assert!(e.0.contains("alpha: hard-excluded"), "{e}");
+                assert!(e.0.contains("beta: hard-excluded"), "{e}");
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+
+    // 3) Cooldown-evidence single-snapshot check: 4 shared accounts where
+    //    `beta`, `gamma`, and `delta` are `blocked` and `alpha` carries a
+    //    1-hour-old session-limit mark in `.bad_tokens`. Initial `.ranking`
+    //    (`alpha|rate_limited|0.95`) refuses alone; replacement `.ranking` on
+    //    first read close (`alpha|exhausted|0.10|<UTC+24h>`) also refuses
+    //    alone. `Draw::skips` / `bad_tokens` must reuse the single snapshot
+    //    rather than reopening `.ranking` on disk (where `0.10` would clear
+    //    the session mark while the earlier snapshot hid `exhausted`), and
+    //    `.ranking` must be opened at most once per draw.
+    for window in ["4", "0"] {
+        let (ws4, pool4, _env4) = rotation_fixture(&["alpha", "beta", "gamma", "delta"], window);
+        let ranking4 = pool4.path().join(".ranking");
+        let marked_at = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let reset_24h = (chrono::Utc::now() + chrono::Duration::hours(24))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        fs::write(
+            pool4.path().join(".bad_tokens"),
+            format!("{marked_at} alpha exhausted: hit your session limit\n"),
+        )
+        .unwrap();
+        let initial4 = "alpha|rate_limited|0.95\nbeta|blocked\ngamma|blocked\ndelta|blocked\n";
+        let replacement4 = format!(
+            "alpha|exhausted|0.10|{reset_24h}\nbeta|blocked\ngamma|blocked\ndelta|blocked\n"
+        );
+
+        for draw_idx in 0..15 {
+            crate::fs_util::write_atomic(
+                &ranking4,
+                initial4.as_bytes(),
+                crate::fs_util::AtomicOpts::default(),
+            )
+            .unwrap();
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads_for_hook = reads.clone();
+            let path_for_hook = ranking4.clone();
+            let body_for_hook = replacement4.clone();
+            AFTER_RANKING_READ_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    if reads_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        crate::fs_util::write_atomic(
+                            &path_for_hook,
+                            body_for_hook.as_bytes(),
+                            crate::fs_util::AtomicOpts::default(),
+                        )
+                        .unwrap();
+                    }
+                }));
+            });
+
+            let err = select_launch_seat(
+                ws4.path(),
+                LaunchSeatRequest {
+                    auto_unpin: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err(&format!(
+                "window={window} draw={draw_idx}: replacement .ranking must never clear alpha's \
+                 session mark against the old snapshot"
+            ));
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "window={window} draw={draw_idx}: .ranking must be read at most once per draw"
+            );
+            assert!(err.0.contains("alpha: bad-marked"), "window={window}: {err}");
+        }
+        AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+
+        // And a draw against the replacement `.ranking` itself also refuses
+        // cleanly with one read.
+        let err = select_launch_seat(
+            ws4.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.0
+                .contains("alpha: hard-excluded by .ranking status (exhausted)"),
+            "{err}"
+        );
+
+        // A strictly newer `.fleet_probe.json` sidecar still overrides the
+        // local `.ranking` snapshot's cooldown evidence without reopening
+        // `.ranking`.
+        crate::fs_util::write_atomic(
+            &ranking4,
+            initial4.as_bytes(),
+            crate::fs_util::AtomicOpts::default(),
+        )
+        .unwrap();
+        super::super::fleet_probe::write_sidecar(
+            pool4.path(),
+            &super::super::fleet_probe::TokenProbeSnapshot {
+                probed_at: chrono::Utc::now() + chrono::Duration::minutes(2),
+                accounts: vec![super::super::fleet_probe::TokenProbeAccount {
+                    name: "alpha".to_string(),
+                    status: "available".to_string(),
+                    util_5h: Some(0.05),
+                    limit_reset: None,
+                }],
+            },
+        )
+        .unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads_for_hook = reads.clone();
+        AFTER_RANKING_READ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                reads_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+        let sel = select_launch_seat(
+            ws4.path(),
+            LaunchSeatRequest {
+                auto_unpin: true,
+                ..Default::default()
+            },
+        )
+        .expect("strictly newer fleet sidecar must still release alpha's session mark");
+        assert_eq!(sel.name, "alpha");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        AFTER_RANKING_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Review finding 3: a non-regular `.token` entry (such as a writerless or
+/// writer-watched FIFO `z.token` alongside 12 regular `.token` files) must be
+/// filtered out before opening so draws never hang or open the pipe.
+#[cfg(unix)]
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn non_regular_fifo_token_entry_never_hangs_or_opens() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let names: Vec<String> = (1..=12).map(|i| format!("acct-{i:02}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    for window in ["4", "0"] {
+        let (ws, pool, _env) = rotation_fixture(&name_refs, window);
+        let fifo_path = pool.path().join("z.token");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        // Part A: writerless FIFO across random, allowlist (naming `z`), and
+        // ranked (naming `z|available`) tiers must finish promptly without
+        // blocking.
+        let ws_path = ws.path().to_path_buf();
+        let pool_path = pool.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let sel = select_launch_seat(&ws_path, LaunchSeatRequest::default()).unwrap();
+                assert_ne!(sel.name, "z");
+            }
+            fs::write(pool_path.join(".allowlist"), "z\nacct-01\nacct-02\n").unwrap();
+            for _ in 0..6 {
+                let sel = select_launch_seat(&ws_path, LaunchSeatRequest::default()).unwrap();
+                assert!(sel.name == "acct-01" || sel.name == "acct-02");
+            }
+            fs::remove_file(pool_path.join(".allowlist")).unwrap();
+            fs::write(pool_path.join(".ranking"), "z|available\nacct-03|available\n").unwrap();
+            for _ in 0..4 {
+                let sel = select_launch_seat(&ws_path, LaunchSeatRequest::default()).unwrap();
+                assert_eq!(sel.name, "acct-03");
+            }
+            fs::remove_file(pool_path.join(".ranking")).unwrap();
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("selection hung on writerless z.token FIFO");
+        worker.join().unwrap();
+
+        // Part B: with a writer watching `z.token`, 0/12 draws open the pipe.
+        let pipe_opened = Arc::new(AtomicBool::new(false));
+        let releasing = Arc::new(AtomicBool::new(false));
+        let writer_opened = pipe_opened.clone();
+        let writer_releasing = releasing.clone();
+        let writer_fifo = fifo_path.clone();
+        let pipe_watcher = std::thread::spawn(move || {
+            if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&writer_fifo) {
+                if !writer_releasing.load(Ordering::Acquire) {
+                    writer_opened.store(true, Ordering::Release);
+                    let _ = std::io::Write::write_all(&mut f, b"key-from-fifo\n");
+                }
+            }
+        });
+        // Give the watcher thread a moment to block in `open(O_WRONLY)`.
+        std::thread::sleep(Duration::from_millis(25));
+
+        for _ in 0..12 {
+            let sel = select_launch_seat(ws.path(), LaunchSeatRequest::default()).unwrap();
+            assert_ne!(sel.name, "z");
+        }
+        assert!(
+            !pipe_opened.load(Ordering::Acquire),
+            "window={window}: selector opened z.token FIFO when a writer was watching"
+        );
+
+        // Unblock and join the watcher cleanly.
+        releasing.store(true, Ordering::Release);
+        let _drain = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path);
+        pipe_watcher.join().unwrap();
+    }
+
+    // Mixed directory eligibility: a symlinked `.token` pointing to a regular
+    // credential file outside Git (`alpha.token`) must follow the exact same
+    // eligibility rule across draws, `--pin-account`, `account_for_token`
+    // (`tokens current-name` + unnamed wrapper retries), and `tokens pin`,
+    // while both a direct FIFO (`z.token`) and a symlink-to-FIFO
+    // (`z_link.token`) plus a dangling symlink (`broken.token`) are rejected
+    // without blocking.
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_alpha = external_dir.path().join("external-alpha-secret");
+    fs::write(&external_alpha, "key-alpha\n").unwrap();
+    let external_fifo = external_dir.path().join("external-pipe");
+    let c_ext_fifo = CString::new(external_fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_ext_fifo.as_ptr(), 0o600) }, 0);
+
+    let (ws, pool, _env) = rotation_fixture(&["beta"], "4");
+    std::os::unix::fs::symlink(&external_alpha, pool.path().join("alpha.token")).unwrap();
+    let direct_fifo = pool.path().join("z.token");
+    let c_direct_fifo = CString::new(direct_fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_direct_fifo.as_ptr(), 0o600) }, 0);
+    std::os::unix::fs::symlink(&external_fifo, pool.path().join("z_link.token")).unwrap();
+    std::os::unix::fs::symlink(
+        external_dir.path().join("missing-target"),
+        pool.path().join("broken.token"),
+    )
+    .unwrap();
+    fs::write(
+        pool.path().join(".ranking"),
+        "alpha|available\nbeta|available\nz|available\nz_link|available\nbroken|available\n",
+    )
+    .unwrap();
+
+    // 1) Ranked draw selects symlinked `alpha.token` (a/c picks index 0 = alpha).
+    let drawn = select_launch_seat(ws.path(), LaunchSeatRequest::default()).unwrap();
+    assert_eq!(
+        (drawn.mode, drawn.name.as_str(), drawn.key.as_str()),
+        ("ranked", "alpha", "key-alpha")
+    );
+
+    // 2) `--pin-account alpha` (`select_pinned_token`) accepts symlinked `alpha.token`
+    //    and refuses both FIFO entries without blocking.
+    let pinned = select_pinned_token(ws.path(), "alpha", None).unwrap();
+    assert_eq!(
+        (pinned.mode, pinned.name.as_str(), pinned.key.as_str()),
+        ("pinned", "alpha", "key-alpha")
+    );
+    assert!(select_pinned_token(ws.path(), "z", None).is_err());
+    assert!(select_pinned_token(ws.path(), "z_link", None).is_err());
+    assert!(select_pinned_token(ws.path(), "broken", None).is_err());
+
+    // 3) `account_for_token` (`tokens current-name` + unnamed retry lookup)
+    //    identifies symlinked `alpha.token`, and rotating off `alpha` reaches `beta`.
+    assert_eq!(account_for_token(ws.path(), "key-alpha").as_deref(), Some("alpha"));
+    let mut history = RotationHistory::default();
+    history.record("alpha");
+    let rotated = select_launch_seat(
+        ws.path(),
+        LaunchSeatRequest {
+            rotate_from: RotateFrom::Tried(&history),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rotated.name, "beta");
+
+    // 4) `allowlist::list_accounts` lists exactly the regular + symlink-to-regular accounts.
+    assert_eq!(
+        super::super::allowlist::list_accounts(ws.path()),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
 }

@@ -89,14 +89,15 @@
 //! A no-progress ([`INPUT_HOLD_OUTCOMES`]), [`CHAMPION_HELD`] or `ci_wait` release may carry
 //! the step's [`Inputs`]: its kind (the step wire name, since several kinds
 //! share one launch role; only an [`input_fingerprint::is_scoped`] kind is
-//! accepted) and an [`InputFingerprint`] of what the PR looked like after the
-//! run. The hold stores them. A failure (`failed`, `fast_fail`) or any other
+//! accepted) and an [`InputFingerprint`] of what the step evaluated.
+//! The hold stores them. A failure (`failed`, `fast_fail`) or any other
 //! outcome stores none, so a crash never parks an item until something
 //! changes. A claim that carries inputs of the same kind is then compared
 //! with them ([`InputFingerprint::compare`]):
 //!
-//! - **equal**: refused [`RefusalReason::Unchanged`] with no launch. While
-//!   the hold is in force it simply stands; once it has ended it is re-armed
+//! - **equal**: refused [`RefusalReason::Unchanged`] while the hold stands.
+//!   Issue rechecks keep their existing deadlines (#12513, #18137).
+//!   Once a PR hold has ended it is re-armed
 //!   at the next rung of the ladder, so unchanged draws back off
 //!   exponentially. The backoff is bounded: once a hold at the ladder's
 //!   last rung ends, the claim is decided by time alone and granted, so a
@@ -206,6 +207,8 @@ pub const FORGE_LEASE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const ASSIGNMENT_TTL_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// The default start-up grace window.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(90);
+/// The default soft host-affinity window after a progressing release (#18123).
+pub const DEFAULT_SOFT_AFFINITY: Duration = Duration::from_secs(90);
 
 /// The most `(repo, item, step)` lineage records kept; the oldest end goes
 /// first (#12875).
@@ -403,6 +406,12 @@ pub struct Policy {
     /// The flat hold after a [`CI_WAIT_OUTCOME`] release (#12551) or a
     /// `ci_pending` refuse (#15981).
     pub ci_wait: Duration,
+    /// Soft host-affinity window after a progressing release (#18123): while
+    /// the releasing host has a fresh heartbeat, admits the requested role in
+    /// `roles_ok`, and reports `free_slots > 0`, peers wait up to this long
+    /// so the host with the warm session and worktree gets first shot at the
+    /// follow-up step. Zero disables soft affinity.
+    pub soft_affinity: Duration,
 }
 
 impl Policy {
@@ -410,6 +419,13 @@ impl Policy {
     #[must_use]
     pub fn with_no_progress(mut self, ladder: [Duration; 4]) -> Self {
         self.no_progress = ladder;
+        self
+    }
+
+    /// This policy with the soft host-affinity window `soft_affinity`.
+    #[must_use]
+    pub fn with_soft_affinity(mut self, soft_affinity: Duration) -> Self {
+        self.soft_affinity = soft_affinity;
         self
     }
 
@@ -439,6 +455,7 @@ impl Policy {
             grace,
             no_progress: DEFAULT_NO_PROGRESS_LADDER,
             ci_wait: DEFAULT_CI_WAIT,
+            soft_affinity: DEFAULT_SOFT_AFFINITY,
         }
     }
 }
@@ -451,6 +468,7 @@ impl Default for Policy {
             grace: DEFAULT_GRACE,
             no_progress: DEFAULT_NO_PROGRESS_LADDER,
             ci_wait: DEFAULT_CI_WAIT,
+            soft_affinity: DEFAULT_SOFT_AFFINITY,
         }
     }
 }
@@ -715,7 +733,12 @@ impl Inputs {
     }
 
     fn compare_claim(&self, claimed: &Self, role: &str) -> Comparison {
-        if self.kind == claimed.kind {
+        // A Curator unpark can change the step without changing the role.
+        if self.kind == claimed.kind
+            || (role == "champion_promote"
+                && input_fingerprint::issue_kind(&self.kind)
+                && input_fingerprint::issue_kind(&claimed.kind))
+        {
             return self.fingerprint.compare(&claimed.fingerprint, &self.kind);
         }
         // Removing the hold label changes the classifier's kind while the
@@ -797,6 +820,15 @@ pub struct Released {
     pub park: bool,
 }
 
+/// A soft preference for the host whose progressing release moved an item
+/// (#18123): gives that host first shot at the follow-up step while it is
+/// fresh, eligible and has free capacity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SoftAffinity {
+    preferred_host: String,
+    until: Mono,
+}
+
 /// The assignment table. See the module docs.
 #[derive(Debug, Clone)]
 pub struct Table {
@@ -809,6 +841,8 @@ pub struct Table {
     by_id: BTreeMap<String, (String, u64)>,
     hosts: BTreeMap<String, HostState>,
     cooldowns: BTreeMap<(String, u64, String), Cooldown>,
+    /// Soft host-affinity preferences by `(repo, item)` (#18123).
+    affinities: BTreeMap<(String, u64), SoftAffinity>,
     /// Fleet-wide fast-fail streaks by `(repo, item)` (#13919).
     fast_fails: BTreeMap<(String, u64), FastFailTally>,
     lineage: BTreeMap<(String, u64, String), LineageRecord>,
@@ -841,6 +875,7 @@ impl Table {
             by_id: BTreeMap::new(),
             hosts: BTreeMap::new(),
             cooldowns: BTreeMap::new(),
+            affinities: BTreeMap::new(),
             fast_fails: BTreeMap::new(),
             lineage: BTreeMap::new(),
             ended_ids: BTreeMap::new(),
@@ -1011,6 +1046,7 @@ impl Table {
         // ladder's last rung (module docs), which also bounds the map.
         let forget = self.policy.no_progress[self.policy.no_progress.len() - 1];
         self.cooldowns.retain(|_, c| c.until.plus(forget) > now);
+        self.affinities.retain(|_, a| a.until > now);
         self.fast_fails.retain(|_, t| t.stands(now));
         expired
     }
@@ -1237,12 +1273,21 @@ impl Table {
         let stored = c.inputs.as_ref();
         let champion_hold =
             matches!(c.set_by_outcome.as_str(), CHAMPION_HELD | "champion_first_hold");
-        let comparison =
-            if champion_hold && step == "champion_merge" && inputs.releases_hold(stored) {
-                Comparison::Changed
-            } else {
-                stored.map_or(Comparison::Incomparable, |s| s.compare_claim(inputs, step))
-            };
+        // A legacy issue no-op had no inputs. A confirmed release gets a
+        // first look even then. Failures and worker holds stay independent.
+        let park_cleared = step == "champion_promote"
+            && c.set_by_outcome == "noop"
+            && input_fingerprint::issue_kind(&inputs.kind)
+            && inputs.fingerprint.hold_observation.is_some_and(|seen| {
+                seen.changed_since(stored.and_then(|s| s.fingerprint.hold_observation))
+            });
+        let comparison = if park_cleared
+            || (champion_hold && step == "champion_merge" && inputs.releases_hold(stored))
+        {
+            Comparison::Changed
+        } else {
+            stored.map_or(Comparison::Incomparable, |s| s.compare_claim(inputs, step))
+        };
         match comparison {
             Comparison::Incomparable => InputCheck::Unknown,
             Comparison::Changed => {
@@ -1250,6 +1295,9 @@ impl Table {
                 InputCheck::Changed
             }
             Comparison::Equal if c.until > now => InputCheck::Unchanged(Box::new(c)),
+            // The forge ladder already spaces mandatory issue rechecks
+            // (#12513). Equal inputs never extend their captain deadline.
+            Comparison::Equal if step == "champion_promote" => InputCheck::Unknown,
             Comparison::Equal => {
                 // A `ci_wait` hold re-arms flat and keeps its streak: CI
                 // changes the inputs on its own schedule, and a refused host
@@ -1403,6 +1451,35 @@ impl Table {
         if let Some(state) = self.hosts.get(host) {
             if !state.roles_ok.contains(parsed.role_name()) {
                 return refused(RefusalReason::NotEligible, None, NOT_ELIGIBLE_RETRY_SECS);
+            }
+        }
+        // #18123: soft host affinity after a progressing release. While no
+        // active row stands on `(repo, item)` and the affinity window holds,
+        // another host waits only when `preferred_host` has a fresh heartbeat,
+        // admits `step`'s role in `roles_ok`, and reported free capacity
+        // (`free_slots > 0`). Any missing condition falls open immediately.
+        if !replaces_own {
+            if let Some(affinity) = self
+                .affinities
+                .get(&key)
+                .filter(|a| now < a.until && a.preferred_host != host)
+            {
+                let preferred_ready =
+                    self.hosts
+                        .get(&affinity.preferred_host)
+                        .is_some_and(|preferred| {
+                            now.0.saturating_sub(preferred.last_seen.0) <= HEARTBEAT_FRESH
+                                && preferred.free_slots > 0
+                                && preferred.roles_ok.contains(parsed.role_name())
+                        });
+                if preferred_ready {
+                    let retry = now.secs_until(affinity.until, 1);
+                    return refused(
+                        RefusalReason::Held,
+                        Some(affinity.preferred_host.clone()),
+                        retry,
+                    );
+                }
             }
         }
         // No capacity check here (#12864): the worker asked only because it
@@ -1744,6 +1821,11 @@ impl Table {
         if release_progressed(outcome) {
             self.cooldowns
                 .retain(|(r, i, _), _| !(*r == repo && *i == item));
+            if !self.policy.soft_affinity.is_zero() {
+                if let Some(host) = row.host {
+                    self.record_affinity((repo, item), host, now.plus(self.policy.soft_affinity));
+                }
+            }
             return true;
         }
         let triple = (repo, item, row.step);
@@ -1862,7 +1944,29 @@ impl Table {
         format!("{prefix}-{epoch}-{}", self.next_id)
     }
 
+    fn record_affinity(&mut self, key: (String, u64), preferred_host: String, until: Mono) {
+        self.affinities.insert(
+            key,
+            SoftAffinity {
+                preferred_host,
+                until,
+            },
+        );
+        while self.affinities.len() > LINEAGE_MAX {
+            let oldest = self
+                .affinities
+                .iter()
+                .min_by_key(|(_, a)| a.until)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => self.affinities.remove(&k),
+                None => break,
+            };
+        }
+    }
+
     fn insert(&mut self, key: (String, u64), row: Row) {
+        self.affinities.remove(&key);
         self.by_id.insert(row.assignment_id.clone(), key.clone());
         self.rows.insert(key, row);
     }

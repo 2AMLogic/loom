@@ -6,14 +6,16 @@
 //! | no checks declared / all passed | `LOOM-TREE-CHECKS-CLEAN` | 0 |
 //! | a check failed, `--allow-red-tree` | `LOOM-TREE-CHECKS-BYPASSED …` (audit comment posted) | 0 |
 //! | a check failed | the refusal with the check's real output (comment posted) | 1 |
-//! | could not build the tree / run a check | the reason | 2 |
+//! | could not read `--config`, build the tree or run a check | the reason | 2 |
 //!
 //! `--dry-run` never posts a comment. Exit 2 must refuse the merge: a guard
 //! that cannot run is not a pass. Callers only invoke this when the config
 //! declares checks, so an older binary never affects repos that do not opt in.
+//! With `--report-base-sha`, a successful verdict is preceded by
+//! `LOOM-TREE-CHECKS-BASE <sha>`. An empty config cannot produce a receipt.
 
 use crate::merge_pr::tree_checks::{
-    bypass_comment, evaluate, failure_comment, refusal, Outcome, BYPASSED, CLEAN,
+    bypass_comment, evaluate, failure_comment, refusal, Outcome, BYPASSED, CHECKED_BASE, CLEAN,
 };
 use anyhow::Result;
 
@@ -50,6 +52,10 @@ pub(crate) struct TreeChecksArgs {
     /// Report only; post no comments.
     #[arg(long)]
     dry_run: bool,
+
+    /// Require checks and report the base commit they used before the verdict.
+    #[arg(long)]
+    report_base_sha: bool,
 }
 
 /// Post the audit/refusal comment through the one counted comment POST
@@ -70,15 +76,33 @@ impl TreeChecksArgs {
             .config
             .clone()
             .unwrap_or_else(|| root.join(".loom/config.json"));
-        let json = std::fs::read_to_string(&cfg_path).ok();
-        match evaluate(
+        let json = match std::fs::read_to_string(&cfg_path) {
+            Ok(json) => Some(json),
+            // A named config that cannot be read is not "no checks declared".
+            Err(e) if self.config.is_some() => {
+                println!("tree-checks could not run: cannot read {}: {e}", cfg_path.display());
+                std::process::exit(2);
+            }
+            Err(_) => None,
+        };
+        let (outcome, base_sha) = evaluate(
             &root,
             json.as_deref(),
             &self.remote,
             &self.pr,
             &self.base_ref,
             &self.head_sha,
-        ) {
+        );
+        let permitted = matches!(outcome, Outcome::Clean)
+            || (self.allow_red_tree && matches!(outcome, Outcome::Failed { .. }));
+        if self.report_base_sha && permitted {
+            let Some(sha) = base_sha else {
+                println!("tree-checks could not run: no merge.treeChecks were declared");
+                std::process::exit(2);
+            };
+            println!("{CHECKED_BASE} {sha}");
+        }
+        match outcome {
             Outcome::Clean => println!("{CLEAN}"),
             Outcome::Failed { check, output } if self.allow_red_tree => {
                 println!("{BYPASSED} PR #{}: tree check `{check}` failed; proceeding under --allow-red-tree.\n{output}", self.pr);

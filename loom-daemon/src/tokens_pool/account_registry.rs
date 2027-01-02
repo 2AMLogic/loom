@@ -535,12 +535,10 @@ fn claude_inventory(workspace: &Path) -> Result<Vec<AccountDescriptor>> {
         return Ok(out);
     };
     for entry in entries.filter_map(std::result::Result::ok) {
-        let path = entry.path();
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-            || path.extension().and_then(|v| v.to_str()) != Some("token")
-        {
+        if !super::paths::is_token_file(&entry) {
             continue;
         }
+        let path = entry.path();
         let name = path
             .file_stem()
             .and_then(|v| v.to_str())

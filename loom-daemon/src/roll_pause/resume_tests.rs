@@ -180,14 +180,16 @@ fn a_codex_session_needs_its_recorded_home_with_usable_auth_and_its_rollout() {
         .unwrap_err()
         .contains("auth.json"));
     std::fs::write(home.join("auth.json"), "{}").unwrap();
-    // No `sessions/` tree on this host (it lives in the session container).
-    session_store_reachable("codex", STORE_SID, Some(&store)).unwrap();
+    // Session containers also use this profile, including its sessions tree.
+    assert!(session_store_reachable("codex", STORE_SID, Some(&store)).is_err());
     // A visible tree must hold the rollout.
     let day = home.join("sessions").join("2026").join("10").join("08");
     std::fs::create_dir_all(&day).unwrap();
     assert!(session_store_reachable("codex", STORE_SID, Some(&store))
         .unwrap_err()
         .contains("no rollout"));
+    std::fs::write(day.join(format!("notes-{STORE_SID}.txt")), "unrelated").unwrap();
+    assert!(session_store_reachable("codex", STORE_SID, Some(&store)).is_err());
     std::fs::write(day.join(format!("rollout-2026-10-08T00-00-00-{STORE_SID}.jsonl")), "").unwrap();
     session_store_reachable("codex", STORE_SID, Some(&store)).unwrap();
 }

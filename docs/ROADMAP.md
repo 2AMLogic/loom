@@ -9,12 +9,10 @@ agent-facing `loom-tools` CLI, targeted at v0.21.0 (epic #12708), and the
 shell that agents and merges depend on (the destructive-command guard, #17177;
 `merge-pr`, #8191) is replaced by Rust that shares code with the daemon.
 
-Status as of 2026-12-21, `main` @ `e6bc77304` (version 0.20.160).
+Status as of 2027-01-01, `origin/main` at [`1e994345f`](https://github.com/2AMLogic/loom/commit/1e994345ff311e9a0eb4faea5a1f7554ac9310e0) (version 0.20.214).
 
-This file gives direction and ordering. The live queue is the generated
-[`WORK_PLAN.md`](../WORK_PLAN.md); completed work is in
-[`WORK_LOG.md`](../WORK_LOG.md). The tracker snapshot predates the opening of
-#17551 on 2026-12-21 (166 open issues, 22 open PRs).
+This file gives direction and ordering. The Guide keeps a dated queue snapshot
+in [`WORK_PLAN.md`](../WORK_PLAN.md) and completed work in [`WORK_LOG.md`](../WORK_LOG.md).
 
 ## Where it stands
 
@@ -28,123 +26,100 @@ This file gives direction and ordering. The live queue is the generated
   #14474, #14475 and #14476. The parent closed after those children shipped.
   [Phase 3c closure and tools-only tests (#14397)](https://github.com/2AMLogic/loom/issues/14397#issuecomment-7249494324).
   Phase 3d (#14398) owns the remaining role, skill and wrapper migration.
-- **The Rust guard runs in shadow; the bash guard is still authoritative.**
-  Epic #17177 replaces `defaults/hooks/guard-destructive-generic.sh` (20,611
-  lines at this commit) with the Rust guard in
-  [`loom-guard`](https://github.com/2AMLogic/loom-guard). The maintainer
-  replaced requirement 2 on December 7. The Rust guard allows and logs
-  unresolved constructs. Promoting a rule to ask or deny requires evidence.
-  [Maintainer decision](https://github.com/2AMLogic/loom/issues/17177#issuecomment-7475786868).
-  [ADR-0028](adr/0028-rust-destructive-guard.md) records that policy and is
-  still Proposed. Shadow mode merged in #17220. Of 61 open bash-guard
-  edge-case issues, 53 are blocked.
-- **Kernel write confinement is built and waiting on a canary.** #17182:
-  `loom-daemon sandbox exec` (#17185) and the `runtimes.sandbox.enabled` wiring
-  (#17187) are merged; a one-host, 48-hour comparison comes next.
-- **`merge-pr` is part shell, part Rust.** Tracker #12063: slices 1 to 3
-  (#12122, #12287, #14900) are closed. `defaults/scripts/merge-pr.sh` is 1,944
-  lines at this commit. The operator ruled for a full Rust orchestrator with a
-  thin shell entry point (#8191, 2026-10-16); #8191 is back in the build
-  queue, and PR #17533 ports the review-signal guards.
-- **Linux daemon memory growth is attributed; live proof is owed.** #16591:
-  four of five criteria are met
-  ([`notes/linux-daemon-memory-attribution-16591.md`](notes/linux-daemon-memory-attribution-16591.md)).
-  The six-hour live capture on one process remains. #16587 and #10420 wait on
-  it.
-- **Closed or nearly so.** Discovery from one snapshot per tick (epic #12304)
-  is closed as completed. The fleet version floor (epic #10698) has 18 of 19
-  children closed; its acceptance check #12418 is blocked on live receipts.
-- **Sweep retirement is under way.** The step cutover #11909 is closed; #11911
-  finishes retiring daemon-spawned `/loom:sweep` and is being built.
+- **Rust decides Bash calls by default.** The operator waived the pre-switch
+  shadow soak on December 27. PR #17941 merged and the switch shipped in v0.20.192.
+  The dispatcher uses Bash when Rust cannot return a decision or when a repo
+  selects the Bash engine. The Rust guard allows and logs unresolved
+  constructs. Promoting a rule to ask or deny requires evidence.
+  [Operator ruling](https://github.com/2AMLogic/loom/issues/17242#issuecomment-8109164889) ·
+  [Switch PR](https://github.com/2AMLogic/loom/pull/17941) ·
+  [Dispatcher on main](https://github.com/2AMLogic/loom/blob/1e994345ff311e9a0eb4faea5a1f7554ac9310e0/defaults/hooks/guard-destructive.sh#L128-L160) ·
+  [Guard policy](https://github.com/2AMLogic/loom/issues/17177#issuecomment-7475786868).
+- **The `merge-pr` port is in progress.** PRs #17533 and #17797 moved the
+  review checks and final merge preconditions to Rust. PR #17865 is open
+  for the tree checks and partial-increment preflight. The remaining work
+  on #8191 is to connect these stages in a shared driver behind a thin shell
+  entry point. [Port plan](migration/merge-pr-orchestrator-port.md).
+- **Linux daemon memory.** The operator closed #16591 on December 25 after
+  about 30 hours of fleet RSS readings from eight hosts. The formal six-hour
+  capture on a single process is still due on #16779. It blocks #16587 and
+  is also required for #10420. [Attribution report](notes/linux-daemon-memory-attribution-16591.md) ·
+  [Operator ruling](https://github.com/2AMLogic/loom/issues/16591#issuecomment-8069587253) ·
+  [Dependency for #16587](https://github.com/2AMLogic/loom/issues/16587#issuecomment-8069772909).
+- **Completed since December 21.** #16734 (Builder failure spans, PR #16771)
+  and #17550 (Architect roadmap lookup) both closed as completed. The
+  daemon-spawned sweep retirement (#11911), finder cleanup (#17549) and
+  shared host budget (#17548) are also closed. [Completed work](../WORK_LOG.md).
+- **Rate-limited steps** now back off and retry in their existing worktree.
+  #16600 and #16601 closed as completed. Parent #16562 closed as not planned
+  after its children shipped. [Rate-limit closure record](https://github.com/2AMLogic/loom/issues/16562#issuecomment-7957217082).
 
 ## Now
 
-At the snapshot, these items could start or were in review. Claimed items
-(`loom:building`: #11911, #15911, #16600, #17303, #17441, #17445, #17469,
-#17470, #17544) are not repeated.
-
 | Item | Done when | Issue |
 | --- | --- | --- |
-| Port `merge-pr` orchestration to Rust | the shell file is a thin entry point; flags, stdout and exit-code contracts and the merge safety checks are preserved | #8191 (`loom:very-important`) |
-| Record why a Builder step failed | failure spans carry exit code, model, failure category, artifact state and cost | #16734 (`loom:important`); PR #16771 |
-| Bash-guard fail-opens already promoted | each lands as a minimal bash fix under the #17177 interim policy | #16928, #16941, #16989, #17011, #17038, #17058, #17064 |
-| Name the Architect's source of direction | `defaults/roles/architect.md` names the roadmap lookup order and the no-direction case | #17550 (`loom:triage`) |
+| Port `merge-pr` orchestration to Rust | The shared driver preserves the merge safety checks, CLI flags, output and exit codes. | [#8191](https://github.com/2AMLogic/loom/issues/8191) |
+| Finish Linux role-run containment | Native launches apply swap and out-of-memory settings consistently with the shell launchers. A test shows a run at its memory ceiling leaves its sibling and launcher alive. | [#16270](https://github.com/2AMLogic/loom/issues/16270) |
 
 ## Next
 
-Unblocked once a named item lands.
-
-- **Guard switch-over.** Enforcement awaits operator sign-off on at least 48
-  hours of shadow traffic against the four gates in #17242 (no false denies,
-  no missed catastrophic commands, p99 latency within ADR-0028's budget,
-  parse failures under 1% with each failure triaged). After sign-off the
-  dispatcher uses the Rust guard. A follow-up release removes the bash guard.
-  Until then, the blocked bash-guard issues supply parity fixtures for #17177.
-- **`loom-tools` Phase 3b, then 3d.** #14462 and #14463 close #14396; #14463
-  depends on the #8191 port. #14398 then switches roles, skills and wrappers,
-  decomposed by family, and files the Phase 4 children.
-- **Finish the sweep retirement.** After #11911: remove the dead finder tick,
-  `demandWidth` and the per-repo lanes (#17549, to be split into three), and
-  build the shared host budget (#17548) once its decision is made.
-- **Stop auto-merges routing through the operator.** #16708, after #16710
-  and its sibling children.
-- **Rate-limited steps.** #16601, then #16562 (retry in the existing
-  worktree; classify and back off), after #16600.
-- **Retired hold-label readers.** #12248, #12249, #12250 (the three parts of
-  #11843), in that order. The telemetry replay retirement #12094 has one part
-  left.
+- **Kernel confinement canary.** The Landlock launcher (#17185) and runtime
+  wiring (#17187) have merged. #17182 awaits the approved one-host rollout
+  in `2AMLogic/.loom#885`, then a 48-hour comparison of guard refusals and
+  step failures against the other hosts. That comparison informs the
+  fleet-wide rollout decision. [Canary ruling](https://github.com/2AMLogic/loom/issues/17182#issuecomment-7902489466) ·
+  [Rollout dependency](https://github.com/2AMLogic/loom/issues/17182).
+- **`loom-tools` Phase 3b, then 3d.** #14462 and #14463 complete #14396.
+  The tools-only merge path in #14463 depends on the shared driver from
+  #8191. #14398 then switches roles, skills and wrappers by family and files
+  the Phase 4 children.
+- **Protected merges.** The main-CI watch and automatic revert shipped in
+  PR #16776. #16708 is parked on #17672, which tracks enforcement of the
+  two-runtime approval requirement. The fleet count of remaining holds is
+  still due. [Dependency record](https://github.com/2AMLogic/loom/issues/16708#issuecomment-8015913445).
+- **Retired hold-label readers.** #12248, #12249 and #12250 are the three
+  parts of #11843, in that order.
 
 ## Later
 
-- **`loom-tools` Phase 4: retire migrated wrappers.** First: have all
-  consumers moved, and what is the compatibility window?
-- **Retire the guard's write-confinement and primary-checkout tiers.** The
-  one-host canary informs the rollout decision. Requirement 5 of #17182
-  permits removal only after the sandbox is enabled fleet-wide. Hosts without
-  sandbox support keep the existing guard tier. [Rollout requirements](https://github.com/2AMLogic/loom/issues/17182).
-- **Cut forge API usage (epic #10332).** First: the matched 24-hour call-count
-  comparison and seven days of quota evidence the epic still asks for.
-- **Legacy role-tick duplication (#17084).** First: why Champion role runs
-  launch where the role runner is disabled.
-- **Additional harnesses and seats (#4489, #11287).** First: live receipts
-  (#11308, #12978, #16152) and per-seat session containers (#14370, #14371).
-- **Gitea qualification (#17546).** The next attended run; #15070 waits on it.
-- **Stacking conflicting PRs (#12757).** Frozen; needs a decision to thaw.
+- **Retire the Bash fallback (#17242).** The December 29 readings cleared
+  the telemetry hold. Deletion is now parked on #17182. Retiring the
+  write-confinement and primary-checkout checks requires fleet-wide kernel
+  confinement and continued protection on unsupported hosts, unless the
+  operator revises that dependency. Before removal, trace the remaining Bash
+  verdicts, test the replay-protected bridge and private session bundle, and
+  obtain the operator's release for changes to protected hooks.
+  [Post-switch readings](https://github.com/2AMLogic/loom/issues/17242#issuecomment-8183094322) ·
+  [Retirement criteria](https://github.com/2AMLogic/loom/issues/17242) ·
+  [December 30 dependency check](https://github.com/2AMLogic/loom/issues/17177#issuecomment-8212324889).
+- **`loom-tools` Phase 4.** Retire migrated wrappers once consumers have
+  moved and the compatibility window is set.
+- **Cut forge API usage (epic #10332).** The epic calls for a matched
+  24-hour call-count comparison and seven days of quota evidence.
+- **Legacy role-tick duplication (#17084).** Determine why Champion role
+  runs launch where the role runner is disabled.
+- **Additional harnesses and seats (#4489, #11287).** The remaining work
+  includes live usage measurements (#12978, #16152) and per-seat session
+  containers (#14370, #14371).
+- **Gitea qualification.** #17546 tracks the next attended run.
+- **Stacking conflicting PRs (#12757).** An operator decision is needed to
+  thaw the proposal.
 
 ## Blocked and waiting
 
-100 open issues carry `loom:blocked` and 35 carry `loom:operator`.
-
-- **Approved PRs held for a merge decision:** #17051 (Champion merge lease
-  outcomes, #17033), #17079, #17533 (review-signal guards for #8191).
-- **Held PRs with changes requested.** For non-Claude step containment
-  (#16272), the timeout wrapper needs another operator-granted repair cycle.
-  [PR #16311](https://github.com/2AMLogic/loom/pull/16311#issuecomment-7917326103).
-  The protected-merge CI watch (#16710) awaits decisions on private-seat
-  registration and revert PRs whose base changes during merge.
-  [PR #16776](https://github.com/2AMLogic/loom/pull/16776#issuecomment-7917555313).
-  The pinned-hook waiver (#17157) reached its review-cycle cap with the
-  shell/Rust parity tests failing. [PR #17200](https://github.com/2AMLogic/loom/pull/17200#issuecomment-7900748645).
-- **Operator decisions:** the shared host budget fallback and reservation
-  (#17548); the guard soak and kept-set release (#17242); the sandbox canary
-  result (#17182); park records and hold diagnostics in `loom-tools` (#14464,
-  #14465).
-- **Live verification that needs a running fleet or a manual run:** #16591
-  (six-hour memory capture), #16859 (ratification-lane repeat mints,
-  `loom:very-important`), #12418, #14765, #14947, #15065, #15254, #15486,
-  #15893, #16216, #16295, #16339, #16410, #16415, #16622, #16779.
-- **Live Linux verification for the observability queue.** PR #16756 shipped
-  incremental acknowledgments on December 20. #16738 remains on operator
-  hold. Over the same busy interval on an affected daemon, compare the change
-  in process read counters with file-level reads and report the queue's
-  share and the unattributed remainder. [Acceptance record](https://github.com/2AMLogic/loom/issues/16738#issuecomment-7880065300).
-- **Operator-held findings:** #13521, #13538, #14560, #14841, #16472, #17083,
-  #17224, #17466, #17488, #17492, #17497.
-- **Held bash-guard PRs:** the kept-set `fix(guard)` PRs are the operator's to
-  release or close (#17177).
-- **Outside this repo:** fleet configuration changes (the version floor for
-  #17242, the sandbox canary for #17182) and the two cross-repository children
-  of #10332.
+- **Linux telemetry.** In addition to the RSS capture on #16779, #10420
+  calls for a telemetry-off/on comparison and a mixed-producer run showing
+  zero export drops. [Outstanding measurements](https://github.com/2AMLogic/loom/issues/10420#issuecomment-8246543808).
+- **Fleet version floor.** The acceptance check for #10698 needs live fleet
+  receipts. [Verification issue #12418](https://github.com/2AMLogic/loom/issues/12418).
+- **Operator decisions for `loom-tools`.** #14464 and #14465 cover park
+  records, operator decisions and hold diagnostics.
+- **Bash guard issues and held PRs.** After the fallback is removed, check
+  each open Bash issue against the Rust guard using its reproduction case.
+  The operator decides whether to release or close held `fix(guard)` PRs.
+  Their cases belong in the parity corpus either way.
+  [Retirement scope](https://github.com/2AMLogic/loom/issues/17242) ·
+  [Interim policy](https://github.com/2AMLogic/loom/issues/17177).
 
 ## Not planned
 
@@ -166,14 +141,8 @@ Unblocked once a named item lands.
 
 ## Open direction questions
 
-1. Should the maintainer mark ADR-0028 Accepted?
-2. Once the Rust guard is authoritative, are the 61 open bash-guard issues and
-   the held `fix(guard)` PRs closed in bulk, or each checked against the
-   parity corpus first?
-3. Four tracks compete for the same builders: the guard cutover (#17177),
-   `loom-tools` for v0.21.0 (#12708), the `merge-pr` port (#8191) and Linux
-   memory and containment (#16591, #16270). What is their order when they
-   conflict?
-4. Once the sandbox is enabled fleet-wide (#17182), should the guard's
-   write-confinement tiers be retired before or after the Rust guard
-   switch-over (#17242)?
+1. Should the maintainer mark ADR-0028 Accepted? The guard switch shipped
+   while the decision record still says Proposed. [ADR-0028 status](adr/0028-rust-destructive-guard.md#status).
+2. When the tracks compete for builders, how should the operator rank guard
+   retirement (#17177), `loom-tools` for v0.21.0 (#12708), the `merge-pr`
+   port (#8191) and Linux memory and containment (#16779, #16270)?

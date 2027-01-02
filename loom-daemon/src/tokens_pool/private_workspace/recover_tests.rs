@@ -743,6 +743,10 @@ impl Env {
 
 /// A configured private account `alice` on a fake engine with nothing on it.
 fn setup() -> Env {
+    setup_for_repository("https://forge.example/a/b")
+}
+
+fn setup_for_repository(repository: &str) -> Env {
     let workspace = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     let env = ProfileRootEnv::set(root.path());
@@ -766,7 +770,7 @@ fn setup() -> Env {
         container: container_name("alice"),
         engine: ENGINE.into(),
         docker_desktop: false,
-        repository: "https://forge.example/a/b".into(),
+        repository: repository.into(),
         base: "main".into(),
         repositories: vec![],
         volume: "loom-codex-workspace-alice".into(),
@@ -5558,6 +5562,13 @@ fn seed_seat(env: &Env, name: &str, id: &str, trusted: bool) -> Seat {
     Seat { dir, profile }
 }
 
+/// Exercise Alice's stale seat or see her refusal before the diagnostic cap.
+/// Use a fixture origin that selects index zero in [alice, bob] without
+/// overriding the identity of unrelated workspaces in parallel tests.
+fn setup_alice_first() -> Env {
+    setup_for_repository("https://forge.example/a/c")
+}
+
 /// The `concurrent_judge_draws_share_one_idle_seat` fixture, with a Builder
 /// draw table and a second seat whose controls are (`trusted`) or are not
 /// (`!trusted`) hook-trusted.
@@ -5947,6 +5958,128 @@ fn an_explicit_profile_pin_keeps_binding_while_its_seat_is_busy() {
     drop(super::tests::reacquire(&env.dir));
 }
 
+/// A saved session is only a preference. Exercise both the contained Builder
+/// and the host-admitted Judge through the production step admission walk.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn step_resume_cannot_bypass_a_busy_operator_pin() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+    use crate::step_role::StepRole;
+    use crate::sweep_registry::{step_spawn::StepSpawnRequest, SweepRegistry, SweepRegistryConfig};
+
+    let _home = crate::tokens_pool::codex_home_env::lock();
+    let _runtime = builder_runtime_env()
+        .and_set("LOOM_RUNTIME", Some("codex".as_ref()))
+        .and_set("LOOM_RUNTIME_JUDGE", None)
+        .and_set("LOOM_CODEX_SESSION_PROBE", Some("0".as_ref()))
+        .and_set("LOOM_CODEX_SANDBOX", None)
+        .and_set("LOOM_CODEX_CONTAINER_SANDBOX", None)
+        .and_set(session_ledger::ENABLED_ENV, Some("1".as_ref()));
+    let (_tokens_dir, _tokens) = token_pool();
+    for role in [StepRole::Builder, StepRole::Judge] {
+        let env = setup();
+        let bob = if role == StepRole::Builder {
+            builder_draw_env(&env, true)
+        } else {
+            judge_draw_env(&env);
+            seed_seat(&env, "bob", OTHER_ID, true)
+        };
+        let root = env.workspace.path();
+        let config = SweepRegistryConfig::new(root.to_owned());
+        let request = StepSpawnRequest::new(8715, role);
+        let launch = || SweepRegistry::resolve_step_launch(&config, &request, None);
+        let busy_alice = lease::Lease::acquire(&env.dir).unwrap();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let sessions = bob.profile.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join(format!("rollout-test-{session_id}.jsonl")), "{}").unwrap();
+        session_ledger::save(
+            root,
+            &Ledger {
+                records: vec![SessionRecord {
+                    item: request.item,
+                    role,
+                    host: crate::host_identity::lease_host_identity(),
+                    runtime: "codex".into(),
+                    session_id,
+                    account: Some("bob".into()),
+                    session_store: Some(bob.profile.display().to_string()),
+                    container: Some(container_name("bob")),
+                    sandbox: Some("danger-full-access".into()),
+                    ended_at: chrono::Utc::now(),
+                    context_size: 2,
+                }],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            session_ledger::decide_for(root, request.item, role),
+            session_ledger::Decision::Resume(_)
+        ));
+        {
+            let _matching = EnvGuard::set("LOOM_CODEX_PROFILE", "bob");
+            env.with(|engine| engine.calls.clear());
+            let step = launch().unwrap();
+            assert_eq!(step.resume().unwrap().account.as_deref(), Some("bob"));
+            let selection = step
+                .selection
+                .as_ref()
+                .expect("pinned seat must stay leased");
+            assert_eq!(selection.name, "bob");
+            assert_eq!(selection.lease().unwrap().dir, bob.dir);
+            assert!(lease::Lease::acquire(&bob.dir).is_err());
+            if role == StepRole::Builder {
+                use crate::runtime_preference::ContainmentPreparer;
+                let admitted = step.admission.admitted.as_ref().unwrap();
+                assert_eq!(admitted.execution.as_ref().unwrap().account, selection.name);
+                // An earlier static admission cannot stand in for a lost lease.
+                let mut empty = containment::Preparer::new(
+                    root,
+                    JobKind::Sweep,
+                    Some(8715),
+                    "lost".into(),
+                    Box::new(|_, _| None),
+                );
+                assert!(empty.reserve_seat(admitted, None).is_err());
+            }
+            assert_eq!(prepared_seats(&env), ["bob"], "{role} prepared its seat twice");
+        }
+        drop(super::tests::reacquire(&bob.dir));
+        for (key, pin) in [
+            ("LOOM_CODEX_PROFILE", std::ffi::OsStr::new("alice")),
+            ("LOOM_CODEX_HOME", env.config.profile.as_os_str()),
+            ("CODEX_HOME", env.config.profile.as_os_str()),
+        ] {
+            let _pin = EnvGuard::set(key, pin);
+            assert!(launch().is_err(), "{role} must honor {key} even when Alice is busy");
+            drop(super::tests::reacquire(&bob.dir));
+        }
+        drop(busy_alice);
+        if role == StepRole::Builder {
+            env.seed_volume();
+            env.seed_container(CONTAINER_ID, true);
+            env.with(|engine| engine.calls.clear());
+            let _busy_bob = super::tests::reacquire(&bob.dir);
+            let step = launch().unwrap();
+            assert!(step.resume().is_none(), "Alice cannot inherit Bob's session");
+            assert_eq!(step.selection.as_ref().unwrap().name, "alice");
+            assert_eq!(prepared_seats(&env), ["alice"]);
+        }
+        // A private container bind-mounts this profile. A missing tree is
+        // just as conclusive as a missing rollout within the tree.
+        std::fs::rename(&sessions, bob.profile.join("moved")).unwrap();
+        assert!(matches!(
+            session_ledger::decide_for(root, request.item, role),
+            session_ledger::Decision::Fresh {
+                reason: session_ledger::FreshReason::StoreUnreachable,
+                handoff: Some(_)
+            }
+        ));
+    }
+}
+
 #[test]
 #[serial]
 fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
@@ -5964,7 +6097,8 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     let bob = builder_draw_env(&env, true);
     // Bob is idle but his proof fails: a sealed registration on an image
     // without sealed support (#15397) — the modern shape of an idle seat
@@ -6406,7 +6540,8 @@ fn a_builder_walk_skips_a_stale_image_seat_and_admits_the_recorded_one() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     let bob = builder_draw_env(&env, true);
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
@@ -6509,7 +6644,8 @@ fn a_judge_draw_skips_a_stale_image_seat_and_reserves_the_recorded_one() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     judge_draw_env(&env);
     let bob = seed_seat(&env, "bob", OTHER_ID, true);
     seal_alice_on_a_stale_image(&env);
@@ -6699,7 +6835,8 @@ fn a_blocking_exec_is_named_by_the_admission_refusal_and_the_explain_view() {
         "LOOM_SPAWN_NO_EXPORT",
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
-    let env = setup();
+    let _identity = crate::tokens_pool::repo_affinity::clear_overrides();
+    let env = setup_alice_first();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
     let bob = builder_draw_env(&env, true);

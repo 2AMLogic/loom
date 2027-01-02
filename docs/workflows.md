@@ -114,7 +114,7 @@ See full dependency workflow in [.github/labels.yml](../.github/labels.yml).
 
 **Curator**: Enhances approved issues with implementation details, test plans, multiple options. Claims issues with `loom:building` before starting, removes it and adds `loom:curated` when complete. **Does not approve for work - human must add `loom:issue`.**
 
-**Triage**: Keeps the backlog healthy: priority labels, orphan recovery, unblocking, epic tracking, WORK_PLAN.
+**Triage**: Keeps the backlog healthy: priority labels, orphan recovery, unblocking, epic tracking.
 
 **Worker**: Implements `loom:issue` issues. Claims with `loom:building`, creates PR with `loom:review-requested`. Manages worktrees.
 

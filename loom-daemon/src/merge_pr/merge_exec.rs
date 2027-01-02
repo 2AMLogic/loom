@@ -31,6 +31,7 @@
 //! | terminal refusal or verify failure | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC FAIL\n` followed by verbatim failure bytes | `1` |
 //! | head moved (#5579/#5714) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HEAD-MOVED\|<stale>\|<current>\n` followed by verbatim `PR #<N>: <response>` bytes | `3` |
 //! | required status check hold (#12063) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HOLD\n` followed by verbatim hold warning | `5` |
+//! | retry needs fresh merge tree checks (#18111) | `LOOM-MERGE-EXEC HOLD` and the re-run instruction | `5` |
 //! | strict-base update (#17231) | same wire shape as the hold above; the payload is the recovery warning | `5` |
 //! | helper error | prior records, then `LOOM-MERGE-EXEC HELPER-ERROR\|<code>\n` and the diagnostic | helper exit |
 //!
@@ -130,6 +131,8 @@ pub struct Inputs {
     pub precondition_sha: String,
     /// Base ref and commit used by the protected-file gate.
     pub checked_base: Option<(String, String)>,
+    /// A retry requires a fresh pass through the configured merge tree checks.
+    pub tree_checks_declared: bool,
     pub merge_method: String,
     pub max_retries: i64,
     pub initial_delay_secs: i64,
@@ -153,6 +156,7 @@ impl Inputs {
             pr_number: pr_number.into(),
             precondition_sha: precondition_sha.into(),
             checked_base: None,
+            tree_checks_declared: false,
             merge_method: merge_method.into(),
             max_retries: DEFAULT_MAX_RETRIES,
             initial_delay_secs: DEFAULT_INITIAL_DELAY_SECS,
@@ -179,7 +183,7 @@ pub enum Outcome {
         /// `PR #<N>: <response>` (verbatim bytes).
         message: Vec<u8>,
     },
-    /// Exit 5: re-evaluate protected files against the live comparison.
+    /// Exit 5: re-evaluate base-dependent checks against the live comparison.
     ComparisonChanged { warning: Vec<u8> },
     /// Exit 5: forge refused due to a required status check (#12063 slice 2).
     HeldRequiredCheck { warning: Vec<u8> },
@@ -289,14 +293,8 @@ pub enum UpdateBranchError {
 
 /// External side effects performed by [`execute`].
 pub trait Host {
-    /// Issue the forge merge request (`forge_merge_pr`).
-    fn merge_pr(
-        &self,
-        repo: &str,
-        pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult;
+    /// Issue the forge merge request and enforce the tree-check requirement on credential retries.
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult;
 
     /// Fresh uncached PR read (`forge_get_pr_nocache ... 2>/dev/null || echo '{}'`).
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String;
@@ -524,12 +522,7 @@ fn merge_and_verify_loop(
                 });
             }
         }
-        let call = host.merge_pr(
-            &inputs.repo,
-            &inputs.pr_number,
-            &inputs.precondition_sha,
-            &inputs.merge_method,
-        );
+        let call = host.merge_pr(inputs);
         if call.success {
             break;
         }
@@ -572,6 +565,10 @@ fn merge_and_verify_loop(
             });
         }
 
+        if inputs.tree_checks_declared && kind == response::MergeResponseKind::BaseModified {
+            return Ok(tree_check_retry(inputs));
+        }
+
         // Remaining routes: HTTP 405 await, stale-base retry with backoff, or terminal refusal.
         let route = merge_route::decide(&merge_route::Inputs {
             kind: to_route_kind(kind),
@@ -597,6 +594,9 @@ fn merge_and_verify_loop(
                 if json_is_merged(&recheck_json)? {
                     records.push(rec("SUCCESS", merged));
                     break;
+                }
+                if inputs.tree_checks_declared {
+                    return Ok(tree_check_retry(inputs));
                 }
                 records.push(rec("WARNING", pending));
             }
@@ -643,6 +643,16 @@ fn merge_and_verify_loop(
     Ok(Outcome::Merged { merged_at })
 }
 
+fn tree_check_retry(inputs: &Inputs) -> Outcome {
+    Outcome::ComparisonChanged {
+        warning: format!(
+            "PR #{}: Re-run merge-pr.sh to check the current merge tree before retrying.",
+            inputs.pr_number
+        )
+        .into_bytes(),
+    }
+}
+
 /// Live host delegating forge I/O to `lib/forge-helpers.sh` so GitHub's #6752
 /// permission ladder / #9548 write-scope vet, `gh-cached --no-cache` (#3547),
 /// and Gitea stay in one implementation.
@@ -684,18 +694,39 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
-    fn merge_pr(
-        &self,
-        repo: &str,
-        pr_number: &str,
-        expected_head_sha: &str,
-        merge_method: &str,
-    ) -> MergeCallResult {
+    fn merge_pr(&self, inputs: &Inputs) -> MergeCallResult {
         // Unset FORGE_TYPE before sourcing so forge_detect runs _load_gitea_config
         // when LOOM_FORGE_TYPE=gitea (forge_detect short-circuits if FORGE_TYPE is set).
-        let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_merge_pr "$@" 2>&1"#;
+        let script = r#"
+unset FORGE_TYPE
+source "$1" || exit 127
+forge_detect || exit 127
+if [[ "$2" == true && "$FORGE_TYPE" != gitea ]]; then
+    # An older helper can retry the PUT without consulting the guard.
+    if ! declare -F _forge_cmd_retry >/dev/null; then
+        echo "Base branch was modified or could not be re-verified; the forge helper lacks a credential retry guard."
+        exit 1
+    fi
+    # merge-pr.sh provides the guard with the settings and base it checked.
+    # A direct executor call without that context must hold on a retry.
+    LOOM_MERGE_RETRY_GUARD="${LOOM_MERGE_RETRY_GUARD:-false}"
+fi
+shift 2
+forge_merge_pr "$@" 2>&1
+"#;
+        let args = [
+            if inputs.tree_checks_declared {
+                "true"
+            } else {
+                "false"
+            },
+            &inputs.repo,
+            &inputs.pr_number,
+            &inputs.precondition_sha,
+            &inputs.merge_method,
+        ];
         match self
-            .helper_cmd(script, &[repo, pr_number, expected_head_sha, merge_method])
+            .helper_cmd(script, &args)
             .env(crate::gh_invocation::BOOKED_ENV, "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

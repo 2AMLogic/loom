@@ -1,20 +1,15 @@
 //! Token selection algorithm — 3-tier priority, ported from
 //! `loom_tools.tokens.select`.
 //!
-//! Selection order:
-//!   1. Ranking file (`.ranking`, fresh < 10 min): rotate one-per-account
-//!      across accounts whose probe status is a known-good status (#3991),
-//!      using the persistent rotation cursor ([`super::rotation`]) so a
-//!      burst of N concurrent dispatches spreads across `min(N, available)`
-//!      distinct accounts (#3909). `LOOM_TOKEN_SPREAD_TOP_N` /
-//!      `tokens.spreadTopN` optionally caps the rotation window. The preferred
-//!      pass additionally excludes accounts at/above the 5h-window load
-//!      threshold (`name|status|5h_util` third field, `LOOM_TOKEN_5H_LOAD_GATE`,
-//!      default 0.70) — a soft eligibility gate layered on the rotation cursor
-//!      (#4195); the fallback pass readmits them so the pool never hard-fails on
-//!      load alone.
-//!   2. Allowlist file (`.allowlist`): random pick from allowed accounts.
-//!   3. Random pick from all `.token` files.
+//! Hosts with registered Claude seats rotate across eligible accounts on
+//! every tier. Elsewhere, when a repository identity resolves and the active
+//! window is enabled, each tier uses the same time-rotating choice (#18122).
+//! In order of preference, with their legacy fallbacks:
+//!   1. Fresh ranking (< 10 min): prefer healthy accounts below the 5h load
+//!      gate (#4195), falling back to other eligible rows. `tokens.spreadTopN`
+//!      caps the candidate set. Without affinity, use the rotation cursor.
+//!   2. Allowlist: choose among allowed accounts, otherwise at random within it.
+//!   3. All token files: fall back to a uniform random pick.
 //!
 //! In all tiers, bad-marked tokens ([`super::bad_tokens::is_bad`]) are
 //! skipped. When the caller names a model class ([`select_token_for_class`],
@@ -42,17 +37,37 @@ use std::path::{Path, PathBuf};
 
 use super::account_registry::AccountProvider;
 use super::bad_tokens::{
-    blocking_entry, blocking_entry_in_dir, blocking_entry_in_dir_for_class,
-    exhaustion_cooldown_secs, is_bad_for_class, latest_block_was_session_limit,
+    blocking_entry_in_dir_with_snapshot, exhaustion_cooldown_secs, latest_block_was_session_limit,
     EXHAUSTION_COOLDOWN_ENV,
 };
 use super::bootstrap::{read_manifest_rows, ManifestRow};
-use super::paths::{has_token_files, resolve_tokens_dir, shared_tokens_dir};
+use super::claude_seat;
+use super::paths::{has_token_files, is_token_path, resolve_tokens_dir, shared_tokens_dir};
+use super::repo_affinity::{repo_affinity_hash, repo_affinity_slug};
 use super::rng::Rng;
 use super::rotation::next_rotation_index;
 
 /// Ranking file is considered fresh for this many seconds.
 const RANKING_FRESH_SECONDS: u64 = 600; // 10 min
+
+/// Env override for `tokens.activeWindowSize` (#18122). `<= 0` disables
+/// rotating window selection and restores full-pool round-robin rotation.
+pub const ACTIVE_WINDOW_SIZE_ENV: &str = "LOOM_TOKEN_ACTIVE_WINDOW_SIZE";
+
+/// Env override for `tokens.activeWindowRotateSecs` (#18122). Clamped to at
+/// least [`MIN_ACTIVE_WINDOW_ROTATE_SECS`].
+pub const ACTIVE_WINDOW_ROTATE_SECS_ENV: &str = "LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS";
+
+/// Default active-window width (`tokens.activeWindowSize`, #18122).
+pub const DEFAULT_ACTIVE_WINDOW_SIZE: usize = 4;
+
+/// Default active-window rotation period in seconds
+/// (`tokens.activeWindowRotateSecs`, #18122: 30 minutes).
+pub const DEFAULT_ACTIVE_WINDOW_ROTATE_SECS: u64 = 1800;
+
+/// Floor on `tokens.activeWindowRotateSecs` so misconfiguration cannot divide
+/// by zero or thrash the window sub-minute (#18122).
+pub const MIN_ACTIVE_WINDOW_ROTATE_SECS: u64 = 60;
 
 /// Exit code when no token is available (matches sysexits.h EX_CONFIG).
 pub const EX_CONFIG: i32 = 78;
@@ -115,11 +130,16 @@ fn is_healthy_status(status: &str) -> bool {
 ///   #4643's empty-pool diagnostic on an all-dead pool, and makes
 ///   [`has_usable_account`] report that pool as worth failing over to. That is
 ///   the regression #5629's hard set exists to prevent.
-fn is_hard_excluded(tokens_dir: &Path, name: &str, status: &str) -> bool {
+fn is_hard_excluded(
+    tokens_dir: &Path,
+    name: &str,
+    status: &str,
+    ranking: &RankingSnapshot,
+) -> bool {
     match status {
         "exhausted" => true,
         "blocked" => {
-            blocking_entry_in_dir(tokens_dir, name).is_some()
+            blocking_entry_in_dir_with_snapshot(tokens_dir, name, None, ranking).is_some()
                 || !latest_block_was_session_limit(tokens_dir, name)
         }
         _ => false,
@@ -210,8 +230,10 @@ fn format_secs(secs: i64) -> String {
 /// "unreadable", all of which are re-derivable per token without disturbing
 /// the selection hot path.
 fn describe_exclusion(
-    workspace: &Path,
+    tokens_dir: &Path,
     token_file: &Path,
+    model_class: Option<&str>,
+    ranking: &RankingSnapshot,
     hard_excluded: &HashMap<String, String>,
     manifest: &HashMap<String, ManifestRow>,
 ) -> String {
@@ -240,7 +262,9 @@ fn describe_exclusion(
             "{name}: hard-excluded — index.json names provider {provider:?}, not claude (#5609)"
         );
     }
-    if let Some(entry) = blocking_entry(workspace, &name) {
+    if let Some(entry) =
+        blocking_entry_in_dir_with_snapshot(tokens_dir, &name, model_class, ranking)
+    {
         let class = entry.class.label();
         let permanence = entry.class.permanence();
         let clears = match entry.cooldown_remaining_secs {
@@ -299,15 +323,21 @@ fn retired_pool_notice(workspace: &Path) -> String {
 /// state as the repo-local pool that shadowed it. The exact count (rather
 /// than just yes/no) is what [`shadowed_shared_pool_hint`]'s "spawnable
 /// accounts" diagnostic reports (issue #7527).
-pub(crate) fn usable_account_count(dir: &Path) -> usize {
-    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+fn usable_account_count_with_snapshot(dir: &Path, ranking: &RankingSnapshot) -> usize {
+    let hard = ranking.hard_exclusions(dir);
     list_token_files(dir)
         .into_iter()
         .filter(|f| {
             let name = stem(f);
-            !hard.contains_key(&name) && blocking_entry_in_dir(dir, &name).is_none()
+            !hard.contains_key(&name)
+                && blocking_entry_in_dir_with_snapshot(dir, &name, None, ranking).is_none()
         })
         .count()
+}
+
+pub(crate) fn usable_account_count(dir: &Path) -> usize {
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
+    usable_account_count_with_snapshot(dir, &ranking)
 }
 
 /// [`usable_account_count`], scoped to one model class (#13873): `.ranking`
@@ -317,13 +347,15 @@ pub(crate) fn usable_account_count(dir: &Path) -> usize {
 /// applies to a real selection, so a preflight count can never disagree with
 /// what a spawn would discover.
 pub(crate) fn usable_account_count_for_class(dir: &Path, model_class: &str) -> usize {
-    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
+    let hard = ranking.hard_exclusions(dir);
     list_token_files(dir)
         .into_iter()
         .filter(|f| {
             let name = stem(f);
             !hard.contains_key(&name)
-                && blocking_entry_in_dir_for_class(dir, &name, Some(model_class)).is_none()
+                && blocking_entry_in_dir_with_snapshot(dir, &name, Some(model_class), &ranking)
+                    .is_none()
         })
         .count()
 }
@@ -342,7 +374,8 @@ pub(crate) fn usable_account_count_for_class(dir: &Path, model_class: &str) -> u
 /// accepted because the model-less preflights run once per tick, not per
 /// spawn.
 pub(crate) fn usable_account_count_any_class(dir: &Path) -> usize {
-    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
+    let hard = ranking.hard_exclusions(dir);
     list_token_files(dir)
         .into_iter()
         .filter(|f| {
@@ -350,7 +383,10 @@ pub(crate) fn usable_account_count_any_class(dir: &Path) -> usize {
             !hard.contains_key(&name)
                 && crate::script_helpers::model_tiers::TASK_TOOL_ALIASES
                     .iter()
-                    .any(|class| blocking_entry_in_dir_for_class(dir, &name, Some(class)).is_none())
+                    .any(|class| {
+                        blocking_entry_in_dir_with_snapshot(dir, &name, Some(class), &ranking)
+                            .is_none()
+                    })
         })
         .count()
 }
@@ -507,10 +543,11 @@ pub fn pool_clear_estimate(dir: &Path) -> chrono::DateTime<chrono::Utc> {
     let now = chrono::Utc::now();
     let cap = now + chrono::Duration::seconds(POOL_CLEAR_ESTIMATE_CAP_SECS);
     let mut best = cap;
+    let ranking = RankingSnapshot::read(&dir.join(".ranking"));
 
     for file in list_token_files(dir) {
         let name = stem(&file);
-        if let Some(entry) = blocking_entry_in_dir(dir, &name) {
+        if let Some(entry) = blocking_entry_in_dir_with_snapshot(dir, &name, None, &ranking) {
             if let Some(remaining) = entry.cooldown_remaining_secs {
                 let candidate = now + chrono::Duration::seconds(remaining.max(0));
                 if candidate < best {
@@ -520,19 +557,15 @@ pub fn pool_clear_estimate(dir: &Path) -> chrono::DateTime<chrono::Utc> {
         }
     }
 
-    if let Ok(text) = std::fs::read_to_string(dir.join(".ranking")) {
-        for row in text.lines().filter_map(parse_ranking_line) {
-            if !is_hard_excluded(dir, &row.name, &row.status) {
-                continue;
-            }
-            if let Some(reset) = row.limit_reset.as_deref() {
-                if let Ok(naive) =
-                    chrono::NaiveDateTime::parse_from_str(reset, "%Y-%m-%dT%H:%M:%SZ")
-                {
-                    let candidate = naive.and_utc();
-                    if candidate < best {
-                        best = candidate;
-                    }
+    for row in &ranking.rows {
+        if !is_hard_excluded(dir, &row.name, &row.status, &ranking) {
+            continue;
+        }
+        if let Some(reset) = row.limit_reset.as_deref() {
+            if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(reset, "%Y-%m-%dT%H:%M:%SZ") {
+                let candidate = naive.and_utc();
+                if candidate < best {
+                    best = candidate;
                 }
             }
         }
@@ -576,7 +609,7 @@ pub fn pool_clear_estimate(dir: &Path) -> chrono::DateTime<chrono::Utc> {
 /// shared pool has 4 spawnable accounts" from "it has exactly 1", the
 /// difference between "readmit one account and you're fine" and "you're one
 /// bad probe away from the same trap on the shared pool too".
-fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
+fn shadowed_shared_pool_hint(tokens_dir: &Path, ranking: &RankingSnapshot) -> String {
     let Some(shared) = shared_tokens_dir() else {
         return String::new();
     };
@@ -593,7 +626,7 @@ fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
         );
     }
     let this_total = list_token_files(tokens_dir).len();
-    let this_usable = usable_account_count(tokens_dir);
+    let this_usable = usable_account_count_with_snapshot(tokens_dir, ranking);
     let shared_total = list_token_files(&shared).len();
     let shared_usable = usable_account_count(&shared);
     if shared_usable > 0 {
@@ -617,18 +650,32 @@ fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
     )
 }
 
-pub(crate) fn read_token_file(path: &Path) -> std::io::Result<String> {
-    let raw = std::fs::read_to_string(path)?;
-    Ok(raw.split_whitespace().collect::<Vec<_>>().join(""))
+/// Open `path` only when it is a regular file, without blocking on a FIFO or
+/// device node (#18122).
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
 }
 
-fn file_age_seconds(path: &Path) -> Option<u64> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    std::time::SystemTime::now()
-        .duration_since(modified)
-        .ok()
-        .map(|d| d.as_secs())
+pub(crate) fn read_token_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = open_regular_file(path)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw.split_whitespace().collect::<Vec<_>>().join(""))
 }
 
 fn list_token_files(tokens_dir: &Path) -> Vec<PathBuf> {
@@ -637,11 +684,28 @@ fn list_token_files(tokens_dir: &Path) -> Vec<PathBuf> {
     };
     let mut out: Vec<PathBuf> = entries
         .filter_map(Result::ok)
+        .filter(super::paths::is_token_file)
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("token"))
         .collect();
     out.sort();
     out
+}
+
+/// Recover an unnamed Claude account for a rotation. Use the same pool and
+/// token normalization as selection, including the in-worktree refusal.
+pub(crate) fn account_for_token(workspace: &Path, token: &str) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    let dir = resolve_tokens_dir(workspace);
+    let manifest = read_manifest_index(&dir);
+    list_token_files(&dir).into_iter().find_map(|path| {
+        let name = stem(&path);
+        (!is_non_claude(&manifest, &name)
+            && is_token_path(&path)
+            && read_token_file(&path).is_ok_and(|key| key == token))
+        .then_some(name)
+    })
 }
 
 fn stem(path: &Path) -> String {
@@ -773,19 +837,112 @@ fn parse_reset(field: &str) -> Option<String> {
     Some(field.to_string())
 }
 
-/// Yield `(name, status, util_5h)` triples from the ranking file, one per
-/// parseable line via the shared [`parse_ranking_line`] parser. Format:
-/// `name|status|5h_util|limit_reset` per line; the third and fourth fields are
-/// optional, so a legacy `name|status` line yields `util_5h = None` (backward
-/// compatible). Malformed/empty lines are skipped; `status` defaults to `""`.
-/// Selection ignores the reset instant — it is telemetry, not an input to the
-/// tiered pick — so this projects the row down to the triple selection uses.
+#[cfg(test)]
+std::thread_local! {
+    /// Fired immediately after [`RankingSnapshot::read`] closes `.ranking`
+    /// (the exact deterministic instant Linux `IN_CLOSE_NOWRITE` fires), so
+    /// tests can atomically replace `.ranking` mid-selection without races.
+    static AFTER_RANKING_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Consistent single-read snapshot of `.ranking` (parsed rows + `fstat` age
+/// and probe timestamp, #18122).
+///
+/// Captured from one open file descriptor and reused across ranked selection,
+/// hard/stale exclusions, and `.bad_tokens` cooldown evidence so an atomic
+/// `.ranking` replacement mid-selection can never mix cooldown release from a
+/// new file with status rows from an earlier read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RankingSnapshot {
+    rows: Vec<RankingRow>,
+    age_secs: Option<u64>,
+    probed_at: Option<i64>,
+}
+
+impl RankingSnapshot {
+    pub(crate) fn read(ranking_file: &Path) -> Self {
+        use std::io::Read;
+        let snapshot = (|| -> Option<Self> {
+            let mut file = open_regular_file(ranking_file).ok()?;
+            let meta = file.metadata().ok()?;
+            let modified = meta.modified().ok();
+            let age_secs = modified.map(|m| {
+                std::time::SystemTime::now()
+                    .duration_since(m)
+                    .map_or(0, |d| d.as_secs())
+            });
+            let probed_at = Some(
+                modified
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as i64),
+            );
+            let mut text = String::new();
+            file.read_to_string(&mut text).ok()?;
+            let rows = text.lines().filter_map(parse_ranking_line).collect();
+            Some(Self {
+                rows,
+                age_secs,
+                probed_at,
+            })
+        })()
+        .unwrap_or_default();
+
+        #[cfg(test)]
+        AFTER_RANKING_READ_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+
+        snapshot
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.age_secs.is_some_and(|age| age < RANKING_FRESH_SECONDS)
+    }
+
+    fn is_stale(&self) -> bool {
+        self.age_secs
+            .is_some_and(|age| age >= RANKING_FRESH_SECONDS)
+    }
+
+    pub(crate) fn local_evidence_row(&self, name: &str) -> Option<super::fleet_probe::EvidenceRow> {
+        let probed_at = self.probed_at?;
+        let row = self.rows.iter().find(|r| r.name == name)?;
+        Some(super::fleet_probe::EvidenceRow {
+            status: row.status.clone(),
+            util_5h: row.util_5h,
+            limit_reset: row.limit_reset.clone(),
+            probed_at,
+        })
+    }
+
+    pub(crate) fn hard_exclusions(&self, tokens_dir: &Path) -> HashMap<String, String> {
+        self.rows
+            .iter()
+            .filter(|row| is_hard_excluded(tokens_dir, &row.name, &row.status, self))
+            .map(|row| (row.name.clone(), row.status.clone()))
+            .collect()
+    }
+
+    fn stale_exclusions(&self) -> HashSet<String> {
+        if !self.is_stale() {
+            return HashSet::new();
+        }
+        self.rows
+            .iter()
+            .filter(|row| !is_healthy_status(&row.status))
+            .map(|row| row.name.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
 fn read_ranking(ranking_file: &Path) -> Vec<(String, String, Option<f64>)> {
-    let Ok(text) = std::fs::read_to_string(ranking_file) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(parse_ranking_line)
+    RankingSnapshot::read(ranking_file)
+        .rows
+        .into_iter()
         .map(|row| (row.name, row.status, row.util_5h))
         .collect()
 }
@@ -827,6 +984,176 @@ fn resolve_spread_top_n(workspace: &Path) -> Option<usize> {
     None
 }
 
+/// How to choose among the eligible accounts in each tier (#18122).
+enum SelectionOrder {
+    Legacy,
+    /// Step the host cursor through the sorted accounts, passing over `leaving`
+    /// when there is a sibling to take instead.
+    HostRotation {
+        leaving: Option<String>,
+    },
+    ActiveWindow {
+        window_size: usize,
+        rotate_secs: u64,
+        now_secs: u64,
+        repo_slug: String,
+    },
+}
+
+impl SelectionOrder {
+    fn resolve(draw: Draw<'_>, now_secs: u64) -> Self {
+        // An older wrapper doesn't report which accounts it has tried.
+        // Affinity would hand it the saturated account on every retry, so let
+        // the cursor carry it through the pool as its own release did.
+        if let Some(current) = draw.unreported_from {
+            return Self::HostRotation {
+                leaving: Some(current.to_owned()),
+            };
+        }
+        // With even one registered seat, spawn-claude delegates rotation to
+        // the host for *every* account. A capacity fault leaves no bad mark
+        // or retry history for the next dispatch, so advance the host cursor
+        // even when the registered seat itself is ineligible.
+        if claude_seat::seat_root().is_some_and(|root| claude_seat::has_seats(&root)) {
+            return Self::HostRotation { leaving: None };
+        }
+        let Some(repo_slug) = repo_affinity_slug(draw.workspace) else {
+            return Self::Legacy;
+        };
+        let (window_size, rotate_secs) = resolve_active_window_knobs(draw.workspace);
+        match window_size {
+            Some(window_size) => Self::ActiveWindow {
+                window_size,
+                rotate_secs,
+                now_secs,
+                repo_slug,
+            },
+            None => Self::Legacy,
+        }
+    }
+
+    fn pick(
+        &self,
+        tokens_dir: &Path,
+        mut eligible: Vec<SelectedToken>,
+        rng: &mut Rng,
+    ) -> Option<SelectedToken> {
+        if eligible.is_empty() {
+            return None;
+        }
+        // Keep legacy ranking order. The other strategies need a stable
+        // account order even if the ranking or allowlist is rewritten.
+        if !matches!(self, Self::Legacy) {
+            eligible.sort_by(|a, b| a.name.cmp(&b.name));
+            eligible.dedup_by(|a, b| a.name == b.name);
+        }
+        let index = match self {
+            Self::ActiveWindow {
+                window_size,
+                rotate_secs,
+                now_secs,
+                repo_slug,
+            } => pick_active_window_index(
+                eligible.len(),
+                *window_size,
+                *rotate_secs,
+                *now_secs,
+                repo_slug,
+            ),
+            Self::HostRotation { leaving } => {
+                let index = next_rotation_index(tokens_dir, eligible.len(), rng);
+                if leaving.as_ref() == Some(&eligible[index].name) {
+                    (index + 1) % eligible.len()
+                } else {
+                    index
+                }
+            }
+            Self::Legacy => next_rotation_index(tokens_dir, eligible.len(), rng),
+        };
+        Some(eligible.swap_remove(index))
+    }
+}
+
+fn parse_env_i64(var: &str) -> Option<i64> {
+    std::env::var(var)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+}
+
+/// Resolve `(active_window_size, active_window_rotate_secs)` for `workspace`
+/// (#18122).
+///
+/// Precedence:
+/// - `LOOM_TOKEN_ACTIVE_WINDOW_SIZE` > `tokens.activeWindowSize` > `4`
+///   (`<= 0` returns `None` for window size, restoring full-pool rotation).
+/// - `LOOM_TOKEN_ACTIVE_WINDOW_ROTATE_SECS` > `tokens.activeWindowRotateSecs` >
+///   `1800` (positive integers only, clamped `>= 60`).
+fn resolve_active_window_knobs(workspace: &Path) -> (Option<usize>, u64) {
+    let env_size = parse_env_i64(ACTIVE_WINDOW_SIZE_ENV);
+    let env_rotate = parse_env_i64(ACTIVE_WINDOW_ROTATE_SECS_ENV).filter(|&n| n > 0);
+
+    let effective = (env_size.is_none() || env_rotate.is_none())
+        .then(|| crate::config_resolver::resolve_effective_config(workspace));
+
+    let raw_size = env_size.or_else(|| {
+        effective
+            .as_ref()
+            .and_then(|cfg| crate::config_resolver::get_path(cfg, "tokens.activeWindowSize"))
+            .and_then(serde_json::Value::as_i64)
+    });
+    let window_size = match raw_size {
+        Some(n) if n <= 0 => None,
+        Some(n) => Some(n as usize),
+        None => Some(DEFAULT_ACTIVE_WINDOW_SIZE),
+    };
+
+    let raw_rotate = env_rotate.or_else(|| {
+        effective
+            .as_ref()
+            .and_then(|cfg| crate::config_resolver::get_path(cfg, "tokens.activeWindowRotateSecs"))
+            .and_then(serde_json::Value::as_i64)
+            .filter(|&n| n > 0)
+    });
+    let rotate_secs = raw_rotate.map_or(DEFAULT_ACTIVE_WINDOW_ROTATE_SECS, |n| {
+        (n as u64).max(MIN_ACTIVE_WINDOW_ROTATE_SECS)
+    });
+
+    (window_size, rotate_secs)
+}
+
+/// Deterministic index into a name-sorted `len`-account ring using a rotating
+/// active window of width `min(window_size, len)` and repository affinity hash
+/// (#18122).
+///
+/// Every host sharing the same healthy account set sorts `eligible` by account
+/// name, slices the same `W`-wide window at epoch `now_secs / rotate_secs`, and
+/// maps `repo_slug` to the same slot inside that window without shared state.
+/// Over `len` epochs, the window advances one slot per epoch so every account
+/// serves an identical `W / len` duty cycle.
+#[must_use]
+pub fn pick_active_window_index(
+    len: usize,
+    window_size: usize,
+    rotate_secs: u64,
+    now_secs: u64,
+    repo_slug: &str,
+) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let rotate_secs = rotate_secs.max(MIN_ACTIVE_WINDOW_ROTATE_SECS);
+    let w = window_size.clamp(1, len);
+    let offset = ((now_secs / rotate_secs) % (len as u64)) as usize;
+    let pick_within = (repo_affinity_hash(repo_slug) % (w as u64)) as usize;
+    (offset + pick_within) % len
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Resolve the tier-1 5h-load threshold (issue #4195): `LOOM_TOKEN_5H_LOAD_GATE`
 /// env var (parsed as a float) → the constant default [`DEFAULT_5H_LOAD_GATE`].
 /// An unset or unparseable env value falls back to the default. Mirrors
@@ -844,52 +1171,103 @@ pub(crate) fn resolve_load_gate() -> f64 {
     DEFAULT_5H_LOAD_GATE
 }
 
-// Eight parameters, one over clippy's default. Collapsing them into a struct
-// would add a type whose only purpose is to carry this call's locals two frames
-// — `try_ranking` calls this twice, with one field flipped — so the threshold is
-// waived rather than worked around.
+/// Names tried in one pass through a launch's pool, newest last. The wrapper
+/// carries these between selector calls and the proxy holds them on the host.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct RotationHistory(Vec<String>);
+
+impl RotationHistory {
+    pub fn record(&mut self, current: &str) {
+        // A repeat means the previous draw exhausted the untried accounts.
+        // Start a new pass with that account as the first one tried.
+        if self.0.iter().any(|name| name == current) {
+            self.0.clear();
+        }
+        self.0.push(current.to_owned());
+    }
+}
+
+/// The account an unpinned draw is moving off, if any (#18122).
+#[derive(Clone, Copy, Debug, Default)]
+pub enum RotateFrom<'a> {
+    /// A fresh launch. Repository affinity applies.
+    #[default]
+    Launch,
+    /// A retry that reports every account its launch has tried.
+    Tried(&'a RotationHistory),
+    /// A retry from an installed wrapper that predates the history protocol.
+    /// Only the account it is running on is known.
+    Unreported(&'a str),
+}
+
+/// Eligibility shared by every tier, including fallback passes.
+#[derive(Clone, Copy)]
+struct Draw<'a> {
+    workspace: &'a Path,
+    model_class: Option<&'a str>,
+    tried: &'a [String],
+    /// See [`RotateFrom::Unreported`].
+    unreported_from: Option<&'a str>,
+}
+
+impl Draw<'_> {
+    fn is_retry(self) -> bool {
+        !self.tried.is_empty() || self.unreported_from.is_some()
+    }
+
+    fn skips_in(self, tokens_dir: &Path, name: &str, ranking: &RankingSnapshot) -> bool {
+        self.tried.iter().any(|tried| tried == name)
+            || blocking_entry_in_dir_with_snapshot(tokens_dir, name, self.model_class, ranking)
+                .is_some()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_ranked_candidates(
     tokens_dir: &Path,
-    ranking_file: &Path,
-    workspace: &Path,
+    ranking: &RankingSnapshot,
+    draw: Draw<'_>,
+    allowed_on_retry: Option<&HashSet<String>>,
     cap: Option<usize>,
     healthy_only: bool,
     load_gate: f64,
     manifest: &HashMap<String, ManifestRow>,
-    model_class: Option<&str>,
 ) -> Vec<SelectedToken> {
     let mut out = Vec::new();
-    for (name, status, util) in read_ranking(ranking_file) {
-        if is_hard_excluded(tokens_dir, &name, &status) {
+    for row in &ranking.rows {
+        let name = &row.name;
+        let status = &row.status;
+        if allowed_on_retry.is_some_and(|allowed| !allowed.contains(name)) {
             continue;
         }
-        if healthy_only && !is_healthy_status(&status) {
+        if is_hard_excluded(tokens_dir, name, status, ranking) {
+            continue;
+        }
+        if healthy_only && !is_healthy_status(status) {
             continue;
         }
         // #5609: a manifest row naming a non-Claude provider is never
         // selected by the Claude selector, regardless of ranking status.
-        if is_non_claude(manifest, &name) {
+        if is_non_claude(manifest, name) {
             continue;
         }
         // Load gate (issue #4195): the preferred pass additionally excludes
         // accounts at/above the 5h-window load threshold. An unknown
         // (unmeasured) utilization is never gated. The fallback pass drops the
-        // gate so a fully-loaded pool still dispatches. The rotation cursor
-        // then rotates across the load-eligible set, so no per-spawn in-burst
-        // bump is needed — the cursor already prevents intra-burst stacking.
+        // gate so a fully-loaded pool still dispatches.
         if healthy_only {
-            if let Some(u) = util {
+            if let Some(u) = row.util_5h {
                 if u >= load_gate {
                     continue;
                 }
             }
         }
         let token_file = tokens_dir.join(format!("{name}.token"));
-        if !token_file.is_file() {
+        if !is_token_path(&token_file) {
             continue;
         }
-        if is_bad_for_class(workspace, &name, model_class) {
+        if draw.skips_in(tokens_dir, name, ranking) {
             continue;
         }
         let Ok(key) = read_token_file(&token_file) else {
@@ -898,9 +1276,9 @@ fn collect_ranked_candidates(
         if key.is_empty() {
             continue;
         }
-        let upstream_id = upstream_id_for(manifest, &name);
+        let upstream_id = upstream_id_for(manifest, name);
         out.push(SelectedToken {
-            name,
+            name: name.clone(),
             file: token_file,
             key,
             mode: "ranked",
@@ -915,169 +1293,168 @@ fn collect_ranked_candidates(
     out
 }
 
-/// Strategy 1: read `.ranking`, rotate one-per-account across eligible
-/// entries.
+/// Strategy 1: select from the single `.ranking` snapshot, using the rotating
+/// active window when repo affinity is active (#18122), else rotating
+/// one-per-account across eligible entries.
+///
+/// On a retry (`draw.is_retry()`), when `governing_allowlist` is `Some`,
+/// ranked selection stays within the operator's usable pin even under
+/// `spreadTopN`, while unpinned draws keep full spillover.
 fn try_ranking(
     tokens_dir: &Path,
-    ranking_file: &Path,
-    workspace: &Path,
+    ranking: &RankingSnapshot,
+    draw: Draw<'_>,
     rng: &mut Rng,
+    governing_allowlist: Option<&HashSet<String>>,
     manifest: &HashMap<String, ManifestRow>,
-    model_class: Option<&str>,
+    order: &SelectionOrder,
 ) -> Option<SelectedToken> {
-    let age = file_age_seconds(ranking_file)?;
-    if age >= RANKING_FRESH_SECONDS {
+    if !ranking.is_fresh() {
         return None;
     }
 
-    let cap = resolve_spread_top_n(workspace);
+    let cap = resolve_spread_top_n(draw.workspace);
     let load_gate = resolve_load_gate();
+    let allowed_on_retry = draw.is_retry().then_some(governing_allowlist).flatten();
 
     let mut eligible = collect_ranked_candidates(
         tokens_dir,
-        ranking_file,
-        workspace,
+        ranking,
+        draw,
+        allowed_on_retry,
         cap,
         true,
         load_gate,
         manifest,
-        model_class,
     );
     if eligible.is_empty() {
         eligible = collect_ranked_candidates(
             tokens_dir,
-            ranking_file,
-            workspace,
+            ranking,
+            draw,
+            allowed_on_retry,
             cap,
             false,
             load_gate,
             manifest,
-            model_class,
         );
     }
-    if eligible.is_empty() {
-        return None;
-    }
-    let index = next_rotation_index(tokens_dir, eligible.len(), rng);
-    Some(eligible.swap_remove(index))
+    order.pick(tokens_dir, eligible, rng)
 }
 
-/// Hard exclusion set sourced from the `.ranking` file's status field,
-/// **regardless of the file's age** (issue #5629): `name -> status` for every
-/// row [`is_hard_excluded`] in `tokens_dir`.
-///
-/// Tier 1 already refuses to rank these in any pass, but before #5629 that
-/// knowledge reached tiers 2/3 only via [`stale_ranking_exclusions`], which
-/// fires only once the ranking has gone stale. A *fresh* ranking whose only
-/// rows were `exhausted` therefore produced no tier-1 candidate **and** an
-/// empty exclusion set, so tier 3 (`mode=random`, which consults only
-/// `.bad_tokens`) handed back the very account the ranking had ruled out.
-///
-/// Returned as a map rather than a set so the empty-pool error can name the
-/// offending status per account ([`describe_exclusion`]).
-fn ranking_hard_exclusions(tokens_dir: &Path, ranking_file: &Path) -> HashMap<String, String> {
-    read_ranking(ranking_file)
-        .into_iter()
-        .filter(|(name, status, _)| is_hard_excluded(tokens_dir, name, status))
-        .map(|(name, status, _)| (name, status))
+fn select_from_unranked_files(
+    tokens_dir: &Path,
+    mut files: Vec<PathBuf>,
+    mode: &'static str,
+    rng: &mut Rng,
+    order: &SelectionOrder,
+) -> Option<SelectedToken> {
+    if matches!(order, SelectionOrder::Legacy) {
+        rng.shuffle(&mut files);
+    }
+    let mut valid = files.into_iter().filter_map(|token_file| {
+        let key = read_token_file(&token_file).ok()?;
+        (!key.is_empty()).then(|| SelectedToken {
+            name: stem(&token_file),
+            file: token_file,
+            key,
+            mode,
+            // Filled by the caller from the manifest.
+            upstream_id: None,
+        })
+    });
+    match order {
+        SelectionOrder::Legacy => valid.next(),
+        _ => order.pick(tokens_dir, valid.collect(), rng),
+    }
+}
+
+/// Token files `allowlist_names` offers this draw.
+fn allowlist_candidates_from_names(
+    tokens_dir: &Path,
+    ranking: &RankingSnapshot,
+    allowlist_names: &[String],
+    draw: Draw<'_>,
+    exclude: &HashSet<String>,
+) -> Vec<PathBuf> {
+    allowlist_names
+        .iter()
+        .filter(|name| !exclude.contains(*name))
+        .map(|name| tokens_dir.join(format!("{name}.token")))
+        .filter(|f| is_token_path(f) && !draw.skips_in(tokens_dir, &stem(f), ranking))
         .collect()
 }
 
-/// Advisory exclusion set sourced from a *stale* `.ranking` (issue #3894).
-///
-/// Hard-excluded statuses are deliberately **not** filtered out here — they are
-/// a subset of "non-healthy" and are unioned into the same exclusion set by
-/// [`select_token`]; the distinction only matters for the fail-safe retry,
-/// which re-runs with the hard set and drops just the advisory remainder.
-fn stale_ranking_exclusions(ranking_file: &Path) -> HashSet<String> {
-    match file_age_seconds(ranking_file) {
-        Some(age) if age >= RANKING_FRESH_SECONDS => read_ranking(ranking_file)
-            .into_iter()
-            .filter(|(_, status, _)| !is_healthy_status(status))
-            .map(|(name, _, _)| name)
-            .collect(),
-        _ => HashSet::new(),
+/// Returns the set of pinned account names when `.allowlist` holds at least
+/// one account this launch could actually run on (ignoring retry history).
+/// Retry history chooses among the operator's usable pinned accounts and must
+/// never widen into unpinned accounts, whereas a pin whose accounts are all
+/// dead/unusable yields to the pool.
+fn governing_allowlist(
+    tokens_dir: &Path,
+    ranking: &RankingSnapshot,
+    allowlist_names: &[String],
+    draw: Draw<'_>,
+    hard: &HashSet<String>,
+) -> Option<HashSet<String>> {
+    if allowlist_names.is_empty() {
+        return None;
     }
+    let fresh_draw = Draw {
+        tried: &[],
+        unreported_from: None,
+        ..draw
+    };
+    let has_usable =
+        allowlist_candidates_from_names(tokens_dir, ranking, allowlist_names, fresh_draw, hard)
+            .iter()
+            .any(|file| read_token_file(file).is_ok_and(|key| !key.is_empty()));
+    has_usable.then(|| allowlist_names.iter().cloned().collect())
 }
 
-/// Strategy 2: random pick from the allowlist.
-fn try_allowlist(
+/// Strategies 2 and 3: the allowlist, then the whole pool unless the
+/// allowlist governs this draw.
+#[allow(clippy::too_many_arguments)]
+fn try_unranked(
     tokens_dir: &Path,
-    allowlist_file: &Path,
-    workspace: &Path,
+    ranking: &RankingSnapshot,
+    allowlist_names: &[String],
+    allowlist_governs: bool,
+    draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
-    model_class: Option<&str>,
+    manifest: &HashMap<String, ManifestRow>,
+    order: &SelectionOrder,
 ) -> Option<SelectedToken> {
-    if !allowlist_file.is_file() {
-        return None;
+    let allowed =
+        allowlist_candidates_from_names(tokens_dir, ranking, allowlist_names, draw, exclude);
+    let mut selected = select_from_unranked_files(tokens_dir, allowed, "allowlist", rng, order);
+    if selected.is_none() && !allowlist_governs {
+        selected = try_random(tokens_dir, ranking, draw, rng, exclude, order);
     }
-    let mut eligible: Vec<PathBuf> = read_allowlist_lines(allowlist_file)
-        .into_iter()
-        .filter(|name| !exclude.contains(name))
-        .map(|name| tokens_dir.join(format!("{name}.token")))
-        .filter(|f| f.is_file() && !is_bad_for_class(workspace, &stem(f), model_class))
-        .collect();
-    if eligible.is_empty() {
-        return None;
-    }
-    rng.shuffle(&mut eligible);
-    for token_file in eligible {
-        let Ok(key) = read_token_file(&token_file) else {
-            continue;
-        };
-        if key.is_empty() {
-            continue;
-        }
-        return Some(SelectedToken {
-            name: stem(&token_file),
-            file: token_file,
-            key,
-            mode: "allowlist",
-            // Patched by the caller (`select_token`) once the manifest is
-            // available — `exclude` already strips non-Claude names before
-            // this function ever sees them, so no filtering happens here.
-            upstream_id: None,
-        });
-    }
-    None
+    selected.map(|mut token| {
+        token.upstream_id = upstream_id_for(manifest, &token.name);
+        token
+    })
 }
 
-/// Strategy 3: random pick from all tokens.
+/// Strategy 3: pick from all tokens.
 fn try_random(
     tokens_dir: &Path,
-    workspace: &Path,
+    ranking: &RankingSnapshot,
+    draw: Draw<'_>,
     rng: &mut Rng,
     exclude: &HashSet<String>,
-    model_class: Option<&str>,
+    order: &SelectionOrder,
 ) -> Option<SelectedToken> {
-    let mut candidates: Vec<PathBuf> = list_token_files(tokens_dir)
+    let candidates: Vec<PathBuf> = list_token_files(tokens_dir)
         .into_iter()
         .filter(|p| {
-            !is_bad_for_class(workspace, &stem(p), model_class) && !exclude.contains(&stem(p))
+            let name = stem(p);
+            !exclude.contains(&name) && !draw.skips_in(tokens_dir, &name, ranking)
         })
         .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    rng.shuffle(&mut candidates);
-    for token_file in candidates {
-        let Ok(key) = read_token_file(&token_file) else {
-            continue;
-        };
-        if key.is_empty() {
-            continue;
-        }
-        return Some(SelectedToken {
-            name: stem(&token_file),
-            file: token_file,
-            key,
-            mode: "random",
-            // Patched by the caller (`select_token`) — see `try_allowlist`.
-            upstream_id: None,
-        });
-    }
-    None
+    select_from_unranked_files(tokens_dir, candidates, "random", rng, order)
 }
 
 /// Select an OAuth token using the 3-tier algorithm.
@@ -1126,6 +1503,16 @@ pub fn select_token_for_model(
     rng: Option<&mut Rng>,
     model: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_token_for_model_rotating(workspace, rng, model, RotateFrom::Launch)
+}
+
+/// A rotation can move off a saturated account without writing a bad mark.
+pub(crate) fn select_token_for_model_rotating(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model: Option<&str>,
+    rotate_from: RotateFrom<'_>,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
     let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
         Some(raw) => match super::bad_tokens::model_class_of(raw) {
             Some(class) => Some(class),
@@ -1139,7 +1526,21 @@ pub fn select_token_for_model(
         },
         None => None,
     };
-    select_token_for_class(workspace, rng, model_class.as_deref())
+    let (tried, unreported_from): (&[String], _) = match rotate_from {
+        RotateFrom::Launch => (&[], None),
+        RotateFrom::Tried(history) => (&history.0, None),
+        RotateFrom::Unreported(current) => (&[], Some(current)),
+    };
+    select_inner(
+        Draw {
+            workspace,
+            model_class: model_class.as_deref(),
+            tried,
+            unreported_from,
+        },
+        rng,
+        current_unix_secs(),
+    )
 }
 
 /// [`select_token_for_model`] with an **already-normalized** class
@@ -1154,8 +1555,27 @@ pub fn select_token_for_class(
     rng: Option<&mut Rng>,
     model_class: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
-    let tokens_dir = resolve_tokens_dir(workspace);
-    select_inner(workspace, &tokens_dir, rng, model_class)
+    select_token_for_class_at(workspace, rng, model_class, current_unix_secs())
+}
+
+/// Clock-injected [`select_token_for_class`] seam so active-window epoch
+/// rotation is deterministically testable without sleeping (#18122).
+pub fn select_token_for_class_at(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model_class: Option<&str>,
+    now_secs: u64,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_inner(
+        Draw {
+            workspace,
+            model_class,
+            tried: &[],
+            unreported_from: None,
+        },
+        rng,
+        now_secs,
+    )
 }
 
 /// The inputs of the one `tokens select` that draws a Claude launch's seat
@@ -1169,6 +1589,8 @@ pub struct LaunchSeatRequest<'a> {
     /// `--pin-account` (issue #14981): the one Claude account a session
     /// resume may run in; `None` selects as usual.
     pub pin_account: Option<&'a str>,
+    /// What an unpinned retry is moving off. Never persists a mark.
+    pub rotate_from: RotateFrom<'a>,
     /// `--auto-unpin`: clear a pinned allowlist first when every pinned
     /// account has hit the failure-count threshold.
     pub auto_unpin: bool,
@@ -1218,17 +1640,20 @@ pub fn select_launch_seat(
                 .and_then(|m| super::bad_tokens::model_class_of(m.trim()));
             select_pinned_token(workspace, pin, class.as_deref())
         }
-        None => select_token_for_model(workspace, None, request.model),
+        None => {
+            select_token_for_model_rotating(workspace, None, request.model, request.rotate_from)
+        }
     }
 }
 
 /// The 3-tier algorithm proper.
 fn select_inner(
-    workspace: &Path,
-    tokens_dir: &Path,
+    draw: Draw<'_>,
     rng: Option<&mut Rng>,
-    model_class: Option<&str>,
+    now_secs: u64,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    let workspace = draw.workspace;
+    let tokens_dir = &resolve_tokens_dir(workspace);
     if !tokens_dir.is_dir() {
         return Err(EmptyTokenPoolError(format!(
             "Token directory does not exist: {}{}. Run `loom-daemon tokens bootstrap` to populate \
@@ -1259,19 +1684,17 @@ fn select_inner(
         }
     };
 
-    let ranking_file = tokens_dir.join(".ranking");
-    let allowlist_file = tokens_dir.join(".allowlist");
+    // Capture `.ranking`, `index.json`, and `.allowlist` once so every pass
+    // (including ranked preference, stale advisory exclusions, fail-safe
+    // retry, and full-pass sibling revisit) operates on one consistent
+    // snapshot (#18122).
+    let ranking = RankingSnapshot::read(&tokens_dir.join(".ranking"));
+    let allowlist_names = read_allowlist_lines(&tokens_dir.join(".allowlist"));
 
     // #5609 (design D8/D9): `index.json` rows keyed by name, consulted below
     // both to skip a non-Claude account and to carry `upstream_id` through to
     // the caller. A pool with no manifest is an empty map — fail-open, D6/D8.
     let manifest = read_manifest_index(tokens_dir);
-
-    if let Some(selected) =
-        try_ranking(tokens_dir, &ranking_file, workspace, rng, &manifest, model_class)
-    {
-        return Ok(selected);
-    }
 
     // Three exclusion sets, folded into one `hard`/`exclude` pair (#5629,
     // #5609):
@@ -1283,7 +1706,7 @@ fn select_inner(
     //   advisory   — other non-healthy statuses from a *stale* ranking
     //                (#3894); readmitted by the fail-safe if they would empty
     //                the pool.
-    let hard_map = ranking_hard_exclusions(tokens_dir, &ranking_file);
+    let hard_map = ranking.hard_exclusions(tokens_dir);
     let mut hard: HashSet<String> = hard_map.keys().cloned().collect();
     let non_claude: HashSet<String> = manifest
         .iter()
@@ -1291,36 +1714,72 @@ fn select_inner(
         .map(|(name, _)| name.clone())
         .collect();
     hard.extend(non_claude.iter().cloned());
-    let mut exclude = stale_ranking_exclusions(&ranking_file);
+
+    let mut exclude = ranking.stale_exclusions();
     exclude.extend(hard.iter().cloned());
 
-    if let Some(mut selected) =
-        try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &exclude, model_class)
-    {
-        selected.upstream_id = upstream_id_for(&manifest, &selected.name);
-        return Ok(selected);
-    }
-    if let Some(mut selected) = try_random(tokens_dir, workspace, rng, &exclude, model_class) {
-        selected.upstream_id = upstream_id_for(&manifest, &selected.name);
+    let governing = governing_allowlist(tokens_dir, &ranking, &allowlist_names, draw, &hard);
+    let order = SelectionOrder::resolve(draw, now_secs);
+
+    let attempt = |pass_draw: Draw<'_>, rng: &mut Rng| -> Option<SelectedToken> {
+        if let Some(selected) =
+            try_ranking(tokens_dir, &ranking, pass_draw, rng, governing.as_ref(), &manifest, &order)
+        {
+            return Some(selected);
+        }
+        if let Some(selected) = try_unranked(
+            tokens_dir,
+            &ranking,
+            &allowlist_names,
+            governing.is_some(),
+            pass_draw,
+            rng,
+            &exclude,
+            &manifest,
+            &order,
+        ) {
+            return Some(selected);
+        }
+        // Fail-safe: the *advisory* exclusions emptied the pool. Retry with
+        // only the hard exclusions still in force, so a live pool never
+        // hard-fails on stale advice — but an account the ranking positively
+        // reports as exhausted/blocked, or that the manifest positively
+        // reports as a non-Claude provider, is still never handed out.
+        if exclude.len() > hard.len() {
+            if let Some(selected) = try_unranked(
+                tokens_dir,
+                &ranking,
+                &allowlist_names,
+                governing.is_some(),
+                pass_draw,
+                rng,
+                &hard,
+                &manifest,
+                &order,
+            ) {
+                return Some(selected);
+            }
+        }
+        None
+    };
+
+    if let Some(selected) = attempt(draw, rng) {
         return Ok(selected);
     }
 
-    // Fail-safe: the *advisory* exclusions emptied the pool. Retry with only
-    // the hard exclusions still in force, so a live pool never hard-fails on
-    // stale advice — but an account the ranking positively reports as
-    // exhausted/blocked, or that the manifest positively reports as a
-    // non-Claude provider, is still never handed out.
-    if exclude.len() > hard.len() {
-        if let Some(mut selected) =
-            try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &hard, model_class)
-        {
-            selected.upstream_id = upstream_id_for(&manifest, &selected.name);
+    // Only after every tier (including stale-ranking fallback) has failed
+    // may we revisit a sibling. Keep the current account excluded, and reuse
+    // the exact same `.ranking` / `.allowlist` snapshot.
+    let mut final_draw = draw;
+    if let [.., _, current] = draw.tried {
+        let revisit_draw = Draw {
+            tried: std::slice::from_ref(current),
+            ..draw
+        };
+        if let Some(selected) = attempt(revisit_draw, rng) {
             return Ok(selected);
         }
-        if let Some(mut selected) = try_random(tokens_dir, workspace, rng, &hard, model_class) {
-            selected.upstream_id = upstream_id_for(&manifest, &selected.name);
-            return Ok(selected);
-        }
+        final_draw = revisit_draw;
     }
 
     // Per-token exclusion detail (#4643): say WHY each account was excluded and
@@ -1328,12 +1787,34 @@ fn select_inner(
     // alone instead of by reading this source file.
     let detail: String = all_tokens
         .iter()
-        .map(|f| format!("\n  - {}", describe_exclusion(workspace, f, &hard_map, &manifest)))
+        .map(|f| {
+            let name = stem(f);
+            if final_draw.tried.contains(&name) {
+                format!("\n  - {name}: current account skipped for this rotation")
+            } else if governing
+                .as_ref()
+                .is_some_and(|names| !names.contains(&name))
+            {
+                format!("\n  - {name}: outside the operator allowlist (`tokens pin status`)")
+            } else {
+                format!(
+                    "\n  - {}",
+                    describe_exclusion(
+                        tokens_dir,
+                        f,
+                        draw.model_class,
+                        &ranking,
+                        &hard_map,
+                        &manifest,
+                    )
+                )
+            }
+        })
         .collect();
     // #8058: name the class the selection was scoped to, so an operator
     // reading an empty-pool failure can tell "every account is dead" apart
     // from "every account is dead *for opus*".
-    let class_note = match model_class {
+    let class_note = match draw.model_class {
         Some(class) => format!(
             "\n  model class: {class} (accounts bad-marked only for another class were \
              still eligible)"
@@ -1351,7 +1832,7 @@ fn select_inner(
         tokens_dir.display(),
         deciding_binary_identity(),
         exhaustion_cooldown_secs(),
-        shadowed_shared_pool_hint(tokens_dir),
+        shadowed_shared_pool_hint(tokens_dir, &ranking),
     )))
 }
 

@@ -94,6 +94,9 @@ pub struct AttemptEvidence {
     /// What the claim release did with a clean-exit Builder step's pushed
     /// branch that had no PR (#17036); `None` for every other step.
     pub pr_recovery: Option<PrRecovery>,
+    /// An open PR observed on the Builder branch by the optional tracing
+    /// read (#18123). Recovery and verified issue links take precedence.
+    pub open_branch_pr: Option<u32>,
     /// Release evidence at launch, retained until the Champion rung is written.
     pub hold_observation: Option<crate::step_dispatch::reeval_ladder::HoldObservation>,
     /// #16601: the cooldown the rate limit put on the key the launch ran
