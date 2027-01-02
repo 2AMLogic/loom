@@ -29,7 +29,10 @@
 //!   its branch, a merged PR whose final head Git proves reaches the
 //!   checked-out commit, at the same grace (#17893). A commit the merged
 //!   head's history does not reach keeps the checkout, and so does a head
-//!   the clone cannot be asked about. A **detached** checkout
+//!   the clone cannot be asked about. A head, or the history publishing saved
+//!   work, that the clone merely lacks is fetched by a second look after every
+//!   other removal, and what stays is sized by keep reason (#18062,
+//!   `deferred` and `kept_bytes`). A **detached** checkout
 //!   is a candidate only when Loom's own review helper made it
 //!   (`pr-worktree.sh`'s `.loom-managed` marker naming the PR, #17485): the
 //!   forge must then confirm that PR merged in the clone's own repository at
@@ -212,7 +215,12 @@ use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::{MergedPr, PrAtHead};
 
 mod cargo_target;
+mod deferred;
+mod kept_bytes;
 mod scratch;
+
+use deferred::{Inspected, Look, MissingHeads, PrTarget, Retry};
+use kept_bytes::{describe_kept, kept_by_reason};
 
 // ============================================================================
 // The verb (container side)
@@ -330,6 +338,11 @@ pub struct CheckoutNote {
     pub disposition: String,
     /// The gate's fixed wording, or the removal failure.
     pub reason: String,
+    /// What the checkout holds on disk (#18062), on the first note for
+    /// this path. A missing size there means unknown, including on a seat
+    /// image that predates sizing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 /// The disposition of a checkout a gate kept.
@@ -589,6 +602,7 @@ fn seat_reclaim_in(
     if args.account.is_empty() {
         anyhow::bail!("seat reclaim requires the account identity");
     }
+    let extras_until = Instant::now() + deferred::EXTRA_WORK_WINDOW;
     anyhow::ensure!(scratch::real_dir(root), "seat volume root must be a real directory");
     let root = root.canonicalize()?;
     let mut outcome = SeatReclaimOutcome::default();
@@ -617,6 +631,7 @@ fn seat_reclaim_in(
             &mut outcome,
         );
     }
+    let mut retries = Vec::new();
     match reap_merged_worktrees(
         &root,
         volume,
@@ -625,6 +640,7 @@ fn seat_reclaim_in(
         pr_by_number,
         now,
         budget,
+        &mut retries,
         &mut outcome,
     ) {
         Ok(None) => {}
@@ -664,6 +680,19 @@ fn seat_reclaim_in(
             outcome.inspection_error_phase = Some(InspectionPhase::Reap);
         }
     }
+    // After every other removal, so a fetch never takes time from one that
+    // needs none; sizing comes last and only spends what is left (#18062).
+    let pass = deferred::Pass {
+        root: &root,
+        args,
+        pr_at_head,
+        pr_by_number,
+        now,
+        budget,
+        until: extras_until,
+    };
+    deferred::second_look(&pass, retries, &mut outcome);
+    kept_bytes::measure(&root, &mut outcome.checkouts, budget, extras_until);
     Ok(outcome)
 }
 
@@ -1037,6 +1066,7 @@ fn unattributed_note(path: String, reason: &str) -> CheckoutNote {
         path,
         disposition: PRESERVED.into(),
         reason: format!("{reason}; left in place, and no clone is removed whole"),
+        bytes: None,
     }
 }
 
@@ -1186,6 +1216,7 @@ fn reap_merged_worktrees(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
     budget: &Budget,
+    retries: &mut Vec<Retry>,
     outcome: &mut SeatReclaimOutcome,
 ) -> Result<Option<(VolumeInventory, BTreeSet<PathBuf>)>, String> {
     outcome
@@ -1232,7 +1263,7 @@ fn reap_merged_worktrees(
                 outcome.budget_exhausted = true;
                 return Ok(None);
             }
-            let removed = inspect_entry(
+            let inspected = inspect_entry(
                 &clone,
                 &checkout,
                 args,
@@ -1240,10 +1271,11 @@ fn reap_merged_worktrees(
                 pr_by_number,
                 now,
                 budget,
+                Look::Local,
                 outcome,
             )
             .map_err(|error| stopped_at(&checkout.id, error))?;
-            if !removed {
+            if !matches!(inspected, Inspected::Removed) {
                 checkout.add_ancestors(&mut surviving_paths);
                 if checkout.entry.path != recorded.path {
                     surviving_paths.insert(checkout.entry.path.clone());
@@ -1253,6 +1285,9 @@ fn reap_merged_worktrees(
                         surviving_paths.insert(canonical.clone());
                     }
                 }
+            }
+            if let Inspected::Deferred(deferred) = inspected {
+                retries.push(Retry::new(&clone, &checkout, deferred));
             }
         }
     }
@@ -1344,6 +1379,7 @@ fn preserve(outcome: &mut SeatReclaimOutcome, id: &str, reason: &str) {
         path: id.to_owned(),
         disposition: PRESERVED.into(),
         reason: reason.to_owned(),
+        bytes: None,
     });
 }
 
@@ -1469,8 +1505,11 @@ fn verified_merged_heads<'a>(
 /// decisions land in `outcome.preserved`, each with the checkout it belongs
 /// to in `outcome.checkouts`; a removal the pass decided on and Git refused
 /// is recorded there with its failure; an `Err` is a Git inspection failure,
-/// which stops the whole pass. Return `true` only when Git removed the
-/// registration, so later clone eviction protects all surviving worktrees.
+/// which stops the whole pass. [`Inspected::Removed`] only when Git removed
+/// the registration, so later clone eviction protects all surviving worktrees.
+///
+/// A [`Look::Local`] fetches nothing, and hands a checkout only a fetch could
+/// clear back as [`Inspected::Deferred`], unrecorded (#18062).
 #[allow(clippy::too_many_arguments)]
 fn inspect_entry(
     clone: &CloneUnderInspection<'_>,
@@ -1480,51 +1519,52 @@ fn inspect_entry(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
     budget: &Budget,
+    look: Look<'_>,
     outcome: &mut SeatReclaimOutcome,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Inspected> {
     let (root, repo, path) = (clone.root, clone.path, &checkout.entry.path);
     let id = &checkout.id;
     outcome.worktrees_scanned += 1;
     let Some(canonical) = checkout.canonical.as_deref() else {
         preserve(outcome, id, "worktree state unreadable");
-        return Ok(false);
+        return Ok(Inspected::Kept);
     };
     if canonical == repo {
         // The main checkout is what the seat IS; never a candidate.
         outcome.worktrees_scanned -= 1;
-        return Ok(false);
+        return Ok(Inspected::Kept);
     }
     if checkout.entry.locked {
         preserve(outcome, id, "worktree locked (in use)");
-        return Ok(false);
+        return Ok(Inspected::Kept);
     }
     if !canonical.starts_with(root) {
         preserve(outcome, id, "worktree outside the private volume");
-        return Ok(false);
+        return Ok(Inspected::Kept);
     }
     // Keep a parent for this pass even if a child is later reaped.
     if clone.checkout_ancestors.contains(canonical) || clone.checkout_ancestors.contains(path) {
         preserve(outcome, id, "contains a registered worktree");
-        return Ok(false);
+        return Ok(Inspected::Kept);
     }
     let branch = repository::current_branch(path)?;
     if crate::primary_checkout_reaper::in_special_git_state(path) {
         preserve(outcome, id, "Git operation in progress");
-        return Ok(false);
+        return Ok(Inspected::Kept);
     }
     if repository::has_worktree_private_refs(path)? {
         preserve(outcome, id, "worktree-local refs present");
-        return Ok(false);
+        return Ok(Inspected::Kept);
     }
     match repository::origin_matches(repo, clone.repository) {
         Ok(true) => {}
         Ok(false) => {
             preserve(outcome, id, "clone origin differs from its recorded repository");
-            return Ok(false);
+            return Ok(Inspected::Kept);
         }
         Err(_) => {
             preserve(outcome, id, "clone origin unreadable");
-            return Ok(false);
+            return Ok(Inspected::Kept);
         }
     }
     // Root-level refs and reflogs of the worktree's own administration
@@ -1535,31 +1575,44 @@ fn inspect_entry(
         Some(admin_dir) => admin_dir,
         None => {
             preserve(outcome, id, "worktree state unreadable");
-            return Ok(false);
+            return Ok(Inspected::Kept);
         }
     };
-    let head = repository::head_commit(path)?;
-    let fetch_window = |limit: Duration| {
-        (!budget.exhausted())
-            .then(|| budget.cap(limit))
-            .filter(|d| !d.is_zero())
+    let Some(tip) = repository::head_commit(path)? else {
+        preserve(outcome, id, "worktree HEAD unreadable");
+        return Ok(Inspected::Kept);
     };
-    let mut origin =
-        repository::LiveOrigin::with_fetch_window(repo, clone.repository, None, &fetch_window);
+    let fetch_window = |limit: Duration| match look {
+        Look::Local => None,
+        Look::Fetching { until, .. } => deferred::time_left(budget, until, limit),
+    };
+    let mut origin = match look {
+        Look::Local => repository::LiveOrigin::new(repo, clone.repository, None),
+        Look::Fetching { .. } => {
+            repository::LiveOrigin::with_fetch_window(repo, clone.repository, None, &fetch_window)
+        }
+    };
     let mut deferred_root_work: Option<String> = None;
-    match repository::unpublished_root_work(path, &admin_dir, head.as_deref(), &mut origin)? {
+    match repository::unpublished_root_work(path, &admin_dir, Some(&tip), &mut origin)? {
         None => {}
         Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
             preserve(outcome, id, "Git operation in progress");
-            return Ok(false);
+            return Ok(Inspected::Kept);
         }
         Some(repository::RootWork::OriginUnreadable) => {
-            preserve(outcome, id, "clone origin unreadable");
-            return Ok(false);
+            // Out of time says nothing about the origin.
+            let reason = match look {
+                Look::Fetching { first, .. } if fetch_window(Duration::MAX).is_none() => {
+                    &first.reason
+                }
+                _ => "clone origin unreadable",
+            };
+            preserve(outcome, id, reason);
+            return Ok(Inspected::Kept);
         }
         Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
             preserve(outcome, id, &format!("worktree metadata unreadable ({name}: {reason})"));
-            return Ok(false);
+            return Ok(Inspected::Kept);
         }
         Some(repository::RootWork::Reference(name)) => {
             let reason = format!("unpublished work in worktree root ref {name}");
@@ -1568,66 +1621,94 @@ fn inspect_entry(
             // ORIG_HEAD commit may belong to a merged PR whose source branch was
             // deleted on origin (#18062); defer until `MergedBeyond` is checked.
             if branch.is_none() {
-                preserve(outcome, id, &reason);
-                return Ok(false);
+                return Ok(deferred::keep_or_defer(look, outcome, id, &reason, None));
             }
             deferred_root_work = Some(reason);
         }
         Some(repository::RootWork::Reflog) => {
             let reason = "unpublished work in worktree reflog".to_owned();
             if branch.is_none() {
-                preserve(outcome, id, &reason);
-                return Ok(false);
+                return Ok(deferred::keep_or_defer(look, outcome, id, &reason, None));
             }
             deferred_root_work = Some(reason);
         }
     }
 
-    let keep_or = |outcome: &mut SeatReclaimOutcome, fallback: &str| {
-        preserve(outcome, id, deferred_root_work.as_deref().unwrap_or(fallback));
-    };
-
-    enum PrTarget<'a> {
-        Branch(&'a str),
-        Number(u64),
-    }
+    // A root ref or reflog may still be cleared by a fetch. Attribute the
+    // hold to any gate that independently rules out removal.
     let target = if let Some(branch) = branch.as_deref() {
-        if repository::ahead_of_origin(path, "HEAD")? > 0 {
-            keep_or(outcome, "unpushed commits on HEAD");
-            return Ok(false);
+        match origin.head_publication(path, &tip) {
+            Ok(repository::HeadPublication::Published) => {}
+            Ok(repository::HeadPublication::MissingTrackingTips) => {
+                let reason = deferred_root_work
+                    .as_deref()
+                    .unwrap_or("unpushed commits on HEAD");
+                return Ok(deferred::keep_or_defer(look, outcome, id, reason, None));
+            }
+            Ok(repository::HeadPublication::Unpublished) => {
+                preserve(outcome, id, "unpushed commits on HEAD");
+                return Ok(Inspected::Kept);
+            }
+            Err(_) => {
+                preserve(outcome, id, "worktree history unreadable");
+                return Ok(Inspected::Kept);
+            }
         }
-        PrTarget::Branch(branch)
+        PrTarget::Branch(branch.to_owned())
     } else {
         // The forge must confirm the exact detached tip. Only a local
         // sentinel outside the index can identify which PR to look up.
         let Some(pr) = read_managed_pr(canonical) else {
             preserve(outcome, id, "detached HEAD (unnamed work)");
-            return Ok(false);
+            return Ok(Inspected::Kept);
         };
         if !repository::git(path, &["ls-files", "--cached", "--", MANAGED_MARKER])?.is_empty() {
             preserve(outcome, id, "detached HEAD (unnamed work)");
-            return Ok(false);
+            return Ok(Inspected::Kept);
         }
         PrTarget::Number(pr)
     };
     if let Some(reason) = misdirected_reason(canonical) {
-        keep_or(outcome, reason);
-        return Ok(false);
+        preserve(outcome, id, reason);
+        return Ok(Inspected::Kept);
     }
     if !repository::worktree_status(path)?.is_empty() {
-        keep_or(outcome, "uncommitted changes in worktree");
-        return Ok(false);
+        preserve(outcome, id, "uncommitted changes in worktree");
+        return Ok(Inspected::Kept);
     }
     if repository::index_hides_tracked_paths(path)? {
-        keep_or(outcome, INDEX_FLAGS_REASON);
-        return Ok(false);
+        preserve(outcome, id, INDEX_FLAGS_REASON);
+        return Ok(Inspected::Kept);
     }
-    let tip = repository::git(path, &["rev-parse", "HEAD"])?
-        .trim()
-        .to_owned();
-    let state = match target {
+    // Use the immutable head IDs to fetch before refreshing the branch.
+    // Even at the same local tip, another PR may have opened meanwhile.
+    let fetch = |missing: &[String]| {
+        let pr_hint = match target {
+            PrTarget::Number(pr) => Some(pr),
+            PrTarget::Branch(_) => None,
+        };
+        repository::fetch_merged_heads(
+            repo,
+            clone.repository,
+            missing,
+            pr_hint,
+            origin.relay(),
+            &fetch_window,
+        )
+    };
+    let attempted = look.missing_for(&target, &tip);
+    if !attempted.is_empty() {
+        fetch(attempted);
+    }
+    if let Look::Fetching { first, .. } = look {
+        if fetch_window(Duration::MAX).is_none() {
+            preserve(outcome, id, &first.reason);
+            return Ok(Inspected::Kept);
+        }
+    }
+    let state = match &target {
         PrTarget::Branch(branch) => pr_at_head(repo, clone.repository, branch, &tip),
-        PrTarget::Number(pr) => pr_by_number(repo, clone.repository, pr, &tip),
+        PrTarget::Number(pr) => pr_by_number(repo, clone.repository, *pr, &tip),
     };
     // A merge at the tip is confirmed as it stands. A merge beyond it
     // (#17893) names its final head, and Git must prove that history reaches
@@ -1635,27 +1716,28 @@ fn inspect_entry(
     // not take, published or not.
     let merges = match state {
         PrAtHead::Open => {
-            keep_or(outcome, "PR still open");
-            return Ok(false);
+            preserve(outcome, id, "PR still open");
+            return Ok(Inspected::Kept);
         }
         PrAtHead::ClosedNoMerge => {
-            keep_or(outcome, "PR closed without merging (not merged)");
-            return Ok(false);
+            preserve(outcome, id, "PR closed without merging (not merged)");
+            return Ok(Inspected::Kept);
         }
         PrAtHead::NoPr => {
-            keep_or(
+            preserve(
                 outcome,
+                id,
                 if matches!(target, PrTarget::Number(_)) {
                     "no merged PR at this commit"
                 } else {
                     "no merged PR for the branch at this tip"
                 },
             );
-            return Ok(false);
+            return Ok(Inspected::Kept);
         }
         PrAtHead::Unknown => {
-            keep_or(outcome, "PR status unknown");
-            return Ok(false);
+            preserve(outcome, id, "PR status unknown");
+            return Ok(Inspected::Kept);
         }
         PrAtHead::Merged(merged_at) => vec![MergedPr {
             merged_at,
@@ -1664,41 +1746,47 @@ fn inspect_entry(
         PrAtHead::MergedBeyond(merges) => merges,
     };
     let mut reason = unmerged_reason(path, &tip, &merges, args.grace_secs, now);
-    if reason.is_some() {
-        let missing = past_grace_missing_heads(path, &tip, &merges, args.grace_secs, now);
+    if let Some(fallback) = reason {
+        let mut missing = past_grace_missing_heads(path, &tip, &merges, args.grace_secs, now);
+        // A different checkout or a first look blocked on publication may
+        // have given us no fetch inputs. Do not retry a failed fetch twice.
+        missing.retain(|head| !attempted.contains(head));
         if !missing.is_empty() {
-            let pr_hint = match target {
-                PrTarget::Number(pr) => Some(pr),
-                PrTarget::Branch(_) => None,
-            };
-            if repository::fetch_merged_heads(
-                repo,
-                clone.repository,
-                &missing,
-                pr_hint,
-                origin.relay(),
-                &fetch_window,
-            ) {
+            if matches!(look, Look::Local) {
+                let reason = deferred_root_work.as_deref().unwrap_or(fallback);
+                let heads = MissingHeads {
+                    target,
+                    tip,
+                    heads: missing,
+                };
+                return Ok(deferred::keep_or_defer(look, outcome, id, reason, Some(heads)));
+            }
+            if fetch(&missing) {
                 reason = unmerged_reason(path, &tip, &merges, args.grace_secs, now);
-            } else if budget.exhausted() {
-                outcome.budget_exhausted = true;
             }
         }
     }
     if let Some(reason) = reason {
         // A checkout the pass cannot place is kept on its own: the pass goes
         // on to the next one.
-        keep_or(outcome, reason);
-        return Ok(false);
+        preserve(outcome, id, reason);
+        return Ok(Inspected::Kept);
     }
     if let Some(root_reason) = &deferred_root_work {
-        let mut anchors: Vec<&str> = head.as_deref().into_iter().collect();
+        let mut anchors = vec![tip.as_str()];
         anchors.extend(verified_merged_heads(path, &tip, &merges, args.grace_secs, now));
         if repository::unpublished_root_work_with_anchors(path, &admin_dir, &anchors, &mut origin)?
             .is_some()
         {
-            preserve(outcome, id, root_reason);
-            return Ok(false);
+            return Ok(deferred::keep_or_defer(look, outcome, id, root_reason, None));
+        }
+    }
+    // A fetch may have spent what was left of an admission's budget: no
+    // removal starts after that.
+    if let Look::Fetching { first, .. } = look {
+        if budget.stops(outcome) {
+            preserve(outcome, id, &first.reason);
+            return Ok(Inspected::Kept);
         }
     }
     // What status cannot see (#17651): a repository under an ignored
@@ -1707,10 +1795,18 @@ fn inspect_entry(
     // runs last, for a checkout the size walk below reads anyway.
     if let Some(reason) = nested_repository_reason(canonical) {
         preserve(outcome, id, &reason);
-        return Ok(false);
+        return Ok(Inspected::Kept);
     }
     let held = crate::fs_util::dir_size_bytes(canonical).unwrap_or(0);
-    match repository::git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
+    #[cfg(test)]
+    tests::removal_measured(budget);
+    // The nested repository and size walks can spend the rest of the
+    // admission window on either look. Check again at the point of removal.
+    if budget.stops(outcome) {
+        preserve(outcome, id, "worktree removal budget exhausted");
+        return Ok(Inspected::Kept);
+    }
+    match repository::git_local(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
         Ok(_) => {
             outcome.worktrees_removed += 1;
             outcome.bytes += held;
@@ -1721,7 +1817,7 @@ fn inspect_entry(
                 tip: Some(tip),
                 bytes: Some(held),
             });
-            return Ok(true);
+            return Ok(Inspected::Removed);
         }
         Err(error) => {
             outcome.worktrees_failed += 1;
@@ -1729,10 +1825,11 @@ fn inspect_entry(
                 path: id.clone(),
                 disposition: REMOVAL_FAILED.into(),
                 reason: error.to_string(),
+                bytes: None,
             });
         }
     }
-    Ok(false)
+    Ok(Inspected::Kept)
 }
 
 // ============================================================================
@@ -2702,6 +2799,18 @@ pub(super) fn report_seat(
             note.reason.escape_debug()
         );
     }
+    let held = kept_by_reason([outcome]);
+    if !held.is_empty() {
+        log::info!(
+            "private_workspace seat_reclaim: seat {account} holds, by keep reason{}: {}",
+            if outcome.budget_exhausted {
+                " (time ran out; checkouts never evaluated are not listed)"
+            } else {
+                ""
+            },
+            describe_kept(&held)
+        );
+    }
     if let Some(error) = &outcome.clone_inspection_error {
         log::warn!(
             "private_workspace seat_reclaim: seat {account} stopped {} inspection at {}: {}; \
@@ -3055,6 +3164,18 @@ fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
         report.summary(),
         per_seat.join(", "),
     );
+    let kept = kept_by_reason(
+        report
+            .seats
+            .iter()
+            .filter_map(|seat| seat.result.as_ref().ok()),
+    );
+    if !kept.is_empty() {
+        log::info!(
+            "private_workspace seat_reclaim: walk holds, by keep reason: {}",
+            describe_kept(&kept)
+        );
+    }
 }
 
 /// Spawn the walk on a blocking worker and return immediately. The worker
@@ -3565,6 +3686,7 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
 #[cfg(test)]
 mod tests {
     mod cargo_target;
+    mod deferred;
     mod scratch;
     mod unattributed;
 
@@ -6372,6 +6494,7 @@ mod tests {
                 reason: "workspace Git worktree failed (exit status: 128); work is retained for \
                          recovery"
                     .into(),
+                bytes: None,
             }],
             inspection_error: Some("work/broken-clone: workspace Git worktree failed".into()),
             ..SeatReclaimOutcome::default()
@@ -11137,7 +11260,7 @@ mod tests {
         (budget.0 == Some(deadline)).then_some(measurements_left == 0)
     }
 
-    /// [`evict_idle_trees`] has finished measuring one more removal under
+    /// The pass has finished measuring one more removal under
     /// `budget`: one measurement closer to spent, when it is the scripted
     /// budget.
     pub(super) fn removal_measured(budget: &Budget) {
@@ -11150,13 +11273,12 @@ mod tests {
     }
 
     /// A budget that runs out while the bytes of the `nth` eligible
-    /// additional clone (from 1) are measured: the last thing
-    /// [`evict_idle_trees`] does to a clone before it starts removing it,
-    /// after the listing and the Git inspection. Every read answers "not
+    /// worktree or clone (from 1) are measured, after the listing and
+    /// the Git inspection. Every read answers "not
     /// spent" until that measurement has run and "spent" from then on,
     /// however many reads the pass makes and wherever it makes them — so a
     /// pass that reads the budget anywhere earlier and not again goes on to
-    /// remove the clone. Its own deadline is an hour away: only the script
+    /// remove the item. Its own deadline is an hour away: only the script
     /// ever spends it.
     fn spent_while_measuring(nth: usize) -> Budget {
         let budget = Budget::parse(Some("3600000"));
@@ -11184,6 +11306,7 @@ mod tests {
             &no_pr,
             now,
             &Budget::parse(None),
+            &mut Vec::new(),
             &mut outcome,
         )
         .unwrap()

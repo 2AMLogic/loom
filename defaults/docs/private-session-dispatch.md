@@ -394,13 +394,13 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   head branch, head repository and base repository are the checkout's
   branch and the clone's verified repository), and Git must prove in the
   clone that the head's history reaches the checked-out commit
-  (`merge-base --is-ancestor`, replace refs and grafts ignored, nothing
-  fetched). A commit the merged head does not reach stays as
+  (`merge-base --is-ancestor`, replace refs and grafts ignored, no lazy
+  fetch; a head the clone lacks is fetched by the second look below). A
+  commit the merged head does not reach stays as
   `commit not in the merged PR's history`, published elsewhere or not; a
-  head the clone does not hold (a partial clone is not allowed to fetch it
-  to answer), one that is missing or not an object ID, or a history Git
-  cannot walk — including a shallow clone that does not show the commit —
-  stays as `PR status unknown (…)` naming which, and the
+  head the clone does not hold and could not fetch, one that is not a commit
+  or not an object ID, or a history Git cannot walk — including a shallow
+  clone that does not show the commit — stays as `PR status unknown (…)` naming which, and the
   pass goes on to the next checkout. An open PR on the branch still wins
   over the earlier merge. A branch with several merged PRs is cleared by
   any one of them that is past grace by its own merge time and reaches the
@@ -541,6 +541,32 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   Git repository (<path>)`; a directory the search cannot read keeps it as
   `nested Git repository check incomplete (<path>: <error>)`. The path is
   relative to the clone.
+- **The seat pass's second look** (#18062) runs after every removal that
+  needs no fetch. The first look uses local objects only, even in a partial
+  clone. It disables rename detection so a missing blob cannot prevent Git
+  from reporting a staged deletion and addition. If Git counts the checkout
+  as ahead while an origin-tracking tip is missing, the second look fetches
+  the missing tips and checks publication again. It also retries missing
+  merged PR heads and publication checks for root refs and reflogs.
+  Fetches read objects from the verified origin and update no refs.
+  The first look's merge evidence identifies objects to fetch. The second
+  look asks the forge again even if the local branch and commit are unchanged.
+  An open PR or an inconclusive answer keeps the checkout. A commit in no
+  advertised ref and no merged PR history still stays (#17513).
+  On both looks the pass checks the admission budget again after scanning
+  the checkout, immediately before asking Git to remove it.
+- **What a walk keeps is sized** (#18062): after the removals, each kept
+  checkout is measured separately from any kept checkout nested inside it.
+  If several registrations name the same canonical path in a seat, all their
+  diagnostics remain and only the first counts toward the totals.
+  The host logs `holds, by keep reason:` per seat and for the whole walk. A
+  checkout that could not be measured is `unsized`, never zero, as is every
+  checkout reported by an older session image. Checkouts a spent budget left
+  unevaluated are not listed. Sizing takes at most 90s a seat. Neither
+  fetching nor sizing starts more than 420s into the pass or after an
+  admission's budget is spent. The same limits apply to the second look's
+  origin listing and forge reads, leaving time for the report before the
+  host ends the exec at 600s.
 - **Idle Cargo output** (#17678). The same pass frees `.fingerprint`, `build`,
   `deps` and `incremental` under `target/debug` and `target/release` of a
   checkout it keeps, a clone's own or a linked worktree. Everything else in

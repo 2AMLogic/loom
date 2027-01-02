@@ -1920,10 +1920,14 @@ pub(super) fn linked_admin_dir(repo: &Path, path: &Path) -> Result<Option<PathBu
     )
 }
 
-/// The commit a checkout's HEAD names, or `None` for an unborn HEAD.
+/// The local commit a checkout's HEAD names, or `None` for an unborn or
+/// missing HEAD.
 pub(super) fn head_commit(path: &Path) -> Result<Option<String>> {
-    let output =
-        git_command(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).output()?;
+    let output = local_objects_only(&mut git_command(
+        path,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    ))
+    .output()?;
     Ok(output
         .status
         .success()
@@ -1939,6 +1943,11 @@ fn local_objects_only(command: &mut Command) -> &mut Command {
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
+}
+
+/// Like [`git`], but a missing object cannot trigger a network operation.
+pub(super) fn git_local(path: &Path, args: &[&str]) -> Result<String> {
+    git_output(local_objects_only(&mut git_command(path, args)), args)
 }
 
 /// Verify every candidate before using it as a positive rev-list input.
@@ -1981,7 +1990,9 @@ fn all_existing_commits(path: &Path, objects: &[String]) -> Result<bool> {
 
 /// Whether the history of `from` contains every commit in `commits`: one
 /// walk per group, since rev-list names a commit only when `from` does not
-/// reach it, so an empty answer clears the whole group.
+/// reach it, so an empty answer clears the whole group. A member of `from`
+/// the clone lacks supplies no evidence, a partial clone included: fetching it
+/// is the caller's decision (#18062).
 fn contains_all(path: &Path, commits: &[&str], from: &[&str]) -> Result<bool> {
     let mut args = vec![
         "--no-replace-objects",
@@ -1993,7 +2004,9 @@ fn contains_all(path: &Path, commits: &[&str], from: &[&str]) -> Result<bool> {
     args.push("--not");
     args.extend_from_slice(from);
     args.push("--");
-    let ahead = git_envs(path, &args, &[("GIT_GRAFT_FILE".into(), "/dev/null".into())], &[])?;
+    let mut command = git_command(path, &args);
+    command.env("GIT_GRAFT_FILE", "/dev/null");
+    let ahead = git_output(local_objects_only(&mut command), &args)?;
     Ok(ahead.trim().is_empty())
 }
 
@@ -2072,12 +2085,12 @@ fn is_complete_history(path: &Path) -> bool {
         })
 }
 
-/// Longest one bounded object fetch during `seat_reclaim` may run when the pass
-/// itself carries no tighter admission budget (#18062).
+/// Longest one bounded object fetch or origin listing during `seat_reclaim` may
+/// run when the pass itself carries no tighter admission budget (#18062).
 const SEAT_RECLAIM_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Remaining time window a `seat_reclaim` pass grants one bounded Git fetch, or
-/// `None` when the pass's budget is spent (#18062).
+/// Remaining time window a `seat_reclaim` pass grants one bounded Git fetch or
+/// origin listing, or `None` when the pass's budget is spent (#18062).
 pub(super) type FetchWindow<'a> = &'a dyn Fn(std::time::Duration) -> Option<std::time::Duration>;
 
 #[derive(Default)]
@@ -2142,6 +2155,25 @@ fn missing_commits(path: &Path, objects: &[String]) -> Result<BTreeSet<String>> 
     Ok(missing)
 }
 
+/// Git on `repo`, routed through `relay` when there is one, as
+/// [`git_relay::git_read`] routes it; `None` when the relay does not answer.
+fn routed_command(
+    repo: &Path,
+    args: &[&str],
+    relay: Option<&RelayRead>,
+    expected: &str,
+) -> Option<Command> {
+    let mut command = git_command(repo, args);
+    if let Some(relay) = relay {
+        relay.probe().ok()?;
+        command.envs(relay.git_env(expected));
+        for name in git_relay::ROUTED_STRIP {
+            command.env_remove(name);
+        }
+    }
+    Some(command)
+}
+
 /// Bounded object-only fetch from `expected` into `repo`'s object store:
 /// updates no refs (`refs/remotes/origin/*` and branches stay untouched),
 /// writes no `FETCH_HEAD`, runs no auto-gc, and never emits Git's stderr.
@@ -2177,18 +2209,9 @@ fn fetch_objects_bounded(
         expected,
     ];
     args.extend_from_slice(specs);
-    let mut command = git_command(repo, &args);
-    if let Some(relay) = relay {
-        if relay.probe().is_err() {
-            return false;
-        }
-        for (name, value) in relay.git_env(expected) {
-            command.env(name, value);
-        }
-        for name in git_relay::ROUTED_STRIP {
-            command.env_remove(name);
-        }
-    }
+    let Some(command) = routed_command(repo, &args, relay, expected) else {
+        return false;
+    };
     matches!(
         crate::proc_exec::run_bounded(command, timeout),
         Ok(crate::proc_exec::Completion::Exited(output)) if output.status.success()
@@ -2294,6 +2317,39 @@ impl<'a> LiveOrigin<'a> {
         self.relay
     }
 
+    /// Git can count a published commit as ahead when it skips a missing
+    /// origin-tracking tip (#18062). Only then can a fetch change the answer.
+    /// Fetch the missing objects by ID from the owning clone's verified
+    /// origin, without advancing any tracking ref. Only a new walk can then
+    /// establish publication, even when the fetch succeeded.
+    pub(super) fn head_publication(&self, path: &Path, tip: &str) -> Result<HeadPublication> {
+        if ahead_of_origin(path, tip)? == 0 {
+            return Ok(HeadPublication::Published);
+        }
+        let refs =
+            git_local(self.repo, &["for-each-ref", "--format=%(objectname)", ORIGIN_TRACKING])?;
+        let tips: Vec<_> = refs.lines().map(str::to_owned).collect();
+        let missing = missing_commits(self.repo, &tips)?;
+        if missing.is_empty() {
+            return Ok(HeadPublication::Unpublished);
+        }
+        let Some(window) = self.fetch_window else {
+            return Ok(HeadPublication::MissingTrackingTips);
+        };
+        let ids: Vec<_> = missing.iter().map(String::as_str).collect();
+        for chunk in ids.chunks(128) {
+            let Some(timeout) = window(SEAT_RECLAIM_FETCH_TIMEOUT) else {
+                break;
+            };
+            fetch_objects_bounded(self.repo, self.expected, chunk, self.relay, timeout);
+        }
+        Ok(if ahead_of_origin(path, tip)? == 0 {
+            HeadPublication::Published
+        } else {
+            HeadPublication::Unpublished
+        })
+    }
+
     /// Every advertised object ID, or `Err` while the origin does not answer.
     fn advertised(&mut self) -> Result<&[String], ()> {
         let advertised = self.advertised.get_or_insert_with(|| {
@@ -2301,12 +2357,27 @@ impl<'a> LiveOrigin<'a> {
                 origin_matches(self.repo, self.expected)?,
                 "clone origin differs from its recorded repository"
             );
-            let listed = git_relay::git_read(
-                self.repo,
-                &["ls-remote", "--refs", "--", self.expected],
-                self.relay,
-                self.expected,
-            )?;
+            let args = ["ls-remote", "--refs", "--", self.expected];
+            let listed = match self.fetch_window {
+                None => git_relay::git_read(self.repo, &args, self.relay, self.expected)?,
+                // A pass that bounds its fetches bounds this read as well: a
+                // slow origin must not outlast the pass's report (#18062).
+                Some(window) => {
+                    let command = routed_command(self.repo, &args, self.relay, self.expected)
+                        .context("the origin's relay did not answer")?;
+                    let timeout = window(SEAT_RECLAIM_FETCH_TIMEOUT)
+                        .context("no time left to list the origin's refs")?;
+                    match crate::proc_exec::run_bounded(command, timeout) {
+                        Ok(crate::proc_exec::Completion::Exited(output))
+                            if output.status.success() =>
+                        {
+                            String::from_utf8(output.stdout)
+                                .context("invalid origin ref listing")?
+                        }
+                        _ => bail!("the origin did not list its refs in time"),
+                    }
+                }
+            };
             let mut oids = Vec::new();
             let mut rows = Vec::new();
             for row in listed.lines() {
@@ -2376,6 +2447,15 @@ impl<'a> LiveOrigin<'a> {
         }
         fetched_any
     }
+}
+
+/// Whether origin's tracking refs prove publication of the checked-out tip.
+pub(super) enum HeadPublication {
+    Published,
+    /// The local history still cannot prove publication after any fetch.
+    Unpublished,
+    /// On the first look a fetch might change the answer.
+    MissingTrackingTips,
 }
 
 /// Whether the objects a checkout names outside `refs/` are all published.
@@ -2911,10 +2991,23 @@ pub(super) fn unpublished_branches(repo: &Path) -> Result<Vec<UnpublishedBranch>
 }
 
 pub(super) fn ahead_of_origin(repo: &Path, revision: &str) -> Result<u64> {
-    git(repo, &["rev-list", "--count", revision, "--not", "--remotes=origin"])?
-        .trim()
-        .parse::<u64>()
-        .context("workspace Git returned a non-numeric ahead count")
+    // Resolve the positive revision strictly. Only then allow a missing
+    // tracking tip to supply no evidence, without fetching it (#18062).
+    git_local(
+        repo,
+        &[
+            "rev-list",
+            "--count",
+            revision,
+            "--ignore-missing",
+            "--not",
+            "--remotes=origin",
+            "--",
+        ],
+    )?
+    .trim()
+    .parse::<u64>()
+    .context("workspace Git returned a non-numeric ahead count")
 }
 /// The clone paths a `recover` call acts on. Unlike `additional_paths` this
 /// never creates anything: a clone that was never materialized has nothing
@@ -3303,7 +3396,7 @@ pub(super) fn has_unpublished_refs(path: &Path, remove_whole: bool) -> Result<bo
     if !remove_whole {
         return Ok(false);
     }
-    let head = git(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let head = git_local(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     tips.insert(head.trim());
     let mut live = HashSet::new();
     for row in published {
@@ -3327,7 +3420,7 @@ pub(super) fn has_unpublished_refs(path: &Path, remove_whole: bool) -> Result<bo
 fn live_ref_contains(path: &Path, tip: &str, live: &[&str]) -> Result<bool> {
     // Resolve the positive commit strictly. --ignore-missing below only
     // permits advertised tips the clone never fetched to supply no evidence.
-    let commit = git(path, &["rev-parse", "--verify", &format!("{tip}^{{commit}}")])?;
+    let commit = git_local(path, &["rev-parse", "--verify", &format!("{tip}^{{commit}}")])?;
     if commit.trim() != tip {
         return Ok(false); // Peeling a tag would discard its annotation.
     }
@@ -3899,6 +3992,7 @@ fn worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+#[derive(Clone)]
 pub(super) struct WorktreeEntry {
     pub(super) path: PathBuf,
     pub(super) locked: bool,
@@ -4157,13 +4251,16 @@ const DIRTY_PATH_LIMIT: usize = 10;
 /// a quoted path, so status of any tracked edit is preserved verbatim.
 pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
     let evicted = is_tree_evicted(path);
-    let status = git(
+    let status = git_local(
         path,
         &[
             "-c",
             "core.quotePath=true",
             "status",
             "--porcelain=v1",
+            // A delete and an add both count as dirty. Similarity scoring
+            // could require a blob absent from a partial clone (#18062).
+            "--no-renames",
             "--untracked-files=all",
         ],
     )?;
