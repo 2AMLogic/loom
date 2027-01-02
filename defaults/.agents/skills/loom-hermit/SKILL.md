@@ -60,22 +60,21 @@ premise-evidence: path/file.rs:42 — what it asserts
 premise-extends: why this extends that decision rather than reversing it
 ```
 
-Cite what you claim, or the record is malformed (exit 12): `deliberate=yes`
-needs `premise-evidence:`, `deliberate=no` needs `premise-searched: <path you
-read>` — deliberateness is never inferred from absence. A removal proposal
-routinely meets deliberate code, so say so: `deliberate=yes reversal=yes` MUST
-be `verdict=operator-decision` — route your own reversal to a human, never
-self-clear it. **Exception, only when the repo sets
-`hermit.reversalNeedsOperator: "protected-only"`**: a removal of code that
-nothing in-tree calls may be `deliberate=yes reversal=yes verdict=clear` if you
-add `premise-protected: none`, attesting that the target is none of: attested
-or tier evidence / append-only sim or measurement records; a provenance or
-vendoring attestation; the public API of a published package; infra state
-(IaC state, moved/removed blocks); a product-direction feature. If any applies,
-name it in `premise-protected:` and keep `verdict=operator-decision`. Default
-is `always` — then Rule 1 has no exception. Rules: `.loom/docs/premise-gate.md` § "Filing-time emission";
-verify with `./.loom/scripts/premise-check.sh --issue "$N"` (0 ⇒ ready for
-Curator).
+For `deliberate=yes`, cite the intent with a resolving `premise-evidence:`.
+For `deliberate=no`, include `premise-searched: <path you read>`. Never infer
+intent from absence.
+
+Before filing, run `loom-daemon config get hermit.reversalNeedsOperator` in
+the target workspace. Use the effective JSON `.value`, including fleet defaults.
+Missing, unknown or failed lookup means `always`. A deliberate reversal requires
+`verdict=operator-decision` except when the effective value is `protected-only`
+and the removal passes rule 1 in `.loom/docs/premise-gate.md` on current
+`origin/main`. Verify no direct, configured or convention-based consumer,
+no protected class and no independent product choice. Only then use
+`exists=yes deliberate=yes reversal=yes verdict=clear` with
+`premise-protected: none` and the evidence. Name any protected class in
+`premise-protected:` and keep the operator verdict on any hit or uncertainty.
+Verify with `./.loom/scripts/premise-check.sh --issue "$N" --no-cache` after filing.
 
 ### Verify References (CRITICAL, #7658)
 

@@ -465,6 +465,12 @@ pub struct BodyEdit {
 /// treat an unreadable history as an empty one.
 #[must_use]
 pub fn parse_body_history(stdout: &[u8]) -> Option<Vec<BodyEdit>> {
+    parse_body_history_with_coverage(stdout).map(|(edits, _)| edits)
+}
+
+/// Recovery can use a readable version even if some edits are unavailable.
+/// Establishing that there was *no* decision requires the whole history.
+pub(crate) fn parse_body_history_with_coverage(stdout: &[u8]) -> Option<(Vec<BodyEdit>, bool)> {
     let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
     if v.get("errors").is_some_and(|e| !e.is_null()) {
         return None;
@@ -485,7 +491,8 @@ pub fn parse_body_history(stdout: &[u8]) -> Option<Vec<BodyEdit>> {
         })
         .collect();
     edits.sort_by(|a, b| b.edited_at.cmp(&a.edited_at));
-    Some(edits)
+    let complete = edits.len() == nodes.len() && nodes.len() < BODY_HISTORY_LIMIT;
+    Some((edits, complete))
 }
 
 /// [`current`] with the #15108 history fallback: when the body carries no

@@ -106,7 +106,7 @@ No number: use "Finding Work" below.
 # Pool gate and kind probe (Argument Handling) first, then claim
 gh api repos/{owner}/{repo}/issues/<number>/labels -f 'labels[]=loom:curating'
 ```
-If `loom:curating` is already present, run the Stale `loom:curating` Claim Check in [`curator-finding-work.md`](./references/curator-finding-work.md). Before enriching, run `./.loom/scripts/premise-check.sh --issue <number>` ([`curator-activities.md`](./references/curator-activities.md)); skip `<!-- loom:tracker -->` living trackers.
+If `loom:curating` is already present, run the Stale `loom:curating` Claim Check in [`curator-finding-work.md`](./references/curator-finding-work.md). Before enriching, run `./.loom/scripts/premise-check.sh --issue <number> --no-cache` ([`curator-activities.md`](./references/curator-activities.md)); skip `<!-- loom:tracker -->` living trackers.
 
 ## Triage: Ready or Needs Enhancement?
 

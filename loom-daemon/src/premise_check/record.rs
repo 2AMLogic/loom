@@ -117,6 +117,8 @@ pub enum ReversalPolicy {
 }
 
 impl ReversalPolicy {
+    pub(crate) const KEY: &str = "hermit.reversalNeedsOperator";
+
     /// Parse the config value. Anything unrecognised — including a wrong type
     /// or a different case — fails closed to [`ReversalPolicy::Always`].
     #[must_use]
@@ -217,8 +219,11 @@ pub fn parse(chunk: &str) -> Result<Record, String> {
         verdict: verdict.ok_or("marker is missing verdict=")?,
         evidence: companion_citations(companions, "premise-evidence:"),
         searched: companion_citations(companions, "premise-searched:"),
-        extends: companion_text(companions, "premise-extends:"),
-        protected: companion_text(companions, "premise-protected:"),
+        extends: companion_text(companions, "premise-extends:").next(),
+        // A second line naming a class must not be hidden by an earlier
+        // "none", either at filing or when reviewing a routed record.
+        protected: companion_text(companions, "premise-protected:")
+            .max_by_key(|value| !is_none_attestation(value)),
     })
 }
 
@@ -247,8 +252,8 @@ fn companion_citations(chunk: &str, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-fn companion_text(chunk: &str, prefix: &str) -> Option<String> {
-    chunk.lines().find_map(|l| {
+fn companion_text<'a>(chunk: &'a str, prefix: &'a str) -> impl Iterator<Item = String> + 'a {
+    chunk.lines().filter_map(move |l| {
         let t = l.trim_start().trim_start_matches(['-', '*', ' ']);
         let rest = t.strip_prefix(prefix)?.trim();
         (!rest.is_empty()).then(|| rest.to_string())
@@ -335,7 +340,7 @@ pub fn check_with(rec: &Record, repo_root: &Path, policy: ReversalPolicy) -> Out
 
 /// Is a `premise-protected:` value the explicit "no protected class" attestation?
 /// Matches `none` (any case), optionally followed by free-text explanation.
-fn is_none_attestation(value: &str) -> bool {
+pub(super) fn is_none_attestation(value: &str) -> bool {
     value.split_whitespace().next().is_some_and(|t| {
         t.trim_matches(|c: char| !c.is_alphanumeric())
             .eq_ignore_ascii_case("none")
