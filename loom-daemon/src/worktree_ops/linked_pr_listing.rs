@@ -338,12 +338,18 @@ pub(crate) fn linked_issues(
                 .or_insert(kind);
         }
     }
-    let branch_issue =
-        head_ref.and_then(|h| super::naming::issue_from_branch(h).filter(|&n| branch_name(n) == h));
+    let branch_issue = head_ref.and_then(builder_branch_issue);
     if let (true, Some(n)) = (same_repo, branch_issue) {
         linked.insert(n, LinkageKind::Closes);
     }
     linked
+}
+
+/// The issue whose Builder branch `head_ref` is: it must match [`branch_name`]
+/// exactly.
+#[must_use]
+pub(crate) fn builder_branch_issue(head_ref: &str) -> Option<u32> {
+    super::naming::issue_from_branch(head_ref).filter(|&n| branch_name(n) == head_ref)
 }
 
 /// The two trust facts [`linked_issues`] reads, from a listing row of

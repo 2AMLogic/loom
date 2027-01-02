@@ -655,7 +655,9 @@ pub(crate) fn live_linked_labels(
     root: &Path,
 ) -> std::result::Result<crate::work_finder::step_item::LinkedIssueLabels, String> {
     use crate::forge_pull_listing::RestPull;
-    use crate::work_finder::step_item::{branch_metadata_unverified, LinkedIssueLabels};
+    use crate::work_finder::step_item::{
+        branch_metadata_unverified, hidden_links, LinkedIssueLabels,
+    };
     use crate::worktree_ops::linked_pr_listing::{link_facts, linked_issues};
     use serde::Deserialize;
     let pull = pull
@@ -680,8 +682,20 @@ pub(crate) fn live_linked_labels(
         untrusted,
         gate::github_issue_urls(root),
     );
+    // An unreported head repository: read what a same-repository head links.
+    let possible = if pull.head_repo.is_none() {
+        hidden_links(
+            repo,
+            pull.body.as_deref(),
+            pull.head_ref.as_deref(),
+            untrusted,
+            gate::github_issue_urls(root),
+        )
+    } else {
+        Default::default()
+    };
     let mut issues = Vec::new();
-    for &number in links.keys() {
+    for &number in links.keys().chain(possible.keys()) {
         let unread = || format!("linked issue #{number}'s state or labels could not be read");
         let issue = crate::comment_trust::records::fetch_issue_object(
             repo,
@@ -700,10 +714,17 @@ pub(crate) fn live_linked_labels(
         let labels = gate::label_names(&issue).ok_or_else(unread)?;
         issues.push((number, labels));
     }
+    let (hidden, linked): (Vec<_>, Vec<_>) =
+        issues.iter().partition(|(n, _)| possible.contains_key(n));
     Ok(LinkedIssueLabels::new(
-        issues.iter().map(|(n, labels)| (*n, labels.as_slice())),
+        linked.iter().map(|(n, labels)| (*n, labels.as_slice())),
         Some(&links),
         branch_metadata_unverified(&pull),
+    )
+    .with_possible(
+        hidden
+            .iter()
+            .map(|(n, labels)| (*n, possible[n], labels.as_slice())),
     ))
 }
 

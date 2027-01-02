@@ -33,6 +33,9 @@ struct RepoResult {
     repo: String,
     prs_examined: usize,
     non_closing_only: Vec<(u32, u32)>,
+    /// Staged review PRs a closing link holds: from merge, not from review
+    /// (#18005), so these are drawn for Judge or Doctor and pass after an
+    /// approval.
     held_via_join: Vec<(u32, u32)>,
     unverified_prs: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,7 +159,7 @@ fn read_repo(repo: &str, workspace: &Path, cwd: &Path, gh: &Path) -> RepoResult 
             Some(LinkedOperatorHold::Mention(issue)) => {
                 result.non_closing_only.push((pull.number, issue))
             }
-            Some(LinkedOperatorHold::Unverified) | None => {}
+            Some(LinkedOperatorHold::Unverified(_)) | None => {}
         }
     }
     result

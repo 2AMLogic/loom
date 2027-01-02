@@ -655,6 +655,69 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
     assert!(ordinary_approval_noop("o/r", 7, &held_labels).is_none());
 }
 
+/// #18005: a Judge step is a review, so the targeted gate, like the
+/// dispatcher, admits it under an operator hold on an issue the PR closes or
+/// builds. The other linked gates still refuse it, with the dispatcher's pass.
+#[test]
+fn protected_second_review_admits_a_linked_operator_hold_and_keeps_the_other_linked_gates() {
+    use crate::work_finder::step_item::LinkedIssueLabels;
+    use crate::worktree_ops::gh::LinkageKind;
+
+    let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
+    let mut comments = dispatched(std::slice::from_ref(&first));
+    comments.push(waiting_hold(HEAD));
+    let labels = ["loom:pr", "loom:blocked"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect::<Vec<_>>();
+    let run = |linked: LinkedIssueLabels| {
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: Some(&comments),
+                live_head: Some(HEAD),
+                expected_sha: None,
+                labels: Some(&labels),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                supports_independent_review: true,
+                pr_body: None,
+                for_runtime: Some("codex"),
+                thrash_heads: 5,
+            },
+            || Ok(linked),
+            || false,
+        )
+    };
+    let linked = |ls: &[&str], kind: LinkageKind, unverified: bool| {
+        let ls = ls.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let links = std::collections::BTreeMap::from([(9, kind)]);
+        LinkedIssueLabels::new([(9, ls.as_slice())].into_iter(), Some(&links), unverified)
+    };
+    // Admitted (exit 10): the closing phrase, the link kind a Builder branch
+    // supplies; an unverified link, whichever way it resolves; a bare mention.
+    for (kind, unverified) in [
+        (LinkageKind::Closes, false),
+        (LinkageKind::PartOf, true),
+        (LinkageKind::PartOf, false),
+    ] {
+        let (line, rc) = run(linked(&["loom:operator"], kind, unverified));
+        assert_eq!(rc, 10, "{kind:?} unverified={unverified}: {line}");
+    }
+    // Refused (exit 0): the linked gates that pass a review in dispatch too.
+    for (ls, why) in [
+        (&["loom:frozen"][..], "frozen"),
+        (&["external"][..], "hard-exclusion"),
+        (&["loom:curating"][..], "claimed"),
+    ] {
+        let (line, rc) = run(linked(ls, LinkageKind::Closes, false));
+        assert_eq!(rc, 0, "{why}: {line}");
+        assert!(line.contains(&format!("{why}: a linked open issue blocks dispatch")), "{line}");
+    }
+}
+
 /// #17488: a protected PR approved by one runtime, Champion's hold waiting at
 /// that head — the fixture a second-runtime Judge is drawn into.
 fn waiting_hold(sha: &str) -> Value {

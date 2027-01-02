@@ -1710,7 +1710,7 @@
       ]
     },
     {
-      "name": "phase PR, a hold on the child: the item passes",
+      "name": "phase PR, a hold on the child (#18005): the review is drawn, the epic's row is shared",
       "inputs": {
         "issues": [
           {
@@ -1730,6 +1730,7 @@
         "pulls": [
           {
             "number": 531,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -1750,9 +1751,9 @@
         {
           "issue": 83,
           "pr": 531,
-          "state": "operator",
+          "state": "review_requested",
           "verdict": {
-            "pass": "operator"
+            "step": "judge"
           }
         }
       ]
@@ -1778,6 +1779,7 @@
         "pulls": [
           {
             "number": 532,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2324,6 +2326,7 @@
         "pulls": [
           {
             "number": 901,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2400,7 +2403,7 @@
       ]
     },
     {
-      "name": "a same-repo Builder branch makes an operator hold binding on its Doctor PR",
+      "name": "a same-repo Builder branch binds the operator hold, and the Doctor PR is still drawn (#18005)",
       "inputs": {
         "issues": [
           {
@@ -2426,6 +2429,40 @@
         {
           "issue": 205,
           "pr": 903,
+          "state": "changes_requested",
+          "verdict": {
+            "step": "doctor"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a same-repo Builder branch binds the operator hold: after the approval the PR passes (#18005)",
+      "inputs": {
+        "issues": [
+          {
+            "number": 215,
+            "labels": [
+              "loom:operator"
+            ]
+          }
+        ],
+        "pulls": [
+          {
+            "number": 913,
+            "labels": [
+              "loom:pr"
+            ],
+            "same_repo": true,
+            "body": "Part of #215",
+            "head_ref": "feature/issue-215"
+          }
+        ]
+      },
+      "expected": [
+        {
+          "issue": 215,
+          "pr": 913,
           "state": "operator",
           "verdict": {
             "pass": "operator"
@@ -2447,6 +2484,7 @@
         "pulls": [
           {
             "number": 904,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2467,7 +2505,7 @@
       ]
     },
     {
-      "name": "a second confirmed closing issue can bind its own operator hold",
+      "name": "a second confirmed closing issue binds its hold: the review is drawn (#18005)",
       "inputs": {
         "issues": [
           {
@@ -2486,6 +2524,7 @@
         "pulls": [
           {
             "number": 905,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2498,14 +2537,62 @@
         {
           "issue": 207,
           "pr": 905,
+          "state": "review_requested",
+          "verdict": {
+            "step": "judge"
+          }
+        },
+        {
+          "issue": 208,
+          "pr": 905,
+          "state": "operator",
+          "verdict": {
+            "pass": "operator"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a second confirmed closing issue binds its hold: the approved PR passes (#18005)",
+      "inputs": {
+        "issues": [
+          {
+            "number": 227,
+            "labels": [
+              "loom:issue"
+            ]
+          },
+          {
+            "number": 228,
+            "labels": [
+              "loom:operator"
+            ]
+          }
+        ],
+        "pulls": [
+          {
+            "number": 925,
+            "head_ref": "topic",
+            "labels": [
+              "loom:pr"
+            ],
+            "same_repo": true,
+            "body": "Closes #227\nFixes #228"
+          }
+        ]
+      },
+      "expected": [
+        {
+          "issue": 227,
+          "pr": 925,
           "state": "operator",
           "verdict": {
             "pass": "operator"
           }
         },
         {
-          "issue": 208,
-          "pr": 905,
+          "issue": 228,
+          "pr": 925,
           "state": "operator",
           "verdict": {
             "pass": "operator"

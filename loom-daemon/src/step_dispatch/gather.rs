@@ -392,6 +392,7 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
         same_repo: false,
         author_untrusted: false,
         linkage_unverified: true,
+        head_repo_unknown: true,
         queued: false,
         draft: row.draft,
         markers,
@@ -1059,29 +1060,29 @@ fn unblocked_merge_observation(
     })
 }
 
-/// #16709: a Judge step drawn as an independent second review
-/// ([`Item::second_review`]) stands only while the PR's live head is the head
-/// the first approval approved. Otherwise (the head moved, or is unknown:
-/// fail closed) the item goes back to [`Step::ChampionHoldReevaluate`], which
-/// it would have been without the second-review row, and asks for nothing.
-/// Returns how many it turned back. Pure.
-pub fn second_review_at_head(items: &mut [Item], heads: &HashMap<u32, String>) -> usize {
-    let mut turned = 0usize;
-    for item in items.iter_mut() {
-        let Some(review) = item.second_review.as_ref() else {
+/// #16709: an independent second review ([`PullMarkers::second_review`]) is
+/// asked for only while the PR's live head is the head the first approval
+/// approved. Otherwise (the head moved, or is unknown: fail closed) the request
+/// is dropped, so the PR classifies as [`Step::ChampionHoldReevaluate`].
+///
+/// Runs **before** [`step_item::classify`]: a linked operator hold admits the
+/// second Judge but not Champion (#18005), so its gate must see the final step.
+/// Returns how many requests it dropped. Pure.
+pub fn second_review_at_head(pulls: &mut [PullInput], heads: &HashMap<u32, String>) -> usize {
+    let mut dropped = 0usize;
+    for pull in pulls {
+        let Some(review) = pull.markers.second_review.as_ref() else {
             continue;
         };
-        let at_head = item
-            .pr
-            .and_then(|pr| heads.get(&pr))
+        let at_head = heads
+            .get(&pull.number)
             .is_some_and(|live| crate::verdict_gate::same_sha(live, &review.head));
         if !at_head {
-            item.second_review = None;
-            item.verdict = Verdict::Step(Step::ChampionHoldReevaluate);
-            turned += 1;
+            pull.markers.second_review = None;
+            dropped += 1;
         }
     }
-    turned
+    dropped
 }
 
 /// #16710: a Champion merge step on a protected merge needs a host checkout
@@ -1770,7 +1771,7 @@ pub fn list(
         })
         .collect();
     let main_red = main_red(fixes);
-    let inputs = build_inputs(
+    let mut inputs = build_inputs(
         &rows,
         pulls,
         &facts,
@@ -1788,6 +1789,13 @@ pub fn list(
             ),
         },
     );
+    let off_head = second_review_at_head(&mut inputs.pulls, &heads);
+    if off_head > 0 {
+        log::debug!(
+            "work_finder: {slug}: {off_head} second-review request(s) dropped: the head moved \
+             off the approved one"
+        );
+    }
     let mut items = step_item::classify(&inputs);
     for item in &mut items {
         if item.step() == Some(Step::ChampionMerge)
@@ -1808,13 +1816,6 @@ pub fn list(
             .collect();
         &cached_heads
     };
-    let off_head = second_review_at_head(&mut items, &heads);
-    if off_head > 0 {
-        log::debug!(
-            "work_finder: {slug}: {off_head} second-review Judge step(s) back to Champion: the \
-             head moved off the approved one"
-        );
-    }
     protected_merges_at_head(&mut items, &markers, &heads);
     // #12317: on a worklist repo the snapshot's check summary answers; a
     // head with none is read once (conditionally) and counted.

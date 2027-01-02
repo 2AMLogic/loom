@@ -30,9 +30,12 @@ leases are label-only, the protected hold stays with Champion.
 Before admitting a protected Judge review, the gate re-reads the open issues
 linked by the PR body or its same-repository Builder branch. A frozen linked
 issue blocks the claim. An operator hold binds through a closing link,
-including the Builder branch. A verified non-closing mention alone permits
-the review. The dispatcher and the targeted gate apply the same link trust,
-label exclusions and competing-claim rules.
+including the Builder branch, and passes every step but a review (#18005):
+a review needs no decision from the operator, so this gate admits it and the
+dispatcher draws it, while Champion merge, hold re-evaluation and triage
+stay passed. A verified non-closing mention alone permits the review. The
+dispatcher and the targeted gate apply the same link trust, label exclusions
+and competing-claim rules.
 
 Why each gate sits where it does:
 

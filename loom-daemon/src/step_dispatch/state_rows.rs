@@ -12,15 +12,22 @@ use super::reeval_ladder::Reeval;
 use super::tick::StepWorkspace;
 use crate::observability::dispatch_state::StateRow;
 use crate::telemetry::kinds::dispatch_state::Artifact;
-use crate::work_finder::step_item::Item;
+use crate::work_finder::step_item::{Item, PassReason, Verdict};
 
 /// Identify a gated Judge/Doctor item by its PR, just as when it is drawn.
-/// Other items use their step target, then their issue or PR.
+/// Other items use their step target, then their issue or PR. An item a
+/// linked hold passes is its PR's row (#18005): the PR is what waits, and the
+/// holding issue rides beside it as `operator_hold_issue`.
 fn identity(item: &Item) -> Option<(u32, Artifact)> {
     match item.step() {
         Some(step) if step.acts_on_pr() => item.pr.map(|n| (n, Artifact::Pr)),
         Some(_) => item.issue.map(|n| (n, Artifact::Issue)),
-        None if item.pr_review => item.pr.map(|n| (n, Artifact::Pr)),
+        None if item.pr_review
+            || item.operator_hold_issue.is_some()
+            || item.verdict == Verdict::Pass(PassReason::OperatorLinkUnverified) =>
+        {
+            item.pr.map(|n| (n, Artifact::Pr))
+        }
         None => item
             .issue
             .map(|n| (n, Artifact::Issue))

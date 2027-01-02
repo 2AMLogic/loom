@@ -14,7 +14,7 @@ use crate::step_dispatch::outcome_ledger::{
     classify, parse_outcome_line, Effect, LedgerConfig, OutcomeClass, OutcomeLedger, PostState,
     DEFAULT_NOOP_COOLDOWN,
 };
-use crate::work_finder::step_item::{self, HostInput, PullMarkers, RepoInput};
+use crate::work_finder::step_item::{self, HostInput, PullInput, PullMarkers, RepoInput};
 
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-10-14T12:00:00Z")
@@ -106,7 +106,14 @@ fn workspace_weighed(
     let pulls = rows
         .iter()
         .filter(|r| r.is_pull_request)
-        .map(|r| pull_from_row(r, PullMarkers::default()))
+        .map(|r| PullInput {
+            // A complete listing: the head is a known branch of this repo.
+            head_ref: Some("topic".to_string()),
+            same_repo: true,
+            head_repo_unknown: false,
+            linkage_unverified: false,
+            ..pull_from_row(r, PullMarkers::default())
+        })
         .collect();
     let inputs = build_inputs(rows, pulls, &facts.1, facts.0, HostInput::default());
     let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);
@@ -2340,7 +2347,14 @@ fn doctor_workspace(
     let pulls = rows
         .iter()
         .filter(|r| r.is_pull_request)
-        .map(|r| pull_from_row(r, PullMarkers::default()))
+        .map(|r| PullInput {
+            // A complete listing: the head is a known branch of this repo.
+            head_ref: Some("topic".to_string()),
+            same_repo: true,
+            head_repo_unknown: false,
+            linkage_unverified: false,
+            ..pull_from_row(r, PullMarkers::default())
+        })
         .collect();
     let inputs = build_inputs(
         rows,

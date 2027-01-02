@@ -107,6 +107,15 @@ fn stacked_conflicts_are_offered_until_the_original_is_parked() {
     let entries = classify_repo(&snapshot, &TrustPolicy::default());
     assert_eq!(entries.len(), 1);
     assert_eq!((entries[0].item, entries[0].step), (1, StepRole::Doctor));
+
+    // #18005: a linked hold needs no decision before the repair is offered.
+    let mut held = snapshot;
+    held.pulls.as_mut().unwrap()[0].body = Some("Closes #42".into());
+    held.rows[0].body = Some("Closes #42".into());
+    held.rows.push(row(42, &["loom:operator"], T1));
+    let entries = classify_repo(&held, &TrustPolicy::default());
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].item, entries[0].step), (1, StepRole::Doctor));
 }
 
 /// The captain's half of the #17660 table, from listing rows: the unlabeled,

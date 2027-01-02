@@ -1110,7 +1110,7 @@ fn a_changed_scope_or_independent_live_hold_is_preserved() {
         "park",
         "decision",
         "frozen",
-        "linked",
+        "frozen-linked",
     ] {
         let mut f = FakeForge::capped(H1);
         match change {
@@ -1125,8 +1125,10 @@ fn a_changed_scope_or_independent_live_hold_is_preserved() {
             "park" => f.body = "<!-- loom:park by=human reason=\"wait\" -->".into(),
             "decision" => f.body = DECISION.into(),
             "frozen" => f.labels.push("loom:frozen".into()),
-            "linked" => {
-                let ls = [OPERATOR.to_owned()];
+            // #18005: a linked operator hold no longer stops a Doctor step; a
+            // frozen linked issue still does.
+            "frozen-linked" => {
+                let ls = ["loom:frozen".to_owned()];
                 let links = std::collections::BTreeMap::from([(
                     7,
                     crate::worktree_ops::gh::LinkageKind::Closes,
@@ -1143,6 +1145,33 @@ fn a_changed_scope_or_independent_live_hold_is_preserved() {
         assert!(f.writes.iter().all(|w| w.starts_with("read:")), "{change}");
         assert!(has(&f.labels, OPERATOR));
     }
+}
+
+/// #18005: the consumption classifies as the draw does, and the draw admits a
+/// Doctor step under a linked operator hold. The granted cycle is consumed.
+#[test]
+fn a_linked_operator_hold_admits_the_granted_cycle_as_the_draw_did() {
+    let p = policy();
+    let g = grant(3, H1);
+    let ls = [OPERATOR.to_owned()];
+    let links =
+        std::collections::BTreeMap::from([(7, crate::worktree_ops::gh::LinkageKind::Closes)]);
+    let mut forge = FakeForge::capped(H1);
+    forge.linked = LinkedIssueLabels::new([(7, ls.as_slice())].into_iter(), Some(&links), false);
+    assert!(
+        consume_with(&mut forge, 21, &g, &p, "step-doctor-21-1")
+            .unwrap()
+            .restore_routing
+    );
+    assert!(
+        forge
+            .writes
+            .iter()
+            .any(|w| w.starts_with("comment:<!-- loom:doctor-cycle-grant consumed")),
+        "{:?}",
+        forge.writes
+    );
+    assert!(!forge.labels.contains(&OPERATOR.to_string()));
 }
 
 const DECISION: &str = r#"

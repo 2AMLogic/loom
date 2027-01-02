@@ -1383,15 +1383,15 @@ mod held_at_head {
                 PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5),
             )];
             let markers = HashMap::from([(5, pulls[0].markers.clone())]);
-            let inputs = build_inputs(
+            let mut inputs = build_inputs(
                 &rows,
                 pulls,
                 &IssueFacts::default(),
                 RepoInput::default(),
                 HostInput::default(),
             );
+            second_review_at_head(&mut inputs.pulls, &map(HEAD));
             let mut items = step_item::classify(&inputs);
-            second_review_at_head(&mut items, &map(HEAD));
             let checks = hold_at_recorded_head(
                 &mut items,
                 &map(HEAD),
@@ -1466,14 +1466,15 @@ mod held_at_head {
                 let marker = PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5);
                 assert!(marker.retry_protected && marker.newer_hold_input);
                 let heads = map(HEAD);
-                items = step_item::classify(&build_inputs(
+                let mut inputs = build_inputs(
                     &rows,
                     vec![pull_from_row(&rows[0], marker.clone())],
                     &IssueFacts::default(),
                     RepoInput::default(),
                     HostInput::default(),
-                ));
-                second_review_at_head(&mut items, &heads);
+                );
+                second_review_at_head(&mut inputs.pulls, &heads);
+                items = step_item::classify(&inputs);
                 let checks = hold_at_recorded_head(
                     &mut items,
                     &heads,
@@ -1544,15 +1545,16 @@ mod held_at_head {
             let rows = [row(5, &["loom:pr", "loom:blocked"], "", true)];
             let marker = PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5);
             let markers = HashMap::from([(5, marker.clone())]);
-            let mut items = step_item::classify(&build_inputs(
+            let mut inputs = build_inputs(
                 &rows,
                 vec![pull_from_row(&rows[0], marker)],
                 &IssueFacts::default(),
                 RepoInput::default(),
                 HostInput::default(),
-            ));
+            );
             let heads = map(HEAD);
-            second_review_at_head(&mut items, &heads);
+            second_review_at_head(&mut inputs.pulls, &heads);
+            let mut items = step_item::classify(&inputs);
             let checks =
                 hold_at_recorded_head(&mut items, &heads, &markers, None, &HashSet::new(), |_| {
                     ReviewInputs::from_records(&[])
@@ -1638,17 +1640,94 @@ mod held_at_head {
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {
-        let held_judge = |stage: &str| {
+        let classified = |stage: &str, live: &HashMap<u32, String>| {
             let rows = vec![row(5, &[stage, "loom:blocked"], "", true)];
-            let markers = PullMarkers {
-                champion_hold: true,
-                second_review: Some(step_item::SecondReview {
-                    head: HEAD.to_string(),
-                    exclude_runtimes: vec!["claude".to_string()],
-                }),
-                ..PullMarkers::default()
-            };
-            let pulls = vec![pull_from_row(&rows[0], markers)];
+            let pulls = vec![pull_from_row(&rows[0], second_review_markers())];
+            let mut inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let dropped = second_review_at_head(&mut inputs.pulls, live);
+            (step_item::classify(&inputs).remove(0), dropped)
+        };
+        let (item, dropped) = classified("loom:pr", &map(&HEAD[..12]));
+        assert_eq!((item.step(), dropped), (Some(Step::Judge), 0));
+        assert!(item.second_review.is_some());
+        // The head moved, or is unknown (fail closed): back to the Champion
+        // row, asking for nothing.
+        for live in [map("fedcba9876543210"), HashMap::new()] {
+            let (item, dropped) = classified("loom:pr", &live);
+            assert_eq!((item.step(), dropped), (Some(Step::ChampionHoldReevaluate), 1));
+            assert_eq!(item.second_review, None);
+        }
+        // Doctor handed back a new head. The old hold still appears in the
+        // thread, but the explicit review request draws a regular Judge.
+        let (item, _) = classified("loom:review-requested", &map("fedcba9876543210"));
+        assert_eq!(item.step(), Some(Step::Judge));
+        assert_eq!(item.second_review, None);
+    }
+
+    /// #18005: a linked operator hold admits the second Judge at the approved
+    /// head, and still holds the Champion fallback at a moved or unknown one.
+    #[test]
+    fn a_linked_hold_passes_the_champion_fallback_of_a_second_review() {
+        let classified = |held: bool, body: &str, unverified: bool, live| {
+            let issue_labels: &[&str] = if held { &["loom:operator"] } else { &[] };
+            let rows = vec![
+                row(5, &["loom:pr", "loom:blocked"], body, true),
+                row(42, issue_labels, "", false),
+            ];
+            let mut pulls = vec![pull_from_row(&rows[0], second_review_markers())];
+            pulls[0].head_ref = Some("topic".into());
+            pulls[0].linkage_unverified = unverified;
+            let mut inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            second_review_at_head(&mut inputs.pulls, live);
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(5))
+                .unwrap()
+        };
+        let at = map(HEAD);
+        let moved = map("fedcba9876543210");
+        let unknown = HashMap::new();
+        for (body, unverified, reason) in [
+            ("Closes #42", false, PassReason::Operator),
+            ("Part of #42", true, PassReason::OperatorLinkUnverified),
+        ] {
+            let item = classified(true, body, unverified, &at);
+            assert_eq!(item.step(), Some(Step::Judge), "{body}: {item:?}");
+            for live in [&moved, &unknown] {
+                let item = classified(true, body, unverified, live);
+                assert_eq!(item.verdict, Verdict::Pass(reason), "{body}: {item:?}");
+                assert_eq!(item.operator_hold_issue, Some(42), "{body}");
+                assert_eq!(item.second_review, None, "{body}");
+                let item = classified(false, body, unverified, live);
+                assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate), "{body}");
+            }
+        }
+    }
+
+    /// #18005: a row-only PR's branch may join an issue its body never names.
+    /// It waits only where that join could refuse the step: any step under a
+    /// frozen issue, a non-review step under an operator-held one.
+    #[test]
+    fn a_row_only_pr_waits_only_where_a_hidden_link_could_refuse_the_step() {
+        let classified = |label: &str, body: &str, frozen: &[u32]| {
+            let mut rows = vec![
+                row(100, &[label], body, true),
+                row(42, &["loom:operator"], "", false),
+            ];
+            rows.extend(frozen.iter().map(|&n| row(n, &["loom:frozen"], "", false)));
+            let pulls = vec![pull_from_row(&rows[0], PullMarkers::default())];
             let inputs = build_inputs(
                 &rows,
                 pulls,
@@ -1656,30 +1735,249 @@ mod held_at_head {
                 RepoInput::default(),
                 HostInput::default(),
             );
-            let items = step_item::classify(&inputs);
-            assert_eq!(items[0].step(), Some(Step::Judge), "{items:?}");
-            items
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
         };
-        let mut items = held_judge("loom:pr");
-        assert_eq!(second_review_at_head(&mut items, &map(&HEAD[..12])), 0);
-        assert_eq!(items[0].step(), Some(Step::Judge));
-        assert!(items[0].second_review.is_some());
-        // The head moved: back to the Champion row, asking for nothing.
-        let mut items = held_judge("loom:pr");
-        assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 1);
-        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
-        assert_eq!(items[0].second_review, None);
-        // An unknown head fails closed the same way.
-        let mut items = held_judge("loom:pr");
-        assert_eq!(second_review_at_head(&mut items, &HashMap::new()), 1);
-        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
+        let waits = Verdict::Pass(PassReason::OperatorLinkUnverified);
+        assert_eq!(classified("loom:pr", "", &[]).verdict, waits);
+        assert_eq!(classified("loom:review-requested", "Part of #42", &[43]).verdict, waits);
+        for (label, step) in [
+            ("loom:review-requested", Step::Judge),
+            ("loom:changes-requested", Step::Doctor),
+        ] {
+            let item = classified(label, "Closes #42", &[]);
+            assert_eq!(item.step(), Some(step), "{item:?}");
+        }
+    }
 
-        // Doctor handed back a new head. The old hold still appears in the
-        // thread, but the explicit review request draws a regular Judge.
-        let mut items = held_judge("loom:review-requested");
-        assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 0);
-        assert_eq!(items[0].step(), Some(Step::Judge));
-        assert_eq!(items[0].second_review, None);
+    /// #18005: a listing that names the branch but not its repository cannot
+    /// rule out that branch's join; a confirmed fork can.
+    #[test]
+    fn an_unknown_head_repo_waits_for_the_builder_branch_issue() {
+        let classified = |label: &str, body: &str, branch: &str, fork: bool| {
+            let rows = vec![
+                row(100, &[label], body, true),
+                row(42, &["loom:operator"], "", false),
+                row(43, &["loom:frozen"], "", false),
+            ];
+            let mut pull = pull_from_row(&rows[0], PullMarkers::default());
+            pull.head_ref = Some(branch.to_string());
+            pull.head_repo_unknown = !fork;
+            pull.linkage_unverified = !fork;
+            let inputs = build_inputs(
+                &rows,
+                vec![pull],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
+        };
+        for (label, body, branch, step) in [
+            ("loom:pr", "", "feature/issue-42", Step::ChampionMerge),
+            ("loom:review-requested", "Part of #42", "feature/issue-43", Step::Judge),
+        ] {
+            let item = classified(label, body, branch, false);
+            assert_eq!(item.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified), "{item:?}");
+            let fork = classified(label, body, branch, true);
+            assert_eq!(fork.step(), Some(step), "{fork:?}");
+        }
+    }
+
+    /// #18005: with the head repository unreported, the issues a same-repo
+    /// head would link are read with every label rule of the step, and the
+    /// exclusion names the issue that refused it.
+    #[test]
+    fn a_possible_link_is_gated_by_every_label_rule() {
+        let classified = |label: &str, body: &str, branch: &str, other: &str, fork: bool| {
+            let rows = vec![
+                row(100, &[label], body, true),
+                row(42, &["loom:operator"], "", false),
+                row(43, &[other], "", false),
+            ];
+            let mut pull = pull_from_row(&rows[0], PullMarkers::default());
+            pull.head_ref = Some(branch.to_string());
+            pull.author_untrusted = true;
+            pull.same_repo = false;
+            pull.head_repo_unknown = !fork;
+            pull.linkage_unverified = !fork;
+            let inputs = build_inputs(
+                &rows,
+                vec![pull],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput {
+                    extra_skip_labels: vec!["codex-pilot".to_string()],
+                    ..HostInput::default()
+                },
+            );
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
+        };
+        let waits = Verdict::Pass(PassReason::OperatorLinkUnverified);
+        // An untrusted author's closing link still holds the merge until the
+        // head is confirmed to be a fork.
+        let item = classified("loom:pr", "Closes #42", "topic", "loom:issue", false);
+        assert_eq!(item.verdict, waits, "{item:?}");
+        assert_eq!(item.operator_hold_issue, Some(42), "{item:?}");
+        let fork = classified("loom:pr", "Closes #42", "topic", "loom:issue", true);
+        assert_eq!(fork.step(), Some(Step::ChampionMerge), "{fork:?}");
+        for other in ["loom:frozen", "external", "loom:curating", "codex-pilot"] {
+            for (label, step) in [
+                ("loom:review-requested", Step::Judge),
+                ("loom:changes-requested", Step::Doctor),
+            ] {
+                let branch = "feature/issue-43";
+                let item = classified(label, "Closes #42", branch, other, false);
+                assert_eq!(item.verdict, waits, "{other}: {item:?}");
+                assert_eq!(item.operator_hold_issue, Some(43), "{other}: {item:?}");
+                let fork = classified(label, "Closes #42", branch, other, true);
+                assert_eq!(fork.step(), Some(step), "{other}: {fork:?}");
+            }
+        }
+        // An operator hold alone admits the review.
+        let item = classified(
+            "loom:review-requested",
+            "Closes #42",
+            "feature/issue-42",
+            "loom:issue",
+            false,
+        );
+        assert_eq!(item.step(), Some(Step::Judge), "{item:?}");
+    }
+
+    /// #18005: with no branch name at all, any open issue may be the Builder
+    /// join, so every label rule of the step applies to it.
+    #[test]
+    fn a_row_only_pr_is_gated_by_every_label_rule_on_a_possible_join() {
+        let classified = |label: &str, other: &str| {
+            let rows = vec![
+                row(100, &[label], "Closes #42", true),
+                row(42, &["loom:operator"], "", false),
+                row(43, &[other], "", false),
+            ];
+            let pulls = vec![pull_from_row(&rows[0], PullMarkers::default())];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput {
+                    extra_skip_labels: vec!["codex-pilot".to_string()],
+                    ..HostInput::default()
+                },
+            );
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
+        };
+        for (label, step) in [
+            ("loom:review-requested", Step::Judge),
+            ("loom:changes-requested", Step::Doctor),
+        ] {
+            for other in ["external", "loom:curating", "codex-pilot"] {
+                let item = classified(label, other);
+                assert_eq!(
+                    item.verdict,
+                    Verdict::Pass(PassReason::OperatorLinkUnverified),
+                    "{other}: {item:?}"
+                );
+                assert_eq!(item.operator_hold_issue, Some(43), "{other}: {item:?}");
+            }
+            // An operator hold alone, and a building claim under an open PR,
+            // admit the review.
+            for other in ["loom:issue", "loom:building"] {
+                let item = classified(label, other);
+                assert_eq!(item.step(), Some(step), "{other}: {item:?}");
+            }
+        }
+    }
+
+    /// #18005: a mention stays a mention whichever repository the head is in,
+    /// so an unreported one holds no merge over it; a closing link does.
+    #[test]
+    fn an_unknown_head_repo_holds_a_merge_for_a_closing_link_not_a_mention() {
+        let classified = |body: &str, unknown: bool| {
+            let rows = vec![
+                row(100, &["loom:pr"], body, true),
+                row(42, &["loom:operator"], "", false),
+            ];
+            let mut pull = pull_from_row(&rows[0], PullMarkers::default());
+            pull.head_ref = Some("topic".to_string());
+            pull.author_untrusted = true;
+            pull.same_repo = false;
+            pull.head_repo_unknown = unknown;
+            pull.linkage_unverified = unknown;
+            let inputs = build_inputs(
+                &rows,
+                vec![pull],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
+        };
+        for unknown in [false, true] {
+            let item = classified("Part of #42", unknown);
+            assert_eq!(item.step(), Some(Step::ChampionMerge), "{item:?}");
+        }
+        let item = classified("Closes #42", true);
+        assert_eq!(item.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified), "{item:?}");
+    }
+
+    /// #18005: the possible links gate the item that owns the PR only. An
+    /// issue sharing it keeps its own `shared_pr` item, so each artifact has
+    /// one row.
+    #[test]
+    fn a_possible_link_does_not_exclude_an_issue_sharing_the_pr() {
+        let rows = vec![
+            row(100, &["loom:review-requested"], "Closes #7\n\nPart of #8", true),
+            row(7, &[], "", false),
+            row(8, &[], "", false),
+            row(42, &["loom:operator"], "", false),
+        ];
+        let mut pull = pull_from_row(&rows[0], PullMarkers::default());
+        pull.head_ref = Some("feature/issue-42".to_string());
+        let inputs = build_inputs(
+            &rows,
+            vec![pull],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        );
+        let items = step_item::classify(&inputs);
+        let shared = items.iter().find(|i| i.issue == Some(8)).unwrap();
+        assert_eq!(shared.verdict, Verdict::Pass(PassReason::SharedPr), "{shared:?}");
+        assert_eq!(shared.operator_hold_issue, None);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i.step() == Some(Step::Judge))
+                .count(),
+            1
+        );
+    }
+
+    fn second_review_markers() -> PullMarkers {
+        PullMarkers {
+            champion_hold: true,
+            second_review: Some(step_item::SecondReview {
+                head: HEAD.to_string(),
+                exclude_runtimes: vec!["claude".to_string()],
+            }),
+            ..PullMarkers::default()
+        }
     }
 
     fn run(

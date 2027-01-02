@@ -247,19 +247,42 @@ fn held_review_pr_names_its_gate_and_actual_holding_issue_in_telemetry() {
             labels: vec!["loom:operator".into()],
             ..IssueInput::default()
         },
+        IssueInput {
+            number: 9,
+            ..IssueInput::default()
+        },
     ];
     let pulls = vec![
+        // An approved PR on a held issue's Builder branch (#18005): passed,
+        // and the row is the waiting PR's, not its issue's.
         PullInput {
             number: 40,
             body: Some("Part of #7".into()),
             head_ref: Some("feature/issue-8".into()),
             same_repo: true,
-            labels: vec!["loom:changes-requested".into()],
+            labels: vec!["loom:pr".into()],
             ..PullInput::default()
         },
         PullInput {
             number: 41,
             labels: vec!["loom:review-requested".into(), "loom:operator".into()],
+            ..PullInput::default()
+        },
+        // A second PR on the same branch is its own item: its review is drawn.
+        PullInput {
+            number: 42,
+            head_ref: Some("feature/issue-8".into()),
+            same_repo: true,
+            labels: vec!["loom:changes-requested".into()],
+            ..PullInput::default()
+        },
+        // A row-only merge a hidden link could refuse: no issue supplied the
+        // hold, and the row is still the waiting PR's.
+        PullInput {
+            number: 43,
+            body: Some("Closes #9".into()),
+            head_repo_unknown: true,
+            labels: vec!["loom:pr".into()],
             ..PullInput::default()
         },
     ];
@@ -302,6 +325,16 @@ fn held_review_pr_names_its_gate_and_actual_holding_issue_in_telemetry() {
         assert_eq!(wire["in_pool"], false);
         assert_eq!(wire.get("operator_hold_issue"), hold.map(serde_json::Value::from).as_ref());
     }
+    let unverified = find(&rows, 43);
+    assert_eq!(unverified.artifact, Artifact::Pr);
+    assert!(rows.iter().all(|r| r.number != 9), "{rows:?}");
+    // No issue row hides the waiting PR: #8's item is PR 40's row.
+    assert!(rows.iter().all(|r| r.number != 8), "{rows:?}");
+    // The review the linked hold admits is pooled with no hold on its row.
+    let drawn = find(&rows, 42);
+    assert_eq!((drawn.artifact, drawn.step.as_deref()), (Artifact::Pr, Some("doctor")));
+    assert!(drawn.in_pool && drawn.exclusion.is_none());
+    assert_eq!(drawn.operator_hold_issue, None);
     // An issue with a held mention of its own remains an issue-only pass row.
     assert_eq!(find(&rows, 7).artifact, Artifact::Issue);
 }
