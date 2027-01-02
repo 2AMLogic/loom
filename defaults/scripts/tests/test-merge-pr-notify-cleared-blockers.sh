@@ -823,8 +823,8 @@ EOF
   assert_no_view "$1"
 }
 
-assert_last_record_holds "T26: cross-repo park after a stray backtick" "other/repo#885" curator
-assert_contains "$(cat "$STUB_DIR/all-calls.log")" "repos/other/repo/issues/885" \
+assert_last_record_holds "T26: cross-repo park after a stray backtick" "example-org/tool-repo#885" curator
+assert_contains "$(cat "$STUB_DIR/all-calls.log")" "repos/example-org/tool-repo/issues/885" \
   "T26 reads the cross-repo blocker"
 assert_last_record_holds "T27: human hold after a stray backtick" "(unstated)" human
 
