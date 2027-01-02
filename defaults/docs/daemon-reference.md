@@ -8138,6 +8138,47 @@ settles `GREEN` past it. An empty rollup with unreadable statuses ends
 `ERROR statuses-unreadable: …`, never `NONE`. The HTTP status is also on the
 `invoke github` span (`github.http.status`, #10343).
 
+### Reconcile pending checks with the PR head (#18135)
+
+GitHub can leave a finished check run at `status: in_progress`. In that case
+`gh pr checks` reports `pending` even when the run has a conclusion and a
+completion time. The read-only command below lets a caller recover that result.
+
+```text
+loom-daemon forge settle-checks <PR> --expected-head-sha <SHA> [--repo O/R]
+```
+
+Capture the full head SHA **before** reading `gh pr checks <PR> --json bucket,name`.
+If that read contains pending rows, pass the JSON array on stdin and the same
+SHA to the command. It verifies the live PR head before and after reading the
+commit's check runs and combined status. Each run and the combined status must
+name that SHA. Every check-run page must report the same total, and each run
+must have a distinct numeric ID, even when names repeat. Both lists must be
+complete and the combined state must agree with its contexts. An empty status
+list requires an explicit count of zero.
+
+The raw results must reproduce every input name and bucket, including duplicate
+counts, in any order. A new failure, a changed legacy status, or an ambiguous
+difference between the two APIs invalidates the read. The command uses the
+same conditional REST reads as `forge wait-checks` (caller `forge_settle_checks`).
+
+On success (exit 0), stdout contains the input rows in order. Only pending
+rows for finished `in_progress` runs can change. The merge path's
+`check_runs_rollup::is_settled` checks for both a conclusion and completion
+time. Non-null run timestamps (`started_at`, `completed_at`) and legacy status
+timestamps (`created_at`) must parse as RFC 3339. For both completed and
+stuck runs, only the exact conclusions `success`, `neutral` and `skipped`
+can produce `pass` or `skipping`. The command rejects other capitalizations.
+The usual `gh` buckets apply, including `cancel` for a cancellation.
+Indistinguishable pending rows take the worst terminal bucket of their name.
+An unfinished run, unknown conclusion, or pending legacy status of that name
+keeps those rows pending.
+
+On any error, including a moved head, malformed response, or unsupported forge,
+the command exits nonzero with a diagnostic on stderr and no rows on stdout.
+Keep the original pending rows in that case. Champion prompt adoption follows
+the first release containing this command, per [release cadence](release-cadence.md).
+
 ### Agent CI re-run: `forge rerun` (#10633)
 
 `loom-daemon forge rerun <RUN_ID> [--failed] [--repo O/R]` or

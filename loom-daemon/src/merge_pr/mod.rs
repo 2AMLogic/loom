@@ -294,6 +294,7 @@ pub mod response;
 pub mod retarget_children;
 pub mod review_signal_guards;
 pub mod sequence;
+pub(crate) mod settle_checks;
 pub mod stacked_children;
 pub mod stale_checks;
 mod strict_base;

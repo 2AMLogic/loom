@@ -126,6 +126,17 @@ impl std::fmt::Display for Refusal {
 /// The retired failing filter's terminal non-success conclusions.
 const FAILING_CONCLUSIONS: [&str; 4] = ["failure", "timed_out", "cancelled", "action_required"];
 
+/// `gh`'s bucket table (`aggregateChecks`).
+pub(crate) fn gh_bucket(state: &str) -> &'static str {
+    match state {
+        "SUCCESS" => "pass",
+        "SKIPPED" | "NEUTRAL" => "skipping",
+        "ERROR" | "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" => "fail",
+        "CANCELLED" => "cancel",
+        _ => "pending",
+    }
+}
+
 /// Whether a check-run object is terminal (#13758). `status == "completed"`
 /// is the normal signal, but GitHub sometimes leaves a finished run at
 /// `status: in_progress` with a string `conclusion` and a `completed_at`;

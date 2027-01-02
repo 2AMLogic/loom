@@ -22,7 +22,7 @@
 //! secondary-limit answer holds every later request on that credential until
 //! it clears ([`budget`]).
 
-use super::CheckRun;
+use super::{parse_timestamp, CheckRun};
 use chrono::{DateTime, Utc};
 
 use crate::forge_call_stats::ForgeOp;
@@ -203,9 +203,7 @@ fn ruleset_read_retryable(err: &str) -> bool {
 }
 
 fn parse_iso(label: &str, raw: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|d| d.with_timezone(&Utc))
-        .map_err(|e| format!("{label} is not a parseable timestamp ({raw:?}): {e}"))
+    parse_timestamp(raw).map_err(|e| format!("{label} is not a parseable timestamp ({raw:?}): {e}"))
 }
 
 /// Split `owner/repo`, rejecting anything malformed — the nwo comes from the
