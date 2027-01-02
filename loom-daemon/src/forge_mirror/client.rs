@@ -517,7 +517,7 @@ pub fn get_json_conditional_all_blocking(
         }
         out
     })
-    .unwrap_or_else(|_| failed(&BridgeError::Deadline))
+    .unwrap_or_else(|e| failed(&e))
 }
 
 /// [`post_json`] fired off the calling thread: this returns at once, and

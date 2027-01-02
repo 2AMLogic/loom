@@ -360,15 +360,17 @@ impl MirrorBackend {
                 .max(u64::try_from(latency.as_millis()).unwrap_or(u64::MAX));
             let mut not_modified = false;
             let answer = match outcome {
+                // A body held without an ETag was not revalidated: the
+                // request sent no validator for the `304` to confirm.
                 Ok(Conditional::NotModified) => match self.cache.get(&identity) {
-                    Some(last) => {
+                    Some(last) if last.etag.is_some() => {
                         not_modified = true;
                         Ok(last.worklist.clone())
                     }
-                    None => Err(Failure {
+                    _ => Err(Failure {
                         class: "malformed",
                         detail: format!(
-                            "worklist answered 304 for {} with nothing cached",
+                            "worklist answered 304 for {} with nothing to revalidate",
                             identity.describe()
                         ),
                     }),

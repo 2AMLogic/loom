@@ -15,7 +15,7 @@
 //! ([`on_demand`], #12314).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, Instant};
@@ -68,18 +68,36 @@ fn lookup_slug(slug: Option<&str>) -> Lookup {
         .map_or(Lookup::Absent, Lookup::Repo)
 }
 
-/// How long a repo's on-demand snapshot is reused by a later reader of the
-/// same startup pass, so a pass costs one worklist request per root, not
-/// one per reader.
+/// How long an on-demand snapshot is reused by a later reader of the same
+/// startup pass, so the N roots [`prime`] named cost one worklist round, not
+/// N requests.
 const ON_DEMAND_TTL: Duration = Duration::from_secs(30);
 
 /// The discovery state of snapshots taken outside the step tick (#12314).
 struct OnDemand {
     discovery: Discovery,
-    /// Per repo (lowercase slug): when its snapshot was taken, and the
-    /// snapshot. Each names its one repo (#18139), so a tick's cache entry
-    /// is reused only by a request naming exactly that repo.
+    /// Per repo (lowercase slug): when the snapshot whose requests named it
+    /// was taken, and the snapshot (#18139).
     ticks: BTreeMap<String, (Instant, Arc<TickSnapshot>)>,
+}
+
+impl OnDemand {
+    fn new() -> Self {
+        Self {
+            discovery: Discovery::unseeded(crate::work_finder::resolve_interval()),
+            ticks: BTreeMap::new(),
+        }
+    }
+
+    /// One snapshot naming `slugs` (lowercase), kept for each of them.
+    fn take(&mut self, chain: Chain, slugs: Vec<String>) -> Arc<TickSnapshot> {
+        let tick = Arc::new(self.discovery.begin_tick(chain, chrono::Utc::now(), &slugs));
+        let at = Instant::now();
+        for slug in slugs {
+            self.ticks.insert(slug, (at, tick.clone()));
+        }
+        tick
+    }
 }
 
 static ON_DEMAND: Mutex<Option<OnDemand>> = Mutex::new(None);
@@ -97,7 +115,8 @@ fn on_demand_state() -> std::sync::MutexGuard<'static, Option<OnDemand>> {
 /// The repo is published like a tick's, and the mirror's worklist and ETag
 /// stay behind for the step driver ([`take_mirror_seed`]), so its first tick
 /// asks conditionally and gets a `304` instead of a second full worklist
-/// when it names exactly this repo.
+/// when it names exactly the same repos. A pass over several roots names them
+/// together first ([`prime`]); a root it did not name is asked for alone.
 ///
 /// # Errors
 ///
@@ -112,25 +131,38 @@ pub fn on_demand(gh_bin: &Path, root: &Path) -> anyhow::Result<Arc<RepoSnapshot>
     };
     let key = slug.to_ascii_lowercase();
     let mut state = on_demand_state();
-    let state = state.get_or_insert_with(|| OnDemand {
-        discovery: Discovery::unseeded(crate::work_finder::resolve_interval()),
-        ticks: BTreeMap::new(),
-    });
+    let state = state.get_or_insert_with(OnDemand::new);
     let tick = match state.ticks.get(&key) {
         Some((at, tick)) if at.elapsed() < ON_DEMAND_TTL => tick.clone(),
-        _ => {
-            let tick = Arc::new(state.discovery.begin_tick(
-                Chain::for_root(root),
-                chrono::Utc::now(),
-                [&slug],
-            ));
-            state.ticks.insert(key, (Instant::now(), tick.clone()));
-            tick
-        }
+        _ => state.take(Chain::for_root(root), vec![key]),
     };
     let repo = tick.repo(&target);
     publish(&tick);
     repo
+}
+
+/// Ask for every mirror-mode root of a startup pass at once (#18139): a
+/// worklist request answers only for the repos it names, so without this each
+/// root's [`on_demand`] would be a request, and a slow mirror a wait, of its
+/// own. Sends nothing when no root is on the mirror's worklist.
+pub fn prime(roots: &[PathBuf]) {
+    let mut chain = None;
+    let mut slugs = Vec::new();
+    for root in roots {
+        let own = Chain::for_root(root);
+        if own.backend() != BackendKind::Mirror {
+            continue;
+        }
+        if let Some(slug) = crate::forge_mirror::resolve_repo(Some(root), None) {
+            slugs.push(slug.to_ascii_lowercase());
+            chain.get_or_insert(own);
+        }
+    }
+    if let Some(chain) = chain {
+        on_demand_state()
+            .get_or_insert_with(OnDemand::new)
+            .take(chain, slugs);
+    }
 }
 
 /// The mirror cache (last worklist and ETag) an on-demand snapshot left, for
@@ -329,6 +361,42 @@ mod tests {
                 latency: Duration::from_millis(1),
             }
         });
+    }
+
+    /// #18139: a startup pass over several roots names them to the mirror in
+    /// one request, each root's read is served from it, and a root on another
+    /// chain is not named.
+    #[test]
+    #[serial_test::serial]
+    fn a_primed_startup_pass_is_one_request_for_every_mirror_root() {
+        use super::test_support::{reset_on_demand, MirrorRoot};
+        let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+        crate::forge_mirror::set_active(Some(Arc::new(crate::forge_mirror::Active::for_test(
+            &base,
+            Duration::from_secs(600),
+        ))));
+        reset_on_demand();
+        let roots = [MirrorRoot::new("Acme/Widgets"), MirrorRoot::new("acme/old")];
+        let direct = tempfile::tempdir().unwrap();
+
+        prime(&[direct.path().to_path_buf()]);
+        assert!(seen.lock().unwrap().is_empty(), "no mirror root, no request");
+
+        let mut paths: Vec<PathBuf> = roots.iter().map(|r| r.path().to_path_buf()).collect();
+        paths.push(direct.path().to_path_buf());
+        prime(&paths);
+        for root in &roots {
+            let repo = on_demand(&root.gh, root.path()).unwrap();
+            assert_eq!((repo.tier, repo.rows.len()), (crate::discovery::Tier::Mirror, 1));
+            assert_eq!(root.gh_calls(), "", "a vouched root lists nothing");
+        }
+
+        crate::forge_mirror::set_active(None);
+        reset_on_demand();
+        set(Vec::new());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].repos, Some(vec!["acme/old".into(), "acme/widgets".into()]));
     }
 
     fn reset_on_demand_with(discovery: Discovery) {

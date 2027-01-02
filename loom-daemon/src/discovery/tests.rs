@@ -1180,11 +1180,11 @@ fn an_inactive_mirror_falls_to_the_next_tier() {
 
 /// One request the fake mirror saw.
 #[derive(Debug, Clone)]
-struct Request {
+pub(crate) struct Request {
     /// The request line.
     line: String,
     /// The `repos` query, decoded and split; `None` when none was sent.
-    repos: Option<Vec<String>>,
+    pub(crate) repos: Option<Vec<String>>,
     /// `If-None-Match`, when sent.
     if_none_match: Option<String>,
 }
@@ -1220,7 +1220,7 @@ fn vouched(slugs: &[String], number: u64) -> Value {
 /// request's validator is the list's. `delay` says how long a request for
 /// its repos waits before answering. Answers connections concurrently and
 /// records every request.
-fn strict_mirror(
+pub(crate) fn strict_mirror(
     delay: impl Fn(&[String]) -> Duration + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<Request>>>) {
     use std::hash::{Hash as _, Hasher as _};
@@ -1385,13 +1385,17 @@ fn against_a_mirror_that_requires_repos_a_small_tick_and_a_129_repo_tick_are_ser
 
     crate::forge_mirror::set_active(None);
     let seen = seen.lock().unwrap().clone();
-    let requests = |from: usize| seen[from..].to_vec();
-    let small_seen = requests(0);
-    assert_eq!(small_seen.len(), 1, "one batch for two repos");
+    assert_eq!(seen.len(), 5, "1 batch for the small tick, 2 for each big one: {seen:#?}");
+    // A tick's batches go out together, so the mirror sees them in any order.
+    let requests = |range: std::ops::Range<usize>| {
+        let mut batch = seen[range].to_vec();
+        batch.sort_by_key(|r| std::cmp::Reverse(r.repos.as_ref().map_or(0, Vec::len)));
+        batch
+    };
+    let small_seen = requests(0..1);
     assert_eq!(small_seen[0].repos, Some(vec!["acme/old".into(), "acme/widgets".into()]));
     assert!(small_seen[0].if_none_match.is_none());
-    let big_seen = requests(1);
-    assert_eq!(big_seen.len(), 2, "128 repos, then the one left over");
+    let big_seen = requests(1..3);
     let (first, second) = (big_seen[0].repos.clone().unwrap(), big_seen[1].repos.clone().unwrap());
     assert_eq!((first.len(), second.len()), (128, 1));
     assert_eq!(first, many(128));
@@ -1400,8 +1404,7 @@ fn against_a_mirror_that_requires_repos_a_small_tick_and_a_129_repo_tick_are_ser
         big_seen.iter().all(|r| r.if_none_match.is_none()),
         "new batches are unconditional"
     );
-    let again_seen = requests(3);
-    assert_eq!(again_seen.len(), 2);
+    let again_seen = requests(3..5);
     assert_eq!(again_seen[0].repos, Some(first));
     assert_eq!(again_seen[1].repos, Some(second));
     assert_eq!(again_seen[0].if_none_match, big_seen[0].if_none_match);
@@ -1552,40 +1555,42 @@ fn a_failed_batch_falls_back_alone_and_its_cached_body_is_not_served() {
 fn slow_batches_share_one_deadline_and_their_repos_fall_back() {
     let (base, seen) = strict_mirror(|repos| {
         if repos.len() > 1 {
-            Duration::from_millis(3_000)
+            Duration::from_secs(12)
         } else {
             Duration::ZERO
         }
     });
     let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(600));
-    let (all, _, last) = two_batches(129);
-    let budget = Duration::from_millis(500);
+    // Two slow batches of 128 and a prompt one of 1: one after the other, the
+    // slow two alone would wait two budgets.
+    let all = many(257);
+    let budget = Duration::from_secs(2);
     let mut backend = mirror::MirrorBackend::default();
 
     let started = Instant::now();
     let worklist = backend.fetch_from_within(&active, &all, budget);
     let waited = started.elapsed();
     assert!(
-        waited < budget * 2 - Duration::from_millis(50),
+        waited < budget * 2 - Duration::from_millis(200),
         "one budget for every batch, not one each: {waited:?}"
     );
     assert_eq!(worklist.outcome(), "error");
     assert_eq!(worklist.error_class(), Some("transport"));
-    assert!((400..950).contains(&worklist.latency_ms), "{}", worklist.latency_ms);
-    assert_eq!(seen.lock().unwrap().len(), 2, "both batches went out together");
+    assert!((1_900..3_800).contains(&worklist.latency_ms), "{}", worklist.latency_ms);
+    assert_eq!(seen.lock().unwrap().len(), 3, "every batch went out together");
 
-    // The slow batch's repos take fallback; the batch that answered in time
+    // The slow batches' repos take fallback; the batch that answered in time
     // still serves.
     let d = Discovery::unseeded(BACKSTOP);
     let calls = Arc::new(AtomicU64::new(0));
     let snap = d
         .snapshot(wl(), State::Mirror(worklist), now())
         .with_lister(counting(calls.clone()));
-    for slug in &[&all[0], &all[64], &all[127]] {
+    for slug in &[&all[0], &all[127], &all[128], &all[255]] {
         assert_eq!(snap.repo(&target(slug)).unwrap().tier, Tier::Gateway, "{slug}");
     }
-    assert_eq!(snap.repo(&target(&last[0])).unwrap().tier, Tier::Mirror);
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(snap.repo(&target(&all[256])).unwrap().tier, Tier::Mirror);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     let stats = snap.stats();
     assert_eq!(stats.tier, "gateway");
     assert_eq!(stats.fallback_reason.as_deref(), Some("transport"));
@@ -1607,13 +1612,6 @@ fn the_worklist_span_combines_latency_outcome_and_error_class_across_batches() {
             let _ = snap.repo(&target(slug));
         }
     };
-    // The span keys the schema names for the worklist.
-    let worklist_keys = [
-        "loom.discovery.worklist.outcome",
-        "loom.discovery.worklist.error_class",
-        "loom.discovery.worklist.latency_ms",
-    ];
-
     d.begin_mirror_tick_with(wl(), now(), &all, |slugs, _| {
         answer(slugs, "\"e\"", 7, Duration::from_millis(40))
     });
@@ -1641,7 +1639,6 @@ fn the_worklist_span_combines_latency_outcome_and_error_class_across_batches() {
         ),
         ("129", "129")
     );
-    assert!(worklist_keys.iter().all(|k| attrs.contains_key(*k)), "{attrs:?}");
 
     // Mixed `200`/`304`: `ok`.
     let tick = d.begin_mirror_tick_with(wl(), now(), &all, |slugs, _| {

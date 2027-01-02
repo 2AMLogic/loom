@@ -523,6 +523,7 @@ struct CapacityFixture {
     driver: StepDriver,
     /// The ceiling each tick publishes on the budget (`maxConcurrent`).
     max_concurrent: usize,
+    discovery: crate::discovery::Chain,
     _runtime: tokio::runtime::Runtime,
     _temp: tempfile::TempDir,
     _overrides: crate::env_test_support::EnvGuard,
@@ -630,6 +631,7 @@ impl CapacityFixture {
             pool,
             driver,
             max_concurrent: 2,
+            discovery: crate::discovery::Chain::standalone(),
             _runtime: runtime,
             _temp: temp,
             _overrides: overrides,
@@ -656,7 +658,7 @@ impl CapacityFixture {
             deadline: case.truncate.then(Instant::now),
             gather_concurrency: 1,
             spawn_concurrency,
-            discovery: crate::discovery::Chain::standalone(),
+            discovery: self.discovery,
             on_listed,
         })
     }
@@ -1674,4 +1676,54 @@ fn an_adopted_run_counts_through_the_daemons_step_sampler() {
     assert!(RoleRunGuard::admit(Arc::clone(&budget), role, "guide")
         .into_guard()
         .is_some());
+}
+
+/// #18139: on the worklist chain a tick names exactly the repos its gather
+/// lists. A halted workspace is not listed, so it is not named; a tick that
+/// lists nothing sends no request.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_names_exactly_the_repos_its_gather_lists() {
+    use crate::discovery::{Chain, Mode, Tier};
+
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _reset = ResetMirror;
+    crate::forge_mirror::set_active(Some(Arc::new(crate::forge_mirror::Active::for_test(
+        &base,
+        Duration::from_secs(600),
+    ))));
+    let mut case = FleetCapacityCase::default();
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    fixture.discovery = Chain::fleet(Mode::Worklist, Tier::Gateway);
+    let named = || -> Vec<Option<Vec<String>>> {
+        let mut seen = seen.lock().unwrap();
+        seen.drain(..).map(|r| r.repos).collect()
+    };
+
+    let report = fixture.tick(&case, 1, None);
+    let mut both = fixture
+        .repos
+        .clone()
+        .map(|r| r.to_ascii_lowercase())
+        .to_vec();
+    both.sort();
+    assert_eq!(named(), [Some(both)], "one request for both repos");
+    assert!(report.listing_failed.is_empty(), "{:?}", report.listing_failed);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok, stats.discovery_forge_reads), (2, 2, 0));
+
+    case.halted = [true, false];
+    let _ = fixture.tick(&case, 1, None);
+    assert_eq!(named(), [Some(vec![fixture.repos[1].to_ascii_lowercase()])]);
+
+    case.halted = [true, true];
+    let _ = fixture.tick(&case, 1, None);
+    assert!(named().is_empty(), "nothing to list, nothing asked");
+}
+
+struct ResetMirror;
+impl Drop for ResetMirror {
+    fn drop(&mut self) {
+        crate::forge_mirror::set_active(None);
+    }
 }
