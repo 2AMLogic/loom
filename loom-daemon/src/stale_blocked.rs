@@ -696,16 +696,13 @@ fn hold_supersedes(e: &Evidence) -> Option<String> {
 pub fn cited_among(kind: Artifact, input: &extract::Input, closed: &[i64]) -> Vec<i64> {
     // A qualified park-record blocker is another repo's artifact; mask it so
     // its number can never match a local closed number (#10443).
-    let masked = extract::Input {
-        body: crate::park_record::mask_qualified(&input.body),
-        comments: input.comments.clone(),
-        labels: input.labels.clone(),
-    };
-    let mut refs: Vec<i64> =
-        extract::extract_with(&masked, &crate::forge_identity::FleetLogins::current())
-            .split_whitespace()
-            .filter_map(|t| t.parse().ok())
-            .collect();
+    let unquoted = crate::park_record::mask_quoted_markers(&input.body);
+    let body = crate::park_record::mask_qualified(&unquoted);
+    let fleet = crate::forge_identity::FleetLogins::current();
+    let mut refs: Vec<i64> = extract::extract_with_body(body, input, &fleet)
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
     if kind == Artifact::Issue {
         refs.extend(
             named::parse_entries(&input.body)

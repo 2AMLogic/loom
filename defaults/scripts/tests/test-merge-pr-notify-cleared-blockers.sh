@@ -686,6 +686,30 @@ assert_not_contains "$(read_comment_body 213)" "returned to Curator" \
   "A curated park did not return to Curator"
 assert_no_view "T17"
 
+# T18 (#18133): a live record indented under a ticked checklist item. The
+# checklist line is blanked before the prose scan; that must not make the
+# record look like indented code and release the issue with #214 still open.
+reset_fixtures
+cat > "$STUB_DIR/issue-list.json" <<'EOF'
+[{"number":215,"title":"Two curator parks, one under a checklist item"}]
+EOF
+cat > "$STUB_DIR/issue-200.json" <<'EOF'
+{"state":"CLOSED"}
+EOF
+cat > "$STUB_DIR/issue-214.json" <<'EOF'
+{"state":"OPEN"}
+EOF
+cat > "$STUB_DIR/issue-215.json" <<'EOF'
+{"body":"## Dependencies\n- [x] #7 — done\n    <!-- loom:park Blocked by: #214 by=curator -->\n\n<!-- loom:park Blocked by: #200 by=curator -->\n","comments":[],"closedByPullRequestsReferences":[]}
+EOF
+FORGE_CLOSE_TARGETS="200"
+run_notify
+assert_not_contains "$(read_log)" "issue edit 215" \
+  "An open blocker recorded under a checklist item keeps the issue parked"
+assert_contains "$(read_comment_body 215)" "214:OPEN" \
+  "The notice reports the open blocker"
+assert_no_view "T18"
+
 # --- Invariant guard: merge-pr.sh actually wires this pass in at the
 # confirmed-merge choke point, right after the loom:building cleanup ---
 echo ""

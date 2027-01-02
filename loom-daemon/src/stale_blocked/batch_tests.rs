@@ -915,6 +915,65 @@ fn retracted_parks_do_not_hide_independent_citations_of_the_same_number() {
     }
 }
 
+/// A backtick in the record's own reason ends the retraction's code span early.
+/// The rest of that reason is still part of the withdrawn record.
+#[test]
+fn a_retracted_park_contributes_nothing_from_a_reason_with_backticks() {
+    use crate::park_record::{apply::compose_retract_body, render_park, BlockerRef};
+
+    let park = |n, why| render_park(&[BlockerRef::local(n)], Some("builder"), None, why);
+    for why in [
+        "reported as `Blocked by #1049`",
+        "a stray ` then Blocked by #1049",
+    ] {
+        let body = format!("{}\n\n{}", park(1049, Some(why)), park(1051, None));
+        let retracted = compose_retract_body(
+            &body,
+            &BlockerRef::local(1049),
+            Some("guide"),
+            "2027-01-01T12:00:00Z",
+            "no longer a prerequisite",
+        )
+        .unwrap()
+        .expect("live marker withdrawn");
+        let mut fake = Fake {
+            rows: vec![issue(1048, &retracted)],
+            states: HashMap::from([
+                ((None, 1049), state("CLOSED")),
+                ((None, 1051), state("OPEN")),
+            ]),
+            ..Fake::default()
+        };
+        let (out, _) = run(&mut fake);
+        assert_eq!(fake.state_calls, vec![(None, 1051)], "{retracted}");
+        assert_eq!(verdict_of(find(&out, 1048)), Verdict::StillBlocked, "{retracted}");
+    }
+}
+
+/// Blanking the checklist line above an indented marker must not turn it into
+/// indented code: its open blocker is what keeps the issue parked.
+#[test]
+fn a_live_park_indented_under_a_checklist_item_is_still_looked_up() {
+    let body = "## Dependencies\n\
+                - [x] #7 — done\n    \
+                <!-- loom:park Blocked by: #1051 by=curator -->\n\n\
+                <!-- loom:park Blocked by: #1049 by=curator -->\n";
+    let mut fake = Fake {
+        rows: vec![issue(1048, body)],
+        states: HashMap::from([
+            ((None, 1049), state("CLOSED")),
+            ((None, 1051), state("OPEN")),
+        ]),
+        ..Fake::default()
+    };
+    let (out, _) = run(&mut fake);
+    assert_eq!(fake.state_calls, vec![(None, 1049), (None, 1051)]);
+    assert_eq!(
+        verdict_of(find(&out, 1048)),
+        Verdict::Stale(vec!["a cited blocker is no longer open: 1049:CLOSED, 1051:OPEN".into()])
+    );
+}
+
 // --- #17442: an epic-phase child's parent link is not a blocker ----------------
 
 /// iapyx#8's shape: `[Epic #7] …` carries `loom:epic-phase`, opens with the

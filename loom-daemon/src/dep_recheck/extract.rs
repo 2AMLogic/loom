@@ -248,9 +248,24 @@ pub fn extract(input: &Input, bot_login: &str) -> String {
 /// number: the same `#N` cited again as `Blocked by #N` still counts.
 #[must_use]
 pub fn extract_with(input: &Input, fleet: &crate::forge_identity::FleetLogins) -> String {
+    extract_with_body(mask_quoted_markers(&input.body).into_owned(), input, fleet)
+}
+
+/// [`extract_with`], reading `body` in place of `input.body`.
+///
+/// For a caller that blanks parts of the body first. `body` must come from
+/// [`mask_quoted_markers`] on the original and is not scanned for code again:
+/// without its checklist lines, a live indented marker looks like code, and its
+/// open blocker would go unread (#18133).
+#[must_use]
+pub(crate) fn extract_with_body(
+    body: String,
+    input: &Input,
+    fleet: &crate::forge_identity::FleetLogins,
+) -> String {
+    let mut text = body;
     // Each comment is a separate Markdown document. An open fence in one
     // must never hide a live park in the next.
-    let mut text = mask_quoted_markers(&input.body).into_owned();
     for c in &input.comments {
         if comment_counts_with(c, fleet) {
             text.push('\n');

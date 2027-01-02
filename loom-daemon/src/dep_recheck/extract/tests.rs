@@ -69,6 +69,19 @@ fn retracted_park_markers_are_not_prose_in_bodies_or_comments() {
 }
 
 #[test]
+fn masking_a_quoted_record_keeps_the_citations_around_it() {
+    let quoted = "`<!-- loom:park Blocked by: #1 reason=\"see `Blocked by #2`\" -->`";
+    assert_eq!(
+        refs(&format!("Requires #3 {quoted} Requires #4\nDepends on #5"), vec![]),
+        "3 4 5"
+    );
+    // A quoted bare sentinel has no end of its own. It must not reach into the
+    // live record after it, or the prose between them.
+    let live = "<!-- loom:park Blocked by: #7 reason=\"Requires #8\" -->";
+    assert_eq!(refs(&format!("`<!-- loom:park ` Requires #6\n\n{live}"), vec![]), "6 7 8");
+}
+
+#[test]
 fn references_are_sorted_numerically_and_deduplicated() {
     // `sort -un` — numeric here, unlike the lexicographic line sorts that feed
     // a hash. 9 precedes 10.

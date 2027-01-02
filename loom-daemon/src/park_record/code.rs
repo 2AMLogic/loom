@@ -271,7 +271,7 @@ fn flush(para: &mut String, out: &mut String, scope: Scope) {
 }
 
 /// Every byte of `s` as a space, newlines kept.
-fn spaces(s: &str) -> String {
+pub(super) fn spaces(s: &str) -> String {
     s.bytes()
         .map(|b| if b == b'\n' { '\n' } else { ' ' })
         .collect()

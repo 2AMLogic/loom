@@ -523,16 +523,14 @@ fn read_text(
     // never as a local `#N` (#10443). An issue's `## Dependencies` checklist
     // lines are judged by the checklist rule alone, never also as prose: a
     // `- [ ] Blocked by #N` line whose ref merged is Unticked, not Stale (#9274).
+    // Quoted markers go first, while the Markdown around them is intact (#18133).
+    let unquoted = crate::park_record::mask_quoted_markers(&input.body);
     let prose_body = if kind == Artifact::Issue {
-        named::mask_checklist_lines(&input.body)
+        named::mask_checklist_lines(&unquoted)
     } else {
-        input.body.clone()
+        unquoted.into_owned()
     };
-    let masked = extract::Input {
-        body: crate::park_record::mask_qualified(&prose_body),
-        comments: input.comments.clone(),
-        labels: input.labels.clone(),
-    };
+    let prose_body = crate::park_record::mask_qualified(&prose_body);
     p.prose = if named_pr_resweep {
         p.declared
             .iter()
@@ -540,7 +538,7 @@ fn read_text(
             .filter_map(|r| i64::try_from(r.number).ok())
             .collect()
     } else {
-        extract::extract_with(&masked, fleet)
+        extract::extract_with_body(prose_body, &input, fleet)
             .split_whitespace()
             .filter_map(|t| t.parse().ok())
             .collect()

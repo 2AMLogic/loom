@@ -307,15 +307,31 @@ fn markers(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
 }
 
 /// Keep quoted park records (including retractions) out of prose dependency
-/// scans. Apply the parser's byte-preserving code mask only within markers so
-/// the prose grammar outside them stays unchanged (#18133).
+/// scans: each record that opens inside code loses its code bytes and its whole
+/// reason. Live records and the prose grammar outside records are unchanged
+/// (#18133).
+///
+/// Call this on the text as written. Blanking other lines first can make a live
+/// indented marker look like code.
 pub(crate) fn mask_quoted_markers(text: &str) -> Cow<'_, str> {
     let visible = std::cell::LazyCell::new(|| code::blank(text));
     let mut out = Cow::Borrowed(text);
-    for marker in marker_re().find_iter(text) {
-        let span = &visible[marker.range()];
-        if span != marker.as_str() {
-            out.to_mut().replace_range(marker.range(), span);
+    for found in marker_re().find_iter(text) {
+        // A quoted bare sentinel makes the match run on to the end of a later
+        // record. A comment cannot contain `<!--`, so the last one opens it.
+        let start = found.start() + found.as_str().rfind("<!--").unwrap_or(0);
+        let range = start..found.end();
+        let record = &text[range.clone()];
+        if !marker_re().is_match(record) || visible[start..].starts_with('<') {
+            continue;
+        }
+        let out = out.to_mut();
+        out.replace_range(range.clone(), &visible[range]);
+        // A backtick in the reason ends the code span around the record early,
+        // which would leave the rest of the reason visible as prose.
+        for reason in reason_re().find_iter(record) {
+            let range = start + reason.start()..start + reason.end();
+            out.replace_range(range, &code::spaces(reason.as_str()));
         }
     }
     out
