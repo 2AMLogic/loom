@@ -1244,15 +1244,23 @@ pub(crate) fn vouched(slugs: &[String], number: u64) -> Value {
 pub(crate) fn strict_mirror(
     delay: impl Fn(&[String]) -> Duration + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<Request>>>) {
+    strict_mirror_of(delay, |repos| vouched(repos, 7))
+}
+
+/// [`strict_mirror`] with the body a `200` for its repos carries.
+pub(crate) fn strict_mirror_of(
+    delay: impl Fn(&[String]) -> Duration + Send + Sync + 'static,
+    body: impl Fn(&[String]) -> Value + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Request>>>) {
     use std::hash::{Hash as _, Hasher as _};
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
-    let (seen_t, delay) = (seen.clone(), Arc::new(delay));
+    let (seen_t, delay, body) = (seen.clone(), Arc::new(delay), Arc::new(body));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let (seen, delay) = (seen_t.clone(), delay.clone());
+            let (seen, delay, rows) = (seen_t.clone(), delay.clone(), body.clone());
             std::thread::spawn(move || {
                 let head = read_head(&mut stream);
                 let line = head.lines().next().unwrap_or_default().to_string();
@@ -1289,7 +1297,7 @@ pub(crate) fn strict_mirror(
                         if request.if_none_match.as_deref() == Some(etag.as_str()) {
                             (304, None, String::new())
                         } else {
-                            (200, Some(etag), vouched(repos, 7).to_string())
+                            (200, Some(etag), rows(repos).to_string())
                         }
                     }
                 };
@@ -1975,6 +1983,88 @@ fn a_repo_is_placed_by_the_remote_gh_chose() {
     let torn = MirrorRoot::new("acme/app");
     torn.git(&["remote", "add", "mirror", &ent("acme/app")]);
     assert!(matches!(placed(&torn, "acme/app").off_mirror, Some(OffMirror::Unverified(_))));
+}
+
+/// #18139: a verified rename is one host's. With two hosts holding the slug,
+/// the pinned remote's record is the one used, and none when neither is pinned.
+#[test]
+#[serial]
+fn a_rename_is_used_only_on_the_host_it_was_verified_on() {
+    use super::published::test_support::{reset_on_demand, MirrorRoot};
+    use crate::env_test_support::EnvGuard;
+    use crate::forge_repo_facts::test_support::{Env, Forge};
+    use crate::forge_repo_facts::{
+        canonical_with, host_of, remembered_slug, GhRepoEnv, Lookup as Facts,
+    };
+
+    let _vars = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let (base, seen) = strict_mirror(|_| Duration::ZERO);
+    let _mirror = LiveMirror::at(&base);
+    reset_on_demand();
+    let env = Env::new(&[]);
+    let forge = Forge::new(env.tmp.path(), "enterprise-private/transferred");
+    let ent = format!("https://{ENTERPRISE}/acme/app");
+    let hub = "https://github.com/acme/app";
+    let verify = |name: &str, remotes: &[(&str, &str)], canonical: &str| {
+        std::fs::write(forge.dir.join("canonical"), canonical).unwrap();
+        let root = env.repo(name, remotes);
+        if remotes.len() > 1 {
+            env.git(&root, &["config", "remote.upstream.gh-resolved", "base"]);
+        }
+        let fact = canonical_with(&forge.gh, &root, GhRepoEnv::Ignore);
+        assert!(matches!(&fact, Facts::Fact(f) if f.full_name() == canonical), "{fact:?}");
+    };
+    let pinned = |origin: &str, upstream: &str| {
+        let root = MirrorRoot::new("acme/app");
+        root.git(&["remote", "set-url", "origin", origin]);
+        root.git(&["remote", "add", "upstream", upstream]);
+        root.git(&["config", "remote.upstream.gh-resolved", "base"]);
+        root
+    };
+    verify("ent", &[("origin", &ent)], "enterprise-private/transferred");
+
+    // An enterprise origin, and the `github.com` repo of its name pinned.
+    let to_hub = pinned(&ent, hub);
+    assert_eq!(crate::forge_mirror::resolve_repo(to_hub.path()).as_deref(), Some("acme/app"));
+    let primed = published::prime(&[to_hub.path().to_path_buf()]);
+    assert_eq!(primed.repo(&to_hub.gh, to_hub.path()).unwrap().slug, "acme/app");
+    let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+    assert_eq!(named, [Some(vec!["acme/app".to_string()])], "the enterprise name was disclosed");
+
+    // The other way round, with a rename known on each host.
+    verify("hub", &[("origin", hub)], "acme/renamed");
+    let to_ent = pinned(hub, &ent);
+    let slug = remembered_slug(to_ent.path()).unwrap();
+    assert_eq!(slug, "enterprise-private/transferred");
+    assert_eq!(host_of(to_ent.path(), &slug).as_deref(), Some(ENTERPRISE));
+    assert_eq!(crate::forge_mirror::resolve_repo(to_ent.path()), None);
+    let resolved = crate::forge_mirror::resolve_repo(to_hub.path());
+    assert_eq!(resolved.as_deref(), Some("acme/renamed"));
+
+    // No pin: the host is unknown, so neither record is used.
+    let torn = MirrorRoot::new("acme/app");
+    torn.git(&["remote", "add", "mirror", &ent]);
+    assert_eq!(remembered_slug(torn.path()).as_deref(), Some("acme/app"));
+
+    // The record itself is verified on the pinned remote's host.
+    let log = forge.dir.join("log");
+    std::fs::remove_file(&log).unwrap();
+    let other = ent.replace("acme/app", "acme/other");
+    let remotes = [
+        ("origin", "https://github.com/acme/other"),
+        ("upstream", other.as_str()),
+    ];
+    verify("both", &remotes, "acme/other");
+    let log = std::fs::read_to_string(log).unwrap();
+    let asked: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("repos/acme/other"))
+        .collect();
+    assert!(!asked.is_empty(), "{log}");
+    let there = format!("--hostname {ENTERPRISE}");
+    assert!(asked.iter().all(|l| l.contains(&there)), "{log}");
+    reset_on_demand();
+    published::test_support::set(Vec::new());
 }
 
 fn mirror_as(base: &str, key: &str) -> crate::forge_mirror::Active {

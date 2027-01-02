@@ -97,14 +97,17 @@ pub(crate) fn is_legacy_pinned(root: &Path, env: GhRepoEnv) -> bool {
 /// What is remembered of the repo `gh repo view` names from `root`: the local
 /// base repo and its post-redirect name when a record holds one. `None` when
 /// there is none, or gh is known to name another repo than the local answer.
+/// A record is one host's, so none is used when the repo's host cannot be
+/// told (#18139).
 fn remembered(root: &Path) -> Option<(base::BaseRepo, Option<String>)> {
     let base = base_repo(root, GhRepoEnv::Ignore)?;
     if is_legacy_pinned(root, GhRepoEnv::Ignore) {
         return None;
     }
     let renamed = enabled()
-        .then(|| record::load(&record::record_key(&base.host, &base.nwo)))
+        .then(|| base.chosen_host())
         .flatten()
+        .and_then(|host| record::load(&record::record_key(host, &base.nwo)))
         .map(|r| r.full_name())
         .filter(|name| !name.starts_with('/') && !name.ends_with('/'));
     Some((base, renamed))
@@ -130,6 +133,25 @@ pub(crate) fn host_of(root: &Path, slug: &str) -> Option<String> {
     base_repo(root, GhRepoEnv::Ignore)?
         .host_naming(slug)
         .map(str::to_string)
+}
+
+/// Whether a read from `root` that names no repo of its own asks the
+/// `github.com` repo `slug` (#18139). Such a read goes to `LOOM_REPO`, else to
+/// `origin`, which need not be the repo `gh` works on. An `origin` known to
+/// have been renamed to `slug` is that repo. No forge read.
+pub(crate) fn own_reads_reach(root: &Path, slug: &str) -> bool {
+    use crate::forge_etag_store as store;
+    let named = std::env::var("LOOM_REPO").ok();
+    let target = store::resolve_target(Some(root), named.as_deref());
+    let host = store::host_scope(&target);
+    let Some(nwo) = target.repo else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
+        && (nwo.eq_ignore_ascii_case(slug)
+            || (enabled()
+                && record::load(&record::record_key(&host, &nwo))
+                    .is_some_and(|r| r.full_name().eq_ignore_ascii_case(slug))))
 }
 
 /// How long a verified record is used without a re-read

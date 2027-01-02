@@ -1860,3 +1860,131 @@ fn a_direct_tick_resolves_no_repo_its_deadline_skips() {
     });
     assert_eq!(resolved, [true, false]);
 }
+
+/// #18139: past its deadline a worklist tick gathers its first repo only, so
+/// it resolves and names no other.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_names_no_repo_its_deadline_skips() {
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase {
+        truncate: true,
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+
+    let report = fixture.tick(&case, 1, None);
+
+    let named: Vec<_> = seen.lock().unwrap().drain(..).map(|r| r.repos).collect();
+    assert_eq!(named, [Some(vec![fixture.repos[0].to_ascii_lowercase()])]);
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.repos, stats.repos_ok), (1, 1));
+    let second = std::fs::read_to_string(fixture.roots[1].join("fixture-gh.log"));
+    assert!(!second.unwrap_or_default().contains("repo view"));
+}
+
+/// #18139: with `GH_HOST` naming the pinned enterprise remote's host, `gh`
+/// goes there by itself, but the checkout's own CI read asks `origin`. The
+/// head's CI is read from the repo that listed it.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_reads_ci_from_the_forge_that_listed_the_head() {
+    const ENTERPRISE: &str = "git.enterprise.example";
+    let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+    let case = FleetCapacityCase::default();
+    let (mut fixture, env) = worklist_fixture(&case);
+    let _env = env.and_set("GH_HOST", Some(ENTERPRISE.as_ref()));
+    let gh = fixture.roots[0].join("fixture-gh");
+    let script = std::fs::read_to_string(&gh).unwrap();
+    let review = script.replace(r#"{"name":"loom:pr"}"#, r#"{"name":"loom:review-requested"}"#);
+    assert_ne!(script, review);
+    std::fs::write(&gh, review).unwrap();
+    let _gh_bin = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
+    let url = format!("https://{ENTERPRISE}/{}", fixture.repos[0]);
+    for args in [
+        ["remote", "add", "upstream", &url],
+        ["config", "--local", "remote.upstream.gh-resolved", "base"],
+    ] {
+        let out = crate::test_git_helpers::git_out(&fixture.roots[0], &args);
+        assert!(out.status.success());
+    }
+
+    let _ = fixture.tick(&case, 1, None);
+
+    assert!(seen.lock().unwrap().is_empty(), "another forge's repo was disclosed");
+    let log = std::fs::read_to_string(fixture.roots[0].join("fixture-gh.log")).unwrap();
+    for read in [
+        "/commits/fixture-head/check-runs",
+        "/commits/fixture-head/status",
+    ] {
+        let calls: Vec<&str> = log.lines().filter(|l| l.contains(read)).collect();
+        assert!(!calls.is_empty(), "{read}: {log}");
+        let there = format!("--hostname {ENTERPRISE}");
+        assert!(calls.iter().all(|l| l.contains(&there)), "{log}");
+    }
+    assert!(!log.contains("--hostname github.com"), "{log}");
+}
+
+/// #18139: when the worklist and the fallback both fail for a repo, the tick
+/// draws nothing from it, though an earlier worklist's rows are minutes old.
+#[test]
+#[serial_test::serial]
+fn a_repo_no_tier_answered_for_is_not_drawn_from_an_earlier_worklist() {
+    use crate::discovery::tests::{strict_mirror_of, LiveMirror};
+    let (base, _seen) = strict_mirror_of(
+        |_| Duration::ZERO,
+        |repos| {
+            let mut body = crate::discovery::tests::vouched(repos, 7);
+            for slug in repos {
+                body["repos"][slug]["items"] = serde_json::json!([{
+                    "number": 7, "type": "pr", "state": "open", "draft": false,
+                    "labels": ["loom:review-requested"], "author_association": "OWNER",
+                    "head_ref": "fixture", "head_sha": "fixture-head", "head_repo": slug,
+                    "base_ref": "main"
+                }]);
+            }
+            body
+        },
+    );
+    let mut case = FleetCapacityCase {
+        halted: [false, true],
+        ..Default::default()
+    };
+    let (mut fixture, _env) = worklist_fixture(&case);
+    for root in &fixture.roots {
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let failing =
+            script.replace("case \"$*\" in\n", "case \"$*\" in\n  *state=open*) exit 1 ;;\n");
+        assert_ne!(script, failing);
+        std::fs::write(&gh, failing).unwrap();
+    }
+    // The first tick has no slot, so it only reads.
+    fixture.max_concurrent = 0;
+    {
+        let _mirror = LiveMirror::at(&base);
+        let report = fixture.tick(&case, 1, None);
+        let stats = report.discovery.as_ref().unwrap();
+        assert_eq!((stats.repos_ok, stats.items), (1, 1));
+    }
+
+    fixture.max_concurrent = 2;
+    case.halted = [false, false];
+    // A port nothing listens on: the listener is dropped with the statement.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap();
+    let gone = format!("http://{gone}");
+    let _mirror = LiveMirror::at(&gone);
+    let report = fixture.tick(&case, 1, None);
+
+    let stats = report.discovery.as_ref().unwrap();
+    assert_eq!((stats.worklist_outcome, stats.tier, stats.items), (Some("error"), "none", 0));
+    assert_eq!(report.listing_failed.len(), 2, "{:?}", report.listing_failed);
+    let claims = fixture
+        .captain
+        .requests_to(crate::fleet_dispatch::proto::CLAIM_PATH);
+    assert!(claims.is_empty(), "{claims:?}");
+}

@@ -291,7 +291,7 @@ pub(super) fn resolve(root: &Path, snap: &Snapshot, gh_repo: Option<&str>) -> Op
         .iter()
         .map(|r| (r.name.clone(), r.host.to_ascii_lowercase(), r.nwo.clone()))
         .collect();
-    Some(BaseRepo {
+    let mut base = BaseRepo {
         host: host_for(&target.nwo, &remotes, gh_repo, via_env),
         nwo: target.nwo,
         via: target.via,
@@ -300,7 +300,15 @@ pub(super) fn resolve(root: &Path, snap: &Snapshot, gh_repo: Option<&str>) -> Op
         remotes: named,
         pinned: pinned_to,
         fp: snap.fp.clone(),
-    })
+    };
+    // A pin names its remote's repo, not the first remote of that name: the
+    // record is verified and looked up on the host the slug came from (#18139).
+    if !via_env {
+        if let Some(host) = base.chosen_host().map(str::to_string) {
+            base.host = host;
+        }
+    }
+    Some(base)
 }
 
 /// The base repo `gh` resolves from `root` under `env`, memoised per

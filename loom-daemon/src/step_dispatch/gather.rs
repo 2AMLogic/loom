@@ -1665,7 +1665,25 @@ pub fn list(
         let _discovery = crate::gh_invocation::purpose::discovery();
         snapshot.repo(&target)
     };
+    // #18139: every tier of the mirror's chain failed for this repo, so the
+    // tick draws nothing from it. The last good rows below are direct mode's:
+    // here they can be an earlier worklist's.
+    let on_mirror = snapshot.kind() == crate::discovery::BackendKind::Mirror;
+    let repo_snapshot = match repo_snapshot {
+        Err(e) if on_mirror => return Err(e),
+        other => other,
+    };
     let repo = ForgeRepo::listed(root, &target.slug, target.host());
+    // #18139: a head's CI is read from the repo that listed it. `Some` when
+    // the checkout's own CI read would ask another one.
+    let ci_host = (on_mirror && target.off_mirror.is_none())
+        .then_some("github.com")
+        .or_else(|| target.host())
+        .filter(|host| {
+            repo.is_github()
+                && !crate::pr_planning::ci_reads_reach(&target.root_dir, host, &target.slug)
+        })
+        .map(str::to_string);
     let Target {
         slug,
         gh_bin,
@@ -1856,12 +1874,11 @@ pub fn list(
     let verdicts = summaries
         .as_ref()
         .map(|extras| summary_verdicts(ci_heads, extras, Utc::now()));
-    // #18139: a head's CI is read from the repo that listed it.
-    let ci_key = |sha: &str| match repo.elsewhere() {
+    let ci_key = |sha: &str| match ci_host.as_deref() {
         Some(host) => crate::pr_planning::ci_key_on(host, &slug, sha),
         None => sha.to_string(),
     };
-    let read_ci_pending = |sha: &str| match repo.elsewhere() {
+    let read_ci_pending = |sha: &str| match ci_host.as_deref() {
         Some(host) => crate::pr_planning::ci_pending_on(&root_dir, &gh_bin, host, &slug, sha),
         None => crate::pr_planning::ci_pending_at_sha(&root_dir, &gh_bin, sha),
     };

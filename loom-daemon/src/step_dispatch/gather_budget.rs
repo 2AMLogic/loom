@@ -284,6 +284,12 @@ impl GatherWalk {
         true
     }
 
+    /// Record repo `idx` as skipped: the deadline had passed before the tick
+    /// named its repos (#18139).
+    pub fn skip(&mut self, idx: usize) {
+        self.skipped.push(idx);
+    }
+
     /// Whether the repo just admitted is the tick's first, the one it always
     /// gathers ([`GUARANTEED_FLOOR`]).
     #[must_use]

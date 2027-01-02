@@ -546,6 +546,9 @@ enum JobTarget {
     /// The gather lists this answer, even when it is `None`, so what the tick
     /// asked for and what it lists cannot differ.
     Resolved(Option<crate::discovery::Target>),
+    /// The deadline passed before the worklist request: neither named nor
+    /// gathered (Mirror).
+    PastDeadline,
 }
 
 impl JobTarget {
@@ -634,6 +637,7 @@ fn list_one(
     let target = match target {
         JobTarget::InGather => super::gather::listing_target(registry, snapshot.kind()),
         JobTarget::Resolved(target) => target,
+        JobTarget::PastDeadline => None,
     };
     super::gather::list(root, registry, target, snapshot, red, capabilities)
 }
@@ -950,13 +954,16 @@ impl StepDriver {
         };
         let indices: Vec<usize> = jobs.iter().map(|j| j.idx).collect();
         let backend = input.discovery.backend();
-        let job_targets: Vec<(usize, JobTarget)> = match backend {
+        let mut job_targets: Vec<(usize, JobTarget)> = match backend {
             BackendKind::Direct => indices
                 .into_iter()
                 .map(|idx| (idx, JobTarget::InGather))
                 .collect(),
             BackendKind::Mirror => {
                 super::gather_budget::run_ordered(indices, concurrency, scope, |pos, idx| {
+                    if pos > 0 && deadline_passed(input.deadline, Instant::now()) {
+                        return Some((idx, JobTarget::PastDeadline));
+                    }
                     // The first repo is the one the gather always admits, so
                     // its resolve gets the same floor (#12074).
                     let _floor = (pos == 0).then(|| {
@@ -972,6 +979,13 @@ impl StepDriver {
                 .collect()
             }
         };
+        // Resolving can use up the deadline too. The gather then takes only
+        // its first repo, so the request names no other (#18139).
+        if backend == BackendKind::Mirror && deadline_passed(input.deadline, Instant::now()) {
+            for (_, target) in job_targets.iter_mut().skip(1) {
+                *target = JobTarget::PastDeadline;
+            }
+        }
         // One snapshot per tick (#12306): the Mirror backend asks the
         // worklist for the repos the jobs will list, in batches (#18139);
         // Direct lists each repo as the gather asks.
@@ -987,6 +1001,10 @@ impl StepDriver {
             |_, (idx, target)| {
                 let guaranteed = {
                     let mut walk = lock(&walk);
+                    if matches!(target, JobTarget::PastDeadline) {
+                        walk.skip(idx);
+                        return None;
+                    }
                     if !walk.admit(idx, deadline_passed(input.deadline, Instant::now())) {
                         return None;
                     }

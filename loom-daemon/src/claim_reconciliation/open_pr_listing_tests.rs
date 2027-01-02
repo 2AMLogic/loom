@@ -400,3 +400,46 @@ fn mirror_mode_reads_the_snapshot_and_lists_nothing() {
     assert_eq!(fixture.gh_calls(), "", "mirror mode made a listing call");
     set(Vec::new());
 }
+
+/// #18139: the snapshot's rows are the repo `gh` works on, and the passes'
+/// own reads go to `origin`. When those are two repos the listing fails, so no
+/// pass reads PR 7 of one as PR 7 of the other. A renamed origin is one repo.
+#[test]
+#[serial]
+fn mirror_rows_are_not_served_when_the_passes_would_read_another_repo() {
+    use crate::discovery::published::test_support::{repo, set, MirrorRoot};
+    use crate::env_test_support::EnvGuard;
+    use crate::forge_repo_facts::test_support::{Env, Forge};
+    use crate::forge_repo_facts::{canonical_with, GhRepoEnv};
+
+    let _env = EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let snapshot = |slug: &str| {
+        let mut snapshot = repo(slug);
+        snapshot.pulls = Some(
+            crate::forge_pull_listing::parse_rest_pulls(&listing(&[row(7, &["loom:pr"])])).unwrap(),
+        );
+        snapshot
+    };
+    set(vec![snapshot("acme/app"), snapshot("acme/renamed")]);
+    let own = MirrorRoot::new("acme/app");
+    assert_eq!(list_open_prs(&own.gh, own.path()).unwrap().len(), 1);
+    for origin in [
+        "https://git.enterprise.example/acme/app",
+        "https://github.com/me/app",
+    ] {
+        let fixture = MirrorRoot::new("acme/app");
+        fixture.git(&["remote", "set-url", "origin", origin]);
+        fixture.git(&["remote", "add", "upstream", "https://github.com/acme/app"]);
+        fixture.git(&["config", "remote.upstream.gh-resolved", "base"]);
+        assert!(list_open_prs(&fixture.gh, fixture.path()).is_err(), "{origin}");
+        assert_eq!(fixture.gh_calls(), "", "{origin}");
+    }
+
+    let facts = Env::new(&[]);
+    let forge = Forge::new(facts.tmp.path(), "acme/renamed");
+    let known = facts.repo("known", &[("origin", "https://github.com/acme/old")]);
+    let _ = canonical_with(&forge.gh, &known, GhRepoEnv::Ignore);
+    let renamed = MirrorRoot::new("acme/old");
+    assert_eq!(list_open_prs(&renamed.gh, renamed.path()).unwrap().len(), 1);
+    set(Vec::new());
+}

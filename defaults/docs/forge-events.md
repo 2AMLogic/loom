@@ -98,16 +98,20 @@ the watermark, and every open issue and PR with the fields discovery uses
 its batches together under one 20-second deadline, so any number of slow
 batches costs one wait, never one each: batches answered by the deadline are
 served, and only the unanswered ones fail. A tick with nothing to list sends
-no request.
+no request, and a repo the tick's own deadline will skip is not named.
 
 Only repos known to be on `github.com` are named. The host is that of the
 remote `gh` resolves the repo from, which may be a `gh repo set-default` pin or
 `upstream` rather than `origin`. Both the host and the name come from that
-remote's URL after git's `url.*.insteadOf` rewrites. A repo on another host (by
+remote's URL after git's `url.*.insteadOf` rewrites, and a remembered rename is
+used only on the host it was verified on. A repo on another host (by
 that remote, `GH_HOST` or a Gitea forge), or whose host cannot be told, is never sent to
 the mirror. It is listed on its own forge at the fallback pace, and is not
 served the rows of a `github.com` repo with the same name. When that host is
-not the one `gh` uses by default, the tick's per-item reads name it too. The
+not the one `gh` uses by default, the tick's per-item reads name it too. A head's CI
+is read from the repo that listed it, also when `origin` is another one. The
+PR-side reconciliation passes read `origin` by themselves, so they take no rows
+for a workspace whose listed repo is not its `origin`. The
 passes that write through `gh`'s default host (the no-change hold release, the
 review-lane park, the thrash and grant cap records) and the landed-issue check
 skip the repo. The startup
@@ -128,6 +132,8 @@ unconditional.
 A failed batch (a non-2xx, a timeout or a malformed body) reuses nothing,
 even with a cached body: only its repos fall to the next tier, and the tick's
 other batches still serve, under the per-repo `status` and watermark checks.
+A repo the fallback cannot list either is a failed listing: the tick draws
+nothing from it, and an earlier worklist's rows do not stand in.
 The tick span records the combination
 ([`telemetry-schema.md`](telemetry-schema.md)): `loom.discovery.worklist.outcome`
 is `error` when any batch failed, `not_modified` only when every batch

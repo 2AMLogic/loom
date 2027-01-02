@@ -492,6 +492,18 @@ pub(crate) fn ci_key_on(host: &str, slug: &str, sha: &str) -> String {
     format!("{sha}@{host}/{slug}").to_ascii_lowercase()
 }
 
+/// Whether [`ci_pending_at_sha`] at `root` asks the repo `slug` on `host`: it
+/// reads `LOOM_REPO`, else `origin`, which need not be the repo a tick listed
+/// (#18139).
+pub(crate) fn ci_reads_reach(root: &Path, host: &str, slug: &str) -> bool {
+    let repo = std::env::var("LOOM_REPO").ok();
+    let target = store::resolve_target(Some(root), repo.as_deref());
+    store::host_scope(&target).eq_ignore_ascii_case(host)
+        && target
+            .repo
+            .is_some_and(|own| own.eq_ignore_ascii_case(slug))
+}
+
 /// [`ci_pending_at_sha`] of the repo `slug` on `host` rather than `origin`'s,
 /// cached under [`ci_key_on`] (#18139).
 pub(crate) fn ci_pending_on(root: &Path, gh: &Path, host: &str, slug: &str, sha: &str) -> bool {
