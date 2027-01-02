@@ -776,6 +776,58 @@ Park withdrawn: #1050 — by=guide reason="retired"
 <!-- loom:park Blocked by: #1051 by=curator -->
 EOF
 
+# A fenced example of an audit line withdraws nothing.
+assert_open_park "T24: stray backtick spans a park, audit only in an example" <<'EOF'
+<!-- loom:park Blocked by: #1049 by=curator -->
+
+Needs the ` flag
+<!-- loom:park Blocked by: #1051 by=curator -->
+see `foo`
+
+Example output, no write:
+
+```text
+Park withdrawn: #1051 — by=guide at=2027-01-01T17:00:00Z reason="retired"
+```
+EOF
+
+assert_open_park "T25: quoted park, audit only in an example" <<'EOF'
+<!-- loom:park Blocked by: #1049 by=curator -->
+
+Waiting on `<!-- loom:park Blocked by: #1051 by=curator -->`.
+
+```text
+Park withdrawn: #1051 — by=guide at=2027-01-01T17:00:00Z reason="retired"
+```
+EOF
+
+# Nothing is withdrawn here. Both local blockers are closed, so only the last
+# record keeps the issue parked, and the prose scan cannot recover it.
+assert_last_record_holds() { # <case> <blocker> <by>
+  reset_fixtures
+  echo '[{"number":1048,"title":"Two blockers and a hold"}]' > "$STUB_DIR/issue-list.json"
+  echo '{"state":"CLOSED"}' > "$STUB_DIR/issue-1049.json"
+  echo '{"state":"CLOSED"}' > "$STUB_DIR/issue-1050.json"
+  echo '{"state":"OPEN"}' > "$STUB_DIR/issue-885.json"
+  jq -Rs '{body: .}' > "$STUB_DIR/issue-1048.json" <<EOF
+<!-- loom:park Blocked by: #1049 by=curator -->
+
+Needs the \` flag
+<!-- loom:park Blocked by: #1050 by=curator reason="support for the \` character" -->
+<!-- loom:park Blocked by: $2 by=$3 reason="support for the \` character" -->
+see \`foo\`
+EOF
+  FORGE_CLOSE_TARGETS="1049"
+  run_notify
+  assert_not_contains "$(read_log)" "issue edit 1048" "$1 keeps the issue parked"
+  assert_no_view "$1"
+}
+
+assert_last_record_holds "T26: cross-repo park after a stray backtick" "other/repo#885" curator
+assert_contains "$(cat "$STUB_DIR/all-calls.log")" "repos/other/repo/issues/885" \
+  "T26 reads the cross-repo blocker"
+assert_last_record_holds "T27: human hold after a stray backtick" "(unstated)" human
+
 # --- Invariant guard: merge-pr.sh actually wires this pass in at the
 # confirmed-merge choke point, right after the loom:building cleanup ---
 echo ""

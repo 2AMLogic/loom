@@ -85,6 +85,36 @@ fn only_a_later_withdrawal_of_the_same_blocker_masks_a_quoted_marker() {
     }
 }
 
+/// A quoted audit line is an example. The exception is a fence that the
+/// withdrawn marker's own delimiter opened.
+#[test]
+fn an_audit_line_inside_code_withdraws_nothing() {
+    let marker = "<!-- loom:park Blocked by: #1049 by=curator -->";
+    let audit = "Park withdrawn: #1049 — by=guide reason=\"retired\"";
+    let quoted = format!("Waiting on `{marker}`.");
+    let stray = format!("Needs the ` flag\n{marker}\nsee `foo`");
+    for park in [&quoted, &stray] {
+        for example in [
+            format!("```text\n{audit}\n```"),
+            format!("~~~\n{audit}"),
+            format!("    {audit}"),
+            format!("- item\n  ```\n  {audit}\n  ```"),
+            format!("Example: `output\n{audit}\n`"),
+        ] {
+            assert_eq!(refs(&format!("{park}\n\n{example}"), vec![]), "1049", "{example}");
+        }
+        assert_eq!(refs(&format!("{park}\n\n{audit}"), vec![]), "", "{park}");
+    }
+
+    let wrapped = "```<!-- loom:park Blocked by: #1050 by=curator\n     \
+                   reason=\"a ` and ``code spans``\" -->```";
+    let withdrawn = format!("{wrapped}\n\n{}", audit.replace("1049", "1050"));
+    assert_eq!(refs(&withdrawn, vec![]), "");
+    // That delimiter must not turn a later example inside out either.
+    let body = format!("{quoted}\n\n{withdrawn}\n\n```\n{audit}\n```");
+    assert_eq!(refs(&body, vec![]), "1049");
+}
+
 #[test]
 fn masking_a_quoted_record_keeps_the_citations_around_it() {
     let quoted = "`<!-- loom:park Blocked by: #1 reason=\"see `Blocked by #2`\" -->`";

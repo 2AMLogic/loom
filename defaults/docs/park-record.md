@@ -325,6 +325,7 @@ Park withdrawn: #8860 — by=guide at=2026-11-15T12:00:00Z reason="ruling 2026-1
   blocker. A stray backtick or an unfinished code fence can quote a genuine
   park. Its dependency phrase still counts, as does a fresh citation after
   a withdrawal.
+  An audit line shown inside code is an example and withdraws nothing.
 - One known limit of code-span demotion: an unmatched backtick in the marker's
   own paragraph can pair with the inserted span opener and leave the marker
   visible. `retract` checks its own work and refuses rather than report a

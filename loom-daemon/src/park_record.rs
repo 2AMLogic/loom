@@ -319,7 +319,8 @@ fn raw_markers(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 
 /// Exclude only withdrawn records from prose dependency scans (#18133).
 /// A stray backtick or an unclosed fence can quote a real park, including
-/// one appended by `apply`. Require a matching audit line in this document.
+/// one appended by `apply`. Require a matching audit line in this document,
+/// outside code: a quoted audit line is an example and withdraws nothing.
 ///
 /// Call this on the text as written. Blanking other lines first can make a live
 /// indented marker look like code.
@@ -332,7 +333,7 @@ pub(crate) fn mask_withdrawn_markers(text: &str) -> Cow<'_, str> {
     // The last such line for a blocker can never withdraw a *later* citation.
     let mut last_withdrawal = BTreeMap::new();
     let mut offset = 0;
-    for line in text.split_inclusive('\n') {
+    for line in code::blank_ignoring_wrapped_markers(text).split_inclusive('\n') {
         if let Some(w) = parse_withdrawn(line) {
             last_withdrawal.insert(w.blocker, offset);
         }
