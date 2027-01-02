@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::time::{Duration as StdDuration, Instant};
 
-use super::super::deferred::{time_left, EXTRA_WORK_WINDOW};
+use super::super::deferred::{keep_or_defer, second_look, time_left, Pass, EXTRA_WORK_WINDOW};
 use super::super::kept_bytes::{describe_kept, kept_by_reason, measure, KeptHeld};
 use super::*;
 
@@ -218,4 +218,223 @@ fn a_walk_sizes_each_kept_checkout_once() {
         .map(|held| held.bytes)
         .sum();
     assert_eq!(total, outer + inner);
+}
+
+/// #17893: another branch at the same commit has a merge record of its own, so
+/// the answer about the first look's branch says nothing about it.
+#[test]
+fn a_checkout_switched_to_another_branch_between_the_looks_is_asked_about_again() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (behind, head, ready) = behind_listed_before_ready(&volume);
+    let asked = std::cell::RefCell::new(Vec::new());
+    let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
+        asked.borrow_mut().push(branch.to_owned());
+        match branch {
+            "feature/issue-a" => beyond(30, &head),
+            "feature/issue-z" => {
+                raw_git(&behind, &["checkout", "-q", "-b", "feature/switched"]);
+                PrAtHead::Merged(merged_days_ago(30))
+            }
+            _ => PrAtHead::Open,
+        }
+    };
+
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    assert!(behind.exists() && !ready.exists(), "{outcome:?}");
+    assert_eq!(asked.into_inner(), ["feature/issue-a", "feature/issue-z", "feature/switched"]);
+    assert_eq!(outcome.preserved, ["PR still open"], "{outcome:?}");
+}
+
+/// `issue-a`, whose `ORIG_HEAD` the origin publishes only through a merge this
+/// clone has not fetched. Returns the path and that merge.
+fn orig_head_behind_an_unfetched_merge(volume: &Volume) -> (PathBuf, String) {
+    let path = volume.worktree("issue-a", true);
+    let tip = raw_git(&path, &["rev-parse", "HEAD"]);
+    raw_git(&path, &["commit", "-q", "--allow-empty", "-m", "published via main"]);
+    let remote = volume.remote.to_str().unwrap();
+    raw_git(&path, &["push", "-q", remote, "HEAD:refs/heads/side"]);
+    raw_git(&path, &["reset", "-q", "--hard", &tip]);
+    raw_git(&volume.remote, &["merge", "-q", "--no-ff", "side", "-m", "merge"]);
+    raw_git(&volume.remote, &["branch", "-D", "side"]);
+    let merge = raw_git(&volume.remote, &["rev-parse", "main"]);
+    (path, merge)
+}
+
+/// Whether the clone's own store has `commit`, without the lazy fetch a
+/// partial clone answers [`holds`] with.
+fn stores(repo: &Path, commit: &str) -> bool {
+    raw_git(repo, &["cat-file", "--batch-all-objects", "--batch-check"]).contains(commit)
+}
+
+#[test]
+fn a_partial_clone_fetches_nothing_before_the_second_look() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let repo = volume.repo();
+    let ready = volume.worktree("issue-z", true);
+    let (behind, merge) = orig_head_behind_an_unfetched_merge(&volume);
+    for (key, value) in [
+        ("uploadpack.allowFilter", "true"),
+        ("uploadpack.allowAnySHA1InWant", "true"),
+    ] {
+        raw_git(&volume.remote, &["config", key, value]);
+    }
+    for (key, value) in [
+        ("core.repositoryFormatVersion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialCloneFilter", "blob:none"),
+    ] {
+        raw_git(&repo, &["config", key, value]);
+    }
+    let fetched_early = Cell::new(None);
+    let lookup = |_: &Path, _: &str, branch: &str, _: &str| {
+        if branch == "feature/issue-z" {
+            fetched_early.set(Some(stores(&repo, &merge)));
+        }
+        PrAtHead::Merged(merged_days_ago(30))
+    };
+
+    let outcome = seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+    assert_eq!(fetched_early.get(), Some(false), "{outcome:?}");
+    assert!(!behind.exists() && !ready.exists(), "{outcome:?}");
+    let last = outcome.removed.last().map(|item| item.path.as_str());
+    assert_eq!(last, Some("repo/.loom/worktrees/issue-a"), "{outcome:?}");
+}
+
+/// The second look lists the origin's refs again, and an origin that stalls
+/// there must not outlast the budget, and with it the pass's report.
+#[test]
+fn an_origin_that_stalls_the_second_look_is_cut_off_with_the_budget() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (path, _) = orig_head_behind_an_unfetched_merge(&volume);
+    let repository = volume.remote.to_str().unwrap();
+    let listing = volume.root.parent().unwrap().join("listing");
+    let stall = format!("touch '{}'; sleep 60; git-upload-pack", listing.display());
+    raw_git(&volume.repo(), &["config", &format!("remote.{repository}.uploadpack"), &stall]);
+
+    let root = volume.root.canonicalize().unwrap();
+    let repo = root.join("repo");
+    let entries = repository::worktree_entries(&repo).unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path.ends_with("issue-a"))
+        .unwrap();
+    let clone = CloneUnderInspection {
+        root: &root,
+        path: &repo,
+        repository,
+        checkout_ancestors: &BTreeSet::new(),
+    };
+    let checkout = RegisteredCheckout {
+        entry,
+        canonical: path.canonicalize().ok(),
+        id: "issue-a".into(),
+    };
+    let mut outcome = SeatReclaimOutcome::default();
+    let Inspected::Deferred(deferred) =
+        keep_or_defer(Look::Local, &mut outcome, "issue-a", "first reason", None)
+    else {
+        panic!("the first look defers");
+    };
+    let retries = vec![Retry::new(&clone, &checkout, deferred)];
+    let started = Instant::now();
+    let budget = Budget(Some(started + StdDuration::from_secs(5)));
+    let pass = Pass {
+        root: &root,
+        args: &args(0, 3600),
+        pr_at_head: &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+        pr_by_number: &no_pr,
+        now: Utc::now(),
+        budget: &budget,
+        until: started + EXTRA_WORK_WINDOW,
+    };
+    second_look(&pass, retries, &mut outcome);
+
+    assert!(started.elapsed() < StdDuration::from_secs(40), "{:?}", started.elapsed());
+    assert!(listing.exists(), "the origin was never asked: {outcome:?}");
+    assert!(path.exists(), "{outcome:?}");
+    assert_eq!(outcome.preserved, ["first reason"], "{outcome:?}");
+    assert!(outcome.budget_exhausted, "{outcome:?}");
+}
+
+const SIZED_ROOT_ENV: &str = "LOOM_TEST_SIZED_ROOT";
+
+/// The child half of the test below, under its descriptor limit.
+#[test]
+fn a_tree_wider_than_the_descriptor_limit_is_sized_child() {
+    let Some(root) = std::env::var_os(SIZED_ROOT_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let mut notes = vec![note("kept", "PR still open", None)];
+    let until = Instant::now() + EXTRA_WORK_WINDOW;
+    measure(&root, &mut notes, &Budget::parse(None), until);
+    println!("sized: {:?}", notes[0].bytes);
+}
+
+#[test]
+fn a_tree_wider_than_the_descriptor_limit_is_sized() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    for index in 0..200 {
+        let directory = root.join(format!("kept/unit-{index}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("output"), [0u8; 100]).unwrap();
+    }
+    let me = std::thread::current().name().unwrap().to_owned();
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{me}_child"), "--nocapture"])
+        .env(SIZED_ROOT_ENV, &root)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("sized: Some(20000)"), "{said}");
+}
+
+/// A report from an image that predates the identified records names only the
+/// preserve wording; its checkouts are held all the same.
+#[test]
+fn an_older_reports_kept_checkouts_are_counted_as_unsized() {
+    let older = SeatReclaimOutcome {
+        preserved: vec!["PR still open".into(); 2],
+        ..SeatReclaimOutcome::default()
+    };
+    let current = SeatReclaimOutcome {
+        preserved: vec!["PR still open".into()],
+        checkouts: vec![note("a", "PR still open", Some(200))],
+        ..SeatReclaimOutcome::default()
+    };
+    let logs = crate::test_log_capture::capture_logs(|| {
+        report_seat("agent-1", &older, StdDuration::from_secs(1));
+        let seats = [("agent-1", older.clone()), ("agent-2", current.clone())]
+            .map(|(account, outcome)| SeatWalkResult {
+                account: account.into(),
+                result: Ok(outcome),
+                elapsed: StdDuration::from_secs(1),
+                image: None,
+            })
+            .into();
+        let report = SeatReclaimReport {
+            skipped: None,
+            seats,
+        };
+        report_walk(Path::new("/origin"), &report, StdDuration::from_secs(1));
+    });
+    let lines = lines_at(&logs, log::Level::Info);
+    for expected in [
+        "seat agent-1 holds, by keep reason: \"PR still open\": 2 worktree(s), unsized".to_owned(),
+        format!(
+            "walk holds, by keep reason: \"PR still open\": 3 worktree(s), {} + 2 unsized",
+            crate::fs_util::human_size(200)
+        ),
+    ] {
+        assert!(lines.iter().any(|line| line.contains(&expected)), "{expected}: {logs:?}");
+    }
 }

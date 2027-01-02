@@ -1963,7 +1963,9 @@ fn all_existing_commits(path: &Path, objects: &[String]) -> Result<bool> {
 
 /// Whether the history of `from` contains every commit in `commits`: one
 /// walk per group, since rev-list names a commit only when `from` does not
-/// reach it, so an empty answer clears the whole group.
+/// reach it, so an empty answer clears the whole group. A member of `from`
+/// the clone lacks supplies no evidence, a partial clone included: fetching it
+/// is the caller's decision (#18062).
 fn contains_all(path: &Path, commits: &[&str], from: &[&str]) -> Result<bool> {
     let mut args = vec![
         "--no-replace-objects",
@@ -1975,7 +1977,9 @@ fn contains_all(path: &Path, commits: &[&str], from: &[&str]) -> Result<bool> {
     args.push("--not");
     args.extend_from_slice(from);
     args.push("--");
-    let ahead = git_envs(path, &args, &[("GIT_GRAFT_FILE".into(), "/dev/null".into())], &[])?;
+    let mut command = git_command(path, &args);
+    command.env("GIT_GRAFT_FILE", "/dev/null");
+    let ahead = git_output(local_objects_only(&mut command), &args)?;
     Ok(ahead.trim().is_empty())
 }
 
@@ -2054,12 +2058,12 @@ fn is_complete_history(path: &Path) -> bool {
         })
 }
 
-/// Longest one bounded object fetch during `seat_reclaim` may run when the pass
-/// itself carries no tighter admission budget (#18062).
+/// Longest one bounded object fetch or origin listing during `seat_reclaim` may
+/// run when the pass itself carries no tighter admission budget (#18062).
 const SEAT_RECLAIM_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Remaining time window a `seat_reclaim` pass grants one bounded Git fetch, or
-/// `None` when the pass's budget is spent (#18062).
+/// Remaining time window a `seat_reclaim` pass grants one bounded Git fetch or
+/// origin listing, or `None` when the pass's budget is spent (#18062).
 pub(super) type FetchWindow<'a> = &'a dyn Fn(std::time::Duration) -> Option<std::time::Duration>;
 
 #[derive(Default)]
@@ -2124,6 +2128,25 @@ fn missing_commits(path: &Path, objects: &[String]) -> Result<BTreeSet<String>> 
     Ok(missing)
 }
 
+/// Git on `repo`, routed through `relay` when there is one, as
+/// [`git_relay::git_read`] routes it; `None` when the relay does not answer.
+fn routed_command(
+    repo: &Path,
+    args: &[&str],
+    relay: Option<&RelayRead>,
+    expected: &str,
+) -> Option<Command> {
+    let mut command = git_command(repo, args);
+    if let Some(relay) = relay {
+        relay.probe().ok()?;
+        command.envs(relay.git_env(expected));
+        for name in git_relay::ROUTED_STRIP {
+            command.env_remove(name);
+        }
+    }
+    Some(command)
+}
+
 /// Bounded object-only fetch from `expected` into `repo`'s object store:
 /// updates no refs (`refs/remotes/origin/*` and branches stay untouched),
 /// writes no `FETCH_HEAD`, runs no auto-gc, and never emits Git's stderr.
@@ -2159,18 +2182,9 @@ fn fetch_objects_bounded(
         expected,
     ];
     args.extend_from_slice(specs);
-    let mut command = git_command(repo, &args);
-    if let Some(relay) = relay {
-        if relay.probe().is_err() {
-            return false;
-        }
-        for (name, value) in relay.git_env(expected) {
-            command.env(name, value);
-        }
-        for name in git_relay::ROUTED_STRIP {
-            command.env_remove(name);
-        }
-    }
+    let Some(command) = routed_command(repo, &args, relay, expected) else {
+        return false;
+    };
     matches!(
         crate::proc_exec::run_bounded(command, timeout),
         Ok(crate::proc_exec::Completion::Exited(output)) if output.status.success()
@@ -2283,12 +2297,27 @@ impl<'a> LiveOrigin<'a> {
                 origin_matches(self.repo, self.expected)?,
                 "clone origin differs from its recorded repository"
             );
-            let listed = git_relay::git_read(
-                self.repo,
-                &["ls-remote", "--refs", "--", self.expected],
-                self.relay,
-                self.expected,
-            )?;
+            let args = ["ls-remote", "--refs", "--", self.expected];
+            let listed = match self.fetch_window {
+                None => git_relay::git_read(self.repo, &args, self.relay, self.expected)?,
+                // A pass that bounds its fetches bounds this read as well: a
+                // slow origin must not outlast the pass's report (#18062).
+                Some(window) => {
+                    let command = routed_command(self.repo, &args, self.relay, self.expected)
+                        .context("the origin's relay did not answer")?;
+                    let timeout = window(SEAT_RECLAIM_FETCH_TIMEOUT)
+                        .context("no time left to list the origin's refs")?;
+                    match crate::proc_exec::run_bounded(command, timeout) {
+                        Ok(crate::proc_exec::Completion::Exited(output))
+                            if output.status.success() =>
+                        {
+                            String::from_utf8(output.stdout)
+                                .context("invalid origin ref listing")?
+                        }
+                        _ => bail!("the origin did not list its refs in time"),
+                    }
+                }
+            };
             let mut oids = Vec::new();
             let mut rows = Vec::new();
             for row in listed.lines() {

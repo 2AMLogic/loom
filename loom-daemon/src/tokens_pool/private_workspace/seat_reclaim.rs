@@ -201,6 +201,7 @@
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
 //! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -219,7 +220,7 @@ mod deferred;
 mod kept_bytes;
 mod scratch;
 
-use deferred::{ForgeAnswer, Inspected, Look, Retry};
+use deferred::{ForgeAnswer, Inspected, Look, PrTarget, Retry};
 use kept_bytes::{describe_kept, kept_by_reason};
 
 // ============================================================================
@@ -540,6 +541,25 @@ impl SeatReclaimOutcome {
         self.checkouts
             .iter()
             .map(|note| format!("{}: {} ({})", note.path, note.reason, note.disposition))
+            .collect()
+    }
+
+    /// A record of each linked checkout left in place, for totalling
+    /// (#18062). An image that predates the identified records reports only
+    /// the preserve wording: each of those becomes a record with no path and
+    /// no size, so it counts as unsized instead of going missing.
+    fn kept_notes(&self) -> Cow<'_, [CheckoutNote]> {
+        if !self.checkouts.is_empty() {
+            return Cow::Borrowed(&self.checkouts);
+        }
+        self.preserved
+            .iter()
+            .map(|reason| CheckoutNote {
+                path: String::new(),
+                disposition: PRESERVED.into(),
+                reason: reason.clone(),
+                bytes: None,
+            })
             .collect()
     }
 }
@@ -1597,7 +1617,14 @@ fn inspect_entry(
             return Ok(Inspected::Kept);
         }
         Some(repository::RootWork::OriginUnreadable) => {
-            preserve(outcome, id, "clone origin unreadable");
+            // Out of time says nothing about the origin.
+            let reason = match look {
+                Look::Fetching { first, .. } if fetch_window(Duration::MAX).is_none() => {
+                    &first.reason
+                }
+                _ => "clone origin unreadable",
+            };
+            preserve(outcome, id, reason);
             return Ok(Inspected::Kept);
         }
         Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
@@ -1628,16 +1655,12 @@ fn inspect_entry(
         preserve(outcome, id, deferred_root_work.as_deref().unwrap_or(fallback));
     };
 
-    enum PrTarget<'a> {
-        Branch(&'a str),
-        Number(u64),
-    }
     let target = if let Some(branch) = branch.as_deref() {
         if repository::ahead_of_origin(path, "HEAD")? > 0 {
             keep_or(outcome, "unpushed commits on HEAD");
             return Ok(Inspected::Kept);
         }
-        PrTarget::Branch(branch)
+        PrTarget::Branch(branch.to_owned())
     } else {
         // The forge must confirm the exact detached tip. Only a local
         // sentinel outside the index can identify which PR to look up.
@@ -1666,9 +1689,9 @@ fn inspect_entry(
     let tip = repository::git(path, &["rev-parse", "HEAD"])?
         .trim()
         .to_owned();
-    // The second look reuses the first's answer while the checkout stands at
-    // the commit it was asked about.
-    let state = match (look.answer_at(&tip), &target) {
+    // The second look reuses the first's answer while the checkout stands for
+    // the pull request, and at the commit, it was asked about.
+    let state = match (look.answer_for(&target, &tip), &target) {
         (Some(state), _) => state,
         (None, PrTarget::Branch(branch)) => pr_at_head(repo, clone.repository, branch, &tip),
         (None, PrTarget::Number(pr)) => pr_by_number(repo, clone.repository, *pr, &tip),
@@ -1678,6 +1701,7 @@ fn inspect_entry(
     // the checkout before any removal: a commit beside it is work the PR did
     // not take, published or not.
     let answer = ForgeAnswer {
+        target: target.clone(),
         tip: tip.clone(),
         state: state.clone(),
     };
@@ -2764,7 +2788,8 @@ pub(super) fn report_seat(
             note.reason.escape_debug()
         );
     }
-    if !outcome.checkouts.is_empty() {
+    let held = kept_by_reason(outcome.kept_notes().iter());
+    if !held.is_empty() {
         log::info!(
             "private_workspace seat_reclaim: seat {account} holds, by keep reason{}: {}",
             if outcome.budget_exhausted {
@@ -2772,7 +2797,7 @@ pub(super) fn report_seat(
             } else {
                 ""
             },
-            describe_kept(&kept_by_reason(&outcome.checkouts))
+            describe_kept(&held)
         );
     }
     if let Some(error) = &outcome.clone_inspection_error {
@@ -3128,13 +3153,13 @@ fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
         report.summary(),
         per_seat.join(", "),
     );
-    let kept = kept_by_reason(
-        report
-            .seats
-            .iter()
-            .filter_map(|seat| seat.result.as_ref().ok())
-            .flat_map(|outcome| &outcome.checkouts),
-    );
+    let notes: Vec<_> = report
+        .seats
+        .iter()
+        .filter_map(|seat| seat.result.as_ref().ok())
+        .map(SeatReclaimOutcome::kept_notes)
+        .collect();
+    let kept = kept_by_reason(notes.iter().flat_map(|notes| notes.iter()));
     if !kept.is_empty() {
         log::info!(
             "private_workspace seat_reclaim: walk holds, by keep reason: {}",

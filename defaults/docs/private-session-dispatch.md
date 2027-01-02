@@ -544,10 +544,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
 - **The seat pass's second look** (#18062): a checkout that only a fetch
   could clear (a merged PR head the clone lacks, or saved work in `ORIG_HEAD`,
   a root ref or a reflog that nothing local proves published) is inspected
-  again after every removal that needs no fetch. Every gate runs again. The
-  fetch reads objects from the clone's verified origin and writes no ref. A
-  failed fetch keeps the checkout and the pass goes on. A commit in no
-  advertised ref and no merged PR history still stays (#17513).
+  again after every removal that needs no fetch. Until then a partial clone
+  fetches nothing implicitly either. Every gate runs again, and the forge is
+  asked again unless the checkout is still on the same branch (or PR number)
+  and commit. The fetch reads objects from the clone's verified origin and
+  writes no ref. A failed fetch keeps the checkout and the pass goes on. A
+  commit in no advertised ref and no merged PR history still stays (#17513).
 - **What a walk keeps is sized** (#18062): after the removals, each kept
   checkout is measured (a kept checkout inside another is counted once), and
   the host logs `holds, by keep reason:` per seat and for the whole walk. A
@@ -555,8 +557,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   checkout reported by an older session image. Checkouts a spent budget left
   unevaluated are not listed. Sizing takes at most 90s a seat. Neither
   fetching nor sizing starts more than 420s into the pass or after an
-  admission's budget is spent, so the report reaches the host inside the
-  exec's 600s limit.
+  admission's budget is spent, and the second look's listing of the origin's
+  refs is cut off at the same limits, so the report reaches the host inside
+  the exec's 600s limit.
 - **Idle Cargo output** (#17678). The same pass frees `.fingerprint`, `build`,
   `deps` and `incremental` under `target/debug` and `target/release` of a
   checkout it keeps, a clone's own or a linked worktree. Everything else in

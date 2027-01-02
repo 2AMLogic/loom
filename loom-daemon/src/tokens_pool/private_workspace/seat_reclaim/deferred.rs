@@ -34,8 +34,18 @@ pub(super) fn time_left(budget: &Budget, until: Instant, limit: Duration) -> Opt
     Some(budget.cap(window)).filter(|left| !left.is_zero())
 }
 
-/// What the forge said about a checkout standing at `tip`.
+/// The pull request a checkout stands for, as the forge is asked about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PrTarget {
+    /// The one on this branch.
+    Branch(String),
+    /// The one a detached checkout's marker names.
+    Number(u64),
+}
+
+/// What the forge said about `target` for a checkout standing at `tip`.
 pub(super) struct ForgeAnswer {
+    pub(super) target: PrTarget,
     pub(super) tip: String,
     pub(super) state: PrAtHead,
 }
@@ -58,14 +68,16 @@ pub(super) enum Look<'a> {
 }
 
 impl Look<'_> {
-    /// The first look's forge answer, while the checkout is still at its tip.
-    pub(super) fn answer_at(self, tip: &str) -> Option<PrAtHead> {
+    /// The first look's forge answer, while the checkout still stands for the
+    /// same pull request at the same tip: another branch at that commit has a
+    /// merge record of its own (#17893).
+    pub(super) fn answer_for(self, target: &PrTarget, tip: &str) -> Option<PrAtHead> {
         match self {
             Self::Local => None,
             Self::Fetching { first, .. } => first
                 .answer
                 .as_ref()
-                .filter(|answer| answer.tip == tip)
+                .filter(|answer| answer.target == *target && answer.tip == tip)
                 .map(|answer| answer.state.clone()),
         }
     }
@@ -182,10 +194,18 @@ pub(super) fn second_look(pass: &Pass<'_>, retries: Vec<Retry>, outcome: &mut Se
             outcome,
         );
         outcome.worktrees_scanned = scanned;
-        if let Err(error) = inspected {
-            preserve(outcome, &retry.id, &retry.deferred.reason);
-            outcome.inspection_error = Some(stopped_at(&retry.id, error));
-            outcome.inspection_error_phase = Some(InspectionPhase::Reap);
+        match inspected {
+            Ok(Inspected::Removed) => {}
+            // More time might have cleared it, even if no later checkout is
+            // left to find the budget spent.
+            Ok(_) => {
+                pass.budget.stops(outcome);
+            }
+            Err(error) => {
+                preserve(outcome, &retry.id, &retry.deferred.reason);
+                outcome.inspection_error = Some(stopped_at(&retry.id, error));
+                outcome.inspection_error_phase = Some(InspectionPhase::Reap);
+            }
         }
     }
 }

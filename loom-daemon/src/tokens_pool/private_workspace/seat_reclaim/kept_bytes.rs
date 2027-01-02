@@ -55,11 +55,13 @@ fn size_within(path: &Path, kept: &BTreeSet<PathBuf>, deadline: Instant) -> Opti
     if Instant::now() >= deadline {
         return None;
     }
-    let mut pending = vec![std::fs::read_dir(path).ok()?];
+    // Paths, not open directories: a build tree can hold more siblings than
+    // the process may have files open.
+    let mut pending = vec![path.to_path_buf()];
     let mut total = 0u64;
     let mut read = 0usize;
-    while let Some(entries) = pending.pop() {
-        for entry in entries {
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).ok()? {
             read += 1;
             if read.is_multiple_of(ENTRIES_PER_CLOCK_READ) && Instant::now() >= deadline {
                 return None;
@@ -68,8 +70,11 @@ fn size_within(path: &Path, kept: &BTreeSet<PathBuf>, deadline: Instant) -> Opti
             let metadata = entry.metadata().ok()?;
             if !metadata.is_dir() {
                 total = total.saturating_add(metadata.len());
-            } else if !kept.contains(&entry.path()) {
-                pending.push(std::fs::read_dir(entry.path()).ok()?);
+            } else {
+                let directory = entry.path();
+                if !kept.contains(&directory) {
+                    pending.push(directory);
+                }
             }
         }
     }
