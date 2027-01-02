@@ -11954,6 +11954,27 @@ configured file differs from the bound one. Docker binds the file itself, so
 replace a key by writing the existing file in place. A file swapped in by
 rename is not seen by a running container.
 
+**Removing the setting or a key file**
+
+A private-clone seat that recorded a file refuses recovery, image rolls and
+jobs once that file is gone or no longer meets the requirements above. It does
+not come back without the file on its own. Remove in this order:
+
+1. Take the `codex` entry, or the whole block, out of the defaults file.
+2. Recreate each private-clone seat without the bind: run `accounts session
+   stop` and a new `start`, or wait for its next image roll.
+3. Delete the key file last.
+
+If the file is already gone, put it back, or stop and start the seat with the
+entry removed. Host-native sessions read the block at each launch and need no
+such step.
+
+After an interrupted image roll, an operator `start` that finds the session
+name free changes nothing except to lift an operator hold, and says the roll
+is waiting. The daemon's next reconcile pass finishes or undoes the roll;
+start again after that. A seat marked as following the configured image in the
+meantime still recovers and keeps the mark.
+
 ### Codex session-container reconciler (#10453)
 
 The daemon restarts dead Codex session containers itself

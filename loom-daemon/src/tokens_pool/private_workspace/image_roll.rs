@@ -100,7 +100,14 @@ impl RollPlan {
         if !path.try_exists()? {
             return Ok(None); // A roll started before journaling.
         }
-        let plan: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut plan: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        // How the image was chosen is not a roll's to decide, and marking a
+        // seat as following the pin rewrites the record under the lease
+        // without looking for an interrupted roll. Carry the recorded mark
+        // into both sides, so a seat marked between a crash and its recovery
+        // still recovers and keeps the mark.
+        plan.original.image_choice = recorded.image_choice;
+        plan.replacement.image_choice = recorded.image_choice;
         // Only the three settings an image roll refreshes can differ. In
         // particular, a journal can never redirect a profile or volume.
         let expected = Config {
@@ -234,6 +241,18 @@ pub(crate) fn backup_id<'a>(name: &'a str, container: &str) -> Option<&'a str> {
     name.strip_prefix(container)?
         .strip_prefix("-previous-")
         .filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The name of the stopped original an interrupted roll left behind for
+/// `container`, if any. A caller that would rewrite the seat's record asks
+/// first: recovery accepts only the record the roll planned from or the one
+/// it planned, so a record recomputed in between would strand the backup.
+pub(super) fn pending_backup(container: &str) -> Result<Option<String>> {
+    let names = docker::command(&["container", "ls", "-a", "--format", "{{.Names}}"])?;
+    Ok(names
+        .lines()
+        .find(|name| backup_id(name, container).is_some())
+        .map(str::to_owned))
 }
 
 /// Finish or undo a roll whose process died (#14112). Call under the account

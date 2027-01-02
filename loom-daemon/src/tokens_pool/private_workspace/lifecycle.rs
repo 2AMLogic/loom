@@ -729,6 +729,25 @@ fn start_batch(
         }
         mirror::ensure_bound(workspace, &config)?;
     } else if state.is_none() {
+        if existed {
+            // A roll that died left this seat's stopped original under its
+            // backup name. Recomputing the record here would leave one that
+            // matches neither side of that roll, and its recovery would then
+            // refuse for good; the create below refuses the backup as a peer
+            // in any case. Leave the record alone. An operator's hold is
+            // still lifted, so the reconcile pass is free to finish or undo
+            // the roll, which is what this start asked for.
+            if let Some(backup) = image_roll::pending_backup(&config.container)? {
+                if unattended.is_none() {
+                    session_hold::lift_holds(std::slice::from_ref(&config.profile))?;
+                }
+                bail!(
+                    "an interrupted image roll left this session's original stopped as {backup}; \
+                     its record was left unchanged so the reconcile pass can finish or undo the \
+                     roll (start again once it has)"
+                );
+            }
+        }
         let configured = super::super::session_image::read_session_image_config(workspace)?;
         let configured_image = configured.image.clone();
         let inherited_pin = configured_image.is_some();

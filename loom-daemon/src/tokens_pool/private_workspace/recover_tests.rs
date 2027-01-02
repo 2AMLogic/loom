@@ -4383,6 +4383,104 @@ fn a_missing_seat_variable_refuses_recovery_and_supervised_jobs() {
     assert!(env.mutations().is_empty());
 }
 
+/// Leave the seat as a journaled roll onto the release image left it when its
+/// process died at `failure`.
+fn crash_roll(env: &Env, failure: ReplacementFailure) {
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.replacement_failure = Some(failure));
+    let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.roll_to(&release())));
+    assert!(lost.is_err());
+    env.with(|e| e.replacement_failure = None);
+    assert_eq!(env.engine().containers.len(), 2);
+}
+
+/// Mark alice's seat as following the pin. A git fork in another test can
+/// hold the lease a moment past its release (the transient `Env::recover`
+/// retries for), which the mark reports as busy without changing anything.
+fn mark_followed() {
+    let mut attempt = 0;
+    loop {
+        let marked = follow_all().unwrap();
+        if attempt < 20 && marked == vec![seat("alice", FollowOutcome::Busy)] {
+            attempt += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        assert_eq!(marked, vec![seat("alice", FollowOutcome::Marked)]);
+        return;
+    }
+}
+
+/// Marking a seat as following the pin rewrites its record under the lease
+/// without looking for an interrupted roll. The record then equals neither
+/// side of the roll's journal, and recovery must still finish the roll and
+/// keep the mark.
+#[test]
+#[serial]
+fn a_seat_marked_between_a_crash_and_its_recovery_still_recovers_and_keeps_the_mark() {
+    use ReplacementFailure::*;
+    for failure in [CrashAfterCreate, CrashBeforeRemove] {
+        let mut env = setup();
+        crash_roll(&env, failure);
+        assert_eq!(recorded(&env).image_choice, None);
+        mark_followed();
+        assert!(env.recover(None).unwrap().running);
+        env.config.image_choice = Some(ImageChoice::Pin);
+        assert_eq!(recorded(&env), env.config);
+        assert_ne!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+    }
+    // The same when recovery undoes the roll: the replacement is gone.
+    let mut env = setup();
+    crash_roll(&env, CrashAfterCreate);
+    env.with(|e| {
+        e.containers.remove(&env.config.container);
+        e.processes.remove(&env.config.container);
+    });
+    mark_followed();
+    assert!(env.recover(None).unwrap().running);
+    env.config.image_choice = Some(ImageChoice::Pin);
+    assert_eq!(recorded(&env), env.config);
+    assert_eq!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+}
+
+/// An operator start that finds the session name free recomputes the record
+/// before it creates a container. While an interrupted roll's original waits
+/// under its backup name that record would match neither side of the roll,
+/// so the start changes nothing but the hold and recovery still works.
+#[test]
+#[serial]
+fn an_operator_start_leaves_the_record_to_an_interrupted_rolls_recovery() {
+    let env = setup();
+    crash_roll(&env, ReplacementFailure::CrashAfterCreate);
+    env.with(|e| {
+        e.containers.remove(&env.config.container);
+        e.processes.remove(&env.config.container);
+    });
+    session_hold::write_hold(&env.config.profile, session_hold::now_unix_ms()).unwrap();
+    let before = recorded(&env);
+    let mutations = env.mutations();
+    // An explicit image would otherwise be recorded as the operator's choice.
+    let refused = || operator_start(&env, Some(&release())).unwrap_err();
+    let mut error = refused();
+    // The lease the crashed roll dropped can read as busy for a moment.
+    for _ in 0..20 {
+        if !message(&error).contains("busy") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        error = refused();
+    }
+    assert!(message(&error).contains("interrupted image roll"), "{error:#}");
+    assert_eq!(recorded(&env), before);
+    assert_eq!(env.mutations(), mutations);
+    assert!(!env.held(), "the start still lifts the hold, so the reconcile pass can recover");
+    assert!(env.recover(None).unwrap().running);
+    assert_eq!(recorded(&env), before);
+    assert_eq!(assert_sole_usable_owner(&env)["Id"], CONTAINER_ID);
+    assert!(operator_start(&env, None).unwrap().running);
+}
+
 #[test]
 #[serial]
 fn a_fresh_reconciler_restores_the_original_when_a_roll_died_before_its_replacement() {
