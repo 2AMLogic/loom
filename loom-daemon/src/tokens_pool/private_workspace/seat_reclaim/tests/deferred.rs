@@ -365,6 +365,9 @@ fn orig_head_behind_an_unfetched_merge(volume: &Volume) -> (PathBuf, String) {
     raw_git(&path, &["commit", "-q", "--allow-empty", "-m", "published via main"]);
     let remote = volume.remote.to_str().unwrap();
     raw_git(&path, &["push", "-q", remote, "HEAD:refs/heads/side"]);
+    // Newer Git (seen with 2.56) records a push to the remote's path as
+    // `origin/side`, which would already prove the commit published.
+    raw_git(&path, &["update-ref", "-d", "refs/remotes/origin/side"]);
     raw_git(&path, &["reset", "-q", "--hard", &tip]);
     raw_git(&volume.remote, &["merge", "-q", "--no-ff", "side", "-m", "merge"]);
     raw_git(&volume.remote, &["branch", "-D", "side"]);
