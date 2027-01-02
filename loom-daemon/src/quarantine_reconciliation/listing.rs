@@ -20,6 +20,13 @@ use std::path::Path;
 
 const BLOCKED_LABEL: &str = "loom:blocked";
 
+/// Ask the mirror for every root of the startup pass at once (#18139), so
+/// each root's [`list_blocked`] is served from one round of requests. A no-op
+/// off the mirror's worklist.
+pub(super) fn prime(roots: &[std::path::PathBuf]) {
+    crate::discovery::published::prime(roots);
+}
+
 /// The open `loom:blocked` issues of `root` (pull requests dropped, capped at
 /// [`MAX_ISSUES_PER_WORKSPACE`]) as `(number, updatedAt)`.
 ///

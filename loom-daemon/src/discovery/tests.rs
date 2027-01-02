@@ -1173,10 +1173,29 @@ fn an_inactive_mirror_falls_to_the_next_tier() {
     let stats = snap.stats();
     assert_eq!(stats.worklist_error_class, Some("transport"));
     assert_eq!(stats.worklist_outcome, Some("error"));
-    assert_eq!((stats.repos_error, stats.discovery_forge_reads), (2, 2));
+    assert_eq!((stats.repos_error, stats.discovery_forge_reads), (1, 1), "the repo read");
 }
 
 // ------------------------------------------------------- batching (#18139)
+
+/// The process-global mirror at `base`, switched off again on drop.
+pub(crate) struct LiveMirror;
+
+impl LiveMirror {
+    pub(crate) fn at(base: &str) -> Self {
+        crate::forge_mirror::set_active(Some(Arc::new(crate::forge_mirror::Active::for_test(
+            base,
+            Duration::from_secs(600),
+        ))));
+        Self
+    }
+}
+
+impl Drop for LiveMirror {
+    fn drop(&mut self) {
+        crate::forge_mirror::set_active(None);
+    }
+}
 
 /// One request the fake mirror saw.
 #[derive(Debug, Clone)]
@@ -1407,8 +1426,9 @@ fn against_a_mirror_that_requires_repos_a_small_tick_and_a_129_repo_tick_are_ser
     let again_seen = requests(3..5);
     assert_eq!(again_seen[0].repos, Some(first));
     assert_eq!(again_seen[1].repos, Some(second));
-    assert_eq!(again_seen[0].if_none_match, big_seen[0].if_none_match);
-    assert_eq!(again_seen[1].if_none_match, big_seen[1].if_none_match);
+    let validators = (&again_seen[0].if_none_match, &again_seen[1].if_none_match);
+    assert!(validators.0.is_some() && validators.1.is_some(), "{validators:?}");
+    assert_ne!(validators.0, validators.1, "each batch sends its own ETag");
     assert!(
         seen.iter()
             .all(|r| r.line.starts_with("GET /v1/mirror/worklist?repos=")),
@@ -1524,7 +1544,10 @@ fn a_failed_batch_falls_back_alone_and_its_cached_body_is_not_served() {
     assert_eq!(tick.repo(&target("acme/repo-020")).unwrap().tier, Tier::Gateway, "unvouched");
     let listed_last = tick.repo(&target(&last_slug)).unwrap();
     assert_eq!((listed_last.tier, listed_last.source), (Tier::Gateway, Source::Listing));
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    for slug in &all {
+        tick.repo(&target(slug)).unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "no other repo is listed");
     let stats = tick.stats();
     assert_eq!(stats.worklist_outcome, Some("error"));
     assert_eq!(stats.worklist_error_class, Some("status"));

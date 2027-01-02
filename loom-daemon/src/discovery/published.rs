@@ -371,10 +371,7 @@ mod tests {
     fn a_primed_startup_pass_is_one_request_for_every_mirror_root() {
         use super::test_support::{reset_on_demand, MirrorRoot};
         let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
-        crate::forge_mirror::set_active(Some(Arc::new(crate::forge_mirror::Active::for_test(
-            &base,
-            Duration::from_secs(600),
-        ))));
+        let _mirror = crate::discovery::tests::LiveMirror::at(&base);
         reset_on_demand();
         let roots = [MirrorRoot::new("Acme/Widgets"), MirrorRoot::new("acme/old")];
         let direct = tempfile::tempdir().unwrap();
@@ -391,7 +388,6 @@ mod tests {
             assert_eq!(root.gh_calls(), "", "a vouched root lists nothing");
         }
 
-        crate::forge_mirror::set_active(None);
         reset_on_demand();
         set(Vec::new());
         let seen = seen.lock().unwrap();

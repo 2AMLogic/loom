@@ -1687,11 +1687,7 @@ fn a_worklist_tick_names_exactly_the_repos_its_gather_lists() {
     use crate::discovery::{Chain, Mode, Tier};
 
     let (base, seen) = crate::discovery::tests::strict_mirror(|_| Duration::ZERO);
-    let _reset = ResetMirror;
-    crate::forge_mirror::set_active(Some(Arc::new(crate::forge_mirror::Active::for_test(
-        &base,
-        Duration::from_secs(600),
-    ))));
+    let _mirror = crate::discovery::tests::LiveMirror::at(&base);
     let mut case = FleetCapacityCase::default();
     let mut fixture = CapacityFixture::new(&case, |_| {});
     fixture.discovery = Chain::fleet(Mode::Worklist, Tier::Gateway);
@@ -1719,11 +1715,4 @@ fn a_worklist_tick_names_exactly_the_repos_its_gather_lists() {
     case.halted = [true, true];
     let _ = fixture.tick(&case, 1, None);
     assert!(named().is_empty(), "nothing to list, nothing asked");
-}
-
-struct ResetMirror;
-impl Drop for ResetMirror {
-    fn drop(&mut self) {
-        crate::forge_mirror::set_active(None);
-    }
 }

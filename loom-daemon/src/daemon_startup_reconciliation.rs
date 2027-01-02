@@ -297,7 +297,7 @@ fn run_startup_quarantine_pass(fallback_root: &Path) {
     let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     // No tick has run yet: name every root to the mirror in one round (#18139).
-    crate::discovery::published::prime(&roots);
+    crate::quarantine_reconciliation::forge::prime_listing(&roots);
     let crate::quarantine_reconciliation::deferred::Sweep {
         checked: total_checked,
         released: total_released,

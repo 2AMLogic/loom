@@ -367,6 +367,12 @@ pub mod forge {
         Ok(())
     }
 
+    /// Before a pass over `roots`: read their listings together where the
+    /// discovery chain can (#18139).
+    pub fn prime_listing(roots: &[std::path::PathBuf]) {
+        super::listing::prime(roots);
+    }
+
     /// Reconcile stranded `loom:blocked` quarantines for one registered
     /// workspace `root`. Best-effort and bounded: any `gh` failure is logged
     /// at `warn` and this workspace's pass returns `(0, 0)` rather than
