@@ -141,6 +141,54 @@ pkill -f <program>                                # then reap what is still runn
 `launchctl remove` first, always. Killing the processes while the job is still
 registered just triggers the next KeepAlive rerun.
 
+## What becomes of a detached process on Linux (issue #17984)
+
+On a Linux dispatch host every daemon-dispatched step runs under a per-step
+supervisor: the launcher (`loom-daemon spawn-worker`) makes itself a child
+subreaper and runs the harness as its child
+(`loom-daemon/src/worker_spawn/step_supervisor.rs`). A process the step
+detaches — a double fork, a `setsid` server, a test whose shell is gone — is
+adopted by **its own step** the moment its launching process exits, never by
+the shared user manager (`systemd --user`) or init. Orphan adoption is the
+suspected cause of the December 28, 2026 shutdown. A Builder cleaning up a
+detached test process may have signalled the user manager, but the signal
+recipient was never recorded.
+
+| When | The detached process |
+|---|---|
+| the step is running | its parent is the step's supervisor — the pid the daemon tracks for the step |
+| the step ends normally | TERM once the harness has exited, KILL after a 2s grace (`LOOM_STEP_SUPERVISOR_GRACE_MS`); the step is reported exited only once it is gone |
+| the step is cancelled | each process gets one TERM, whether the signal was sent to the step's group or to the launcher alone (`docker stop`, a plain `kill`). After the grace, KILL ends what is outside both the group and the harness's tree. The harness, what is below it and its group keep the daemon's cancel grace, so a shutdown handler can wait on them; the rest is killed once the harness exits |
+
+So the rule above is enforced, not only stated: nothing a step starts outlives
+it, with one exemption and one limit.
+
+- **The shared `sccache` server and its compilers are exempt.** On scoped
+  Linux launches with an sccache wrapper, clients connect through a private
+  socket owned by the launcher. It starts a missing server outside the agent
+  scope under the stable temp root (#15139, #17211), including after idle
+  shutdown. Stopping the recorded scope leaves the server and sibling
+  compiles running.
+- **Hard cancellation ends the descendants before the supervisor.** When
+  the daemon's grace expires, it stops the supervisor and ends the processes
+  it still owns, including children that created a new session. This also
+  applies when the daemon has only a PID for the step. If it cannot finish,
+  it reports the incomplete cancellation, keeps the claim and retries on a
+  reaper tick. An external SIGKILL that kills the supervisor directly can
+  still leave detached children for the user manager to adopt.
+
+A nested launcher forwards TERM to the processes it supervises. A group
+interrupt reaches a harness in that group once, including when stdin is a pipe.
+
+If the launcher cannot open its private `sccache` socket, the step compiles
+uncached rather than starting the shared server inside its own scope.
+
+The launcher reports an exit only with the harness's own status: a harness
+that shuts down slowly, or ignores TERM, keeps it alive until the daemon's
+grace decides. On Linux a kernel that refuses the subreaper flag or pidfds
+fails the launch (exit 126). Elsewhere (macOS) the launch is the plain `exec`
+it always was, and this section does not apply.
+
 ## Diagnosing it from the daemon side
 
 The daemon no longer gates admission on host load (#12406 removed the
@@ -148,7 +196,12 @@ admission brake and its foreign-load attribution). A saturated host shows up
 in the exported `loom.host.*` load, RAM and disk metrics. Find the culprit on
 the host itself: list the top CPU consumers by command and parent. **A compute
 process whose parent is pid 1 has been reparented to `launchd`/`init`: no live
-Loom session owns it.** That is the escape signature.
+Loom session owns it.** That is the escape signature. On Linux, where every
+step has a supervisor, a process whose parent is the user manager (`systemd
+--user`) or pid 1 is likewise owned by no live step: it is one of Loom's own
+host-shared services (the `sccache` server), a process from an unsupervised
+launch (a shell outside the daemon, a launcher predating the boundary), or the
+rare leftover described above.
 
 ## Related
 

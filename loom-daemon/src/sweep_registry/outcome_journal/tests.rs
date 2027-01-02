@@ -238,7 +238,9 @@ fn telemetry_outcome_records_cancel_as_cancelled() {
         },
     );
 
-    registry.finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true);
+    registry
+        .finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true)
+        .unwrap();
 
     let path = registry.config().resolve_outcome_telemetry_path();
     let records = sweep_outcomes::read_all_sweep_outcomes(&path);

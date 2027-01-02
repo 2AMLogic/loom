@@ -1,5 +1,5 @@
 //! Regression tests for the native worker seam. No provider calls or shell fixtures.
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 #[cfg(target_os = "linux")]
 mod exec_support;
 #[cfg(unix)]
@@ -211,19 +211,30 @@ exit 1
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("--no-builtin-tools"));
 }
-#[cfg(unix)]
-#[test]
-fn exec_preserves_pid_and_signal_death() {
-    use std::os::unix::process::ExitStatusExt;
-    let d = tempfile::tempdir().unwrap();
-    let child = worker(d.path(), "pi")
-        .args(["-p", "hello"])
-        .stdout(std::process::Stdio::piped())
+/// Capture the launcher's PID at spawn, independently of the harness and
+/// the environment markers inherited by its tools.
+fn launch_with_pid(command: &mut Command) -> (u32, Output) {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let pid = child.id();
-    let out = child.wait_with_output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("pid={pid}")));
+    (child.id(), child.wait_with_output().unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn launcher_owns_the_session_and_passes_through_signal_death() {
+    use std::os::unix::process::ExitStatusExt;
+    let d = tempfile::tempdir().unwrap();
+    let (pid, out) = launch_with_pid(worker(d.path(), "pi").args(["-p", "hello"]));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    #[cfg(target_os = "linux")]
+    assert!(stdout.lines().any(|line| line == format!("parent={pid}")), "{stdout}");
+    #[cfg(not(target_os = "linux"))]
+    assert!(stdout.lines().any(|line| line == format!("pid={pid}")), "{stdout}");
     let out = worker(d.path(), "pi")
         .env("FIXTURE_SIGNAL", "1")
         .args(["-p", "hello"])
@@ -1099,16 +1110,10 @@ fn tool_calls(stdout: &str) -> Vec<ToolCall> {
     calls
 }
 
-/// The pid of the launch that ran the `tool_*` lines of `stdout`, which
-/// exactly `calls` tool processes saw through both session markers, alive
-/// (#15455). The launcher execs the harness, so the launch pid is the
-/// harness's own.
-fn one_live_launch_owner(stdout: &str, calls: usize) -> String {
-    let launch_pid = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("pid="))
-        .unwrap()
-        .to_string();
+/// Each short-lived tool inherits the same live owner the caller launched
+/// (#15455), including when that owner supervises a separate harness.
+fn assert_live_launch_owner(stdout: &str, calls: usize, pid: u32) {
+    let launch_pid = pid.to_string();
     let tools = tool_calls(stdout);
     assert_eq!(tools.len(), calls, "{stdout}");
     for tool in &tools {
@@ -1122,7 +1127,6 @@ fn one_live_launch_owner(stdout: &str, calls: usize) -> String {
             "{stdout}"
         );
     }
-    launch_pid
 }
 
 #[test]
@@ -1131,19 +1135,21 @@ fn guarded_opencode_pins_auxiliary_models_preserves_provider_and_worker_identity
     let roles = d.path().join(".loom/roles");
     std::fs::create_dir_all(&roles).unwrap();
     std::fs::write(roles.join("builder.json"), "{}").unwrap();
-    let out = worker(d.path(), "opencode")
+    let mut command = worker(d.path(), "opencode");
+    command
         .env("LOOM_ROLE", "builder")
         .env(
             "OPENCODE_CONFIG_CONTENT",
             r#"{"small_model":"anthropic/stale","provider":{"private":{"name":"fixture"}}}"#,
         )
         .env("FIXTURE_NATIVE_CONFIG", "1")
+        .env("FIXTURE_PRINT_ENV", "LOOM_AGENT_SESSION_PID,LOOM_NATIVE_WORKER_PID")
         // #15455: two successive tool processes, under a stale session pid.
         .env("LOOM_AGENT_SESSION_PID", NO_SUCH_PID)
+        .env("LOOM_NATIVE_WORKER_PID", NO_SUCH_PID)
         .env("FIXTURE_TOOL_CALLS", "2")
-        .args(["-p", "hello"])
-        .output()
-        .unwrap();
+        .args(["-p", "hello"]);
+    let (launch_pid, out) = launch_with_pid(&mut command);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
     let config: serde_json::Value = serde_json::from_str(
@@ -1156,13 +1162,11 @@ fn guarded_opencode_pins_auxiliary_models_preserves_provider_and_worker_identity
     assert_eq!(config["agent"]["loom-worker"]["model"], config["small_model"]);
     assert_eq!(config["provider"]["private"]["name"], "fixture");
     assert_eq!(config["permission"]["*"], "deny");
-    assert!(text.contains("native_worker_pid_matches=true"));
-    // #15455: the launch pid is the session owner. The launcher execs the
-    // harness, so it is the harness's own pid; it overwrites the stale
-    // caller value in the harness and in every tool process it runs.
-    let launch_pid = one_live_launch_owner(&text, 2);
-    assert_ne!(launch_pid, NO_SUCH_PID);
-    assert!(text.contains(&format!("native_session_pid={launch_pid}")), "{text}");
+    assert_live_launch_owner(&text, 2, launch_pid);
+    for marker in ["LOOM_AGENT_SESSION_PID", "LOOM_NATIVE_WORKER_PID"] {
+        let expected = format!("child_env {marker}={launch_pid}");
+        assert!(text.lines().any(|line| line == expected), "{text}");
+    }
     // The first tool's process was gone by the time the second ran, while
     // the owner both name was still alive.
     let tools = tool_calls(&text);

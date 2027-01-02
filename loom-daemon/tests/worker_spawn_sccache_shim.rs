@@ -22,6 +22,10 @@ use exec_support::write_executable;
 mod worker_cli;
 use worker_cli::fixture;
 
+#[cfg(target_os = "linux")]
+#[path = "support/worker_scope.rs"]
+mod worker_scope;
+
 const BIN: &str = env!("CARGO_BIN_EXE_loom-daemon");
 
 /// A stand-in `sccache`. Every call appends `TMPDIR|argv` to `client`. A
@@ -230,4 +234,109 @@ fn the_shim_refuses_to_run_without_a_real_sccache_or_as_its_own_real_one() {
     let out = run(Some(&d.path().join("missing/sccache")));
     assert_eq!(out.status.code(), Some(127), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("failed to exec"));
+}
+
+/// Exercise both the scope wrap and the real wrapper shim. A stopped unit
+/// loses its fixture cgroup file, so a server in that scope loses its work.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lazy_server_finishes_a_siblings_compile_after_the_starting_scope_stops() {
+    sibling_compile_survives_the_starting_scope(true);
+}
+
+/// A shim that cannot be installed leaves the real wrapper on the worker; its
+/// lazy start must still happen outside the step's scope.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_shim_install_still_keeps_the_server_out_of_the_starting_scope() {
+    sibling_compile_survives_the_starting_scope(false);
+}
+
+#[cfg(target_os = "linux")]
+fn sibling_compile_survives_the_starting_scope(shim_available: bool) {
+    use loom_daemon::agent_residue_reaper::{resolve_exit_scope, ScopeInfo};
+    use std::process::Stdio;
+
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let wrapper = root.join("sccache");
+    let base = root.join("loom-nt");
+    if !shim_available {
+        // A file where the shim's directory belongs.
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join(SHARED_SCCACHE_SHIM_LEAF), b"").unwrap();
+    }
+    // A private socket and bounded waits keep the fixture independent of
+    // any cache on the test host. The preflight returns before the first
+    // compile, as if the server had already idled out.
+    assert!(Command::new("rustc")
+        .arg("--edition=2021")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sccache_server.rs"))
+        .arg("-o")
+        .arg(&wrapper)
+        .status()
+        .unwrap()
+        .success());
+    let harness = root.join("harness");
+    write_executable(
+        &harness,
+        r#"#!/bin/sh
+set -eu
+if [ "$JOB" = A ]; then touch "$CACHE_FIXTURE/cold"; fi
+"$RUSTC_WRAPPER" rustc fixture
+if [ "$JOB" = A ]; then
+    for i in $(seq 1 1200); do
+        if [ -f "$CACHE_FIXTURE/compiling" ]; then exit 0; fi
+        sleep 0.05
+    done
+    exit 1
+fi
+"#,
+    );
+    let launch = |job: &str, unit: &str| {
+        worker_scope::scoped_worker(root, worker(root, &base, &wrapper))
+            .env("LOOM_PI_BIN", &harness)
+            .env("SCCACHE_SERVER_UDS", root.join("shared.sock"))
+            .env("CACHE_FIXTURE", root)
+            .env("LOOM_AGENT_SCOPE_UNIT", unit)
+            .env("JOB", job)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let unit = "loom-agent-step-a.scope";
+    let a = launch("A", unit);
+    let pid = a.id();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !root.join("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !root.join("ready").exists() {
+        let out = a.wait_with_output().unwrap();
+        panic!("lazy start failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let b = launch("B", "loom-agent-step-b.scope");
+    let out = a.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(root.join("compiling").exists());
+    let scopes = [ScopeInfo {
+        name: unit.to_owned(),
+        active_state: "active".to_owned(),
+        age_secs: Some(1),
+        result: None,
+        exec_main_status: None,
+    }];
+    let stopped = resolve_exit_scope(Some(unit), pid, 1, &scopes).unwrap();
+    let cgroup = root.join(format!("scopes.{stopped}.cgroup"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("client-A")).unwrap(),
+        cgroup.to_str().unwrap()
+    );
+    std::fs::remove_file(cgroup).unwrap();
+    std::fs::write(root.join("stopped"), b"").unwrap();
+    let out = b.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(root.join("object").exists());
+    assert_eq!(std::fs::read_to_string(root.join("server-scope")).unwrap(), "/dev/null");
 }

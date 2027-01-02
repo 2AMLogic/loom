@@ -222,8 +222,9 @@ still bounded and fail-closed at the limit (never "wait forever"):
 
 Every policy timeout appends one line to
 `.loom/native-tools/policy-timeouts.jsonl` (`{"worker_pid", "budget_secs",
-"at"}`), keyed by `LOOM_NATIVE_WORKER_PID` — the stable per-sweep identity
-`native-sweep.md` already uses for session liveness. A starving sweep is
+"at"}`), keyed by `LOOM_NATIVE_WORKER_PID`, the same launcher PID
+`native-sweep.md` uses for session liveness. This groups all tool calls for a
+launch even when the harness runs as a supervised child. A starving sweep is
 therefore visible by reading that file (or counting lines for its own worker
 pid via `loom-daemon`'s `policy_timeout_count` helper) rather than only from
 scrollback. This is a best-effort local log, not a daemon-side telemetry

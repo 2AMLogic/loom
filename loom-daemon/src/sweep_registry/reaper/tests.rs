@@ -944,7 +944,9 @@ fn cancel_preserves_lock_and_skips_restore_when_superseded() {
         },
     );
 
-    let outcome = registry.finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true);
+    let outcome = registry
+        .finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true)
+        .unwrap();
     assert!(outcome.was_running);
 
     // The newer sweep's lock survives untouched.
@@ -1022,7 +1024,9 @@ fn cancel_skips_restore_when_forge_shows_a_newer_claim_from_another_host() {
         },
     );
 
-    let outcome = registry.finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true);
+    let outcome = registry
+        .finish_cancel(&sweep_id, 2_147_483_640, &kind, started_at, true)
+        .unwrap();
     assert!(outcome.was_running);
 
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
@@ -1260,6 +1264,67 @@ fn cancel_dead_pid_transitions_to_exited_without_sigkill() {
     assert!(matches!(info.state, SweepState::Exited { .. }));
 }
 
+/// Exercise the error path in a private test process; changing RLIMIT_NOFILE
+/// in the test runner itself would affect unrelated concurrent tests.
+#[cfg(target_os = "linux")]
+#[test]
+fn incomplete_pid_only_cancel_keeps_the_claim_until_a_reaper_retry() {
+    const LIMITED: &str = "LOOM_TEST_BOUNDARY_CANCEL_FD_LIMIT";
+    if std::env::var_os(LIMITED).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sweep_registry::reaper::tests::incomplete_pid_only_cancel_keeps_the_claim_until_a_reaper_retry"])
+            .env(LIMITED, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut registry = SweepRegistry::new(SweepRegistryConfig::new(root.path().to_owned()));
+    let kind = SweepKind::PrSet(vec![17985]);
+    let id = "fd-limited";
+    let started = chrono::Utc::now();
+    let entry = crate::types::SweepInfo::test_fixture(
+        id,
+        kind.clone(),
+        child.id(),
+        root.path().join("log"),
+    );
+    registry.entries.insert(id.to_owned(), entry);
+    registry.acquire_pr_lock(17985, id).unwrap();
+    let lock = registry.config().locks_dir().join("pr-17985");
+
+    // Leave no descriptor for pidfd_open. Restore the soft limit before
+    // assertions so a test failure can still report and clean up normally.
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both syscalls use valid rlimit storage in this subprocess.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut original), 0);
+        let limited = libc::rlimit {
+            rlim_cur: 0,
+            ..original
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limited), 0);
+    }
+    let failed = registry.finish_cancel(id, child.id(), &kind, started, false);
+    // SAFETY: restoring the soft limit leaves the hard limit unchanged.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const original) }, 0);
+    assert!(failed.is_err());
+    assert!(matches!(registry.get(id).unwrap().state, SweepState::Running));
+    assert!(lock.exists());
+    assert!(crate::live_claim::pid_is_live_process(child.id()));
+
+    assert!(registry.reap_once() >= 1);
+    assert!(matches!(registry.get(id).unwrap().state, SweepState::Exited { code: None, .. }));
+    assert!(!lock.exists());
+    assert!(!crate::live_claim::pid_is_live_process(child.id()));
+    child.wait().unwrap();
+}
+
 /// AC #3: SIGTERM -> grace -> SIGKILL against a fixture child that
 /// ignores SIGTERM. Spawns `bash -c 'trap "" TERM; sleep 5'`, asks
 /// the registry to cancel with a short grace, and asserts that the
@@ -1404,6 +1469,7 @@ fn split_cancel_does_not_hold_lock_across_grace_window() {
             .lock()
             .unwrap()
             .finish_cancel(&target_a, pid, &kind, started_at, exited)
+            .unwrap()
     });
 
     // Let thread A send SIGTERM and enter the (unlocked) poll loop.

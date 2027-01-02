@@ -36,6 +36,11 @@
 //! `PATH`: it is only named as `RUSTC_WRAPPER`, so a bare `sccache` on the
 //! worker's command line still resolves to the real one.
 //!
+//! On Linux a server also inherits the starting client's cgroup. A scoped
+//! worker's clients connect to the launcher's private socket instead. The
+//! launcher relays the stream and starts a missing server from outside the
+//! disposable scope, including after idle shutdown (#17984).
+//!
 //! Limits, stated plainly:
 //!
 //! * a server that is *already* running keeps the environment it was started
@@ -54,6 +59,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+pub(super) mod relay;
 
 /// The wrapper variable this seam keys on.
 pub const WRAPPER_ENV: &str = "RUSTC_WRAPPER";
@@ -108,22 +116,13 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Run `<wrapper> --start-server` with `TMPDIR=<stable>`, bounded by `timeout`.
-/// Zero exit is [`Outcome::Started`]; a non-zero exit whose stderr says
-/// `Address in use` is [`Outcome::AlreadyRunning`]; anything else is the reason.
-fn probe(wrapper: &Path, stable: &Path, timeout: Duration) -> Result<Outcome, String> {
-    let mut stderr = tempfile::tempfile().map_err(|e| format!("no scratch file: {e}"))?;
+fn server_command(wrapper: &Path, stable: &Path) -> Command {
     let mut command = Command::new(wrapper);
     command
         .arg("--start-server")
         .env("TMPDIR", stable)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(
-            stderr
-                .try_clone()
-                .map_err(|e| format!("no scratch file: {e}"))?,
-        ));
+        .stdout(Stdio::null());
     // Own process group: a server this call starts must not share the
     // worker's group, or cancelling that one sweep (`kill(-pgid)`) would take
     // the host-shared server, and every other sweep's compiles, down with it.
@@ -132,7 +131,20 @@ fn probe(wrapper: &Path, stable: &Path, timeout: Duration) -> Result<Outcome, St
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
+    command
+}
+
+/// Run `<wrapper> --start-server` with `TMPDIR=<stable>`, bounded by `timeout`.
+/// Zero exit is [`Outcome::Started`]; a non-zero exit whose stderr says
+/// `Address in use` is [`Outcome::AlreadyRunning`]; anything else is the reason.
+fn probe(wrapper: &Path, stable: &Path, timeout: Duration) -> Result<Outcome, String> {
+    let mut stderr = tempfile::tempfile().map_err(|e| format!("no scratch file: {e}"))?;
+    let mut child = server_command(wrapper, stable)
+        .stderr(
+            stderr
+                .try_clone()
+                .map_err(|e| format!("no scratch file: {e}"))?,
+        )
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", wrapper.display()))?;
     let deadline = Instant::now() + timeout;
@@ -209,17 +221,23 @@ pub fn ensure_in(
 /// shim ([`install_shim`]) so a server its `cargo` starts later does not keep
 /// the per-run `TMPDIR`. The worker's `TMPDIR` is not touched.
 pub fn ensure(command: &mut Command, log: &mut dyn Write) -> Outcome {
-    let real = real_wrapper(
-        std::env::var_os(WRAPPER_ENV).as_deref(),
-        std::env::var_os(REAL_WRAPPER_ENV).as_deref(),
-        &shim_link(),
-    );
-    let outcome = ensure_in(
-        real.as_deref().map(Path::as_os_str),
-        &crate::native_state_reclaim::shared_sccache_tmp(),
-        PROBE_TIMEOUT,
-        log,
-    );
+    let real = shared_server_executable();
+    #[cfg(target_os = "linux")]
+    let nested = relay::inherited();
+    #[cfg(not(target_os = "linux"))]
+    let nested = false;
+    // A nested launch already reaches the outer launcher's relay. Starting
+    // another server here would put it inside the enclosing agent scope.
+    let outcome = if nested && real.is_some() {
+        Outcome::Skipped
+    } else {
+        ensure_in(
+            real.as_deref().map(Path::as_os_str),
+            &crate::native_state_reclaim::shared_sccache_tmp(),
+            PROBE_TIMEOUT,
+            log,
+        )
+    };
     let Some(real) = real else {
         return outcome;
     };
@@ -246,6 +264,19 @@ pub fn ensure(command: &mut Command, log: &mut dyn Write) -> Outcome {
         }
     }
     outcome
+}
+
+/// The `sccache` the host shares, as [`ensure`] acts on it: the real
+/// wrapper behind the ambient `RUSTC_WRAPPER`. A step's process boundary
+/// (`super::step_supervisor`) never signals a server running this
+/// executable, and it is what [`ensure`] runs.
+#[must_use]
+pub fn shared_server_executable() -> Option<PathBuf> {
+    real_wrapper(
+        std::env::var_os(WRAPPER_ENV).as_deref(),
+        std::env::var_os(REAL_WRAPPER_ENV).as_deref(),
+        &shim_link(),
+    )
 }
 
 /// The `sccache` the worker's compiles should reach: the ambient

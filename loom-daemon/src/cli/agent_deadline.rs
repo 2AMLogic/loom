@@ -11,7 +11,9 @@
 //! When the deadline passes, or this process gets TERM/HUP/QUIT, or the
 //! command exits and leaves processes behind, every descendant is signalled,
 //! and whatever remains after the grace period is SIGKILLed. An INT is passed
-//! to the command alone and starts no countdown.
+//! to the command alone and starts no countdown. The tree is read and the
+//! status passed through by `crate::subreaper`, which the per-step boundary
+//! (`worker_spawn::step_supervisor`, #17984) shares with this one.
 //!
 //! # Exit status
 //!
@@ -62,8 +64,8 @@ impl AgentDeadlineArgs {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{AgentDeadlineArgs, EX_DEADLINE};
+    use crate::subreaper::{descendants, pass_through, reap, terminal_foreground};
     use anyhow::{Context, Result};
-    use std::collections::HashMap;
     use std::process::Command;
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{Duration, Instant};
@@ -84,105 +86,12 @@ mod linux {
         }
     }
 
-    /// `pid -> ppid` from one `/proc/<pid>/stat` line. The command name may
-    /// hold spaces and parentheses, so fields are read after the last `)`.
-    pub(super) fn parse_ppid(stat: &str) -> Option<i32> {
-        let rest = &stat[stat.rfind(')')? + 1..];
-        rest.split_whitespace().nth(1)?.parse().ok()
-    }
-
-    /// Every process below `root` in a `pid -> ppid` table.
-    pub(super) fn below(root: i32, parents: &HashMap<i32, i32>) -> Vec<i32> {
-        let mut found = vec![root];
-        let mut next = 0;
-        while next < found.len() {
-            let parent = found[next];
-            next += 1;
-            for (&pid, &ppid) in parents {
-                if ppid == parent && !found.contains(&pid) {
-                    found.push(pid);
-                }
-            }
-        }
-        found.split_off(1)
-    }
-
-    fn descendants() -> Result<Vec<i32>> {
-        let mut parents = HashMap::new();
-        for entry in std::fs::read_dir("/proc").context("reading /proc")? {
-            let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) else {
-                continue;
-            };
-            // A process that ended since the listing has no stat to read.
-            let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            if let Some(ppid) = parse_ppid(&String::from_utf8_lossy(&stat)) {
-                parents.insert(pid, ppid);
-            }
-        }
-        #[allow(clippy::cast_possible_wrap)]
-        Ok(below(std::process::id() as i32, &parents))
-    }
-
     fn signal_all(signal: i32) -> Result<()> {
         for pid in descendants()? {
             // SAFETY: plain kill(2) on a pid just read below this process.
             unsafe { libc::kill(pid, signal) };
         }
         Ok(())
-    }
-
-    /// Reap every exited child, keeping `root`'s wait status. True once no
-    /// child is left, which for a subreaper means no descendant is left.
-    fn reap(root: i32, status: &mut Option<i32>) -> Result<bool> {
-        loop {
-            let mut raw = 0;
-            // SAFETY: `raw` is a valid out-pointer for the duration of the call.
-            let pid = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
-            if pid == 0 {
-                return Ok(false);
-            }
-            if pid < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ECHILD) {
-                    return Ok(true);
-                }
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error.into());
-                }
-            } else if pid == root {
-                *status = Some(raw);
-            }
-        }
-    }
-
-    /// The command's wait status as this process's own: its exit code, or a
-    /// death by the same signal, so the caller's `waitpid` sees no difference.
-    fn pass_through(raw: i32) -> i32 {
-        if libc::WIFEXITED(raw) {
-            return libc::WEXITSTATUS(raw);
-        }
-        let signal = libc::WTERMSIG(raw);
-        // SAFETY: restores the default action and signals this process only.
-        // Core dumps are off so this process does not write a second one.
-        unsafe {
-            let none = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            libc::setrlimit(libc::RLIMIT_CORE, &none);
-            libc::signal(signal, libc::SIG_DFL);
-            libc::raise(signal);
-        }
-        128 + signal
-    }
-
-    /// Whether INT can only have come from the terminal, which has already
-    /// delivered it to the command in this shared process group.
-    fn terminal_foreground() -> bool {
-        // SAFETY: both calls only read process state.
-        unsafe { libc::tcgetpgrp(0) == libc::getpgrp() }
     }
 
     pub(super) fn supervise(args: &AgentDeadlineArgs) -> Result<i32> {
@@ -280,26 +189,5 @@ mod linux {
             Some(raw) => pass_through(raw),
             None => 128 + libc::SIGKILL,
         })
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::linux::{below, parse_ppid};
-
-    #[test]
-    fn ppid_is_read_after_a_command_name_with_parentheses() {
-        assert_eq!(parse_ppid("12 (a) b (c)) S 7 12 12 0"), Some(7));
-        assert_eq!(parse_ppid("garbage"), None);
-    }
-
-    #[test]
-    fn descendants_are_followed_by_parent_pid_only() {
-        let table = [(2, 1), (3, 2), (4, 3), (5, 1), (6, 9)]
-            .into_iter()
-            .collect();
-        let mut found = below(2, &table);
-        found.sort_unstable();
-        assert_eq!(found, [3, 4]);
     }
 }

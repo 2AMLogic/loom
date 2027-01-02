@@ -734,6 +734,30 @@ pub(crate) fn insert_running_with_pid_at(
     sweep_id
 }
 
+/// Track a child [`SweepRegistry::spawn_child_process_for`] spawned the way
+/// `dispatch` tracks its own: `Running`, its process group recorded, the
+/// handle retained — so `cancel()` on it is the ordinary cancellation
+/// (#17984's process-boundary tests). Returns the child's pid.
+pub(crate) fn track_spawned(
+    registry: &mut SweepRegistry,
+    sweep_id: &str,
+    kind: &SweepKind,
+    child: std::process::Child,
+    log_path: &Path,
+) -> u32 {
+    let pid = child.id();
+    let pgid = super::dispatch::spawned_leader_pgid(pid);
+    registry.children.insert(sweep_id.to_string(), child);
+    registry.entries.insert(
+        sweep_id.to_string(),
+        SweepInfo {
+            pgid,
+            ..SweepInfo::test_fixture(sweep_id, kind.clone(), pid, log_path.to_path_buf())
+        },
+    );
+    pid
+}
+
 /// Write a checkpoint JSON file for `issue` under `registry`'s checkpoint
 /// dir, then set its mtime explicitly (so tests can position it before or
 /// after a run's `started_at`).

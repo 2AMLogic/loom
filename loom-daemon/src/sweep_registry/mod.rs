@@ -451,6 +451,8 @@ pub struct SweepRegistry {
     ///
     /// [`reconstruct`]: SweepRegistry::reconstruct
     children: BTreeMap<SweepId, Child>,
+    /// Cancelled sweeps whose process tree has not ended yet (#17984).
+    unfinished_cancels: HashSet<SweepId>,
     /// Pending typed results from this daemon's own step launches.
     launch_rejections: BTreeMap<SweepId, crate::worker_spawn::rejection::Receiver>,
     /// Optional event bus for lifecycle events (Issue #3453, Phase B).
@@ -1104,6 +1106,7 @@ impl SweepRegistry {
             config,
             entries: BTreeMap::new(),
             children: BTreeMap::new(),
+            unfinished_cancels: HashSet::new(),
             launch_rejections: BTreeMap::new(),
             bus: None,
             dispatch_stagger: Duration::ZERO,

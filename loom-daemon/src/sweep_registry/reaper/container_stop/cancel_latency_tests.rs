@@ -200,7 +200,8 @@ fn stalled_docker_discovery_delays_neither_sigterm_nor_unrelated_reads() {
         let outcome = reg_a
             .lock()
             .unwrap()
-            .finish_cancel(&target_a, pid, &kind, started_at, exited);
+            .finish_cancel(&target_a, pid, &kind, started_at, exited)
+            .unwrap();
         let _ = finish_tx.send(());
         outcome
     });

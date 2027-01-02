@@ -23,7 +23,10 @@
 //! group and parent — so wrapping the harness changes nothing about
 //! `LOOM_AGENT_SESSION_PID` (the pid the lease watches), the egress-proxy
 //! launcher that stays alive as the harness's parent, or process-group
-//! teardown.
+//! teardown. Nor does the scope own the step's process boundary: on Linux
+//! that is the launcher itself, the harness's subreaper parent
+//! ([`super::step_supervisor`], #17984), which the scope wrap leaves in
+//! place.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;

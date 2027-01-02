@@ -105,11 +105,10 @@ impl Harness {
         command.env_remove("LOOM_AGENT_SCOPE_UNIT");
         let cwd = std::env::current_dir().map_err(|e| LaunchError::config(e.to_string()))?;
         command.env("PWD", &cwd);
-        // #15455: this pid owns the session for as long as the launch lasts —
-        // the Unix path `exec`s the harness into it, and the egress-proxy
-        // launcher stays alive as the harness's parent — so it is what a
-        // tool shell's `${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}` must
-        // resolve to, never the tool's own short-lived parent.
+        // #15455: leases watch the launcher, and guard telemetry uses the
+        // same per-launch key. This PID survives every tool call. On Linux
+        // the launcher supervises the harness (#17984), as it does with an
+        // egress proxy. On direct Unix exec it becomes the harness itself.
         let launch_pid = std::process::id().to_string();
         command.env("LOOM_NATIVE_WORKER_PID", &launch_pid);
         command.env("LOOM_AGENT_SESSION_PID", &launch_pid);

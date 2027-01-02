@@ -121,6 +121,8 @@ fn main() {
             .unwrap();
     }
     println!("pid={}", std::process::id());
+    #[cfg(unix)]
+    println!("parent={}", std::os::unix::process::parent_id());
     println!("cwd={:?}", std::env::current_dir().unwrap_or_default());
     let kind = stdin_kind();
     println!("stdin_kind={kind}");
@@ -185,14 +187,6 @@ fn main() {
     }
     if std::env::var("FIXTURE_NATIVE_CONFIG").is_ok() {
         println!("native_config={}", std::env::var("OPENCODE_CONFIG_CONTENT").unwrap());
-        println!(
-            "native_worker_pid_matches={}",
-            std::env::var("LOOM_NATIVE_WORKER_PID").unwrap() == std::process::id().to_string()
-        );
-        println!(
-            "native_session_pid={}",
-            std::env::var("LOOM_AGENT_SESSION_PID").unwrap_or_default()
-        );
     }
     // #15455: `FIXTURE_TOOL_CALLS=n` runs n successive tool processes under
     // this one launch, `FIXTURE_TOOL_GAP` seconds apart, each running

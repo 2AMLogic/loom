@@ -1,6 +1,8 @@
 //! Native runtime dispatch behind the existing spawn-worker.sh invocation contract.
 //! Unix exec keeps PID, signal semantics and streaming intact; the daemon remains
 //! responsible for deadlines/process-group teardown. Models are profiles, not adapters.
+//! On Linux the final `exec` is a supervised child instead, so a process the step
+//! detaches is adopted by the step itself (`step_supervisor`, #17984).
 pub mod cargo_debuginfo;
 // #16272: the per-launch `systemd-run --user --scope` wrap a native harness
 // (OpenCode, Pi, Kimi) runs in — the Rust counterpart of
@@ -28,12 +30,14 @@ pub(crate) mod opencode_seat;
 // through the same parser the launch-time probe uses, never a second one.
 pub(crate) mod opencode_version;
 mod phase_run;
+// #17984: the per-step child subreaper the harness runs under on Linux.
 mod profile_check;
 pub(crate) mod profiles;
 pub(crate) mod prompt;
 pub(crate) mod rejection;
 pub(crate) mod replay;
 pub mod sccache_server;
+pub(crate) mod step_supervisor;
 
 pub use profile_check::{cli as profile_cli, WorkerArgs as WorkerCommand};
 // #11360: the mixed-sweep accounting fixture builds its escalated-Doctor log
@@ -1184,12 +1188,20 @@ impl PreparedWorker<'_> {
         if let Some(proof) = self.replay {
             proof.hold(&mut self.command)?;
         }
+        #[cfg(target_os = "linux")]
+        let cache_relay = sccache_server::relay::install(&mut self.command, &mut self.log);
         let result = if let Some(prepared) = self.proxy {
             // The launcher serves the credential proxy for the lifetime of the child.
             egress_proxy::run_with_proxy(prepared, self.command, &mut self.log)
         } else {
-            exec(self.command)
+            launch_root(self.command)
         };
+        // Only a launch error returns here. The CLI can be running inside
+        // Tokio, where dropping a runtime would block and panic.
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = cache_relay {
+            relay.shutdown_background();
+        }
         if let Some(span) = self.runtime_span {
             let mut attrs =
                 crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
@@ -2202,23 +2214,61 @@ fn prepare_worker<'a>(
     })
 }
 
+/// The launch's final step. Where there is a step boundary (`step_supervisor`,
+/// Linux) the command runs as the root of a supervised tree and this process
+/// exits with its status there; elsewhere it is the plain `exec` it always
+/// was.
+fn launch_root(command: Command) -> Result<(), LaunchError> {
+    #[cfg(unix)]
+    {
+        let armed = step_supervisor::Supervisor::arm(sccache_server::shared_server_executable());
+        launch_under(armed, command)
+    }
+    #[cfg(not(unix))]
+    {
+        exec(command)
+    }
+}
+
+/// [`launch_root`] once the boundary has been asked for.
 #[cfg(unix)]
-fn exec(mut command: Command) -> Result<(), LaunchError> {
-    use std::os::unix::process::CommandExt;
-    let error = command.exec();
-    // #8506: E2BIG (`os error 7`, "Argument list too long") is a distinct
-    // launch-class failure — the argv itself was too big for the kernel to
-    // accept, never a runtime/config fault — so `role_runner` and any
-    // backoff from #8505 can key off the message instead of lumping it in
-    // with an arbitrary "cannot execute" failure. The exit code stays `126`
-    // either way (unchanged classification for every existing caller); only
-    // the message gains a named class prefix.
+fn launch_under(
+    armed: anyhow::Result<Option<step_supervisor::Supervisor>>,
+    mut command: Command,
+) -> Result<(), LaunchError> {
+    let Some(supervisor) = step_boundary(armed)? else {
+        return exec(command);
+    };
+    let child = command.spawn().map_err(cannot_launch)?;
+    supervisor.run(child, || {})
+}
+
+/// A boundary that could not be armed is a launch failure (#17984).
+fn step_boundary(
+    armed: anyhow::Result<Option<step_supervisor::Supervisor>>,
+) -> Result<Option<step_supervisor::Supervisor>, LaunchError> {
+    armed.map_err(|error| LaunchError {
+        code: 126,
+        message: format!("cannot supervise the worker step: {error:#}"),
+        stage: None,
+    })
+}
+
+/// #8506: E2BIG (`os error 7`, "Argument list too long") is a distinct
+/// launch-class failure — the argv itself was too big for the kernel to
+/// accept, never a runtime/config fault — so `role_runner` and any backoff
+/// from #8505 can key off the message instead of lumping it in with an
+/// arbitrary "cannot execute" failure. The exit code stays `126` either way
+/// (unchanged classification for every existing caller); only the message
+/// gains a named class prefix.
+#[cfg(unix)]
+fn cannot_launch(error: std::io::Error) -> LaunchError {
     let message = if error.raw_os_error() == Some(libc::E2BIG) {
         format!("cannot execute worker harness: argument list too long ({error}); an argv element exceeded the kernel's MAX_ARG_STRLEN")
     } else {
         format!("cannot execute worker harness: {error}")
     };
-    Err(LaunchError {
+    LaunchError {
         code: if error.kind() == std::io::ErrorKind::NotFound {
             127
         } else {
@@ -2226,7 +2276,13 @@ fn exec(mut command: Command) -> Result<(), LaunchError> {
         },
         message,
         stage: None,
-    })
+    }
+}
+
+#[cfg(unix)]
+fn exec(mut command: Command) -> Result<(), LaunchError> {
+    use std::os::unix::process::CommandExt;
+    Err(cannot_launch(command.exec()))
 }
 #[cfg(not(unix))]
 fn exec(mut command: Command) -> Result<(), LaunchError> {

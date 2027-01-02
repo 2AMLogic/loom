@@ -523,23 +523,35 @@ impl SweepRegistry {
     pub(crate) fn signal_sweep(&self, sweep_id: &str, pid: u32, sig: i32) -> bool {
         let recorded = self.entries.get(sweep_id).and_then(|info| info.pgid);
         let retained_handle = self.children.contains_key(sweep_id);
-        let Some(pgid) = recorded.or_else(|| retained_handle.then_some(pid)) else {
-            log::warn!(
-                "signal_sweep: sweep {sweep_id} (pid {pid}) has no recorded process group \
-                 (pre-#4980 lock record or unknown-group entry) — falling back to single-PID \
-                 signal {sig}; descendants may survive"
-            );
-            return send_signal(pid, sig);
-        };
-        if Some(pgid) == current_process_group() {
-            log::error!(
-                "signal_sweep: refusing to send signal {sig} to process group {pgid} for sweep \
-                 {sweep_id} — that is THIS process's own group (stale/incorrect pgid record). \
-                 Falling back to single-PID delivery to pid {pid} (#4980)."
-            );
-            return send_signal(pid, sig);
+        let pgid = recorded.or_else(|| retained_handle.then_some(pid));
+        let group = pgid.filter(|pgid| Some(*pgid) != current_process_group());
+        if group.is_none() {
+            log::warn!("signal_sweep: no safe process group for sweep {sweep_id} (pgid {pgid:?}); targeting pid {pid}");
         }
-        send_group_signal(pgid, sig)
+        // A hard signal would kill the subreaper, losing everything it
+        // adopted outside the group. End its tree while the owner is alive.
+        #[cfg(target_os = "linux")]
+        if sig == libc::SIGKILL && group.is_none_or(|pgid| pgid == pid) {
+            let Ok(leader) = i32::try_from(pid) else {
+                return false;
+            };
+            if let Err(error) = crate::subreaper::kill_tree(leader, |pid| {
+                std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+                    environ
+                        .split(|byte| *byte == 0)
+                        .any(|entry| entry.starts_with(b"SCCACHE_START_SERVER="))
+                })
+            }) {
+                log::warn!("signal_sweep: could not end sweep {sweep_id} (pid {pid}): {error:#}");
+                if crate::live_claim::pid_is_live_process(pid) {
+                    return false;
+                }
+            }
+            // A process group may also contain non-descendants of its leader.
+            return group
+                .is_none_or(|pgid| !group_has_members(pgid) || send_group_signal(pgid, sig));
+        }
+        group.map_or_else(|| send_signal(pid, sig), |pgid| send_group_signal(pgid, sig))
     }
 
     /// Cancel a running sweep.
@@ -549,8 +561,8 @@ impl SweepRegistry {
     /// containerized sweep's container is stopped in lockstep (`docker stop
     /// --time <grace>` at the SIGTERM step, `docker kill` at the SIGKILL one)
     /// so the dockerd-owned container cannot outlive the cancelled client. On
-    /// any path the registry entry is transitioned to `Exited{code: None, at:
-    /// now}` and the per-issue lock is released. Emits the same lifecycle
+    /// completion the registry entry transitions to `Exited{code: None, at: now}`
+    /// and releases its lock. An incomplete teardown retains the claim for retry. Emits the same lifecycle
     /// events the reaper would emit on a clean exit
     /// (`sweep.issue.{N}.exited` + `sweep.global.completed`).
     ///
@@ -589,7 +601,7 @@ impl SweepRegistry {
             exited_within_grace = self.poll_cancel(sweep_id, pid);
         }
 
-        Ok(self.finish_cancel(sweep_id, pid, &kind, started_at, exited_within_grace))
+        self.finish_cancel(sweep_id, pid, &kind, started_at, exited_within_grace)
     }
 
     /// First, lock-scoped step of a split cancel (Issue #3807): read the
@@ -702,29 +714,39 @@ impl SweepRegistry {
         kind: &SweepKind,
         started_at: DateTime<Utc>,
         exited_within_grace: bool,
-    ) -> CancelOutcome {
+    ) -> Result<CancelOutcome> {
         // The lock release, cross-host claim check and label restore below are
-        // made for this sweep: stamp their `invoke github` spans (#13171). A
-        // step's own release re-enters with its role. Thread-local, synchronous.
+        // made for this sweep: stamp their `invoke github` spans (#13171).
         let _sweep = crate::gh_invocation::telemetry::enter_sweep(sweep_id, None);
-        // SIGKILL the group if still alive.
-        let sigkill_sent = if exited_within_grace {
-            false
-        } else {
-            let killed = self.signal_sweep(sweep_id, pid, 9);
-            if !killed {
-                log::warn!("cancel_sweep: SIGKILL to pid {pid} also failed");
-            }
-            true
-        };
-
-        // Issue #8435: the same grace-expiry condition escalates the
-        // container teardown — `docker kill` whatever is still running for
-        // this issue (a stop client that died before dockerd acted, a wedged
-        // stop). Clean debug-level no-op when nothing is left.
-        if let Some(item) = kind.item_number() {
-            container_stop::finish_container_stop(sweep_id, item, !exited_within_grace);
+        // Another concurrent cancel or reaper tick may have finished while
+        // the IPC caller was polling outside the lock.
+        if self
+            .entries
+            .get(sweep_id)
+            .is_some_and(|info| info.state.is_terminal())
+        {
+            return Ok(CancelOutcome {
+                sweep_id: sweep_id.to_owned(),
+                pid,
+                sigkill_sent: false,
+                was_running: false,
+            });
         }
+        let sigkill_sent = !exited_within_grace;
+        if !self.unfinished_cancels.contains(sweep_id) {
+            // Container escalation is independent of host tree teardown.
+            if let Some(item) = kind.item_number() {
+                container_stop::finish_container_stop(sweep_id, item, sigkill_sent);
+            }
+        }
+        if sigkill_sent && !self.signal_sweep(sweep_id, pid, 9) && !self.poll_cancel(sweep_id, pid)
+        {
+            self.unfinished_cancels.insert(sweep_id.to_string());
+            anyhow::bail!(
+                "sweep {sweep_id} (pid {pid}) is still running after hard escalation; retaining its claim for retry"
+            );
+        }
+        self.unfinished_cancels.remove(sweep_id);
 
         // Reap the retained handle so the killed leader does not linger as a
         // `<defunct>` zombie under the daemon PID (Issue #3801). A no-op when
@@ -857,12 +879,12 @@ impl SweepRegistry {
             outcome: SweepOutcome::Exited,
         });
 
-        CancelOutcome {
+        Ok(CancelOutcome {
             sweep_id: sweep_id.to_string(),
             pid,
             sigkill_sent,
             was_running: true,
-        }
+        })
     }
 
     /// Read the last `lines` lines from a sweep's log file.
@@ -1000,6 +1022,13 @@ impl SweepRegistry {
             // yielding the real exit code. Reconstructed entries with no
             // handle fall back to the `kill(pid, 0)` probe.
             let (is_dead, exit_code) = self.poll_liveness(&sweep_id, pid);
+            if self.unfinished_cancels.contains(&sweep_id) {
+                match self.finish_cancel(&sweep_id, pid, &kind, started_at, is_dead) {
+                    Ok(_) => changes += 1,
+                    Err(error) => log::warn!("{error:#}"),
+                }
+                continue;
+            }
             // #11286: a live native sweep's seat is marked the moment its log
             // says the allowance is gone, not only once the run exits.
             if !is_dead {

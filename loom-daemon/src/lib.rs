@@ -489,6 +489,10 @@ pub mod step_scratch;
 /// terminal transition) resolve points through, including the daemon-side
 /// one-label-per-issue guard.
 pub mod story_points;
+/// The mechanics the Linux child-subreaper supervisors share
+/// (`cli::agent_deadline`, `worker_spawn::step_supervisor`): reading the tree
+/// below the caller from `/proc`, reaping it, passing a child's status through.
+pub(crate) mod subreaper;
 pub mod sweep_journal;
 pub mod sweep_outcome_summary;
 pub mod sweep_outcomes;
