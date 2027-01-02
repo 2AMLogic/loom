@@ -52,7 +52,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::merge_pr::stale_checks::CheckRun;
+use crate::merge_pr::stale_checks::{parse_timestamp, CheckRun};
 
 /// Stdout when every required context is green.
 pub const CLEAN: &str = "LOOM-REQUIRED-CHECKS-CLEAN";
@@ -349,6 +349,14 @@ The operator asserted responsibility for these contexts only; any other red requ
     }
 }
 
+fn timestamp(row: &Value, key: &str) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(|t| parse_timestamp(t).map_err(|e| format!("bad {key} {t:?}: {e}")))
+        .transpose()
+}
+
 /// The `statuses` of a `GET commits/{sha}/status` payload. `Err` when the
 /// payload is unreadable or truncated: a partial list cannot prove a required
 /// status is absent or green.
@@ -365,14 +373,7 @@ pub fn parse_statuses(combined: &Value) -> Result<Vec<Status>, String> {
     arr.iter()
         .map(|s| {
             let f = |k: &str| s.get(k).and_then(Value::as_str).map(String::from);
-            let created_at = match s.get("created_at").and_then(Value::as_str) {
-                Some(t) if !t.is_empty() => Some(
-                    chrono::DateTime::parse_from_rfc3339(t)
-                        .map_err(|e| format!("bad created_at {t:?}: {e}"))?
-                        .with_timezone(&chrono::Utc),
-                ),
-                _ => None,
-            };
+            let created_at = timestamp(s, "created_at")?;
             Ok(Status {
                 context: f("context").ok_or("a status has no string `context`")?,
                 state: f("state").ok_or("a status has no string `state`")?,
@@ -391,23 +392,13 @@ pub fn parse_check_runs(rows: &Value) -> Result<Vec<CheckRun>, String> {
         .iter()
         .map(|v| {
             let s = |k: &str| v.get(k).and_then(Value::as_str);
-            let time = |k: &str| -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
-                match s(k) {
-                    Some(t) if !t.is_empty() => Ok(Some(
-                        chrono::DateTime::parse_from_rfc3339(t)
-                            .map_err(|e| format!("bad {k} {t:?}: {e}"))?
-                            .with_timezone(&chrono::Utc),
-                    )),
-                    _ => Ok(None),
-                }
-            };
             Ok(CheckRun {
                 name: s("name").ok_or("a check run has no string `name`")?.into(),
                 status: s("status").unwrap_or_default().into(),
                 settled: crate::merge_pr::check_runs_rollup::is_settled(v),
                 conclusion: s("conclusion").map(String::from),
-                started_at: time("started_at")?,
-                completed_at: time("completed_at")?,
+                started_at: timestamp(v, "started_at")?,
+                completed_at: timestamp(v, "completed_at")?,
             })
         })
         .collect()

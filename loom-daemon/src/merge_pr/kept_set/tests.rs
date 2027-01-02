@@ -250,6 +250,18 @@ fn assert_ready_for_review_and_release(f: &Fake) {
 }
 
 #[test]
+fn champion_check_settlement_requires_protected_review() {
+    for path in [
+        "loom-daemon/src/merge_pr/settle_checks.rs",
+        "loom-daemon/src/merge_pr/check_runs_rollup.rs",
+    ] {
+        let f = Fake::new(vec![file(path)]);
+        f.approve(HEAD, "claude");
+        assert_eq!(f.held().wait, Wait::Review, "{path}");
+    }
+}
+
+#[test]
 fn a_guard_change_with_one_approval_is_held_once_and_left_reviewable() {
     let f = Fake::guard();
     let held = f.held();

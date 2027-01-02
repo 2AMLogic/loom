@@ -545,6 +545,7 @@ echo "--- #12528: every real path the review named is in the kept set ---"
 # checked twice: against KEPT_SET_PATTERNS directly, and through the shipped
 # evaluator with a class that matches everything.
 KEPT_REAL_PATHS=(
+    loom-daemon/src/merge_pr/settle_checks.rs loom-daemon/src/merge_pr/check_runs_rollup.rs
     loom-daemon/src/champion_hold.rs loom-daemon/src/champion_hold/classify.rs
     loom-daemon/src/cli/champion_hold_cmd.rs
     defaults/roles/champion.md defaults/roles/champion.json defaults/roles/judge.md

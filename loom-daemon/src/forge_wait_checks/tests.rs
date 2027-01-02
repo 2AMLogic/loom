@@ -128,6 +128,13 @@ cat '{d}'/"$k.body"
         self.serve(&runs_url(sha), &json!({"total_count": rows.len(), "check_runs": rows}));
     }
 
+    fn passing_first_page(&self, total: u64) {
+        let rows: Vec<_> = (0..100)
+            .map(|i| run(&format!("c{i}"), "completed", Some("success")))
+            .collect();
+        self.serve(&runs_url(SHA), &json!({"total_count": total, "check_runs": rows}));
+    }
+
     /// The required-context lookup's two reads: the conditional rulesets
     /// read (#11418) and the classic GraphQL `--jq` read.
     fn required(&self, contexts: &[&str]) {
@@ -407,16 +414,49 @@ fn short_read_is_error_truncated_never_green() {
 #[test]
 fn a_second_page_is_read_when_total_count_exceeds_one_page() {
     let f = Forge::new();
-    let page1: Vec<Value> = (0..100)
-        .map(|i| run(&format!("c{i}"), "completed", Some("success")))
-        .collect();
-    f.serve(&runs_url(SHA), &json!({"total_count": 101, "check_runs": page1}));
+    f.passing_first_page(101);
     f.serve(
         &format!("{}&page=2", runs_url(SHA)),
         &json!({"total_count": 101, "check_runs": [run("last", "completed", Some("failure"))]}),
     );
     let o = go(&f, Selector::Sha(SHA.into()), &opts(0), &mut FakeClock::new());
     assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} last"));
+}
+
+#[test]
+fn a_changed_page_total_retries_the_whole_read_on_the_next_poll() {
+    let f = Forge::new();
+    // All visible checks pass, but one registered between the two page reads.
+    f.passing_first_page(101);
+    let page2 = format!("{}&page=2", runs_url(SHA));
+    f.serve(
+        &page2,
+        &json!({"total_count": 102, "check_runs": [
+            run("last", "completed", Some("success")),
+            run("new", "completed", Some("success")),
+        ]}),
+    );
+    let mut clock = FakeClock::new().at(30, || f.passing_first_page(102));
+    let o = go(&f, Selector::Pr(42), &opts(30), &mut clock);
+    assert_eq!(o, Outcome::Green { sha: SHA.into() });
+    assert_eq!(clock.now, Duration::from_secs(30));
+    assert_eq!(f.calls().iter().filter(|c| c.ends_with(&page2)).count(), 2);
+}
+
+#[test]
+fn a_missing_or_invalid_page_total_is_fatal() {
+    let f = Forge::new();
+    f.passing_first_page(101);
+    let last = run("last", "completed", Some("success"));
+    for page in [
+        json!({"check_runs": [last]}),
+        json!({"total_count": "101", "check_runs": [last]}),
+    ] {
+        f.serve(&format!("{}&page=2", runs_url(SHA)), &page);
+        let err = f.reads().check_runs(SHA).unwrap_err();
+        assert!(matches!(err, ReadError::Fatal(_)), "{err:?}");
+        assert!(err.reason().contains("total_count"), "{err:?}");
+    }
 }
 
 #[test]

@@ -399,6 +399,12 @@ pub(crate) enum ForgeAction {
         max_interval: Option<u64>,
     },
 
+    /// Reconcile `gh pr checks --json bucket,name` on stdin with the expected head's
+    /// check runs and legacy statuses (#18135). A finished run left in progress
+    /// takes its conclusion's bucket. Keep the original rows on any error.
+    #[command(name = "settle-checks")]
+    SettleChecks(crate::merge_pr::settle_checks::Args),
+
     /// `forge rerun <RUN_ID> [--failed]` / `forge rerun --job <JOB_ID>`
     /// (#10633) — re-run a workflow run, its failed jobs, or one job in
     /// place, on the writer credential.
@@ -1692,6 +1698,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             min_interval,
             max_interval,
         }),
+        ForgeAction::SettleChecks(args) => crate::merge_pr::settle_checks::cli_entrypoint(&args),
         ForgeAction::Rerun {
             run_id,
             failed,
