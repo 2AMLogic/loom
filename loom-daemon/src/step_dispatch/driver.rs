@@ -29,7 +29,9 @@ use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, Step
 use crate::forge_bucket_book::{self, BucketKey};
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
-use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest, StepSpawnTimings};
+use crate::sweep_registry::step_spawn::{
+    ListedRepo, StepRefusal, StepSpawnRequest, StepSpawnTimings,
+};
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::work_finder::affected_files::Surfaces;
@@ -289,6 +291,8 @@ struct RegistrySpawner {
 
 /// What one attempt reads, shared with the attempts that outlast their tick.
 struct SpawnContext {
+    /// The live addresses resolved for this worklist draw, by workspace.
+    listed: HashMap<usize, ListedRepo>,
     registries: Vec<Arc<Mutex<SweepRegistry>>>,
     roots: Vec<PathBuf>,
     /// The host's one budget (#17548): each attempt reserves its slot on it
@@ -465,7 +469,12 @@ impl SpawnContext {
             super::step_end::record_refusal(root, registry, request, refusal, retried_pool)
         };
         let result = match SweepRegistry::spawn_step_with_refusal(
-            registry, request, &mut parts, host_gate, on_refusal,
+            registry,
+            request,
+            &mut parts,
+            host_gate,
+            self.listed.get(&idx),
+            on_refusal,
         ) {
             Ok(_) => SpawnResult::Spawned,
             Err(e) => {
@@ -1039,6 +1048,7 @@ impl StepDriver {
                 .into_iter()
                 .collect();
         let mut jobs: Vec<Option<GatherJob>> = jobs.into_iter().map(Some).collect();
+        let mut spawn_targets = HashMap::new();
         for (pos, result) in listed {
             let Some(job) = jobs.get_mut(pos).and_then(Option::take) else {
                 continue;
@@ -1053,7 +1063,7 @@ impl StepDriver {
             } = job;
             let root = &input.roots[idx];
             let registry = &registries[idx];
-            let listed = match result {
+            let mut listed = match result {
                 Ok(Some(l)) => l,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1062,6 +1072,19 @@ impl StepDriver {
                     notes.push((idx, Some(e), None, 0));
                     continue;
                 }
+            };
+            // A captain assignment names only owner/name, and the lease
+            // writes use gh's default host. Never reserve that host's item
+            // for a listing from a different forge (#18139).
+            if let Some(host) = &listed.elsewhere {
+                log::warn!("work_finder: skipping draw for {} on {host}: the claim would reach another host", listed.slug);
+                continue;
+            }
+            let repo = if let Some(target) = listed.spawn.take() {
+                spawn_targets.insert(idx, target);
+                listed.slug.clone()
+            } else {
+                repo
             };
             let gathered = super::gather::finish(listed, root, &mut self.provider, now);
             self.starvation.record(
@@ -1218,6 +1241,7 @@ impl StepDriver {
         self.budget.set_ceiling(input.max_concurrent);
         let mut spawner = RegistrySpawner {
             ctx: Arc::new(SpawnContext {
+                listed: spawn_targets,
                 registries,
                 roots: input.roots.to_vec(),
                 budget: Arc::clone(&self.budget),

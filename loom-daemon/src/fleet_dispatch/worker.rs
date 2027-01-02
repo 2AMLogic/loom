@@ -496,6 +496,19 @@ fn decide(r: &ClaimResponse) -> Option<Decision> {
 /// ([`proto::defers_lease`]) and needs no lease comment before it starts.
 #[must_use]
 pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>, defer: bool) -> Ask {
+    claim_for(root, None, item, role, inputs, defer)
+}
+
+/// A draw that has a listing target claims that repo, even if the checkout
+/// is a fork. A grant offered for the fork cannot satisfy the claim either.
+pub(crate) fn claim_for(
+    root: &Path,
+    listed: Option<&str>,
+    item: u32,
+    role: StepRole,
+    inputs: Option<&Inputs>,
+    defer: bool,
+) -> Ask {
     let Some(url) = host_endpoint(root) else {
         return Ask::Off;
     };
@@ -504,7 +517,7 @@ pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>, de
     }
     let request = ClaimRequest {
         host_id: host_id(),
-        repo: repo_of(root),
+        repo: listed.map_or_else(|| repo_of(root), str::to_owned),
         item: u64::from(item),
         step: role.as_str().to_string(),
         defer_lease: defer.then_some(true),
@@ -1227,14 +1240,14 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
         let steps: Vec<(String, LiveStep)> = live
             .iter()
             .map(|(id, item, role, started_at)| {
-                let assignment_id = s.assignments.get(id).map(|a| a.grant.assignment_id.clone());
+                let grant = s.assignments.get(id).map(|a| &a.grant);
                 (
                     id.clone(),
                     LiveStep {
-                        repo: repo.clone(),
+                        repo: grant.map_or_else(|| repo.clone(), |g| g.repo.clone()),
                         item: u64::from(*item),
                         step: role.as_str().to_string(),
-                        assignment_id,
+                        assignment_id: grant.map(|g| g.assignment_id.clone()),
                         started_at: Some(*started_at),
                     },
                 )

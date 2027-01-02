@@ -92,7 +92,10 @@ exit 0
     config.skip_label_flip = false;
     config.journal_path = Some(ws.join("test-sweeps-journal.json"));
     let reg = SweepRegistry::new(config);
-    *reg.owner_repo_cache.lock().unwrap() = Some(("acme".into(), "widget".into()));
+    *reg.owner_repo_cache.lock().unwrap() = Some(crate::sweep_registry::guards::CachedOwnerRepo {
+        pair: ("acme".into(), "widget".into()),
+        legacy_config: None,
+    });
     (reg, views)
 }
 

@@ -65,7 +65,7 @@ mod tests_sites;
 
 use std::path::Path;
 
-pub(crate) use base::{base_repo, origin_from_url, origin_identity, Host};
+pub(crate) use base::{base_repo, origin_from_url, origin_identity, ConfigFp, Host};
 pub(crate) use confirm::{confirm_owner, confirmed_in_pass, PassScope};
 pub(crate) use record::{invalidate, observe};
 #[cfg(test)]
@@ -92,6 +92,12 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn is_legacy_pinned(root: &Path, env: GhRepoEnv) -> bool {
     let pin = (root.to_path_buf(), env);
     state::with(|s| s.legacy.contains(&pin))
+}
+
+/// The Git and SSH settings that select the listing target, including when
+/// facts are disabled or an unresolved SSH alias requires a live gh lookup.
+pub(crate) fn listing_config(root: &Path) -> Option<ConfigFp> {
+    base::checkout(root, GhRepoEnv::Ignore).map(|base| base.fp)
 }
 
 /// What is remembered of the repo `gh repo view` names from `root`: the local

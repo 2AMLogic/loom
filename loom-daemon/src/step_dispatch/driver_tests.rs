@@ -398,6 +398,7 @@ fn a_captains_refusal_leaves_its_hold_and_arming_step_for_the_next_draw() {
         );
         let registry = Arc::new(Mutex::new(fixture_capacity_registry(&root, "acme/one")));
         let spawns = SpawnContext {
+            listed: HashMap::new(),
             registries: vec![Arc::clone(&registry)],
             roots: vec![root.clone()],
             budget: Arc::new(crate::host_budget::HostBudget::fallback()),
@@ -1791,6 +1792,109 @@ fn a_worklist_tick_names_no_repo_of_another_forge() {
     assert_eq!(listed, own, "each was listed on its own forge");
 }
 
+/// A guard can retain a last-known name through a failed refresh. That name
+/// must never be paired with a new pin or outlive a contradicted redirect.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_does_not_reuse_an_unverified_registry_name() {
+    use crate::discovery::tests::{strict_mirror, LiveMirror};
+    use crate::forge_repo_facts::{
+        self as facts,
+        test_support::{Env, Forge},
+    };
+    use crate::step_dispatch::gather::listing_target;
+    use crate::sweep_registry::SweepRegistryConfig;
+    let _vars =
+        crate::env_test_support::EnvGuard::clear(&["GH_HOST", "LOOM_REPO", "LOOM_FORGE_TYPE"]);
+    let (base, seen) = strict_mirror(|_| Duration::ZERO);
+    let _mirror = LiveMirror::at(&base);
+    for changed_pin in [true, false] {
+        let env = Env::new(&[]);
+        let (remotes, old, current) = if changed_pin {
+            (
+                vec![
+                    ("origin", "https://github.com/public/app"),
+                    ("upstream", "https://git.enterprise.example/corp-only/internal"),
+                ],
+                "corp-only/internal",
+                "public/app",
+            )
+        } else {
+            (
+                vec![("origin", "https://github.com/acme/original")],
+                "acme/new",
+                "acme/original",
+            )
+        };
+        let root = env.repo("checkout", &remotes);
+        if changed_pin {
+            env.git(&root, &["config", "remote.upstream.gh-resolved", "base"]);
+        }
+        let forge = Forge::new(env.tmp.path(), old);
+        let mut config = SweepRegistryConfig::new(root.clone());
+        config.gh_bin = Some(forge.gh.clone());
+        let registry = Arc::new(Mutex::new(SweepRegistry::new(config)));
+        let resolve = || listing_target(&registry, BackendKind::Mirror);
+        let warm = resolve().unwrap();
+        assert_eq!(warm.slug, old);
+        assert_eq!(warm.host(), changed_pin.then_some("git.enterprise.example"));
+        if changed_pin {
+            env.git(&root, &["config", "--unset", "remote.upstream.gh-resolved"]);
+            env.git(&root, &["config", "remote.origin.gh-resolved", "base"]);
+        } else {
+            facts::observe("github.com", current, current, chrono::Utc::now().timestamp() + 1);
+        }
+        forge.set("mode", "fail");
+        let chain = crate::discovery::Chain::fleet(
+            crate::discovery::Mode::Worklist,
+            crate::discovery::Tier::Gateway,
+        );
+        let mut discovery = crate::discovery::Discovery::default();
+        for _ in 0..2 {
+            let target = resolve();
+            let _tick = discovery.begin_tick(
+                chain,
+                Utc::now(),
+                target.iter().filter_map(|t| t.mirror_slug()),
+            );
+            assert!(seen.lock().unwrap().is_empty(), "disclosed {old}: {target:?}");
+            assert!(target.is_none(), "failed verification must skip {old}");
+        }
+        assert_eq!(forge.repo_reads(), 2, "the second tick respects the verification backoff");
+        forge.set("mode", "ok");
+        forge.set("canonical", current);
+        facts::advance_test_clock(facts::SUSPECT_BACKOFF_SECS + 1);
+        let fresh = resolve().unwrap();
+        assert_eq!(fresh.mirror_slug(), Some(current));
+    }
+}
+
+/// Without repo facts, a successful gh lookup is still scoped to the
+/// configuration that selected it. A failed refresh cannot revive it.
+#[test]
+#[serial_test::serial]
+fn a_worklist_tick_refreshes_a_legacy_name_when_the_remote_changes() {
+    use crate::step_dispatch::gather::listing_target;
+    let (fixture, _env) = worklist_fixture(&FleetCapacityCase::default());
+    let root = &fixture.roots[0];
+    let registry = fixture.pool.get_or_provision(root);
+    let resolve = || listing_target(&registry, BackendKind::Mirror);
+    assert_eq!(resolve().unwrap().slug, fixture.repos[0]);
+    let fail = root.join("fixture-gh.fail-view");
+    std::fs::write(&fail, "").unwrap();
+    assert_eq!(resolve().unwrap().slug, fixture.repos[0]);
+    assert!(fail.exists(), "a warm lookup made no forge call");
+    let new_url = "https://github.com/public/changed";
+    let out = crate::test_git_helpers::git_out(root, &["remote", "set-url", "origin", new_url]);
+    assert!(out.status.success());
+    assert!(resolve().is_none());
+    assert!(!fail.exists(), "the changed remote needed a fresh name");
+    let gh = root.join("fixture-gh");
+    let script = std::fs::read_to_string(&gh).unwrap();
+    std::fs::write(&gh, script.replace(&fixture.repos[0], "public/changed")).unwrap();
+    assert_eq!(resolve().unwrap().mirror_slug(), Some("public/changed"));
+}
+
 /// #18139: a repo `gh` names from a pinned enterprise remote is that forge's,
 /// though `origin` is a `github.com` repo of the same name.
 #[test]
@@ -2040,6 +2144,87 @@ fn mirror_with_a_review_request() -> String {
         body
     };
     crate::discovery::tests::strict_mirror_of(|_| Duration::ZERO, body).0
+}
+
+/// A fork checkout must never reserve the fork's PR or let the fork's CI
+/// decide admission after gathering a pinned upstream (#18139).
+#[test]
+#[serial_test::serial]
+fn a_worklist_draw_keeps_the_pinned_upstream_through_claim_and_spawn_ci() {
+    use crate::fleet_dispatch::proto::CLAIM_PATH;
+    for host in ["github.com", "git.enterprise.example"] {
+        let base = mirror_with_a_review_request();
+        let _mirror = crate::discovery::tests::LiveMirror::at(&base);
+        let case = FleetCapacityCase {
+            halted: [false, true],
+            ..Default::default()
+        };
+        let (mut fixture, _env) = worklist_fixture(&case);
+        let root = fixture.roots[0].clone();
+        let upstream = fixture.repos[0].clone();
+        let git = |args: &[&str]| {
+            assert!(crate::test_git_helpers::git_out(&root, args)
+                .status
+                .success());
+        };
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/fork-owner/another",
+        ]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            &format!("https://{host}/{upstream}"),
+        ]);
+        git(&["config", "remote.upstream.gh-resolved", "base"]);
+        let gh = root.join("fixture-gh");
+        let script = std::fs::read_to_string(&gh).unwrap()
+            .replace("loom:pr", "loom:review-requested")
+            .replace("  *) exit 1 ;;", r#"  *'/pulls/7'*) printf 'HTTP/2 200 OK\r\n\r\n%s\n' '{"head":{"sha":"spawn-head"},"base":{"ref":"main"}}' ;;
+  *) exit 1 ;;"#);
+        std::fs::write(&gh, script).unwrap();
+        let _gh = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &gh);
+        let report = fixture.tick(&case, 1, None);
+        assert_eq!(report.discovery.unwrap().repos_ok, usize::from(host == "github.com"));
+        let claims = fixture.captain.requests_to(CLAIM_PATH);
+        if host == "github.com" {
+            let judges: Vec<_> = claims.iter().filter(|c| c["step"] == "judge").collect();
+            assert_eq!(judges.len(), 1, "{claims:?}");
+            assert_eq!(judges[0]["repo"], upstream);
+            assert_eq!(judges[0]["item"], 7);
+        } else {
+            assert!(claims.is_empty(), "a bare captain claim cannot name this host: {claims:?}");
+        }
+        // The fixture captain refuses claims, so exercise the live spawn gate
+        // separately, including the base's protection rules.
+        let registry = fixture.pool.get_or_provision(&root);
+        let listed =
+            crate::step_dispatch::gather::listing_target(&registry, BackendKind::Mirror).unwrap();
+        let api = listed.host().unwrap_or("github.com").to_string();
+        let target = (listed.gh_bin, listed.root_dir, listed.slug);
+        let reading =
+            crate::sweep_registry::step_spawn::ci_pending_at_spawn(&target, Some(&api), 7);
+        assert_eq!(reading.head.as_deref(), Some("spawn-head"));
+        let log = std::fs::read_to_string(root.join("fixture-gh.log")).unwrap();
+        for path in [
+            "commits/fixture-head/check-runs",
+            "pulls/7",
+            "rules/branches/main",
+            "commits/spawn-head/check-runs",
+            "commits/spawn-head/status",
+        ] {
+            assert!(
+                log.lines()
+                    .any(|l| l.contains(&format!("repos/{upstream}/{path}"))
+                        && l.contains(&format!("--hostname {host}"))),
+                "{host} {path}: {log}"
+            );
+        }
+        assert!(!log.contains("repos/fork-owner/another/"), "{log}");
+    }
 }
 
 /// #18139: after a rename `gh` names the repo by a name its pinned enterprise

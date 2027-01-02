@@ -1618,7 +1618,9 @@ pub struct Listed {
     /// Each PR's current head, from the open-PR listing.
     heads: HashMap<u32, String>,
     /// The repo's host, when a bare `gh` call would ask another (#18139).
-    elsewhere: Option<String>,
+    pub(super) elsewhere: Option<String>,
+    /// Live address for the draw and any spawn that outlasts this tick.
+    pub(super) spawn: Option<crate::sweep_registry::step_spawn::ListedRepo>,
 }
 
 /// The repo `registry`'s workspace lists, or `None` when it has no forge
@@ -1628,20 +1630,32 @@ pub fn listing_target(
     registry: &Arc<Mutex<SweepRegistry>>,
     backend: crate::discovery::BackendKind,
 ) -> Option<Target> {
-    let (gh_bin, root_dir, slug) = registry
-        .lock()
-        .ok()
-        .and_then(|reg| reg.open_pr_listing_target())?;
+    let reg = registry.lock().ok()?;
+    let mirror = backend == crate::discovery::BackendKind::Mirror;
+    // A remote can change during a verification or a live gh lookup. The
+    // name and the host must both come from the same configuration.
+    let config = mirror
+        .then(|| crate::forge_repo_facts::listing_config(&reg.config().workspace_root))
+        .flatten();
+    let (gh_bin, root_dir, slug) = if mirror {
+        reg.worklist_listing_target()?
+    } else {
+        reg.open_pr_listing_target()?
+    };
+    drop(reg);
     let target = Target {
         slug,
         gh_bin,
         root_dir,
         off_mirror: None,
     };
-    Some(match backend {
-        crate::discovery::BackendKind::Mirror => target.checked_for_mirror(),
-        crate::discovery::BackendKind::Direct => target,
-    })
+    if !mirror {
+        return Some(target);
+    }
+    let target = target.checked_for_mirror();
+    config
+        .is_none_or(|fp| fp.still_valid(None))
+        .then_some(target)
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]), for the repo
@@ -1679,13 +1693,9 @@ pub fn list(
         other => other,
     };
     let repo = ForgeRepo::listed(root, &target.slug, target.host());
-    // #18139: a head's CI is read from the repo that listed it. `Some` when
-    // the checkout's own CI read would ask another one.
-    let ci_host = repo
-        .github_host()
-        .filter(|_| on_mirror)
-        .filter(|host| !crate::pr_planning::ci_reads_reach(&target.root_dir, host, &target.slug))
-        .map(str::to_string);
+    // A worklist target can change between ticks even for the same root
+    // and SHA. Scope both the read and its cache to the listed repo.
+    let ci_host = repo.github_host().filter(|_| on_mirror);
     let Target {
         slug,
         gh_bin,
@@ -1882,11 +1892,11 @@ pub fn list(
     let verdicts = summaries
         .as_ref()
         .map(|extras| summary_verdicts(ci_heads, extras, Utc::now()));
-    let ci_key = |sha: &str| match ci_host.as_deref() {
+    let ci_key = |sha: &str| match ci_host {
         Some(host) => crate::pr_planning::ci_key_on(host, &slug, sha),
         None => sha.to_string(),
     };
-    let read_ci_pending = |sha: &str| match ci_host.as_deref() {
+    let read_ci_pending = |sha: &str| match ci_host {
         Some(host) => crate::pr_planning::ci_pending_on(&root_dir, &gh_bin, host, &slug, sha),
         None => crate::pr_planning::ci_pending_at_sha(&root_dir, &gh_bin, sha),
     };
@@ -2141,6 +2151,10 @@ pub fn list(
         ci_fallbacks.get(),
     );
     Ok(Some(Listed {
+        spawn: on_mirror.then(|| crate::sweep_registry::step_spawn::ListedRepo {
+            target: (gh_bin, root_dir, slug.clone()),
+            host: repo.github_host().map(str::to_string),
+        }),
         queue_mode,
         slug,
         rows,
@@ -2173,6 +2187,7 @@ pub fn finish(
         parked,
         heads,
         elsewhere,
+        ..
     } = listed;
     // #18139: a repo elsewhere has its own events and its own cache entries.
     let entered_as = elsewhere

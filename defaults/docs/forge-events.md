@@ -65,10 +65,9 @@ minutes, or at once after a `401`.
 
 ### 1. Discovery reads
 
-On `forge.mirror.discovery = "worklist"` discovery reads the mirror once per
-step tick, in batches that name the repos the tick will list (§1.1). There
-is no per-listing mirror read: the per-call leg that
-used to precede each ETag-cached REST listing was removed in #12307, and
+With `forge.mirror.discovery = "worklist"`, each step tick requests the
+eligible repos in batches (§1.1). The per-call mirror read that used to
+precede each ETag-cached REST listing was removed in #12307, and
 `"per_call"`, the value that selected it, is accepted and reads as
 `"direct"`.
 
@@ -91,21 +90,24 @@ the mirror or the snapshot.
 ### 1.1 The worklist and the discovery chain (`forge.mirror.discovery`, #12311)
 
 `"worklist"` is **one round of reads per step tick**. The worker names the
-repos its gather will list, and `GET /v1/mirror/worklist?repos=owner/name,…`
-returns, per repo, a `status` (`ok` | `unknown` | `backfilling` | `error`),
-the watermark, and every open issue and PR with the fields discovery uses
-(#18139). A request names at most 128 repos: a tick with more targets sends
-its batches together under one 20-second deadline, so any number of slow
-batches costs one wait, never one each: batches answered by the deadline are
-served, and only the unanswered ones fail. A tick with nothing to list sends
-no request, and a repo the tick's own deadline will skip is not named.
+repos eligible when the requests start. For each repo,
+`GET /v1/mirror/worklist?repos=owner/name,…` returns a `status` (`ok` |
+`unknown` | `backfilling` | `error`), the watermark, and every open issue
+and PR with the fields discovery uses (#18139). A request names at most
+128 repos. Larger ticks send all batches together under one 20-second
+deadline. Only unanswered batches time out. An empty tick sends no request.
+The worker omits repos it already knows the gather deadline will skip.
+If that deadline passes while the mirror is answering, the gather can
+still skip a repo the worker named.
 
 Only repos known to be on `github.com` are named. Unless `LOOM_REPO` supplies
 the slug, the worker uses the remote selected by `gh`, which may be a
 `gh repo set-default` pin or `upstream`. The worker takes the host and name
 from the fetch URL after Git applies `url.*.insteadOf`. A remembered rename
 applies only on the host that verified it, until it expires or a later
-response contradicts it.
+response contradicts it. If verification fails, the worker skips the target
+until it can verify the name again. A cached legacy `gh repo view` answer
+is valid only for the Git and SSH configuration that selected it.
 
 For SSH remotes, the worker resolves aliases locally with `ssh -G` and maps
 `ssh.github.com` to `github.com`. An alias for GitHub and an HTTPS GitHub
@@ -120,12 +122,16 @@ the selection ambiguous, including two hosts with the same slug, the worker
 reports a failed listing and draws nothing. Use `gh repo set-default` to
 pin the intended remote.
 
-Per-item reads, including head CI, follow the listing's host and slug.
+Per-item reads, including the Judge's live CI check at spawn, follow the
+listing's host and slug. A pinned upstream supplies the captain claim even
+when `origin` is a fork. The worker withholds the draw if the listed host
+differs from the default `gh` host, since the claim and lease cannot target
+that host explicitly. It also skips the landed-issue check and writes that
+rely on that default (no-change hold release, review-lane park, thrash and
+grant cap records).
+
 PR reconciliation skips a snapshot if its own reads would reach a different
-repo through `origin`. When the listed host differs from the default `gh`
-host, the worker skips the landed-issue check and writes that rely on that
-default (no-change hold release, review-lane park, thrash and grant cap
-records). Startup quarantine, published snapshots and the change stream
+repo through `origin`. Startup quarantine, published snapshots and the change stream
 share the worker's mirror eligibility rules.
 
 Every request is ETagged and conditional, but only on the ETag of the last

@@ -868,25 +868,9 @@ pub struct SweepRegistry {
     /// the same binary. Scoping the pin to one registry removes the shared
     /// mutable global instead of adding another lock around it.
     activity_window: Option<Duration>,
-    /// Cached `(owner, repo)` slug for this registry's `workspace_root`
-    /// (Issue #9572), populated by [`resolve_owner_repo`](Self::resolve_owner_repo)
-    /// on its first *successful* `gh repo view` resolve. Every one of that
-    /// method's ~10 call sites across a single dispatch previously spawned its
-    /// own `gh repo view` subprocess — the workspace's owner/repo slug never
-    /// changes for the life of the process, so caching it after the first
-    /// success removes that many redundant `gh` round trips per dispatch
-    /// without changing any answer. A `Mutex` rather than a plain field
-    /// because `resolve_owner_repo` is `&self`-only (mirroring
-    /// [`open_pr_memo`](Self::open_pr_memo)'s own `&self` read-through-cache
-    /// rationale) — every guard call site reads it without needing `&mut
-    /// self`. Deliberately never holds `None`: a *failed* resolve must keep
-    /// failing exactly as before (every guard's fail-open contract depends on
-    /// a `gh` outage being retried on the very next call, not remembered),
-    /// so only a confirmed success is ever written here. The `LOOM_REPO`
-    /// env override is checked before this cache on every call — env reads
-    /// are free and tests toggle the var directly, so caching it would only
-    /// add a staleness hazard for zero benefit.
-    owner_repo_cache: Arc<Mutex<Option<(String, String)>>>,
+    /// Last successful guard resolution (#9572). Only a configuration-bound
+    /// legacy lookup may also supply a worklist target (#18139).
+    owner_repo_cache: Arc<Mutex<Option<guards::CachedOwnerRepo>>>,
     /// In-flight idempotency-key -> sweep-id map (Issue #9572).
     ///
     /// [`find_running_by_key`](Self::find_running_by_key) — the step-1 dedup
